@@ -1108,6 +1108,8 @@ export interface RemoteWorkerSettings extends ApiBasicResponse {
   enabled?: boolean;
   url?: string;
   token_set?: boolean;
+  /** SHA-256 fingerprint of the worker's https certificate ("" = trust the system's CAs). */
+  cert_sha256?: string;
 }
 
 export interface RemoteWorkerSettingsInput {
@@ -1115,9 +1117,14 @@ export interface RemoteWorkerSettingsInput {
   url?: string;
   token?: string;
   clear_token?: boolean;
+  cert_sha256?: string;
 }
 
 export interface RemoteWorkerTestResult extends ApiBasicResponse {
+  error_code?: string;
+  /** On a certificate error: the fingerprint the address presented, to compare with the worker's log. */
+  fingerprint?: string;
+  https?: boolean;
   version?: string;
   commit?: string;
   served_folders?: string[];
@@ -3881,7 +3888,7 @@ class ApiService {
     return this.invoke<RemoteWorkerSettings>("save_remote_worker", options);
   }
 
-  async testRemoteWorker(options: { url?: string; token?: string } = {}): Promise<RemoteWorkerTestResult> {
+  async testRemoteWorker(options: { url?: string; token?: string; cert_sha256?: string } = {}): Promise<RemoteWorkerTestResult> {
     return this.invoke<RemoteWorkerTestResult>("test_remote_worker", options);
   }
 

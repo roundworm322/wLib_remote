@@ -27,11 +27,25 @@ compose `.env`, and the worker's address and token in each app's settings.
    `compose.example.yaml` (as `compose.yaml`) and `env.example` (as `.env`)
    in one folder, fill in `.env`, create the token file (the compose file
    says how) and run `docker compose up -d`.
-4. **Apps.** In each app: Settings → Install worker: the worker's address
-   (`http://<address>:7841`) and the token, then *Test connection*, which
-   lists the library folders the worker serves. These settings stay on the
-   device: backups and library sync do not include them.
-5. **Downloads (optional).** Set the app's download folder to a folder the
+4. **https (recommended).** Without it the token and archive passwords
+   cross the network readable. Make a self-signed certificate next to the
+   compose file:
+
+   ```bash
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj "/CN=wlib-worker" -keyout wlib_worker_tls.key -out wlib_worker_tls.crt
+   ```
+
+   Give both files to the worker's uid (`chown <uid>:<gid>`, key mode 0400),
+   uncomment the TLS volume in the compose file and set `WLIB_TLS_HOST_DIR`,
+   `WLIB_TLS_CERT` and `WLIB_TLS_KEY` in `.env`. The worker logs the
+   certificate's SHA-256 fingerprint at startup (`docker compose logs`); it
+   is also `openssl x509 -in wlib_worker_tls.crt -noout -fingerprint -sha256`.
+5. **Apps.** In each app: Settings → Install worker: the worker's address
+   (`https://<address>:7841`, or `http://` without step 4), the token and,
+   for a self-signed certificate, its fingerprint; then *Test connection*,
+   which lists the library folders the worker serves. These settings stay
+   on the device: backups and library sync do not include them.
+6. **Downloads (optional).** Set the app's download folder to a folder the
    worker serves (inside the library, or an inbox folder) so downloads run
    on the worker too.
 
@@ -54,6 +68,17 @@ Errors keep the app's own error codes (`install_cancelled`,
 `no_launcher_chosen`, `archive_password_required`, `archive_password_wrong`),
 so the install dialog behaves as for a local install.
 
+Each device remembers which folders the worker served the last time it
+answered. When the worker cannot be reached, work in those folders fails with
+a clear message (it never falls back to moving the archive through the
+device), and work anywhere else runs on the device as if no worker were set
+up. A device that has never reached its worker waits for it everywhere.
+
+Several devices may install into one shared library at the same time: an
+install marks its `.wlib-staging-*` folder live (`<folder>.alive`, touched
+every minute), and the cleanup of leftovers from crashed installs leaves
+folders touched in the last 15 minutes alone.
+
 ## Downloads
 
 File-host downloads (Pixeldrain, MEGA, Buzzheavier) whose download folder
@@ -73,10 +98,15 @@ fetched by the worker:
 4. The finished archive is in a folder the worker serves, so its install
    runs on the worker too.
 
-When the worker is set up but does not answer, the download fails rather
-than pass the file through the device. A download nobody polls for two
-minutes pauses; the app's next start continues it. Torrents (RPDL) and
-DLsite downloads still run in the app.
+When the worker is set up but does not answer, a download into one of its
+folders fails rather than pass the file through the device. A download
+nobody polls for two minutes pauses; the app's next start continues it.
+Torrents (RPDL) and DLsite downloads still run in the app.
+
+Partial files (`*.part`) in a folder the worker serves may belong to a paused
+download on any device, so the app's cleanup never deletes them there; an
+abandoned one can be deleted by hand. Finished archives older than seven days
+are still cleaned up as before.
 
 Each download has its own speed limit, so two downloads from one device can
 use twice that device's limit.
@@ -133,6 +163,8 @@ also finishes trash left over from before it last stopped.
 | `WLIB_WORKER_INBOX_INSTALLED` | Folder inside an inbox folder that installed archives move into (default `wlib-installed`), or `keep` |
 | `WLIB_WORKER_BIND` | Listen address (image default `0.0.0.0`; publish the port on one LAN address only) |
 | `WLIB_WORKER_PORT` | Port (default `7841`) |
+| `WLIB_WORKER_TLS_CERT` | Certificate (PEM) to serve https with; set with `WLIB_WORKER_TLS_KEY`, or neither for plain http |
+| `WLIB_WORKER_TLS_KEY` | Its private key (PEM) |
 
 With Docker, set these through `.env` (see `env.example`); the compose file
 maps them.
@@ -141,6 +173,13 @@ maps them.
 
 - Every request needs the token (constant-time compare). Request bodies,
   which can carry archive passwords, are never logged.
+- With a certificate the worker serves https only (TLS 1.2 or later). The
+  app checks the certificate against the fingerprint saved in its settings
+  (or, with none saved, against the device's trusted CAs and the host
+  name), never follows redirects, and refuses a fingerprint with an
+  `http://` address. *Test connection* shows the fingerprint a worker
+  presents when it does not match, to compare with the worker's log; it is
+  never saved without the user entering it.
 - Every path is resolved (`realpath`) and must lie in a served folder (or
   the inbox, for archives): the library folder, the archive, the previous
   version's launch files, the folders it removes and the archive parts it

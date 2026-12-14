@@ -87,6 +87,12 @@ UNSUPPORTED_FORMAT_MESSAGE = (
     ".tgz, .tar.bz2, .tbz2, .tbz, .tar.xz or .txz file."
 )
 STAGING_PREFIX = ".wlib-staging-"
+# A live install touches `<staging>.alive` every STAGING_BEAT_SECONDS; cleanup
+# leaves a staging folder whose file was touched within STAGING_LIVE_SECONDS,
+# since another device or the install worker may be extracting into it.
+STAGING_ALIVE_SUFFIX = ".alive"
+STAGING_BEAT_SECONDS = 60.0
+STAGING_LIVE_SECONDS = 15 * 60.0
 TRASH_PREFIX = ".wlib-trash-"
 # Every wLib version names trash `TRASH_PREFIX + str(time.time_ns())`, which
 # is 19 digits until the year 2286. The sweep deletes only names of this form,
@@ -2569,6 +2575,48 @@ def _windows_long_path_error(exc: BaseException) -> str:
     )
 
 
+class _StagingHeartbeat:
+    """Keeps `<staging>.alive` fresh while an install uses the staging folder."""
+
+    def __init__(self, staging: str) -> None:
+        self.path: str = staging + STAGING_ALIVE_SUFFIX
+        self._stop: threading.Event = threading.Event()
+        self._beat()
+        self._thread: threading.Thread = threading.Thread(
+            target=self._run, name="staging-heartbeat", daemon=True
+        )
+        self._thread.start()
+
+    def _beat(self) -> None:
+        try:
+            with open(self.path, "a", encoding="utf-8"):
+                pass
+            os.utime(self.path)
+        except OSError:
+            pass
+
+    def _run(self) -> None:
+        while not self._stop.wait(STAGING_BEAT_SECONDS):
+            self._beat()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(5)
+        try:
+            os.remove(self.path)
+        except OSError:
+            pass
+
+
+def _staging_in_use(candidate: str, now: float) -> bool:
+    try:
+        beat = os.stat(candidate + STAGING_ALIVE_SUFFIX).st_mtime
+    except OSError:
+        return False
+    # A clock that runs ahead elsewhere (a network share) reads as in use.
+    return beat > now - STAGING_LIVE_SECONDS
+
+
 def cleanup_staging_dir(path: str) -> None:
     """Delete a staging or scratch tree, best effort; leftovers are logged.
 
@@ -2883,6 +2931,7 @@ def cleanup_stale_staging(library_folder: str) -> int:
     folder instead; when that fails it is kept, never deleted.
     """
     removed = 0
+    now = time.time()
     try:
         base = os.path.abspath(os.path.expanduser(library_folder))
         if not os.path.isdir(base):
@@ -2894,6 +2943,8 @@ def cleanup_stale_staging(library_folder: str) -> int:
             candidate = os.path.join(base, name)
             try:
                 if os.path.islink(candidate) or not os.path.isdir(candidate):
+                    continue
+                if _staging_in_use(candidate, now):
                     continue
                 record = _read_moved_record(candidate)
                 if record is not None:
@@ -2908,7 +2959,11 @@ def cleanup_stale_staging(library_folder: str) -> int:
         for name in names:
             if not name.startswith(STAGING_PREFIX):
                 continue
-            for suffix in (MOVED_RECORD_SUFFIX, MOVED_RECORD_SUFFIX + ".tmp"):
+            for suffix in (
+                MOVED_RECORD_SUFFIX,
+                MOVED_RECORD_SUFFIX + ".tmp",
+                STAGING_ALIVE_SUFFIX,
+            ):
                 if name.endswith(suffix):
                     staging = os.path.join(base, name[: -len(suffix)])
                     if not os.path.lexists(staging):
@@ -4446,6 +4501,7 @@ def place_files(
     workers = NETWORK_IO_WORKERS if network else 1
     _check_cancel(cancel)
     staging = create_staging_dir(library_folder)
+    heartbeat = _StagingHeartbeat(staging)
     staging_path = staging
     moved_from = ""
     # The wrapper folder that flattening removed, put back if a moved
@@ -4855,6 +4911,8 @@ def place_files(
         if long_path:
             raise ArchiveInstallError(long_path) from exc
         raise
+    finally:
+        heartbeat.stop()
 
     placed = PlacedInstall(
         archive_path=archive_path,

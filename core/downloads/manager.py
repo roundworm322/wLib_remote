@@ -79,6 +79,10 @@ remote_transfer: Callable[[RemoteDownload], Path | None] | None = None
 # through the worker, so cleanup keeps any written to lately.
 uses_worker: Callable[[], bool] | None = None
 SHARED_PART_GRACE_SECONDS = 15 * 60
+# Set by core.remote.client: whether a folder is one the worker serves (as
+# far as this device knows). Partial files there may be any device's paused
+# download, so cleanup never deletes them.
+worker_serves: Callable[[str], bool] | None = None
 
 # Outcomes (what the queue reads)
 IDLE = "idle"
@@ -772,12 +776,20 @@ class DownloadManager:
             shared = uses_worker is not None and uses_worker()
         except Exception:
             shared = True
+
+        def served(root: Path) -> bool:
+            try:
+                return worker_serves is not None and worker_serves(str(root))
+            except Exception:
+                return True
+
         with self._lock:
             protected = set(self._open_archives)
             keep.update(job.part_name for job in self._jobs.values() if job.part_name)
         for root in roots.known_roots():
             if not roots.is_available(root) or not root.is_dir():
                 continue
+            keep_all_parts = shared and served(root)
             try:
                 entries = list(root.iterdir())
             except OSError:
@@ -791,6 +803,8 @@ class DownloadManager:
                     ):
                         continue
                     if path.suffix == ".part":
+                        if keep_all_parts:
+                            continue
                         if path.name not in keep and not (
                             shared
                             and path.stat().st_mtime > now - SHARED_PART_GRACE_SECONDS

@@ -417,9 +417,132 @@ def test_cleanup_keeps_fresh_partial_files_when_a_worker_is_used(tmp_path, monke
     os.utime(stale, (1, 1))
     mgr = DownloadManager(limiter=SpeedLimiter())
     monkeypatch.setattr(manager_module, "uses_worker", lambda: True)
+    monkeypatch.setattr(manager_module, "worker_serves", lambda _folder: False)
     mgr.cleanup()
     # Another device's download may write the fresh one through the worker.
     assert fresh.exists() and not stale.exists()
     monkeypatch.setattr(manager_module, "uses_worker", lambda: False)
     mgr.cleanup()
     assert not fresh.exists()
+
+
+def test_cleanup_keeps_every_partial_file_in_a_served_folder(tmp_path, monkeypatch):
+    import os
+
+    from core.downloads import roots
+
+    served = tmp_path / "nas"
+    local = tmp_path / "local"
+    served.mkdir()
+    local.mkdir()
+    monkeypatch.setattr(roots, "known_roots", lambda: [served, local])
+    paused_elsewhere = served / "resume-paused-on-another-device.part"
+    old_archive = served / "Old.zip"
+    stale_here = local / "resume-stale.part"
+    for path in (paused_elsewhere, old_archive, stale_here):
+        path.write_bytes(b"x")
+        os.utime(path, (1, 1))
+    monkeypatch.setattr(manager_module, "uses_worker", lambda: True)
+    monkeypatch.setattr(
+        manager_module, "worker_serves", lambda folder: folder == str(served)
+    )
+    DownloadManager(limiter=SpeedLimiter()).cleanup()
+    # Any device's paused download may own a partial file in a served folder.
+    assert paused_elsewhere.exists()
+    assert not old_archive.exists()
+    assert not stale_here.exists()
+
+
+def test_worker_serves_uses_the_folders_remembered_at_the_last_contact(
+    tmp_path, monkeypatch
+):
+    settings: dict[str, str] = {}
+    monkeypatch.setattr(database, "get_setting", lambda key: settings.get(key))
+    monkeypatch.setattr(
+        database, "update_setting", lambda key, value: settings.__setitem__(key, value)
+    )
+    served = str(tmp_path / "nas")
+    # Never reached: nothing is known to be safe.
+    assert remote_client.worker_serves(str(tmp_path / "local"))
+    remote_client.remember_folders({"served_folders": [served], "inbox": []})
+    assert remote_client.worker_serves(served)
+    assert not remote_client.worker_serves(str(tmp_path / "local"))
+
+
+def test_unreachable_worker_does_not_hold_up_other_folders(tmp_path, downloads_dir):
+    dead = WorkerClient("http://127.0.0.1:9", TOKEN, timeout=1)
+    elsewhere = tmp_path / "laptop-downloads"
+    elsewhere.mkdir()
+
+    def request(directory):
+        return manager_module.RemoteDownload(
+            job_id="job1",
+            host="pixeldrain",
+            url=URL,
+            share_url="",
+            user_agent="",
+            directory=directory,
+            cancel=threading.Event(),
+            pause=threading.Event(),
+            interrupt=threading.Event(),
+            rate=lambda: 0.0,
+            progress=lambda _a, _b: None,
+            stage=lambda _s: None,
+            part=lambda _p: None,
+        )
+
+    remote_client.remember_folders(
+        {"served_folders": [], "inbox": [str(downloads_dir)]}
+    )
+    assert transfer_on_worker(request(elsewhere), client=dead) is None
+    with pytest.raises(DownloadError, match="could not be reached"):
+        _ = transfer_on_worker(request(downloads_dir), client=dead)
+
+
+def test_a_start_while_the_same_download_starts_is_busy(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker_downloads, "REPLACE_WAIT_SECONDS", 1.0)
+    host = _Host(_payload())
+    host.hold_at = 2 * 16384
+    jobs, served = _jobs(tmp_path, probe=host.probe)
+    first = jobs.start(_body(served))
+    deadline = time.monotonic() + 5
+    while first.bytes < 2 * 16384 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    outcomes: list[str] = []
+
+    def replace():
+        try:
+            _ = jobs.start(_body(served))
+            outcomes.append("started")
+        except JobError as exc:
+            outcomes.append(exc.code)
+
+    second = threading.Thread(target=replace)
+    second.start()
+    deadline = time.monotonic() + 5
+    while "job1" not in jobs._starting and time.monotonic() < deadline:
+        time.sleep(0.01)
+    with pytest.raises(JobError) as caught:
+        _ = jobs.start(_body(served))
+    assert caught.value.code == "busy"
+    second.join(5)
+    host.release.set()
+    assert first.thread is not None
+    first.thread.join(5)
+    # The held run could not stop in time: the replacement says busy too,
+    # and only one run ever wrote the file.
+    assert outcomes == ["busy"]
+    assert "job1" not in jobs._starting
+
+
+def test_download_reports_the_folder_as_the_app_named_it(tmp_path):
+    jobs, served = _jobs(tmp_path)
+    (served / "real").mkdir()
+    (served / "named").symlink_to(served / "real")
+    job = jobs.start(_body(served / "named"))
+    assert job.thread is not None
+    job.thread.join(5)
+    status = jobs.status("job1")
+    assert status["state"] == "done"
+    assert status["archive_path"] == str(served / "named" / "Game.zip")
+    assert (served / "real" / "Game.zip").is_file()

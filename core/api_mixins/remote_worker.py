@@ -12,7 +12,13 @@ from typing import cast
 
 from core.api_mixins.base import ApiBase
 from core.remote import client as remote_client
-from core.remote.protocol import WorkerError, within
+from core.remote.protocol import (
+    CODE_CERT_MISMATCH,
+    CODE_CERT_UNTRUSTED,
+    WorkerError,
+    clean_fingerprint,
+    within,
+)
 
 
 # Old versions and uninstalled games are deleted on the worker when it serves
@@ -37,6 +43,7 @@ class RemoteWorkerMixin(ApiBase):
             enabled = (get_setting(remote_client.SETTING_ENABLED) or "") == "true"
             url = get_setting(remote_client.SETTING_URL) or ""
             token = get_setting(remote_client.SETTING_TOKEN) or ""
+            cert = get_setting(remote_client.SETTING_CERT) or ""
         except OSError as exc:
             return {"success": False, "error": str(exc)}
         return {
@@ -44,10 +51,12 @@ class RemoteWorkerMixin(ApiBase):
             "enabled": enabled,
             "url": url,
             "token_set": bool(token),
+            "cert_sha256": cert,
         }
 
     def save_remote_worker(self, options: object = None) -> dict[str, object]:
-        """Save {"enabled"?, "url"?, "token"?, "clear_token"?}; others stay as they are."""
+        """Save {"enabled"?, "url"?, "token"?, "clear_token"?, "cert_sha256"?};
+        others stay as they are."""
         from core.database import get_setting, update_settings
 
         if not isinstance(options, Mapping):
@@ -65,6 +74,9 @@ class RemoteWorkerMixin(ApiBase):
                 except WorkerError as exc:
                     return {"success": False, "error": str(exc)}
             values[remote_client.SETTING_URL] = url
+            if url != (get_setting(remote_client.SETTING_URL) or ""):
+                # Another worker: its folders are learned at the next contact.
+                values[remote_client.SETTING_FOLDERS] = ""
         if payload.get("clear_token") is True:
             values[remote_client.SETTING_TOKEN] = ""
         elif "token" in payload:
@@ -73,6 +85,26 @@ class RemoteWorkerMixin(ApiBase):
                 return {"success": False, "error": "The token must be text."}
             if raw_token.strip():
                 values[remote_client.SETTING_TOKEN] = raw_token.strip()
+        if "cert_sha256" in payload:
+            raw_cert = payload.get("cert_sha256")
+            cert = clean_fingerprint(raw_cert) if isinstance(raw_cert, str) else None
+            if cert is None:
+                return {
+                    "success": False,
+                    "error": "The certificate fingerprint is not a SHA-256 fingerprint.",
+                }
+            values[remote_client.SETTING_CERT] = cert
+        final_url = values.get(
+            remote_client.SETTING_URL, get_setting(remote_client.SETTING_URL) or ""
+        )
+        final_cert = values.get(
+            remote_client.SETTING_CERT, get_setting(remote_client.SETTING_CERT) or ""
+        )
+        if final_cert and final_url and not final_url.lower().startswith("https://"):
+            return {
+                "success": False,
+                "error": "A certificate fingerprint needs an https:// worker address.",
+            }
         if "enabled" in payload:
             enabled = payload.get("enabled") is True
             if enabled:
@@ -110,6 +142,7 @@ class RemoteWorkerMixin(ApiBase):
         )
         raw_url = payload.get("url")
         raw_token = payload.get("token")
+        raw_cert = payload.get("cert_sha256")
         url = _clean_url(raw_url) if isinstance(raw_url, str) else ""
         token = raw_token.strip() if isinstance(raw_token, str) else ""
         try:
@@ -119,6 +152,11 @@ class RemoteWorkerMixin(ApiBase):
             if not token and (not url or url == saved_url):
                 token = get_setting(remote_client.SETTING_TOKEN) or ""
             url = url or saved_url
+            cert = (
+                raw_cert
+                if isinstance(raw_cert, str)
+                else get_setting(remote_client.SETTING_CERT) or ""
+            )
         except OSError as exc:
             return {"success": False, "error": str(exc)}
         if not url or not token:
@@ -127,9 +165,22 @@ class RemoteWorkerMixin(ApiBase):
                 "error": "Enter the worker address and token first.",
             }
         try:
-            info = remote_client.WorkerClient(url, token, timeout=10).hello()
+            info = remote_client.WorkerClient(
+                url, token, timeout=10, cert_sha256=cert
+            ).hello()
         except WorkerError as exc:
-            return {"success": False, "error": str(exc), "error_code": exc.code}
+            result: dict[str, object] = {
+                "success": False,
+                "error": str(exc),
+                "error_code": exc.code,
+            }
+            if exc.code in (CODE_CERT_UNTRUSTED, CODE_CERT_MISMATCH):
+                # Shown to compare with the fingerprint in the worker's log;
+                # never trusted without the user entering it.
+                result["fingerprint"] = remote_client.presented_fingerprint(url)
+            return result
+        if url == saved_url:
+            remote_client.remember_folders(info)
         served = [
             str(item)
             for item in cast(list[object], info.get("served_folders") or [])
@@ -142,6 +193,7 @@ class RemoteWorkerMixin(ApiBase):
         tools = info.get("tools")
         return {
             "success": True,
+            "https": url.lower().startswith("https://"),
             "version": str(info.get("version") or ""),
             "commit": str(info.get("commit") or ""),
             "served_folders": served,

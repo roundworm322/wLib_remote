@@ -43,8 +43,9 @@ HOSTS = ("pixeldrain", "mega", "buzzheavier")
 MEGA_HOSTS = ("mega.nz", "www.mega.nz", "mega.co.nz", "www.mega.co.nz")
 ABANDON_SECONDS = 120.0
 KEEP_ENDED_SECONDS = 3600.0
-# How long a new start waits for the same id's earlier run to stop.
-REPLACE_WAIT_SECONDS = 30.0
+# How long a new start waits for the same id's earlier run to stop: well
+# under the app's request timeout, so a slow stop is a clear "busy".
+REPLACE_WAIT_SECONDS = 10.0
 _ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 RUNNING = "running"
@@ -102,7 +103,8 @@ class _Request:
     url: str
     share_url: str
     user_agent: str
-    directory: str
+    directory: str  # resolved, written to
+    requested_directory: str  # as the app named it, reported back
     rate: float
     pixeldrain_api_key: str
     mega_session: str
@@ -147,13 +149,26 @@ class DownloadJobs:
         self._probe: Callable[[_Request, threading.Event], FileInfo] = probe or _probe
         self._lock: threading.Lock = threading.Lock()
         self._jobs: dict[str, Download] = {}
+        self._starting: set[str] = set()
 
     # -- requests ---------------------------------------------------------
 
     def start(self, body: Mapping[str, object]) -> Download:
         request = self._request(body)
         with self._lock:
+            if request.id in self._starting:
+                raise JobError(
+                    "The download is already starting.", protocol.CODE_BUSY, 409
+                )
+            self._starting.add(request.id)
             previous = self._jobs.get(request.id)
+        try:
+            return self._start(request, previous)
+        finally:
+            with self._lock:
+                self._starting.discard(request.id)
+
+    def _start(self, request: _Request, previous: Download | None) -> Download:
         if previous is not None and previous.thread is not None:
             # The app restarted this download (after its own restart, or a
             # pause and resume): stop the earlier run first, keeping its
@@ -171,7 +186,7 @@ class DownloadJobs:
         job = Download(
             id=request.id,
             host=request.host,
-            directory=request.directory,
+            directory=request.requested_directory,
             started=now,
             polled=now,
         )
@@ -259,7 +274,9 @@ class DownloadJobs:
             self._end(job, exc)
             return
         with self._lock:
-            job.archive_path = str(path)
+            # In the app's own spelling of the folder (it may reach the
+            # files through a link the worker resolves).
+            job.archive_path = os.path.join(request.requested_directory, path.name)
             job.part_name = ""
             job.state, job.stage, job.ended = DONE, "done", self._clock()
         _log.info("Download %s done", job.id)
@@ -337,6 +354,7 @@ class DownloadJobs:
             share_url=share_url,
             user_agent=_text(body, "user_agent", 512),
             directory=os.path.realpath(directory),
+            requested_directory=os.path.normpath(directory),
             rate=_rate(body),
             pixeldrain_api_key=_text(body, "pixeldrain_api_key", 256),
             mega_session=_text(body, "mega_session", 4096),

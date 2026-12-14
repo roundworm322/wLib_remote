@@ -2032,7 +2032,7 @@ export class MockBackend {
       // `?mock-worker` in the address: an install worker with two inbox archives.
       case "get_remote_worker":
         if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-worker")) return unavailable;
-        return { success: true, enabled: true, url: "http://nas.lan:7841", token_set: true };
+        return { success: true, enabled: true, url: "http://nas.lan:7841", token_set: true, cert_sha256: "" };
       case "list_nas_archives":
         if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-worker")) return unavailable;
         return {

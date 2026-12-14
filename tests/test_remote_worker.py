@@ -813,3 +813,50 @@ def test_connections_beyond_the_cap_are_closed(lib, inbox, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_worker_away_blocks_only_its_own_folders(tmp_path, lib, inbox):
+    dead = WorkerClient("http://127.0.0.1:9", TOKEN, timeout=1)
+    laptop_lib = tmp_path / "laptop-lib"
+    laptop_lib.mkdir()
+    archive = _zip(tmp_path / "g.zip", ENTRIES)
+    # Never reached: nothing is known, so the install waits for the worker.
+    with pytest.raises(ArchiveInstallError):
+        install_archive_remote(
+            dead,
+            archive,
+            library_folder=str(laptop_lib),
+            pattern="{title}",
+            title="Game",
+            sleep=_no_sleep,
+        )
+    remote_client.remember_folders(
+        {"served_folders": [str(lib)], "inbox": [str(inbox)]}
+    )
+    # A library the worker never served installs here.
+    result = install_archive_remote(
+        dead,
+        archive,
+        library_folder=str(laptop_lib),
+        pattern="{title}",
+        title="Game",
+        sleep=_no_sleep,
+    )
+    assert result["exe_path"] == str(laptop_lib / "Game" / "game.sh")
+    # Its own library, from its own inbox, still needs it.
+    nas_archive = _zip(inbox / "g.zip", ENTRIES)
+    with pytest.raises(ArchiveInstallError):
+        install_archive_remote(
+            dead,
+            nas_archive,
+            library_folder=str(lib),
+            pattern="{title}",
+            title="Other",
+            sleep=_no_sleep,
+        )
+    assert not (lib / "Other").exists()
+
+
+def test_a_successful_contact_remembers_the_folders(lib, inbox, worker):
+    _ = remote_client.hello(_client(worker))
+    assert remote_client.known_folders() == ([str(lib)], [str(lib), str(inbox)])

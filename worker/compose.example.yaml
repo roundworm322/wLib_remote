@@ -29,6 +29,10 @@ services:
       # Where installed inbox archives go, inside the inbox folder; "keep"
       # leaves them in place.
       WLIB_WORKER_INBOX_INSTALLED: ${WLIB_INBOX_INSTALLED:-wlib-installed}
+      # Optional https (recommended): the certificate and key inside the
+      # container (see the TLS volume below). Empty: plain http.
+      WLIB_WORKER_TLS_CERT: ${WLIB_TLS_CERT:-}
+      WLIB_WORKER_TLS_KEY: ${WLIB_TLS_KEY:-}
     secrets: [wlib_worker_token]
     volumes:
       - type: bind
@@ -41,6 +45,13 @@ services:
       # - type: bind
       #   source: ${WLIB_INBOX_HOST_PATH}
       #   target: ${WLIB_INBOX_PATH}
+      #   bind: { create_host_path: false }
+      # Optional https: uncomment and set WLIB_TLS_HOST_DIR, WLIB_TLS_CERT
+      # and WLIB_TLS_KEY in .env (README, step 4).
+      # - type: bind
+      #   source: ${WLIB_TLS_HOST_DIR}
+      #   target: /run/wlib-tls
+      #   read_only: true
       #   bind: { create_host_path: false }
 
 secrets:

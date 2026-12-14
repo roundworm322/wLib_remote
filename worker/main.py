@@ -12,6 +12,8 @@ line):
     WLIB_WORKER_INBOX       further folders to read archives from (optional)
     WLIB_WORKER_BIND        address to listen on (default 127.0.0.1)
     WLIB_WORKER_PORT        port (default 7841)
+    WLIB_WORKER_TLS_CERT    certificate (PEM) to serve https with (optional)
+    WLIB_WORKER_TLS_KEY     its private key (PEM); both or neither
 
 The worker never opens a library database: every app keeps its own and
 sends what an install needs with the request.
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import os
+import ssl
 import sys
 import tempfile
 
@@ -52,6 +55,25 @@ def installed_folder(raw: str | None) -> str | None:
     ):
         return None
     return value
+
+
+def tls_context(cert: str, key: str) -> tuple[ssl.SSLContext, str]:
+    """A server context for `cert` and `key`, and the certificate's fingerprint.
+
+    Raises OSError or ssl.SSLError (or ValueError for a file without a
+    certificate)."""
+    from core.remote.protocol import fingerprint
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(cert, key)
+    with open(cert, encoding="ascii") as handle:
+        pem = handle.read()
+    end = "-----END CERTIFICATE-----"
+    if end not in pem:
+        raise ValueError("no certificate in the file")
+    first = pem[: pem.index(end) + len(end)]
+    return context, fingerprint(ssl.PEM_cert_to_DER_cert(first))
 
 
 def _read_token(path: str) -> str:
@@ -123,6 +145,28 @@ def main(argv: list[str] | None = None) -> int:
         log.error("WLIB_WORKER_PORT must be a number.")
         return 2
 
+    cert = (os.environ.get("WLIB_WORKER_TLS_CERT") or "").strip()
+    key = (os.environ.get("WLIB_WORKER_TLS_KEY") or "").strip()
+    tls: ssl.SSLContext | None = None
+    if cert or key:
+        if not (cert and key):
+            log.error(
+                "Set both WLIB_WORKER_TLS_CERT and WLIB_WORKER_TLS_KEY, or neither."
+            )
+            return 2
+        try:
+            tls, cert_fingerprint = tls_context(cert, key)
+        except (OSError, ssl.SSLError, ValueError) as exc:
+            log.error("Could not load the TLS certificate and key: %s", exc)
+            return 2
+        log.info("Serving https; certificate SHA-256 fingerprint: %s", cert_fingerprint)
+    else:
+        log.warning(
+            "Serving plain http: the token and archive passwords cross the"
+            + " network readable. Set WLIB_WORKER_TLS_CERT and"
+            + " WLIB_WORKER_TLS_KEY to serve https."
+        )
+
     _guard_database()
     jobs = JobManager(
         WorkerConfig(
@@ -135,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     swept = jobs.sweep_trash()
     if swept:
         log.info("Deleting %s trash folders left from before", swept)
-    server = WorkerServer((bind, port), token=token, jobs=jobs)
+    server = WorkerServer((bind, port), token=token, jobs=jobs, tls=tls)
     log.info("wLib install worker on %s:%s serving %s", bind, port, ", ".join(folders))
     if inbox:
         log.info("Inbox folders: %s", ", ".join(inbox))

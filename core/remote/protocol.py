@@ -8,7 +8,9 @@ both report one, the build commit.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 from collections.abc import Iterable, Mapping
 from typing import cast
 
@@ -50,6 +52,9 @@ CODE_BUSY = "busy"
 CODE_WRONG_STATE = "wrong_state"
 CODE_UNDO_FAILED = "undo_failed"
 CODE_ABANDONED = "abandoned"
+CODE_UNREACHABLE = "unreachable"
+CODE_CERT_UNTRUSTED = "certificate_untrusted"
+CODE_CERT_MISMATCH = "certificate_mismatch"
 
 
 class WorkerError(Exception):
@@ -58,6 +63,29 @@ class WorkerError(Exception):
     def __init__(self, message: str, code: str = "") -> None:
         super().__init__(message)
         self.code: str = code
+
+
+def fingerprint(der: bytes) -> str:
+    """A certificate's SHA-256 fingerprint as `AB:CD:...` (as openssl shows it)."""
+    digest = hashlib.sha256(der).hexdigest().upper()
+    return ":".join(digest[i : i + 2] for i in range(0, len(digest), 2))
+
+
+def clean_fingerprint(text: str) -> str | None:
+    """`text` as a fingerprint() string; "" for blank; None when it is not one.
+
+    Takes colons, spaces or none, any letter case, and an optional
+    `sha256` / `SHA256 Fingerprint=` prefix as copied from openssl.
+    """
+    value = text.strip()
+    if not value:
+        return ""
+    value = re.sub(r"^(sha-?256)( fingerprint)?\s*[=:]?\s*", "", value, flags=re.I)
+    hex_digits = re.sub(r"[\s:]", "", value)
+    if not re.fullmatch(r"[0-9A-Fa-f]{64}", hex_digits):
+        return None
+    hex_digits = hex_digits.upper()
+    return ":".join(hex_digits[i : i + 2] for i in range(0, 64, 2))
 
 
 def build_commit() -> str:

@@ -10,14 +10,23 @@ Settings (this device only; backups and sync leave them out):
     remote_worker_enabled  "true" to use a worker
     remote_worker_url      e.g. http://nas.lan:7841
     remote_worker_token    the worker's bearer token
+    remote_worker_cert_sha256
+                           the fingerprint of the worker's (self-signed)
+                           https certificate; blank: the system's CAs decide
+    remote_worker_folders  the folders the worker served when last reached
+                           (JSON), so work outside them never waits on it
 """
 
 from __future__ import annotations
 
 import functools
+import hmac
+import http.client
 import json
 import logging
+import socket
 import sqlite3
+import ssl
 import threading
 import time
 import urllib.error
@@ -25,7 +34,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Protocol, cast, override
 
 from core import archive_install
 from core.archive_install import (
@@ -47,6 +56,8 @@ _log = logging.getLogger("wlib.remote")
 SETTING_ENABLED = "remote_worker_enabled"
 SETTING_URL = "remote_worker_url"
 SETTING_TOKEN = "remote_worker_token"
+SETTING_CERT = "remote_worker_cert_sha256"
+SETTING_FOLDERS = "remote_worker_folders"
 
 POLL_SECONDS = 0.5
 _active_lock = threading.Lock()
@@ -69,10 +80,90 @@ class _Response(Protocol):
     def close(self) -> None: ...
 
 
-def _default_open(request: urllib.request.Request, timeout: float) -> _Response:
-    # No proxies: the worker is on the LAN or the VPN.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    return cast(_Response, opener.open(request, timeout=timeout))
+class _CertificateMismatch(OSError):
+    def __init__(self, presented: str) -> None:
+        super().__init__(f"the certificate's fingerprint is {presented}")
+        self.presented: str = presented
+
+
+class _PinnedConnection(http.client.HTTPSConnection):
+    pin: str = ""
+
+    @override
+    def connect(self) -> None:
+        super().connect()
+        sock = cast(ssl.SSLSocket, self.sock)
+        presented = protocol.fingerprint(sock.getpeercert(binary_form=True) or b"")
+        if not hmac.compare_digest(presented, self.pin):
+            sock.close()
+            raise _CertificateMismatch(presented)
+
+
+def _unverified_context() -> ssl.SSLContext:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    # The pinned fingerprint replaces the CA and host name checks.
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+class _PinnedHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pin: str) -> None:
+        super().__init__(context=_unverified_context())
+        self._pin: str = pin
+        self._tls: ssl.SSLContext = _unverified_context()
+
+    @override
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        pin = self._pin
+
+        def connection(host: str, **kwargs: object) -> _PinnedConnection:
+            conn = _PinnedConnection(host, **kwargs)  # pyright: ignore[reportArgumentType]
+            conn.pin = pin
+            return conn
+
+        return self.do_open(connection, req, context=self._tls)
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    # A redirect would carry the token to another address.
+    @override
+    def redirect_request(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+
+def _opener(pin: str) -> _Opener:
+    handlers: list[urllib.request.BaseHandler] = [
+        # No proxies: the worker is on the LAN or the VPN.
+        urllib.request.ProxyHandler({}),
+        _NoRedirects(),
+    ]
+    if pin:
+        handlers.append(_PinnedHandler(pin))
+    opener = urllib.request.build_opener(*handlers)
+
+    def open_url(request: urllib.request.Request, timeout: float) -> _Response:
+        return cast(_Response, opener.open(request, timeout=timeout))
+
+    return open_url
+
+
+def presented_fingerprint(url: str, timeout: float = 10.0) -> str:
+    """The fingerprint of the certificate an https address presents, unchecked;
+    "" when it cannot be read. Only for showing to the user to compare."""
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme != "https" or not parsed.hostname:
+        return ""
+    try:
+        with socket.create_connection(
+            (parsed.hostname, parsed.port or 443), timeout=timeout
+        ) as raw:
+            with _unverified_context().wrap_socket(raw) as tls:
+                der = tls.getpeercert(binary_form=True)
+    except (OSError, ValueError):
+        return ""
+    return protocol.fingerprint(der) if der else ""
 
 
 class WorkerClient:
@@ -82,15 +173,26 @@ class WorkerClient:
         token: str,
         *,
         timeout: float = REQUEST_TIMEOUT_SECONDS,
-        open_url: _Opener = _default_open,
+        cert_sha256: str = "",
+        open_url: _Opener | None = None,
     ) -> None:
         parsed = urllib.parse.urlsplit(url.strip())
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise WorkerError(f"The worker address is not valid: {url!r}.")
+        pin = protocol.clean_fingerprint(cert_sha256)
+        if pin is None:
+            raise WorkerError(
+                "The certificate fingerprint is not a SHA-256 fingerprint."
+            )
+        if pin and parsed.scheme != "https":
+            raise WorkerError(
+                "A certificate fingerprint is set: the worker address must start with https://."
+            )
         self.base: str = f"{parsed.scheme}://{parsed.netloc}"
+        self.https: bool = parsed.scheme == "https"
         self._token: str = token.strip()
         self._timeout: float = timeout
-        self._open: _Opener = open_url
+        self._open: _Opener = open_url or _opener(pin)
 
     def _call(
         self, method: str, path: str, body: Mapping[str, object] | None = None
@@ -118,10 +220,24 @@ class WorkerClient:
             message = str(payload.get("error") or f"HTTP {exc.code}")
             raise WorkerError(message, str(payload.get("error_code") or "")) from exc
         except (urllib.error.URLError, OSError, TimeoutError) as exc:
-            reason = getattr(exc, "reason", exc)
+            reason = cast(object, getattr(exc, "reason", exc))
+            if isinstance(reason, _CertificateMismatch):
+                raise WorkerError(
+                    f"The install worker at {self.base} presented a certificate"
+                    + " that does not match the saved fingerprint.",
+                    protocol.CODE_CERT_MISMATCH,
+                ) from exc
+            if isinstance(reason, ssl.SSLCertVerificationError):
+                raise WorkerError(
+                    f"The install worker at {self.base} presented a certificate"
+                    + f" this device does not trust ({reason.verify_message})."
+                    + " For a self-signed certificate, enter the fingerprint"
+                    + " the worker logs at startup.",
+                    protocol.CODE_CERT_UNTRUSTED,
+                ) from exc
             raise WorkerError(
                 f"The install worker at {self.base} could not be reached: {reason}",
-                "unreachable",
+                protocol.CODE_UNREACHABLE,
             ) from exc
         return _json_object(raw)
 
@@ -222,15 +338,77 @@ def configured_client() -> WorkerClient | None:
             return None
         url = (get_setting(SETTING_URL) or "").strip()
         token = (get_setting(SETTING_TOKEN) or "").strip()
+        cert = (get_setting(SETTING_CERT) or "").strip()
     except (OSError, sqlite3.Error):
         return None
     if not url or not token:
         return None
     try:
-        return WorkerClient(url, token)
+        return WorkerClient(url, token, cert_sha256=cert)
     except WorkerError as exc:
         _log.error("%s", exc)
         return None
+
+
+def hello(client: WorkerClient) -> dict[str, object]:
+    """client.hello(), remembering the folders the worker serves."""
+    info = client.hello()
+    remember_folders(info)
+    return info
+
+
+def remember_folders(info: Mapping[str, object]) -> None:
+    from core.database import get_setting, update_setting
+
+    value = json.dumps(
+        {
+            "served": _str_list(info.get("served_folders")),
+            "inbox": _str_list(info.get("inbox")),
+        },
+        sort_keys=True,
+    )
+    try:
+        if get_setting(SETTING_FOLDERS) != value:
+            update_setting(SETTING_FOLDERS, value)
+    except (OSError, sqlite3.Error) as exc:
+        _log.debug("Could not remember the worker's folders: %s", exc)
+
+
+def known_folders() -> tuple[list[str], list[str]] | None:
+    """(served, served + inbox) from the last time the worker was reached,
+    or None when it never was."""
+    from core.database import get_setting
+
+    try:
+        raw = get_setting(SETTING_FOLDERS) or ""
+        value = _as_object(cast(object, json.loads(raw))) if raw else {}
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+    if not value:
+        return None
+    served = _str_list(value.get("served"))
+    return served, [*served, *_str_list(value.get("inbox"))]
+
+
+def unreachable_but_unneeded(
+    *, readable: Sequence[str], served: Sequence[str] = ()
+) -> bool:
+    """Whether the paths were outside the worker's folders when it was last
+    reached: then a worker that cannot be reached now is not needed."""
+    known = known_folders()
+    if known is None:
+        return False
+    served_folders, readable_folders = known
+    return not all(within(p, readable_folders) for p in readable) or not all(
+        within(p, served_folders) for p in served
+    )
+
+
+def worker_serves(folder: str) -> bool:
+    """Whether `folder` was in the worker's folders when it was last reached;
+    True when it never was (then nothing is known to be safe)."""
+    known = known_folders()
+    return known is None or within(folder, known[1])
 
 
 def served_by(
@@ -396,8 +574,11 @@ def install_archive_remote(
     if source_kind != "archive":
         return local()
     try:
-        info = client.hello()
+        info = hello(client)
     except WorkerError as exc:
+        if unreachable_but_unneeded(readable=[archive_path], served=[library_folder]):
+            _log.info("The install worker does not serve these paths; installing here")
+            return local()
         raise ArchiveInstallError(str(exc)) from exc
     context = gather_install_context(game_id, target_id)
     if not served_by(
@@ -601,7 +782,7 @@ def delete_trash_on_worker(trash: str) -> bool:
     if client is None:
         return False
     try:
-        _ = client.hello()
+        _ = hello(client)
         client.delete_trash(trash)
     except WorkerError as exc:
         _log.info("Deleting %s here: %s", trash, exc)
@@ -636,8 +817,10 @@ def transfer_on_worker(
         return None
     directory = str(request.directory)
     try:
-        info = client.hello()
+        info = hello(client)
     except WorkerError as exc:
+        if unreachable_but_unneeded(readable=[directory]):
+            return None
         raise DownloadError(f"{exc}") from exc
     hosts = _str_list(info.get("downloads"))
     readable = [*_str_list(info.get("served_folders")), *_str_list(info.get("inbox"))]
@@ -756,6 +939,7 @@ def install_download_hook() -> None:
 
     manager.remote_transfer = transfer_on_worker
     manager.uses_worker = lambda: configured_client() is not None
+    manager.worker_serves = worker_serves
 
 
 # --- inbox -----------------------------------------------------------------
@@ -767,7 +951,7 @@ def nas_archives(client: WorkerClient | None = None) -> dict[str, object]:
     if client is None:
         return {"success": False, "error": "No install worker is set up."}
     try:
-        _ = client.hello()
+        _ = hello(client)
         listing = client.inbox()
     except WorkerError as exc:
         return {"success": False, "error": str(exc)}
@@ -783,8 +967,10 @@ def inspect_on_worker(
     if client is None:
         return None
     try:
-        info = client.hello()
+        info = hello(client)
     except WorkerError as exc:
+        if unreachable_but_unneeded(readable=[path]):
+            return None
         return {"success": False, "error": str(exc)}
     readable = [*_str_list(info.get("served_folders")), *_str_list(info.get("inbox"))]
     if not within(path, readable):

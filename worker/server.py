@@ -26,6 +26,7 @@ import hmac
 import json
 import logging
 import socket
+import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar, cast, final, override
@@ -57,6 +58,7 @@ class WorkerServer(ThreadingHTTPServer):
         token: str,
         jobs: JobManager,
         downloads: DownloadJobs | None = None,
+        tls: ssl.SSLContext | None = None,
     ) -> None:
         if not token:
             raise ValueError("The worker needs a token.")
@@ -68,6 +70,13 @@ class WorkerServer(ThreadingHTTPServer):
             MAX_CONNECTIONS
         )
         super().__init__(address, _Handler)
+        self.tls: bool = tls is not None
+        if tls is not None:
+            # The handshake runs in the connection's own thread (see
+            # _Handler.setup), so a slow client cannot hold up accept().
+            self.socket: socket.socket = tls.wrap_socket(
+                self.socket, server_side=True, do_handshake_on_connect=False
+            )
         threading.Thread(
             target=self._expire_loop, name="expire-jobs", daemon=True
         ).start()
@@ -107,6 +116,22 @@ class WorkerServer(ThreadingHTTPServer):
             self._slots.release()
 
     @override
+    def handle_error(
+        self,
+        request: socket.socket | tuple[bytes, socket.socket],
+        client_address: tuple[str, int] | str,
+    ) -> None:
+        # A failed TLS handshake or a dropped connection (a scanner, a
+        # client that does not trust the certificate) is not a worker error.
+        import sys
+
+        exc = sys.exc_info()[1]
+        if isinstance(exc, ssl.SSLError | ConnectionError | TimeoutError):
+            _log.debug("Connection from %s dropped: %s", client_address, exc)
+            return
+        _log.exception("Request from %s failed", client_address)
+
+    @override
     def server_close(self) -> None:
         self._stop_expiry.set()
         super().server_close()
@@ -122,6 +147,14 @@ class _Handler(BaseHTTPRequestHandler):
     @property
     def _server(self) -> WorkerServer:
         return cast(WorkerServer, self.server)
+
+    @override
+    def setup(self) -> None:
+        connection = cast(object, self.request)
+        if isinstance(connection, ssl.SSLSocket):
+            connection.settimeout(self.timeout)
+            connection.do_handshake()
+        super().setup()
 
     @override
     def log_message(self, format: str, *args: object) -> None:

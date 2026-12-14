@@ -32,6 +32,7 @@ def test_settings_start_off_and_never_return_the_token(bridge):
         "enabled": False,
         "url": "",
         "token_set": False,
+        "cert_sha256": "",
     }
     saved = bridge.save_remote_worker(
         {"url": " http://192.168.1.10:7841/ ", "token": TOKEN}
@@ -41,6 +42,7 @@ def test_settings_start_off_and_never_return_the_token(bridge):
         "enabled": False,
         "url": "http://192.168.1.10:7841",
         "token_set": True,
+        "cert_sha256": "",
     }
     assert TOKEN not in repr(saved)
     assert database.get_setting(remote_client.SETTING_TOKEN) == TOKEN
@@ -105,8 +107,10 @@ def test_saved_token_goes_only_to_the_saved_address(bridge, monkeypatch):
     sent: list[tuple[str, str]] = []
 
     class Recorder:
-        def __init__(self, url: str, token: str, timeout: float = 0) -> None:
-            del timeout
+        def __init__(
+            self, url: str, token: str, timeout: float = 0, cert_sha256: str = ""
+        ) -> None:
+            del timeout, cert_sha256
             if token != "-":  # Saving checks the address with a placeholder.
                 sent.append((url, token))
 
@@ -120,3 +124,12 @@ def test_saved_token_goes_only_to_the_saved_address(bridge, monkeypatch):
     typo = bridge.test_remote_worker({"url": "http://nas.lna:7841"})
     assert typo["success"] is False
     assert sent == [("http://nas.lan:7841", TOKEN)] * 2
+
+
+def test_another_worker_address_forgets_the_old_folders(bridge):
+    _ = bridge.save_remote_worker({"url": "http://nas:7841", "token": TOKEN})
+    remote_client.remember_folders({"served_folders": ["/mnt/games"], "inbox": []})
+    _ = bridge.save_remote_worker({"url": "http://nas:7841/"})  # the same one
+    assert remote_client.known_folders() == (["/mnt/games"], ["/mnt/games"])
+    _ = bridge.save_remote_worker({"url": "http://other-nas:7841"})
+    assert remote_client.known_folders() is None
