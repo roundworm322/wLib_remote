@@ -11,8 +11,9 @@ import re
 import time
 import os
 import json
-from collections.abc import Callable, Collection, Mapping, Sequence
-from contextlib import closing, suppress
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from contextlib import closing, contextmanager, suppress
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import NamedTuple, Protocol, TypedDict, cast
 from urllib.parse import urlsplit
@@ -427,13 +428,22 @@ def _migrate_archived_status_settings(cursor: sqlite3.Cursor) -> None:
             if not isinstance(preset, dict):
                 continue
             entry = cast(dict[str, object], preset)
-            raw = entry.get("filterStatuses")
-            if not isinstance(raw, list):
-                continue
-            rewritten = _archived_filter_statuses(cast(list[object], raw))
-            if rewritten != raw:
-                entry["filterStatuses"] = rewritten
-                changed = True
+            targets: list[dict[str, object]] = [entry]
+            raw_or = entry.get("orGroups")
+            if isinstance(raw_or, list):
+                targets.extend(
+                    cast(dict[str, object], group)
+                    for group in cast(list[object], raw_or)
+                    if isinstance(group, dict)
+                )
+            for target in targets:
+                raw = target.get("filterStatuses")
+                if not isinstance(raw, list):
+                    continue
+                rewritten = _archived_filter_statuses(cast(list[object], raw))
+                if rewritten != raw:
+                    target["filterStatuses"] = rewritten
+                    changed = True
         if changed:
             write("library_filter_presets", presets)
 
@@ -2295,6 +2305,67 @@ def add_game_link(
     replace_game_links(game_id, origin, [*current, link], connection=connection)
 
 
+def add_game_links(
+    game_id: int,
+    links: Sequence[Mapping[str, object]],
+    *,
+    origin: str = "user",
+) -> None:
+    """Add store links of `origin` to a game, keeping its other links."""
+    if not links:
+        return
+    with closing(get_connection()) as conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        rows = cast(
+            list[tuple[str, str, str]],
+            conn.execute(
+                "SELECT source, external_id, url FROM game_links WHERE game_id = ? AND origin = ?",
+                (game_id, origin),
+            ).fetchall(),
+        )
+        current: list[Mapping[str, object]] = [
+            {"source": source, "id": identity, "url": url}
+            for source, identity, url in rows
+        ]
+        replace_game_links(game_id, origin, [*current, *links], connection=conn)
+        conn.commit()
+
+
+def remove_game_links(
+    game_id: int,
+    identities: Sequence[tuple[str, str]],
+    *,
+    origin: str = "user",
+) -> int:
+    """Remove store links of `origin` matching `(source, external_id)` pairs."""
+    targets = {
+        (source.strip(), identity.strip())
+        for source, identity in identities
+        if source.strip() and identity.strip()
+    }
+    if not targets:
+        return 0
+    with closing(get_connection()) as conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        rows = cast(
+            list[tuple[str, str, str]],
+            conn.execute(
+                "SELECT source, external_id, url FROM game_links WHERE game_id = ? AND origin = ?",
+                (game_id, origin),
+            ).fetchall(),
+        )
+        kept = [
+            {"source": source, "id": identity, "url": url}
+            for source, identity, url in rows
+            if (source, identity) not in targets
+        ]
+        removed = len(rows) - len(kept)
+        if removed:
+            replace_game_links(game_id, origin, kept, connection=conn)
+        conn.commit()
+    return removed
+
+
 def replace_game_links(
     game_id: int,
     origin: str,
@@ -2569,30 +2640,77 @@ def get_game_count() -> int:
         return row[0]
 
 
-def get_all_games() -> list[dict[str, object]]:
+def get_all_game_ids() -> set[int]:
     with closing(get_connection()) as conn:
+        rows = cast(list[tuple[int]], conn.execute("SELECT id FROM games").fetchall())
+        return {int(row[0]) for row in rows}
+
+
+def get_all_games() -> list[dict[str, object]]:
+    return _read_game_records(None)
+
+
+# get_games_by_ids() reads at most this many games in one call.
+GAMES_BY_IDS_MAX = 500
+
+
+def get_games_by_ids(game_ids: Sequence[int]) -> list[dict[str, object]]:
+    """The records of these games, built as get_all_games() builds them.
+
+    Unknown ids are left out. At most GAMES_BY_IDS_MAX ids.
+    """
+    unique = list(dict.fromkeys(int(game_id) for game_id in game_ids))
+    if len(unique) > GAMES_BY_IDS_MAX:
+        raise ValueError(f"At most {GAMES_BY_IDS_MAX} games at once")
+    if not unique:
+        return []
+    return _read_game_records(unique)
+
+
+def _read_game_records(game_ids: Sequence[int] | None) -> list[dict[str, object]]:
+    """Read and decode game rows: all games (None) or the given ids."""
+    with closing(get_connection()) as conn:
+        # Launch targets read sqlite3.Row; the games rows are plain tuples
+        # decoded with the column names (no Row object or cast per field).
         conn.row_factory = sqlite3.Row
         # Read games, links, launch targets, and the collection registry in one
         # read transaction so a concurrent collection rename cannot mismatch
         # memberships against a newer registry snapshot.
         _ = conn.execute("BEGIN")
         try:
-            cursor = conn.cursor()
-            _ = cursor.execute("SELECT * FROM games ORDER BY title ASC")
-            games = cast(list[sqlite3.Row], cursor.fetchall())
+            games_cursor = conn.cursor()
+            games_cursor.row_factory = None
+            if game_ids is None:
+                _ = games_cursor.execute("SELECT * FROM games ORDER BY title ASC")
+                link_query = "SELECT game_id, source, external_id, url FROM game_links ORDER BY id"
+                link_params: tuple[int, ...] = ()
+            else:
+                placeholders = ",".join("?" for _ in game_ids)
+                _ = games_cursor.execute(
+                    f"SELECT * FROM games WHERE id IN ({placeholders}) ORDER BY title ASC",
+                    tuple(game_ids),
+                )
+                link_query = f"SELECT game_id, source, external_id, url FROM game_links WHERE game_id IN ({placeholders}) ORDER BY id"
+                link_params = tuple(game_ids)
+            names = [
+                str(cast(tuple[object, ...], column)[0])
+                for column in cast(list[object], games_cursor.description)
+            ]
+            game_rows = cast(list[tuple[object, ...]], games_cursor.fetchall())
+            link_cursor = conn.cursor()
+            link_cursor.row_factory = None
             link_rows = cast(
                 list[tuple[int, str, str, str]],
-                conn.execute(
-                    "SELECT game_id, source, external_id, url FROM game_links ORDER BY id"
-                ).fetchall(),
+                link_cursor.execute(link_query, link_params).fetchall(),
             )
+            id_index = names.index("id")
             targets_by_game = _list_launch_targets_for_games(
-                conn, [int(str(cast(object, game["id"]))) for game in games]
+                conn, [int(cast(int, row[id_index])) for row in game_rows]
             )
             # Membership is matched by name, case-insensitively; names that no longer
             # belong to any collection are hidden rather than shown as ghost tabs.
             canonical_collections = {
-                name.casefold(): name for name in _read_collections(cursor)
+                name.casefold(): name for name in _read_collections(conn.cursor())
             }
         finally:
             conn.rollback()
@@ -2602,8 +2720,8 @@ def get_all_games() -> list[dict[str, object]]:
             {"source": source, "id": identity, "url": url}
         )
     result: list[dict[str, object]] = []
-    for game in games:
-        game_dict = {str(key): cast(object, game[key]) for key in game.keys()}
+    for row in game_rows:
+        game_dict: dict[str, object] = dict(zip(names, row, strict=True))
         game_dict["launch_mode"] = normalize_launch_mode(game_dict.get("launch_mode"))
         game_dict["collections"] = [
             canonical_collections[name.casefold()]
@@ -2622,7 +2740,7 @@ def get_all_games() -> list[dict[str, object]]:
         game_dict["ignored_sources"] = normalize_ignored_sources(
             game_dict.get("ignored_sources")
         )
-        game_id = int(str(game_dict["id"]))
+        game_id = int(cast(int, row[id_index]))
         game_dict["launch_targets"] = targets_by_game.get(game_id, [])
         game_dict["links"] = links_by_game.get(game_id, [])
         result.append(game_dict)
@@ -3257,19 +3375,28 @@ def _rename_series_filter_presets(cursor: sqlite3.Cursor, old: str, new: str) ->
         if not isinstance(preset, dict):
             continue
         entry = cast(dict[str, object], preset)
-        for field in ("filterSeries", "filterExcludedSeries"):
-            values = entry.get(field)
-            if not isinstance(values, list):
-                continue
-            rewritten = [
-                new
-                if isinstance(value, str) and _series_key(value) == _series_key(old)
-                else value
-                for value in cast(list[object], values)
-            ]
-            if rewritten != values:
-                entry[field] = rewritten
-                changed = True
+        targets: list[dict[str, object]] = [entry]
+        raw_or = entry.get("orGroups")
+        if isinstance(raw_or, list):
+            targets.extend(
+                cast(dict[str, object], group)
+                for group in cast(list[object], raw_or)
+                if isinstance(group, dict)
+            )
+        for target in targets:
+            for field in ("filterSeries", "filterExcludedSeries"):
+                values = target.get(field)
+                if not isinstance(values, list):
+                    continue
+                rewritten = [
+                    new
+                    if isinstance(value, str) and _series_key(value) == _series_key(old)
+                    else value
+                    for value in cast(list[object], values)
+                ]
+                if rewritten != values:
+                    target[field] = rewritten
+                    changed = True
     if changed:
         _ = cursor.execute(
             "UPDATE settings SET value = ? WHERE key = 'library_filter_presets'",
@@ -4036,7 +4163,35 @@ def get_library_folders() -> tuple[list[str], str]:
     return folders, default
 
 
+_settings_snapshot: ContextVar[dict[str, str] | None] = ContextVar(
+    "wlib_settings_snapshot", default=None
+)
+
+
+@contextmanager
+def settings_snapshot() -> Generator[dict[str, str]]:
+    """Read the settings table once for get_setting() calls in this context.
+
+    Writes via update_setting() or update_settings() clear the active snapshot
+    so later reads inside the block see the database directly.
+    """
+    with closing(get_connection()) as conn:
+        rows = cast(
+            list[tuple[object, object]],
+            conn.execute("SELECT key, value FROM settings").fetchall(),
+        )
+    snapshot = {str(key): str(value) for key, value in rows}
+    token = _settings_snapshot.set(snapshot)
+    try:
+        yield snapshot
+    finally:
+        _settings_snapshot.reset(token)
+
+
 def get_setting(key: str) -> str | None:
+    snapshot = _settings_snapshot.get()
+    if snapshot is not None:
+        return snapshot.get(key)
     with closing(get_connection()) as conn:
         cursor = conn.cursor()
         _ = cursor.execute("SELECT value FROM settings WHERE key = ?", (key,))
@@ -4104,6 +4259,8 @@ def update_settings(
             list(values.items()),
         )
         conn.commit()
+    if _settings_snapshot.get() is not None:
+        _ = _settings_snapshot.set(None)
     if SOURCES_OFF_SETTING in values:
         forget_sites_off()
 
@@ -4455,6 +4612,8 @@ FILTER_PRESET_INSTALL_STATES = ("", "installed", "wishlist")
 FILTER_PRESET_MIN_RATINGS = ("", "3.5", "4.0", "4.5")
 FILTER_PRESET_SORT_DIRECTIONS = ("asc", "desc")
 FILTER_PRESET_THREAD_STATES = ("finished", "onhold", "abandoned", "ongoing")
+FILTER_PRESET_MATCH_MODES = ("all", "any")
+FILTER_PRESET_MAX_OR_GROUPS = 3
 
 
 def _archived_filter_statuses[Status](statuses: Sequence[Status]) -> list[Status | str]:
@@ -4475,17 +4634,7 @@ def _archived_filter_statuses[Status](statuses: Sequence[Status]) -> list[Status
     return result
 
 
-def normalize_filter_preset(entry: object) -> dict[str, object] | None:
-    if not isinstance(entry, Mapping):
-        return None
-    source = cast(Mapping[str, object], entry)
-    raw_name = source.get("name")
-    if not isinstance(raw_name, str):
-        return None
-    name = raw_name.strip()
-    if not 1 <= len(name) <= 40:
-        return None
-
+def _sanitize_filter_group(source: Mapping[str, object]) -> dict[str, object]:
     def string_list(value: object) -> list[str]:
         if not isinstance(value, list):
             return []
@@ -4499,9 +4648,20 @@ def normalize_filter_preset(entry: object) -> dict[str, object] | None:
         and raw_min_rating in FILTER_PRESET_MIN_RATINGS
         else ""
     )
-    sort_dir = str(source.get("sortDir") or "")
+    raw_tag_match = source.get("filterTagMatch")
+    tag_match = (
+        raw_tag_match
+        if isinstance(raw_tag_match, str) and raw_tag_match in FILTER_PRESET_MATCH_MODES
+        else "all"
+    )
+    raw_source_match = source.get("filterSourceMatch")
+    source_match = (
+        raw_source_match
+        if isinstance(raw_source_match, str)
+        and raw_source_match in FILTER_PRESET_MATCH_MODES
+        else "any"
+    )
     return {
-        "name": name,
         "filterCollection": str(source.get("filterCollection") or ""),
         "filterStatuses": _archived_filter_statuses(
             string_list(source.get("filterStatuses"))
@@ -4524,6 +4684,38 @@ def normalize_filter_preset(entry: object) -> dict[str, object] | None:
         # library-features; wLib 1.1.0 drops both keys when it saves presets.
         "filterSeries": string_list(source.get("filterSeries")),
         "filterExcludedSeries": string_list(source.get("filterExcludedSeries")),
+        # library-filter-or-groups; older builds ignore these keys and show group 1.
+        "filterTagMatch": tag_match,
+        "filterSourceMatch": source_match,
+    }
+
+
+def normalize_filter_preset(entry: object) -> dict[str, object] | None:
+    if not isinstance(entry, Mapping):
+        return None
+    source = cast(Mapping[str, object], entry)
+    raw_name = source.get("name")
+    if not isinstance(raw_name, str):
+        return None
+    name = raw_name.strip()
+    if not 1 <= len(name) <= 40:
+        return None
+
+    raw_or_groups = source.get("orGroups")
+    or_groups: list[dict[str, object]] = []
+    if isinstance(raw_or_groups, list):
+        for group in cast(list[object], raw_or_groups):
+            if not isinstance(group, Mapping):
+                continue
+            or_groups.append(_sanitize_filter_group(cast(Mapping[str, object], group)))
+            if len(or_groups) >= FILTER_PRESET_MAX_OR_GROUPS:
+                break
+
+    sort_dir = str(source.get("sortDir") or "")
+    return {
+        "name": name,
+        **_sanitize_filter_group(source),
+        "orGroups": or_groups,
         "sortBy": str(source.get("sortBy") or ""),
         "sortDir": sort_dir if sort_dir in FILTER_PRESET_SORT_DIRECTIONS else "",
     }

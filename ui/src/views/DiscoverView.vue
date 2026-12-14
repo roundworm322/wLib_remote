@@ -1,5 +1,6 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
+import { refreshEventGameIds } from "../utils/libraryRefresh";
 import { useSitesOff } from "../composables/useSitesOff";
 // Discover: browse, search and filter the installed game catalog. Results come
 // from the device-local Discover index in pages; only the cards near the
@@ -32,6 +33,7 @@ import { notifyError } from "../utils/toast";
 import { useFiltersPane } from "../composables/useFiltersPane";
 import { useEventListener } from "../composables/useEventListener";
 import { modalStack } from "../utils/modalKeyboard";
+import { onRadioGroupKeydown } from "../utils/radioGroup";
 import { isSearchShortcut } from "../utils/searchShortcut";
 import {
   api,
@@ -523,7 +525,9 @@ useControllerActions(filtersDrawerScope, {
   hints: () => [{ button: "A", label: "Select" }, { button: "X", label: "Show games" }, { button: "B", label: "Close filters" }],
 });
 
-const onLibraryChanged = () => { void refreshLoaded(); };
+// A change to some library games does not change the catalog or the "in
+// library" set beyond what the games store already gives; only full ones reload.
+const onLibraryChanged = (event: Event) => { if (!refreshEventGameIds(event)) void refreshLoaded(); };
 onMounted(() => {
   window.addEventListener("wlib-refresh-library", onLibraryChanged);
   void refreshStatus();
@@ -808,7 +812,32 @@ const discoverSiteOptions = computed(() => DISCOVER_SITES.filter((site) => !site
                 <IconChevronDown class="filter-section-chevron" aria-hidden="true" />
                 <span id="discover-filter-tags-label">Tags</span>
               </button>
-              <span class="filter-rule" title="Shows games that have every included tag and none of the excluded ones">all of</span>
+              <div
+                class="filter-match-switch"
+                role="radiogroup"
+                aria-label="Tag match mode"
+                data-controller-group
+                @keydown="onRadioGroupKeydown"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  class="filter-match-option"
+                  :class="{ 'filter-match-option--active': view.tagMatch === 'all' }"
+                  :aria-checked="view.tagMatch === 'all'"
+                  :tabindex="view.tagMatch === 'all' ? 0 : -1"
+                  @click="view = { ...view, tagMatch: 'all' }"
+                >All of</button>
+                <button
+                  type="button"
+                  role="radio"
+                  class="filter-match-option"
+                  :class="{ 'filter-match-option--active': view.tagMatch === 'any' }"
+                  :aria-checked="view.tagMatch === 'any'"
+                  :tabindex="view.tagMatch === 'any' ? 0 : -1"
+                  @click="view = { ...view, tagMatch: 'any' }"
+                >Any of</button>
+              </div>
               <button
                 v-if="sectionCounts.tags"
                 type="button"
@@ -1268,6 +1297,39 @@ const discoverSiteOptions = computed(() => DISCOVER_SITES.filter((site) => !site
   font-size: 0.75rem;
   white-space: nowrap;
   cursor: help;
+}
+.filter-match-switch {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 2px;
+  border: 1px solid var(--border-control);
+  border-radius: 0.375rem;
+  background: var(--bg-raised);
+}
+.filter-match-option {
+  padding: 0.15rem 0.375rem;
+  border-radius: 0.25rem;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.filter-match-option:hover {
+  color: var(--text-primary);
+}
+.filter-match-option--active,
+.filter-match-option--active:hover {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--text-primary);
+}
+.filter-match-option:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
 }
 .filter-section-note {
   color: var(--text-muted);

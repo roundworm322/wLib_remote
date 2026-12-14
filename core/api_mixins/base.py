@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from contextlib import closing, contextmanager, suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, cast
 
-from core import database, lewdcorner, lewdcorner_updates
+from core import database, lewdcorner, lewdcorner_updates, ui_events
 from core.controllers import ControllerWatcher
 from core.database import (
     init_db,
@@ -41,7 +42,7 @@ from core.host_platform import (
     open_windows_system_target,
 )
 from core.game_tools import game_tool_folder
-from core.bridge_exposure import hide_from_js
+from core.bridge_exposure import hide_from_js, python_only
 from core.recipe_apply import StagedPiece
 from core.launcher import Launcher, launch_env_overrides, proton_compat_data_path
 from core.scraper import Scraper
@@ -219,17 +220,12 @@ class ApiBase:
         # Make sure our database is initialized
         init_db()
         try:
-            from core.database import get_all_games as _list_games_for_prune
+            from core.database import get_all_game_ids as _list_game_ids_for_prune
             from core.game_attachments import (
                 prune_orphan_attachments as _prune_on_startup,
             )
 
-            _existing_ids = {
-                int(str(game.get("id")))
-                for game in _list_games_for_prune()
-                if isinstance(game.get("id"), int)
-            }
-            _prune_on_startup(_existing_ids)
+            _prune_on_startup(_list_game_ids_for_prune())
         except Exception as exc:
             print(f"[wLib] Failed to prune orphan attachments on startup: {exc}")
         from core.library_sync import SyncManager
@@ -248,6 +244,9 @@ class ApiBase:
         self.cover_cards: CoverCardService = hide_from_js(
             CoverCardService(on_copies_ready=self._notify_card_copies_ready)
         )
+        # Set when the UI reports that its first game list load ended;
+        # start_loaded_services() waits on it before starting the cover services.
+        self._first_library_loaded: threading.Event = threading.Event()
         # Grouped library reloads after LC cover copies (_lc_cover_cached).
         self._lc_cover_refresh_lock: threading.Lock = threading.Lock()
         self._lc_cover_refresh_timer: threading.Timer | None = None
@@ -470,11 +469,13 @@ class ApiBase:
             )
         )
         from core.catalog_discover import DiscoverIndex
+        from core.game_match import ExactNameCache
 
         # Device-local Discover index, built on the catalog thread.
         self.discover_index: DiscoverIndex = hide_from_js(
             DiscoverIndex(get_data_dir(), enabled=self._catalog_enabled)
         )
+        self._game_match_cache: ExactNameCache = ExactNameCache()
         if not self._catalog_enabled() or not self.catalog.installed_sha256():
             self.discover_index.remove()
         # Games Discover created in this session; only these may be discarded.
@@ -676,7 +677,6 @@ class ApiBase:
         return {str(key): value for key, value in payload_dict.items()}
 
     def _read_manifest_version(self, manifest_path: str) -> str:
-        import json
 
         if not os.path.isfile(manifest_path):
             return ""
@@ -1047,7 +1047,6 @@ class ApiBase:
         return status
 
     def _probe_extension_service(self) -> ExtensionServiceStatus:
-        import json
         import urllib.request
 
         request = urllib.request.Request(
@@ -1105,18 +1104,21 @@ class ApiBase:
         self._schedule_steam_sync()
         self.cover_cards.wake()
 
-    def _controller_presence_changed(self, present: bool | None) -> None:
-        import json
+    def _post_ui_event(self, name: str, detail: object = None) -> None:
+        """Dispatch a window event on the page without waiting for it (design D5).
 
-        if self.window is not None:
-            with suppress(Exception):
-                detail = json.dumps({"present": present})
-                _ = cast(
-                    object,
-                    self.window.evaluate_js(
-                        f"window.dispatchEvent(new CustomEvent('wlib-controller-presence', {{detail: {detail}}}));"
-                    ),
-                )
+        Never call `window.evaluate_js()` for events: it waits until the page
+        has run the script, so a busy, hidden or closed page stops the sender.
+        """
+        if self.window is None:
+            return
+        try:
+            ui_events.post_event(name, detail)
+        except Exception as exc:
+            print(f"[wLib] Could not send the {name} event: {exc}")
+
+    def _controller_presence_changed(self, present: bool | None) -> None:
+        self._post_ui_event("wlib-controller-presence", {"present": present})
 
     LC_COVER_REFRESH_SECONDS: float = 15.0
 
@@ -1150,28 +1152,12 @@ class ApiBase:
 
     def _notify_card_copies_ready(self) -> None:
         # Device-local copies only: no sync or dirty marking, just a reload.
-        if self.window is not None:
-            with suppress(Exception):
-                _ = cast(
-                    object,
-                    self.window.evaluate_js(
-                        "window.dispatchEvent(new Event('wlib-refresh-library'));"
-                    ),
-                )
+        self._post_ui_event("wlib-refresh-library")
 
     def _refresh_synced_library(self) -> None:
         self.cover_cache.wake()
         self._schedule_steam_sync()
-        if self.window is not None:
-            try:
-                _ = cast(
-                    object,
-                    self.window.evaluate_js(
-                        "window.dispatchEvent(new Event('wlib-refresh-library'));"
-                    ),
-                )
-            except Exception:
-                pass
+        self._post_ui_event("wlib-refresh-library")
 
     def _on_sources_resolved(self, _changed_ids: list[int]) -> None:
         self._refresh_synced_library()
@@ -1250,11 +1236,7 @@ class ApiBase:
             self.cover_cache.wake()
             with self._metadata_lock:
                 self._metadata_pending.discard(game_id)
-            if self.window:
-                with suppress(Exception):
-                    self.window.evaluate_js(
-                        "window.dispatchEvent(new Event('wlib-refresh-library'))"
-                    )
+            self._post_ui_event("wlib-refresh-library")
 
     def _has_update(
         self,
@@ -2527,11 +2509,8 @@ class ApiBase:
         except Exception as exc:
             print(f"[wLib] Failed to update storage report after move {game_id}: {exc}")
         self._schedule_steam_sync()
-        if self.window:
-            with suppress(Exception):
-                self.window.evaluate_js(
-                    "window.dispatchEvent(new Event('wlib-refresh-library'))"
-                )
+        # A partial refresh of the moved game (design D8).
+        self._post_ui_event("wlib-refresh-library", {"gameIds": [game_id]})
 
     def _run_move_job(
         self,
@@ -2687,6 +2666,11 @@ class ApiBase:
         from core.host_platform import get_data_subdir
 
         return get_data_subdir("save-backups")
+
+    @python_only
+    def wait_for_first_library_load(self, timeout: float) -> bool:
+        """Wait until the UI reports that its first game list load ended."""
+        return self._first_library_loaded.wait(timeout)
 
     @staticmethod
     def _fetch_checked_rpdl_torrent(torrent_id: int) -> bytes:

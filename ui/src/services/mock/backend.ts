@@ -14,6 +14,7 @@ import { mockAttachmentList, readMockAttachments, writeMockAttachments } from ".
 import { rewriteMockGameCollections, validateMockCollectionList, writeMockCollections } from "./collections";
 import { readMockCompanions, writeMockCompanions } from "./companions";
 import { MOCK_CATALOG_SOURCES, MOCK_DIAGNOSTICS, MOCK_DIAGNOSTICS_REPORT, MOCK_DIAGNOSTICS_TOOLS, MOCK_SCREENSHOT_SET_B } from "./fixtures";
+import { withMockChangedGameIds } from "./changedGames";
 import { MockGameFiles } from "./gameFiles";
 import { MockDiscover } from "./discover";
 import { MockDownloads } from "./downloads";
@@ -424,6 +425,11 @@ export class MockBackend {
     }
   }
 
+  /** Adds `changed_game_ids` to library-change answers, as the backend does. */
+  withChangedGameIds(method: string, args: unknown[], result: unknown): unknown {
+    return withMockChangedGameIds(method, args, result);
+  }
+
   // Fallback mocks
   respond(method: string, args: unknown[]): unknown {
     const unavailable: ApiErrorResult = {
@@ -451,6 +457,10 @@ export class MockBackend {
       case "get_discover_screenshots":
       case "add_discover_game":
       case "discard_discover_game":
+      case "match_game_names":
+      case "match_library_games":
+      case "apply_game_match":
+      case "undo_game_match":
         return this._mockDiscover.respond(method, args, {
           addGame: (title, f95Url, lcUrl, version, links) => {
             const added = new Array<unknown>(26).fill("");
@@ -629,6 +639,21 @@ export class MockBackend {
           launch_targets: sortMockLaunchTargets(targets.filter((target) => target.game_id === game.id)),
           ...(this._mockPendingMetadata.has(game.id) ? { metadata_pending: true } : {}),
         }));
+      }
+      case "get_games_by_ids": {
+        // Same records as get_games, for the asked ids only (design D8).
+        const ids = args[0];
+        if (!Array.isArray(ids) || !ids.every((id) => Number.isInteger(id) && (id as number) >= 0)) {
+          return { success: false, error: "Game ids must be numbers" };
+        }
+        const unique = [...new Set(ids as number[])];
+        if (unique.length > 500) return { success: false, error: "At most 500 games at once" };
+        const all = this.respond("get_games", []) as GameRecord[];
+        const games = all.filter((game) => unique.includes(game.id));
+        return { success: true, games, missing: unique.filter((id) => !games.some((game) => game.id === id)) };
+      }
+      case "report_first_library_load": {
+        return { success: true };
       }
       case "add_game": {
         const games = readMockGames();
@@ -1091,8 +1116,15 @@ export class MockBackend {
         });
         return { success: true, mock: true, released, started };
       }
-      case "get_diagnostics":
-        return { success: true, basic: MOCK_DIAGNOSTICS, report_basic: MOCK_DIAGNOSTICS_REPORT };
+      case "get_diagnostics": {
+        // The rendering decision follows the mock Graphics rendering setting.
+        const mockSettings = readMockSettings();
+        const fallback = mockSettings.graphics_fallback;
+        const rendering = mockSettings.graphics_rendering === "software"
+          ? { mode: "software", reason: fallback ? "fallback" : "setting", detail: fallback?.message ?? "", fallback_at: fallback?.at ?? "" }
+          : { mode: "gpu", reason: "automatic", detail: "", fallback_at: "" };
+        return { success: true, basic: { ...MOCK_DIAGNOSTICS, rendering }, report_basic: MOCK_DIAGNOSTICS_REPORT };
+      }
       case "get_diagnostics_tools":
         return { success: true, tools: MOCK_DIAGNOSTICS_TOOLS };
       case "get_diagnostics_report":
@@ -1356,6 +1388,14 @@ export class MockBackend {
         }
         if (Object.prototype.hasOwnProperty.call(payload, "save_backup_keep") && !isSaveBackupKeep(payload.save_backup_keep)) {
           return { success: false, error: "Save backups to keep must be 'all' or 1–99" };
+        }
+        // graphics_fallback is read-only for the UI; choosing Automatic clears it.
+        delete payload.graphics_fallback;
+        if (Object.prototype.hasOwnProperty.call(payload, "graphics_rendering")) {
+          if (payload.graphics_rendering !== "auto" && payload.graphics_rendering !== "software") {
+            return { success: false, field: "graphics_rendering", error: "Graphics rendering must be Automatic or Software" };
+          }
+          if (payload.graphics_rendering === "auto") payload.graphics_fallback = null;
         }
         const mergedSettings: Record<string, unknown> = {
           ...readMockSettings(),
@@ -2192,10 +2232,27 @@ export class MockBackend {
         }
         const root = String(args[0]).replace(/[\/]+$/, "");
         const known = new Set(readMockGames().map((game) => game.exe_path));
-        return { success: true, mock: true, games: [
+        const customRaw = (() => {
+          try {
+            const raw = localStorage.getItem("wlib-mock-scan-games");
+            if (!raw) return null;
+            const parsed: unknown = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed : null;
+          } catch {
+            return null;
+          }
+        })();
+        const defaults = [
           { title: "Eternum", version: "0.6", engine: "Ren'Py", exe_path: `${root}/Eternum-0.6-pc/Eternum.exe` },
+          { title: "CelSector", version: "0.9.1", engine: "Ren'Py", exe_path: `${root}/CelSector-0.9.1-pc/CelSector.exe` },
           { title: "Quest", version: "1.2", engine: "RPGM", exe_path: `${root}/Quest-1.2/Game.exe` },
-        ].map((game) => ({ ...game, in_library: known.has(game.exe_path) })) };
+        ];
+        const rows = (customRaw as { title: string; version: string; engine: string; exe_path: string }[] | null) ?? defaults;
+        return {
+          success: true,
+          mock: true,
+          games: rows.map((game) => ({ ...game, in_library: known.has(game.exe_path) })),
+        };
       }
       case "get_available_runners":
         return { success: true, mock: true, runners: (localStorage.getItem("wlib-mock-platform") ||

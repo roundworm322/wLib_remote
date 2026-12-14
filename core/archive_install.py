@@ -286,6 +286,8 @@ def build_destination(
     title: str = "",
     version: str = "",
     engine: str = "",
+    *,
+    split_values: bool = False,
 ) -> str:
     """Compute `<library>/<pattern>` with token substitution + sanitizing."""
     base = os.path.abspath(os.path.expanduser((library_folder or "").strip()))
@@ -303,7 +305,8 @@ def build_destination(
         for key, value in tokens.items():
             substituted = substituted.replace("{" + key + "}", value)
         substituted = re.sub(r"\{[^{}]*\}", "", substituted)
-        for sub in re.split(r"[/\\]+", substituted):
+        subparts = re.split(r"[/\\]+", substituted) if split_values else [substituted]
+        for sub in subparts:
             cleaned = sanitize_path_segment(sub)
             if cleaned:
                 segments.append(cleaned)
@@ -313,6 +316,24 @@ def build_destination(
     if base:
         return os.path.join(base, *segments)
     return os.path.join(*segments)
+
+
+def destination_forms(
+    library_folder: str,
+    pattern: str,
+    creator: str = "",
+    title: str = "",
+    version: str = "",
+    engine: str = "",
+) -> list[str]:
+    """Destination path, followed by the pre-fix split form when it differs."""
+    current = build_destination(
+        library_folder, pattern, creator, title, version, engine
+    )
+    legacy = build_destination(
+        library_folder, pattern, creator, title, version, engine, split_values=True
+    )
+    return [current, legacy] if legacy != current else [current]
 
 
 def suggest_library_folder(
@@ -335,13 +356,15 @@ def suggest_library_folder(
     if not old_exe:
         return ""
     sentinel = os.path.abspath(os.sep + "wlib-base")
-    relative = os.path.relpath(
-        build_destination(sentinel, pattern, creator, title, version, engine), sentinel
-    )
-    segments = [part for part in re.split(r"[/\\]+", relative) if part and part != "."]
     exe_dir = os.path.dirname(os.path.abspath(old_exe))
     suggestion = ""
-    if segments:
+    for dest in destination_forms(sentinel, pattern, creator, title, version, engine):
+        relative = os.path.relpath(dest, sentinel)
+        segments = [
+            part for part in re.split(r"[/\\]+", relative) if part and part != "."
+        ]
+        if not segments:
+            continue
         current = exe_dir
         while True:
             parts = [p for p in re.split(r"[/\\]+", current) if p]
@@ -356,6 +379,8 @@ def suggest_library_folder(
             if parent == current:
                 break
             current = parent
+        if suggestion:
+            break
     if not suggestion:
         suggestion = os.path.dirname(exe_dir)
     suggestion_real = _real(suggestion)
@@ -1300,7 +1325,11 @@ def extract_zip(
                 if name == "" or (name.endswith("/") and name.strip("/") == ""):
                     raise ArchiveSafetyError(f"Archive entry is unsafe: {name!r}")
                 check_archive_entry_safe(name, allow_reserved=limit_names)
-                _ = _target_inside_staging(staging_dir, name)
+                if not limit_names:
+                    # With limit_names, Windows abspath turns reserved names like
+                    # CON.txt into \\.\CON before NameMapper renames them; the
+                    # mapped path is checked below before any folder or file write.
+                    _ = _target_inside_staging(staging_dir, name)
                 names.append(name)
             check_archive_entries_no_collisions(names)
             junk = junk_paths(names)
@@ -1622,7 +1651,10 @@ def extract_tar(
                     ]:
                         continue
                     check_archive_entry_safe(name, allow_reserved=limit_names)
-                    _ = _target_inside_staging(staging_dir, name)
+                    if not limit_names:
+                        # Mapped entries are checked after NameMapper renames
+                        # Windows reserved device names (e.g. CON.txt -> _CON.txt).
+                        _ = _target_inside_staging(staging_dir, name)
                     path = posixpath.normpath(name.replace("\\", "/"))
                     is_dir = member.isdir()
                     if mapper is not None:
@@ -3583,19 +3615,19 @@ def old_install_root(
         for creator, title in candidates:
             if not title.strip():
                 continue
-            root = build_destination(
+            for root in destination_forms(
                 folder, pattern, creator, title, old_version, engine
-            )
-            root_real = _real(root)
-            if (
-                root_real in library_reals
-                or _is_root(root_real)
-                or not _is_within(exe_real, root_real)
-                or any(_is_within(other, root_real) for other in others_real)
             ):
-                continue
-            if len(root_real) > len(best_real):
-                best, best_real = root, root_real
+                root_real = _real(root)
+                if (
+                    root_real in library_reals
+                    or _is_root(root_real)
+                    or not _is_within(exe_real, root_real)
+                    or any(_is_within(other, root_real) for other in others_real)
+                ):
+                    continue
+                if len(root_real) > len(best_real):
+                    best, best_real = root, root_real
     if best and best_real != _real(exe_dir):
         return best
     return exe_dir

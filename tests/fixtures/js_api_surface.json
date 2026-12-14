@@ -52,6 +52,10 @@
     "seed",
     "remember"
   ],
+  "apply_game_match": [
+    "game_id",
+    "key"
+  ],
   "apply_recipe": [
     "game_id",
     "recipe_id",
@@ -318,6 +322,9 @@
     "game_id"
   ],
   "get_games": [],
+  "get_games_by_ids": [
+    "game_ids"
+  ],
   "get_gamescope_status": [
     "refresh"
   ],
@@ -511,6 +518,12 @@
   "mark_game_mods_seen": [
     "game_id"
   ],
+  "match_game_names": [
+    "items"
+  ],
+  "match_library_games": [
+    "game_ids"
+  ],
   "maybe_auto_check": [],
   "next_unity_decensor_option": [
     "game_id"
@@ -623,6 +636,7 @@
     "game_id",
     "target_ids"
   ],
+  "report_first_library_load": [],
   "reset_game_fields": [
     "game_id",
     "fields"
@@ -805,7 +819,8 @@
     "game_id"
   ],
   "set_window_focused": [
-    "focused"
+    "focused",
+    "ui_busy"
   ],
   "start_app_update": [],
   "start_dlsite_purchase_read": [],
@@ -851,6 +866,10 @@
   "take_mod_notices": [],
   "test_remote_worker": [
     "options"
+  ],
+  "undo_game_match": [
+    "game_id",
+    "added"
   ],
   "uninstall_bepinex": [
     "game_id",

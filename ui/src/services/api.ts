@@ -5,7 +5,11 @@
  * (e.g., when running in normal browser).
  */
 
+import type { DiagnosticsRendering, GraphicsFallback, GraphicsRendering } from "../utils/renderingMode";
 import type { LaunchMode } from "../utils/launchMode";
+import { LibraryChangeCollector, changedGameIds, libraryRefreshEvent } from "../utils/libraryRefresh";
+import { createSharedRequest, shouldInvalidateSharedSettings } from "../utils/sharedRequest";
+import { trackUiWork } from "../utils/uiBusy";
 import type { LibraryFilterPreset } from "../utils/libraryViewState";
 import { hasAvailableUpdate } from "../utils/libraryGames";
 import type { MockBackend } from "./mock/backend";
@@ -204,6 +208,12 @@ export interface GameGuess {
   version: string;
   engine: string;
   exe_path: string;
+}
+
+export interface ImportGameInput extends GameGuess {
+  f95_url?: string | undefined;
+  lc_url?: string | undefined;
+  links?: StoreLink[] | undefined;
 }
 
 export interface InspectGamePathResponse extends ApiBasicResponse, Partial<GameGuess> {}
@@ -1981,6 +1991,8 @@ export interface SettingsPayload extends Partial<GamescopeSettings> {
   lc_plus_mode?: LcPlusMode;
   /** Device-local: last version whose "wLib updated" notice showed. */
   whats_new_seen_version?: string;
+  /** Device-local. Applies at the next start; Automatic clears graphics_fallback. */
+  graphics_rendering?: GraphicsRendering;
 }
 
 export interface UrmStatusResponse extends ApiBasicResponse {
@@ -2297,6 +2309,10 @@ export interface SettingsResponse extends GamescopeSettings {
   lc_plus_check: LcPlusCheck;
   /** Device-local: last version whose "wLib updated" notice showed; never exported or synced. */
   whats_new_seen_version: string;
+  /** Device-local: Automatic (GPU) or Software. Applies at the next start. */
+  graphics_rendering: GraphicsRendering;
+  /** Device-local, read-only: set after a GPU failure switched to Software; null otherwise. */
+  graphics_fallback: GraphicsFallback | null;
 }
 
 export type StorageCleanupActionId =
@@ -2568,6 +2584,7 @@ export interface DiscoverQuery {
   exclude_sites?: DiscoverSite[];
   include_tags?: string[];
   exclude_tags?: string[];
+  tag_match?: "all" | "any";
   statuses?: DiscoverStatus[];
   engines?: string[];
   /** One of the rating steps 3.5, 4.0 or 4.5. */
@@ -2646,6 +2663,66 @@ export interface DiscoverDiscardResponse extends ApiBasicResponse {
   removed?: boolean;
 }
 
+export interface GameMatchConflict {
+  id: number;
+  title: string;
+}
+
+export interface GameMatchCandidate {
+  key: string;
+  title: string;
+  sites: string[];
+  score: number;
+  f95_url: string;
+  lc_url: string;
+  links: StoreLink[];
+  conflict: GameMatchConflict | null;
+}
+
+export type GameMatchStatus = "sure" | "unsure" | "none";
+
+export interface GameMatchResult {
+  status: GameMatchStatus;
+  version: string;
+  match: GameMatchCandidate | null;
+  candidates: GameMatchCandidate[];
+  conflict: GameMatchConflict | null;
+  folder?: string;
+}
+
+export interface GameMatchNameInput {
+  name?: string | undefined;
+  folder?: string | undefined;
+}
+
+export interface MatchGameNamesResponse extends ApiBasicResponse {
+  results?: GameMatchResult[];
+}
+
+export interface MatchLibraryGamesResponse extends ApiBasicResponse {
+  results?: Record<string, GameMatchResult>;
+  skipped?: number[];
+}
+
+export interface AppliedGameMatch {
+  f95_url: string;
+  lc_url: string;
+  links: StoreLink[];
+}
+
+export interface ApplyGameMatchResponse extends ApiBasicResponse {
+  added?: AppliedGameMatch;
+  conflict?: GameMatchConflict;
+}
+
+export interface UndoGameMatchResponse extends ApiBasicResponse {
+  removed?: {
+    f95_url: boolean;
+    lc_url: boolean;
+    links: number;
+  };
+}
+
 export interface CollectionsResponse extends ApiBasicResponse {
   collections?: string[];
 }
@@ -2675,6 +2752,11 @@ export interface SeriesChangeResponse extends ApiBasicResponse {
   updated?: number;
 }
 
+export interface GamesByIdsResponse extends ApiBasicResponse {
+  games?: GameRecord[];
+  missing?: number[];
+}
+
 export interface DiagnosticsBasic {
   app_version: string;
   extension_version: string;
@@ -2684,6 +2766,8 @@ export interface DiagnosticsBasic {
   python: string;
   qt: string | null;
   webengine: string | null;
+  /** The rendering decision of this start; empty when none was recorded. */
+  rendering?: Partial<DiagnosticsRendering>;
   renderer_stages: Record<string, Record<string, unknown>>;
   data_path: string;
   database_path: string;
@@ -2724,6 +2808,7 @@ declare global {
 class ApiService {
   private gameSaves = new Map<number, Promise<void>>();
   private downloadOfferScan: { desktop: boolean; expires: number; result: Promise<DownloadOffersResponse> } | null = null;
+  private settingsRead = createSharedRequest<SettingsResponse>();
   constructor() {
     this.isWebview = window.pywebview !== undefined;
     this._mockWarnings = new Set();
@@ -2732,6 +2817,9 @@ class ApiService {
   isWebview: boolean;
   _mockWarnings: Set<string>;
   async invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
+    if (shouldInvalidateSharedSettings(method)) {
+      this.settingsRead.invalidate();
+    }
     const invoker = window.pywebview?.api?.[method];
 
     if (invoker) {
@@ -2744,7 +2832,8 @@ class ApiService {
       this._mockWarnings.add(method);
     }
 
-    return (await loadMockBackend()).respond(method, args) as T;
+    const mock = await loadMockBackend();
+    return mock.withChangedGameIds(method, args, await mock.respond(method, args)) as T;
   }
 
   async getCoverCacheStatus(): Promise<ApiBasicResponse & { count?: number; bytes?: number; running?: boolean }> {
@@ -2761,6 +2850,16 @@ class ApiService {
 
   async getGames(): Promise<GameRecord[]> {
     return this.invoke<GameRecord[]>("get_games");
+  }
+
+  /** Records of some games for a partial refresh; `missing` lists ids that no longer exist. At most 500 ids. */
+  async getGamesByIds(gameIds: number[]): Promise<GamesByIdsResponse> {
+    return this.invoke<GamesByIdsResponse>("get_games_by_ids", gameIds);
+  }
+
+  /** Tells the backend that the first game list load and render have ended. */
+  async reportFirstLibraryLoad(): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("report_first_library_load");
   }
 
   async chooseGameCover(gameId: number): Promise<ApiBasicResponse & { cancelled?: boolean; game?: GameRecord }> {
@@ -2848,30 +2947,40 @@ class ApiService {
   }
 
   private libraryBatchDepth = 0;
-  private libraryBatchChanged = false;
+  private readonly libraryBatch = new LibraryChangeCollector();
 
-  /** Run several library changes with one library refresh at the end. */
+  /**
+   * Run several library changes with one library refresh at the end: partial
+   * when every change named its games (at most 200), full otherwise.
+   */
   async withLibraryBatch<T>(run: () => Promise<T>): Promise<T> {
     this.libraryBatchDepth++;
     try {
-      return await run();
+      // User work: the backend does not freeze the hidden page meanwhile.
+      return await trackUiWork(run);
     } finally {
       this.libraryBatchDepth--;
-      if (!this.libraryBatchDepth && this.libraryBatchChanged) {
-        this.libraryBatchChanged = false;
-        window.dispatchEvent(new Event("wlib-refresh-library"));
+      if (!this.libraryBatchDepth) {
+        const ids = this.libraryBatch.take();
+        if (ids !== undefined) this.dispatchLibraryRefresh(ids);
       }
     }
   }
 
-  private notifyLibraryChange(): void {
-    if (this.libraryBatchDepth) this.libraryBatchChanged = true;
-    else window.dispatchEvent(new Event("wlib-refresh-library"));
+  private dispatchLibraryRefresh(ids: readonly number[] | null): void {
+    const event = libraryRefreshEvent(ids);
+    if (event) window.dispatchEvent(event);
+  }
+
+  /** `ids`: the games the change named (`changed_game_ids`), or null for a full refresh. */
+  private notifyLibraryChange(ids: readonly number[] | null): void {
+    if (this.libraryBatchDepth) this.libraryBatch.add(ids);
+    else this.dispatchLibraryRefresh(ids);
   }
 
   private async invokeLibraryChange<T extends ApiBasicResponse>(method: string, ...args: unknown[]): Promise<T> {
     const result = await this.invoke<T>(method, ...args);
-    if (result?.success) this.notifyLibraryChange();
+    if (result?.success) this.notifyLibraryChange(changedGameIds(result));
     return result;
   }
 
@@ -2959,13 +3068,35 @@ class ApiService {
   }
 
   // Adds each game without a library refresh per game, then refreshes once.
-  async importGames(games: GameGuess[]): Promise<{ added: number; errors: string[] }> {
+  importGames(games: ImportGameInput[]): Promise<{ added: number; errors: string[] }> {
+    return trackUiWork(() => this.importGamesNow(games));
+  }
+
+  private async importGamesNow(games: ImportGameInput[]): Promise<{ added: number; errors: string[] }> {
     let added = 0;
     const errors: string[] = [];
     for (const game of games) {
       try {
         const result = await this.invoke<AddGameResponse>(
-          "add_game", game.title, game.exe_path, "", game.version, "", "", "", "", game.engine,
+          "add_game",
+          game.title,
+          game.exe_path,
+          game.f95_url || "",
+          game.version,
+          "",
+          "",
+          "",
+          "",
+          game.engine,
+          false,
+          false,
+          false,
+          "",
+          "",
+          "auto",
+          "",
+          game.links || [],
+          game.lc_url || "",
         );
         if (result?.success) added++;
         else errors.push(`${game.title}: ${result?.error || "Unknown error"}`);
@@ -3081,8 +3212,9 @@ class ApiService {
     return this.invoke("get_game_play_sessions", gameId);
   }
 
-  async setWindowFocused(focused: boolean): Promise<ApiBasicResponse> {
-    return this.invoke("set_window_focused", focused);
+  /** `uiBusy`: user work runs in the page, so the backend does not freeze it (design D6). */
+  async setWindowFocused(focused: boolean, uiBusy: boolean): Promise<ApiBasicResponse> {
+    return this.invoke("set_window_focused", focused, uiBusy);
   }
 
   async getControllerPresence(): Promise<ApiBasicResponse & { present: boolean | null }> {
@@ -3445,7 +3577,7 @@ class ApiService {
   }
 
   async getSettings(): Promise<SettingsResponse> {
-    return this.invoke<SettingsResponse>("get_settings");
+    return this.settingsRead.run(() => this.invoke<SettingsResponse>("get_settings"));
   }
 
   async setTagColor(tag: string, swatch: string | null): Promise<ApiBasicResponse & { tag_colors?: Record<string, string> }> {
@@ -3601,6 +3733,26 @@ class ApiService {
     return this.invoke<DiscoverDiscardResponse>("discard_discover_game", gameId);
   }
 
+  /** Matches up to 500 `{name, folder}` entries against the local Discover index. */
+  async matchGameNames(items: GameMatchNameInput[]): Promise<MatchGameNamesResponse> {
+    return this.invoke<MatchGameNamesResponse>("match_game_names", items);
+  }
+
+  /** Matches up to 500 unlinked library games against the local Discover index. */
+  async matchLibraryGames(gameIds: number[]): Promise<MatchLibraryGamesResponse> {
+    return this.invoke<MatchLibraryGamesResponse>("match_library_games", gameIds);
+  }
+
+  /** Links a catalog match onto a library game, filling only empty fields. */
+  async applyGameMatch(gameId: number, key: string): Promise<ApplyGameMatchResponse> {
+    return this.invokeLibraryChange<ApplyGameMatchResponse>("apply_game_match", gameId, key);
+  }
+
+  /** Reverts only the links added by `applyGameMatch` that are still unchanged. */
+  async undoGameMatch(gameId: number, added: AppliedGameMatch): Promise<UndoGameMatchResponse> {
+    return this.invokeLibraryChange<UndoGameMatchResponse>("undo_game_match", gameId, added);
+  }
+
   async exportLibraryBackup(
     options: LibraryBackupOptions,
     destinationPath: string,
@@ -3686,7 +3838,7 @@ class ApiService {
   async listSyncSnapshots(): Promise<SyncSnapshotList> { return this.invoke("list_sync_snapshots"); }
   async restoreSyncSnapshot(name: string): Promise<SyncSnapshotRestore> {
     const result = await this.invoke<SyncSnapshotRestore>("restore_sync_snapshot", name);
-    if (result.success) this.notifyLibraryChange();
+    if (result.success) this.notifyLibraryChange(null);
     return result;
   }
   async resolveSyncChoice(choice: LibrarySyncChoice): Promise<LibrarySyncStatus> { return this.invoke("resolve_sync_choice", choice); }
@@ -3769,7 +3921,7 @@ class ApiService {
 
   async uninstallGames(gameIds: number[], options: UninstallOptions): Promise<UninstallGamesResponse> {
     const result = await this.invoke<UninstallGamesResponse>("uninstall_games", gameIds, options);
-    if (result?.uninstalled) this.notifyLibraryChange();
+    if (result?.uninstalled) this.notifyLibraryChange(null);
     return result;
   }
 

@@ -1,5 +1,6 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
+import { refreshEventGameIds } from "./utils/libraryRefresh";
 import { computed, ref, useTemplateRef, watch, onMounted, onUnmounted } from "vue";
 import { useEventListener } from "./composables/useEventListener";
 import { modalStack } from "./utils/modalKeyboard";
@@ -8,7 +9,9 @@ import { gamingMode, tvModeActive } from "./utils/tvMode";
 import ControllerHints from "./components/ControllerHints.vue";
 import ControllerSelect from "./components/ControllerSelect.vue";
 import { startControllerInput } from "./utils/controllerInput";
-import { startPoller, type Poller } from "./utils/polling";
+import { onWindowActivated, startPoller, type Poller } from "./utils/polling";
+import { isUiBusy, onUiBusyChange } from "./utils/uiBusy";
+import { refreshRunningGames } from "./composables/useRunningGames";
 import { updateCheckRunning } from "./composables/useUpdateCheckState";
 import { dispatchController } from "./utils/controllerActions";
 import { useRoute, useRouter } from "vue-router";
@@ -53,7 +56,8 @@ import { answerPairingRequests, EXTENSION_PAIRING_EVENT } from "./utils/extensio
 import { dismissToast, notify, notifyUndo, runNewestUndo, runUndo, setToastHeld, toasts } from "./utils/toast";
 import { isPendingRemoval } from "./utils/pendingRemovals";
 import { hasAvailableUpdate } from "./utils/libraryGames";
-import { changedInfoOfFinishedRefresh, shouldScanDownloadsAfterCheck } from "./utils/updateCheck";
+import { changedInfoOfFinishedRefresh, libraryRefreshAfterPoll, shouldScanDownloadsAfterCheck } from "./utils/updateCheck";
+import { waitForStartupGate } from "./utils/startupGate";
 import {
   INSTALL_ARCHIVE_EVENT,
   type InstallArchiveRequest,
@@ -171,6 +175,7 @@ const updateCountGames = gamesStore.games;
 const availableUpdateCount = computed(() => updateCountGames.value.filter((game) => !isPendingRemoval(game.id) && hasAvailableUpdate(game)).length);
 let updatePoller: Poller | null = null;
 let lastUpdateProgress = "";
+let firstUpdatePollDone = false;
 let pollingUpdates = false;
 let wasUpdateRunning = false;
 let lastInfoRefreshToast = "";
@@ -341,18 +346,28 @@ const scanDownloadOffers = async () => {
   }
 };
 
+let startupGateOpen = false;
+let unmounted = false;
+
 const handleWindowFocus = () => {
   void reportWindowFocus();
-  void scanDownloadOffers();
-  // Polls slow down while the window is inactive; catch up at once.
-  updatePoller?.runNow();
-  syncPoller?.runNow();
+  if (startupGateOpen) void scanDownloadOffers();
+};
+
+// Polls slow down and events may wait while the window is inactive; catch up
+// at once when it becomes active again (design D7). The pollers made with
+// startPoller run on their own.
+const handleWindowActivated = () => {
+  void gamesStore.refresh();
+  void refreshRunningGames(() => api.getRunningGames());
   updateDownloads.refresh();
 };
+let stopActivationRefresh: (() => void) | null = null;
+let stopBusyReport: (() => void) | null = null;
 
 const reportWindowFocus = async () => {
   try {
-    await api.setWindowFocused(document.visibilityState === "visible" && document.hasFocus());
+    await api.setWindowFocused(document.visibilityState === "visible" && document.hasFocus(), isUiBusy());
   } catch (error) {
     console.error("Failed to report window focus", error);
   }
@@ -360,7 +375,10 @@ const reportWindowFocus = async () => {
 
 // The Library and Updates views refresh the same store, so one library
 // change costs one load, not one per listener.
-const refreshUpdateCount = () => gamesStore.refresh();
+const refreshUpdateCount = (event: Event) => {
+  const ids = refreshEventGameIds(event);
+  return ids ? gamesStore.refreshGames(ids) : gamesStore.refresh();
+};
 
 // One toast per finished "Refresh F95 info" run. It lives here, not in the
 // Library, so it still appears when the user leaves the Library during the check.
@@ -408,15 +426,20 @@ const pollLibraryUpdates = async () => {
     for (const notice of await api.takeAbandonedNotices().catch(() => [])) {
       notify(`${notice.title} was abandoned by its developer`, "info");
     }
-    const progress = JSON.stringify([status.running, status.checked, status.total, status.results]);
-    const progressChanged = progress !== lastUpdateProgress;
-    if (progressChanged) {
-      lastUpdateProgress = progress;
+    const { signature, changed, refresh } = libraryRefreshAfterPoll(
+      lastUpdateProgress,
+      status,
+      !firstUpdatePollDone,
+    );
+    firstUpdatePollDone = true;
+    lastUpdateProgress = signature;
+    if (refresh) {
       window.dispatchEvent(new Event("wlib-refresh-library"));
     }
     // A short check can start and finish between two polls; don't require
     // having observed `running` before offering a matching downloaded archive.
-    if (shouldScanDownloadsAfterCheck(status, wasUpdateRunning, progressChanged)) {
+    // Before the startup gate opens, the gate's own scan covers this one.
+    if (startupGateOpen && shouldScanDownloadsAfterCheck(status, wasUpdateRunning, changed)) {
       void scanDownloadOffers();
     }
     wasUpdateRunning = !!status.running;
@@ -583,13 +606,13 @@ const showWhatsNewNotice = async (
 onMounted(() => {
   // Check for App Updates on Startup
   onWebviewReady(async () => {
+    const firstLibraryLoad = gamesStore.refresh();
     const presenceEventsAtRequest = controllerPresenceEvents;
     void api.getControllerPresence().then(({ success, present }) => {
       if (success && presenceEventsAtRequest === controllerPresenceEvents) {
         controllerInput?.setPresence(present);
       }
     }).catch((error) => console.error("Controller presence check failed", error));
-    void refreshUpdateCount();
     // Read the onboarding state once: the update notice needs to know whether
     // onboarding was finished when this run started.
     const onboardingState = api.getOnboardingState().catch((error: unknown) => {
@@ -603,16 +626,25 @@ onMounted(() => {
     handleExtensionPairing();
     void api.getStartupLaunchError().then(({ error }) => { if (error) notify(error, "error", "Game launch failed"); });
     void showModRepairNotices();
-    updateDownloads.startPolling();
-    void scanDownloadOffers();
     // Listen only once the backend is injected: a focus event at startup would
     // otherwise scan the mocks and the 60 s throttle would skip this real scan.
     window.addEventListener("focus", handleWindowFocus);
+    stopActivationRefresh = onWindowActivated(handleWindowActivated);
+    stopBusyReport = onUiBusyChange(() => void reportWindowFocus());
     window.addEventListener("blur", reportWindowFocus);
     document.addEventListener("visibilitychange", reportWindowFocus);
     void reportWindowFocus();
     updatePoller = startPoller(pollLibraryUpdates, () => 5000);
     updatePoller.runNow();
+
+    // Let the first game list load and initial Library render go ahead of
+    // costly non-critical startup work (design D4).
+    await waitForStartupGate(firstLibraryLoad);
+    if (unmounted) return;
+    startupGateOpen = true;
+    void api.reportFirstLibraryLoad().catch(() => {});
+    updateDownloads.startPolling();
+    void scanDownloadOffers();
     syncPoller = startPoller(pollSyncStatus, () => 15000);
     syncPoller.runNow();
     try {
@@ -661,12 +693,15 @@ useEventListener(window, "wlib-refresh-library", refreshUpdateCount);
 useEventListener(window, INSTALL_ARCHIVE_EVENT, handleInstallArchiveRequest);
 
 onUnmounted(() => {
+  unmounted = true;
   updateDownloads.stopPolling();
   window.removeEventListener("focus", handleWindowFocus);
   window.removeEventListener("blur", reportWindowFocus);
   document.removeEventListener("visibilitychange", reportWindowFocus);
   updatePoller?.stop();
   syncPoller?.stop();
+  stopActivationRefresh?.();
+  stopBusyReport?.();
 });
 </script>
 
@@ -1030,7 +1065,7 @@ onUnmounted(() => {
           v-for="toast in toasts"
           :key="toast.id"
           :role="toast.type === 'error' ? 'alert' : 'status'"
-          class="toast flex items-start gap-3 rounded-xl px-4 py-3 shadow-2xl backdrop-blur-sm"
+          class="toast flex items-start gap-3 rounded-xl px-4 py-3 shadow-2xl"
           :class="`toast--${toast.type}`"
           @mouseenter="setToastHeld(toast.id, true)"
           @mouseleave="releaseToastPointer(toast.id, $event)"
