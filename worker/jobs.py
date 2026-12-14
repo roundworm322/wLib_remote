@@ -146,6 +146,8 @@ class JobManager:
         self._jobs: dict[str, Job] = {}
         # Resolved library folder -> id of the job holding it.
         self._busy: dict[str, str] = {}
+        # Library folders whose leftover trash was looked for.
+        self._swept: set[str] = set()
 
     # -- requests ---------------------------------------------------------
 
@@ -153,8 +155,10 @@ class JobManager:
         tools = {name: shutil.which(name) or "" for name in ("7zz", "7z", "unrar")}
         return {
             **protocol.identity(),
-            "served_folders": list(self.config.folders),
-            "inbox": list(self.config.inbox),
+            "served_folders": list(self.config.served()),
+            "inbox": list(self.config.inboxes()),
+            # Configured but not there now (a locked or unmounted share).
+            "unavailable_folders": self.config.unavailable(),
             "tools": tools,
         }
 
@@ -165,7 +169,7 @@ class JobManager:
             raise JobError(
                 "The worker installs archives only.", protocol.CODE_BAD_REQUEST
             )
-        if not within(library_folder, self.config.folders):
+        if not within(library_folder, self.config.served()):
             raise JobError(
                 f"{library_folder} is not a library folder this worker serves.",
                 protocol.CODE_PATH_REFUSED,
@@ -268,7 +272,7 @@ class JobManager:
             placed = self._placed_locked(job)
             job.state = protocol.STATE_FINISHING
         if new_default_exe and not _launch_file_ok(
-            new_default_exe, self.config.folders
+            new_default_exe, self.config.served()
         ):
             # The mods stay with the previous version instead.
             _log.error("Undo: %s is not in a served library folder", new_default_exe)
@@ -368,7 +372,7 @@ class JobManager:
         parent = os.path.dirname(path.rstrip(os.sep))
         if (
             not is_trash_name(name)
-            or not within(parent, self.config.folders)
+            or not within(parent, self.config.served())
             or protocol.real(path) != os.path.join(protocol.real(parent), name)
         ):
             raise JobError(
@@ -383,20 +387,23 @@ class JobManager:
         return {"accepted": True}
 
     def sweep_trash(self) -> int:
-        """Restart deletes of trash folders an interrupted delete left behind."""
-        return sum(
-            archive_install.sweep_trash(folder) for folder in self.config.folders
-        )
+        """Restart deletes of trash folders an interrupted delete left behind,
+        in each library folder once it is there (at start, or when a locked
+        share is unlocked later)."""
+        fresh = [f for f in self.config.served() if f not in self._swept]
+        self._swept.update(fresh)
+        return sum(archive_install.sweep_trash(folder) for folder in fresh)
 
     def expire(self) -> None:
         with self._lock:
             self._expire_locked()
+        _ = self.sweep_trash()
 
     # -- checks -----------------------------------------------------------
 
     def _check_context(self, context: InstallContext) -> None:
         """Refuse an update whose previous version is outside the served folders."""
-        folders = self.config.folders
+        folders = self.config.served()
         game = context.game or {}
         paths = [str(game.get("exe_path") or "")]
         paths.extend(str(t.get("exe_path") or "") for t in context.targets)
@@ -421,7 +428,7 @@ class JobManager:
         delete_archive: bool,
     ) -> tuple[bool, bool, list[str]]:
         """remove_old and delete_archive as the worker may do them, with notes."""
-        folders = self.config.folders
+        folders = self.config.served()
         notes: list[str] = []
         exe = recorded.new_default_exe
         if exe and not _launch_file_ok(exe, folders):

@@ -10,6 +10,8 @@ line):
     WLIB_WORKER_FOLDERS     library folders to serve, os.pathsep-separated,
                             at the same paths the apps use (required)
     WLIB_WORKER_INBOX       further folders to read archives from (optional)
+    WLIB_WORKER_MOUNTS      mount points that must be mounted before the
+                            folders below them are used (optional)
     WLIB_WORKER_BIND        address to listen on (default 127.0.0.1)
     WLIB_WORKER_PORT        port (default 7841)
     WLIB_WORKER_TLS_CERT    certificate (PEM) to serve https with (optional)
@@ -115,15 +117,8 @@ def main(argv: list[str] | None = None) -> int:
     if not folders:
         log.error("Set WLIB_WORKER_FOLDERS to the library folders to serve.")
         return 2
-    missing = [folder for folder in folders if not os.path.isdir(folder)]
-    if missing:
-        log.error("Library folders not found: %s", ", ".join(missing))
-        return 2
     inbox = configured_folders(os.environ.get("WLIB_WORKER_INBOX") or "")
-    missing = [folder for folder in inbox if not os.path.isdir(folder)]
-    if missing:
-        log.error("Inbox folders not found: %s", ", ".join(missing))
-        return 2
+    mounts = configured_folders(os.environ.get("WLIB_WORKER_MOUNTS") or "")
     roots = [f for f in [*folders, *inbox] if os.path.realpath(f) == os.sep]
     if roots:
         log.error("Serving the whole filesystem (/) is refused.")
@@ -177,13 +172,19 @@ def main(argv: list[str] | None = None) -> int:
             inbox=inbox,
             inbox_depth=depth,
             installed_folder=installed,
+            mounts=mounts,
         )
     )
+    missing = jobs.config.unavailable()
+    if missing:
+        # A locked dataset or a share not mounted yet: those folders are
+        # served from the first request after they appear.
+        log.warning("Not available yet (served once they are): %s", ", ".join(missing))
     swept = jobs.sweep_trash()
     if swept:
         log.info("Deleting %s trash folders left from before", swept)
     server = WorkerServer((bind, port), token=token, jobs=jobs, tls=tls)
-    log.info("wLib install worker on %s:%s serving %s", bind, port, ", ".join(folders))
+    log.info("wLib install worker on %s:%s for %s", bind, port, ", ".join(folders))
     if inbox:
         log.info("Inbox folders: %s", ", ".join(inbox))
     try:

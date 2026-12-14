@@ -8,6 +8,7 @@ both report one, the build commit.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import re
@@ -89,16 +90,68 @@ def clean_fingerprint(text: str) -> str | None:
 
 
 def build_commit() -> str:
-    """The commit this build was made from ("" when unknown)."""
+    """The commit this build was made from ("" when unknown).
+
+    WLIB_BUILD_COMMIT, else core/remote/BUILD_COMMIT (written into the
+    worker image), else the HEAD of the git checkout it runs from (an app or
+    worker started from source).
+    """
     value = (os.environ.get(COMMIT_ENV) or "").strip()
     if value:
         return value
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "BUILD_COMMIT")
     try:
         with open(here, encoding="utf-8") as handle:
-            return handle.read().strip()
+            value = handle.read().strip()
     except OSError:
-        return ""
+        value = ""
+    return value or _checkout_commit()
+
+
+_SHA_RE = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+
+
+@functools.cache
+def _checkout_commit() -> str:
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return checkout_commit(root)
+
+
+def checkout_commit(root: str) -> str:
+    """HEAD of the git checkout at `root`, read from .git without git ("" if none)."""
+    git = os.path.join(root, ".git")
+    try:
+        if os.path.isfile(git):  # a worktree or submodule: "gitdir: <path>"
+            with open(git, encoding="utf-8") as handle:
+                line = handle.read().strip()
+            if not line.startswith("gitdir:"):
+                return ""
+            git = os.path.join(root, line[len("gitdir:") :].strip())
+        common = git
+        commondir = os.path.join(git, "commondir")
+        if os.path.isfile(commondir):
+            with open(commondir, encoding="utf-8") as handle:
+                common = os.path.join(git, handle.read().strip())
+        with open(os.path.join(git, "HEAD"), encoding="utf-8") as handle:
+            head = handle.read().strip()
+        if not head.startswith("ref:"):
+            return head if _SHA_RE.fullmatch(head) else ""
+        ref = head[len("ref:") :].strip()
+        for base in (git, common):
+            try:
+                with open(os.path.join(base, *ref.split("/")), encoding="utf-8") as h:
+                    sha = h.read().strip()
+                return sha if _SHA_RE.fullmatch(sha) else ""
+            except OSError:
+                continue
+        with open(os.path.join(common, "packed-refs"), encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.split()
+                if len(parts) == 2 and parts[1] == ref and _SHA_RE.fullmatch(parts[0]):
+                    return parts[0]
+    except OSError:
+        pass
+    return ""
 
 
 def identity() -> dict[str, object]:

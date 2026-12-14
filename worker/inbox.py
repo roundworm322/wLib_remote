@@ -39,7 +39,7 @@ LIST_LIMIT = 1000
 def list_archives(config: WorkerConfig) -> dict[str, object]:
     """Archives in the inbox folders, one entry per archive (first part only)."""
     archives: list[dict[str, object]] = []
-    for folder in config.inbox:
+    for folder in config.inboxes():
         for path in _archive_files(folder, config):
             volumes = volume_set(path)
             # Listed once: under its first part, or its lowest part present
@@ -67,7 +67,7 @@ def list_archives(config: WorkerConfig) -> dict[str, object]:
             if len(archives) >= LIST_LIMIT:
                 break
     archives.sort(key=lambda entry: float(str(entry["modified"])), reverse=True)
-    return {"folders": list(config.inbox), "archives": archives}
+    return {"folders": list(config.inboxes()), "archives": archives}
 
 
 def _archive_files(folder: str, config: WorkerConfig) -> list[str]:
@@ -124,7 +124,7 @@ def inspect(config: WorkerConfig, body: Mapping[str, object]) -> dict[str, objec
         entry_path = volumes.first
     if archive_format(entry_path) not in ("zip", "7z", "rar", "tar"):
         return {"success": False, "error": UNSUPPORTED_FORMAT_MESSAGE}
-    served_library = library_folder if within(library_folder, config.folders) else ""
+    served_library = library_folder if within(library_folder, config.served()) else ""
     _tool, tool_error = detect_archive_tool(entry_path, library_folder=served_library)
     return {"success": True, "entry_path": entry_path, "tool_error": tool_error or ""}
 
@@ -143,8 +143,8 @@ def move_installed(config: WorkerConfig, placed: PlacedInstall) -> str:
         return ""  # Configured to leave installed archives in place.
     if not archive or not os.path.isfile(archive):
         return ""  # Deleted by the install, or never a file.
-    folder = next((f for f in config.inbox if within(archive, [f])), "")
-    if not folder or within(archive, config.folders):
+    folder = next((f for f in config.inboxes() if within(archive, [f])), "")
+    if not folder or within(archive, config.served()):
         return ""
     parts = [p for p in (placed.archive_parts or [archive]) if os.path.isfile(p)]
     if not all(within(p, [folder]) for p in parts):

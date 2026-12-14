@@ -1138,6 +1138,8 @@ export interface RemoteWorkerTestResult extends ApiBasicResponse {
   version?: string;
   commit?: string;
   served_folders?: string[];
+  /** Configured on the worker but not there now (a locked or unmounted share). */
+  unavailable_folders?: string[];
   library_folders_served?: string[];
   library_folders_local?: string[];
   tools?: Record<string, string>;

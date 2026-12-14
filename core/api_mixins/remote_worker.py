@@ -193,6 +193,11 @@ class RemoteWorkerMixin(ApiBase):
             folders, _default = get_library_folders()
         except OSError:
             folders = []
+        unavailable = [
+            str(item)
+            for item in cast(list[object], info.get("unavailable_folders") or [])
+            if item
+        ]
         tools = info.get("tools")
         return {
             "success": True,
@@ -200,7 +205,12 @@ class RemoteWorkerMixin(ApiBase):
             "version": str(info.get("version") or ""),
             "commit": str(info.get("commit") or ""),
             "served_folders": served,
+            "unavailable_folders": unavailable,
             "library_folders_served": [f for f in folders if within(f, served)],
-            "library_folders_local": [f for f in folders if not within(f, served)],
+            "library_folders_local": [
+                f
+                for f in folders
+                if not within(f, served) and not within(f, unavailable)
+            ],
             "tools": tools if isinstance(tools, dict) else {},
         }

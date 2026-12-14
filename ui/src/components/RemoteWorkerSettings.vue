@@ -140,6 +140,7 @@ onMounted(() => onWebviewReady(() => { void load(); }));
             <p v-if="testResult.library_folders_served?.length" style="color:var(--text-muted)">Installs on the NAS: {{ testResult.library_folders_served.join(", ") }}</p>
             <p v-else style="color:var(--warning-text)">The worker serves none of your library folders ({{ (testResult.served_folders || []).join(", ") || "none" }}). Mount the library at the same path on this device.</p>
             <p v-if="testResult.library_folders_local?.length" style="color:var(--text-muted)">Installs here: {{ testResult.library_folders_local.join(", ") }}</p>
+            <p v-if="testResult.unavailable_folders?.length" style="color:var(--warning-text)" data-testid="install-worker-unavailable">Not available on the NAS right now (locked or not mounted): {{ testResult.unavailable_folders.join(", ") }}</p>
           </template>
           <template v-else>
             <p class="save-status-error">{{ testResult.error || "The worker could not be reached." }}</p>

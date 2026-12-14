@@ -148,21 +148,33 @@ also finishes trash left over from before it last stopped.
 
 - Every device mounts the library at the **same path** as the worker.
   Paths are never translated.
-- The worker and every app are built from the same commit.
+- The worker and every app are built from the same commit. The worker
+  image records it at build time; an app or worker run from a git checkout
+  reads the checkout's HEAD (uncommitted changes are not seen); a packaged
+  app reports none, and then only the wLib version is compared.
 - Files the worker creates must be writable by every device. Extraction
   keeps the archive's modes and adds owner write only, so group write is not
-  enough: squash every device to one uid on the NFS export
-  (`all_squash,anonuid=<uid>,anongid=<gid>`) and run the worker as that uid.
+  enough: every device must reach the files as one uid, and the worker runs
+  as that uid. Either every device already uses the same uid (and gid) and
+  the export does not squash it, or the export squashes every device to one
+  (`all_squash,anonuid=<uid>,anongid=<gid>`).
+- An inbox folder written by another program (a download manager running
+  as its own user) needs read access for the worker, and write access to
+  move installed archives: give the worker that folder's group as a
+  supplementary group (`group_add` in compose, `SupplementaryGroups=` in
+  systemd), with the folder group-writable. Files the download manager
+  writes must be group-readable.
 
 ## Configuration
 
 | Variable | Meaning |
 | --- | --- |
 | `WLIB_WORKER_TOKEN_FILE` | File with the bearer token, at least 32 characters (required) |
-| `WLIB_WORKER_FOLDERS` | Library folders to serve, `:`-separated (required) |
+| `WLIB_WORKER_FOLDERS` | Library folders to serve, `:`-separated (required). A folder that is not there (a locked or unmounted share) is not served, and is served from the first request after it appears |
 | `WLIB_WORKER_INBOX` | Inbox folders: archives to install with *From NAS*, and download folders outside the library, `:`-separated |
 | `WLIB_WORKER_INBOX_DEPTH` | Folder levels of an inbox folder listed (default `2`: its files and one level of subfolders) |
 | `WLIB_WORKER_INBOX_INSTALLED` | Folder inside an inbox folder that installed archives move into (default `wlib-installed`), or `keep` |
+| `WLIB_WORKER_MOUNTS` | Mount points, `:`-separated, that must be mounted before folders at or below them are served: an encrypted dataset or automount whose bare mount point folder exists while it is locked, where writing would fill the wrong disk (optional) |
 | `WLIB_WORKER_BIND` | Listen address (image default `0.0.0.0`; publish the port on one LAN address only) |
 | `WLIB_WORKER_PORT` | Port (default `7841`) |
 | `WLIB_WORKER_TLS_CERT` | Certificate (PEM) to serve https with; set with `WLIB_WORKER_TLS_KEY`, or neither for plain http |
@@ -199,6 +211,9 @@ maps them.
 
 ## Without Docker
 
-`python -m worker` from the repository root (Python 3.12 with
-`cryptography`, plus `7zz`/`7z` and `unrar` for 7z and rar archives), with
-the variables above. Run it as the library's uid, never as root.
+`python -m worker` from a checkout of the same commit as the apps (Python
+3.12 or later; besides the standard library it needs only `cryptography`,
+for MEGA downloads, which the distribution's package provides; plus
+`7zz`/`7z` and `unrar` for 7z and rar archives), with the variables above.
+Run it as the library's uid, never as root. `wlib-worker.service.example`
+is a systemd unit with restrictions close to the container's.

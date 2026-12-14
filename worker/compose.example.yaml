@@ -29,6 +29,11 @@ services:
       # Where installed inbox archives go, inside the inbox folder; "keep"
       # leaves them in place.
       WLIB_WORKER_INBOX_INSTALLED: ${WLIB_INBOX_INSTALLED:-wlib-installed}
+      # Optional: mount points that must be mounted before the folders below
+      # them are served (README, Configuration). Inside a container this
+      # works only for mounts that appear under a bind mount with
+      # `propagation: rslave`, not for the bind mount's own target.
+      WLIB_WORKER_MOUNTS: ${WLIB_MOUNTS:-}
       # Optional https (recommended): the certificate and key inside the
       # container (see the TLS volume below). Empty: plain http.
       WLIB_WORKER_TLS_CERT: ${WLIB_TLS_CERT:-}

@@ -928,3 +928,75 @@ def test_slow_request_is_dropped(lib, inbox, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_build_commit_comes_from_the_checkout(tmp_path):
+    sha = "a" * 40
+    branch = tmp_path / "plain"
+    (branch / ".git" / "refs" / "heads").mkdir(parents=True)
+    (branch / ".git" / "HEAD").write_text("ref: refs/heads/remote-worker\n")
+    (branch / ".git" / "refs" / "heads" / "remote-worker").write_text(sha + "\n")
+    assert protocol.checkout_commit(str(branch)) == sha
+    packed = tmp_path / "packed"
+    (packed / ".git").mkdir(parents=True)
+    (packed / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (packed / ".git" / "packed-refs").write_text(
+        "# pack-refs with: peeled\n" + "b" * 40 + " refs/heads/main\n"
+    )
+    assert protocol.checkout_commit(str(packed)) == "b" * 40
+    detached = tmp_path / "worktree"
+    gitdir = tmp_path / "main-repo" / ".git" / "worktrees" / "w"
+    gitdir.mkdir(parents=True)
+    (gitdir / "HEAD").write_text("c" * 40 + "\n")
+    detached.mkdir()
+    (detached / ".git").write_text(f"gitdir: {gitdir}\n")
+    assert protocol.checkout_commit(str(detached)) == "c" * 40
+    assert protocol.checkout_commit(str(tmp_path / "no-repo")) == ""
+
+
+def test_locked_library_is_served_once_it_is_there(tmp_path, monkeypatch):
+    warm = tmp_path / "warm"
+    play = tmp_path / "play" / "share"
+    warm.mkdir()
+    jobs = JobManager(WorkerConfig(folders=[str(warm), str(play)]))
+    info = jobs.hello()
+    assert info["served_folders"] == [str(warm)]
+    assert info["unavailable_folders"] == [str(play)]
+    with pytest.raises(JobError) as caught:
+        _ = jobs.start_place(
+            {
+                "archive_path": str(play / "g.zip"),
+                "library_folder": str(play),
+                "pattern": "{title}",
+                "title": "Game",
+                "context": {},
+            }
+        )
+    assert caught.value.code == protocol.CODE_PATH_REFUSED
+    play.mkdir(parents=True)  # unlocked
+    assert jobs.hello()["served_folders"] == [str(warm), str(play)]
+
+
+def test_folder_below_an_unmounted_mount_point_is_not_used(tmp_path, monkeypatch):
+    mount = tmp_path / "fast" / "play"
+    share = mount / "share"
+    share.mkdir(parents=True)  # the bare mount point's leftover folder
+    config = WorkerConfig(folders=[str(share)], mounts=[str(mount)])
+    mounted: set[str] = set()
+    monkeypatch.setattr(os.path, "ismount", lambda p: os.path.normpath(p) in mounted)
+    assert config.served() == [] and config.unavailable() == [str(share)]
+    mounted.add(str(mount))
+    assert config.served() == [str(share)]
+
+
+def test_trash_is_swept_when_a_library_appears(tmp_path, monkeypatch):
+    late = tmp_path / "late"
+    swept: list[str] = []
+    monkeypatch.setattr(ai, "sweep_trash", lambda folder: swept.append(folder) or 0)
+    jobs = JobManager(WorkerConfig(folders=[str(late)]))
+    _ = jobs.sweep_trash()
+    assert swept == []
+    late.mkdir()
+    jobs.expire()
+    jobs.expire()
+    assert swept == [str(late)]
