@@ -1,0 +1,463 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Install jobs on the worker: place, then finish or undo.
+
+A job holds its library folder from the start of place_files() until
+finish_install() or undo_placement() is done, so two installs never share
+a folder: each install starts by deleting leftover staging folders.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import threading
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import cast
+
+from core.archive_install import (
+    ArchiveInstallError,
+    InstallContext,
+    PlacedInstall,
+    RecordedInstall,
+    finish_install,
+    place_files,
+    undo_placement,
+)
+from core.remote import protocol
+from core.remote.protocol import within
+
+_log = logging.getLogger("wlib.worker")
+
+# A place job that nobody polled for this long is cancelled: the app that
+# started it is gone and would never record it.
+ABANDON_SECONDS = 120.0
+# A placed install that got neither finish nor undo for this long frees its
+# folder. Its files stay as they are, like an install the app stopped in.
+PLACED_TTL_SECONDS = 6 * 3600.0
+# Finished jobs are forgotten after this long.
+KEEP_ENDED_SECONDS = 3600.0
+# Stages before the library changes; cancel works during these.
+CANCELLABLE_STAGES = frozenset(
+    {
+        "",
+        "preparing",
+        "extracting",
+        "copying",
+        "fixing permissions",
+        "turning mods off",
+        "carrying saves",
+    }
+)
+
+
+class JobError(Exception):
+    """A request the worker refuses; `code` is a protocol error code."""
+
+    def __init__(self, message: str, code: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.code: str = code
+        self.status: int = status
+
+
+@dataclass
+class WorkerConfig:
+    # Library folders the worker installs into (as the app names them).
+    folders: list[str]
+    # Further folders it may read archives from.
+    inbox: list[str] = field(default_factory=list)
+
+    def archive_roots(self) -> list[str]:
+        return [*self.folders, *self.inbox]
+
+
+@dataclass
+class Job:
+    id: str
+    folder: str
+    state: str = protocol.STATE_PLACING
+    stage: str = ""
+    done: int = 0
+    total: int = 0
+    cancel: threading.Event = field(default_factory=threading.Event)
+    placed: PlacedInstall | None = None
+    result: dict[str, object] | None = None
+    error: dict[str, object] | None = None
+    created: float = field(default_factory=time.monotonic)
+    seen: float = field(default_factory=time.monotonic)
+    ended: float = 0.0
+
+    def status(self) -> dict[str, object]:
+        status: dict[str, object] = {
+            "id": self.id,
+            "state": self.state,
+            "stage": self.stage,
+            "done": self.done,
+            "total": self.total,
+            "cancellable": self.state == protocol.STATE_PLACING
+            and self.stage in CANCELLABLE_STAGES
+            and not self.cancel.is_set(),
+        }
+        if self.result is not None:
+            status["result"] = self.result
+        if self.error is not None:
+            status.update(self.error)
+        return status
+
+
+def _text(body: Mapping[str, object], key: str) -> str:
+    value = body.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise JobError(f"{key} must be a string.", protocol.CODE_BAD_REQUEST)
+    return value
+
+
+def _optional_int(body: Mapping[str, object], key: str) -> int | None:
+    value = body.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise JobError(f"{key} must be a number.", protocol.CODE_BAD_REQUEST)
+    return value
+
+
+def _mapping(body: Mapping[str, object], key: str) -> Mapping[str, object]:
+    value = body.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise JobError(f"{key} must be an object.", protocol.CODE_BAD_REQUEST)
+    return cast(Mapping[str, object], value)
+
+
+class JobManager:
+    def __init__(
+        self,
+        config: WorkerConfig,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.config: WorkerConfig = config
+        self._clock: Callable[[], float] = clock
+        self._lock: threading.Lock = threading.Lock()
+        self._jobs: dict[str, Job] = {}
+        # Resolved library folder -> id of the job holding it.
+        self._busy: dict[str, str] = {}
+
+    # -- requests ---------------------------------------------------------
+
+    def hello(self) -> dict[str, object]:
+        tools = {name: shutil.which(name) or "" for name in ("7zz", "7z", "unrar")}
+        return {
+            **protocol.identity(),
+            "served_folders": list(self.config.folders),
+            "inbox": list(self.config.inbox),
+            "tools": tools,
+        }
+
+    def start_place(self, body: Mapping[str, object]) -> Job:
+        archive_path = _text(body, "archive_path")
+        library_folder = _text(body, "library_folder")
+        if _text(body, "source_kind") not in ("", "archive"):
+            raise JobError(
+                "The worker installs archives only.", protocol.CODE_BAD_REQUEST
+            )
+        if not within(library_folder, self.config.folders):
+            raise JobError(
+                f"{library_folder} is not a library folder this worker serves.",
+                protocol.CODE_PATH_REFUSED,
+                403,
+            )
+        if not within(archive_path, self.config.archive_roots()):
+            raise JobError(
+                f"{archive_path} is not in a folder this worker can read.",
+                protocol.CODE_PATH_REFUSED,
+                403,
+            )
+        context = InstallContext.from_json(_mapping(body, "context"))
+        self._check_context(context)
+        game_id = _optional_int(body, "game_id")
+        target_id = _optional_int(body, "target_id")
+        folder = protocol.real(library_folder)
+        with self._lock:
+            self._expire_locked()
+            holder = self._busy.get(folder)
+            if holder is not None:
+                raise JobError(
+                    "Another install into this library folder is running.",
+                    protocol.CODE_BUSY,
+                    409,
+                )
+            job = Job(id=uuid.uuid4().hex, folder=folder)
+            job.created = job.seen = self._clock()
+            self._jobs[job.id] = job
+            self._busy[folder] = job.id
+
+        def run() -> None:
+            try:
+                placed = place_files(
+                    archive_path,
+                    context=context,
+                    library_folder=library_folder,
+                    pattern=_text(body, "pattern"),
+                    title=_text(body, "title"),
+                    version=_text(body, "version"),
+                    creator=_text(body, "creator"),
+                    engine=_text(body, "engine"),
+                    game_id=game_id,
+                    target_id=target_id,
+                    progress_cb=lambda stage: self._stage(job, stage),
+                    bytes_cb=lambda done, total: self._bytes(job, done, total),
+                    cancel=job.cancel,
+                    source_kind="archive",
+                    exe_relpath=_text(body, "exe_relpath"),
+                    password=_text(body, "password"),
+                )
+            except BaseException as exc:
+                if not isinstance(exc, ArchiveInstallError):
+                    _log.exception("Placing job %s failed", job.id)
+                self._end(job, protocol.STATE_FAILED, error=protocol.error_payload(exc))
+                return
+            with self._lock:
+                job.placed = placed
+                job.result = placed.to_json()
+                job.state = protocol.STATE_PLACED
+                job.seen = self._clock()
+
+        threading.Thread(target=run, name=f"place-{job.id[:8]}", daemon=True).start()
+        return job
+
+    def status(self, job_id: str) -> dict[str, object]:
+        with self._lock:
+            job = self._job_locked(job_id)
+            job.seen = self._clock()
+            return job.status()
+
+    def cancel(self, job_id: str) -> dict[str, object]:
+        with self._lock:
+            job = self._job_locked(job_id)
+            job.seen = self._clock()
+            if job.state == protocol.STATE_PLACING:
+                job.cancel.set()
+            return job.status()
+
+    def undo(self, job_id: str, body: Mapping[str, object]) -> dict[str, object]:
+        """undo_placement() for a placed job; returns {"kept_new"}."""
+        library_updated = body.get("library_updated") is True
+        new_default_exe = _text(body, "new_default_exe")
+        raw_error = body.get("new_default_error")
+        new_default_error = None if raw_error is None else str(raw_error)
+        with self._lock:
+            job = self._job_locked(job_id)
+            placed = self._placed_locked(job)
+            job.state = protocol.STATE_FINISHING
+        if new_default_exe and not within(new_default_exe, self.config.folders):
+            refused = JobError(
+                f"{new_default_exe} is not in a served library folder.",
+                protocol.CODE_PATH_REFUSED,
+                403,
+            )
+            self._refused(job, refused)
+            raise refused
+        try:
+            kept_new = undo_placement(
+                placed,
+                library_updated=library_updated,
+                new_default_exe=new_default_exe,
+                new_default_error=new_default_error,
+            )
+        except OSError as exc:
+            _log.error("Undo of job %s failed: %s", job.id, exc)
+            self._end(
+                job,
+                protocol.STATE_FAILED,
+                error={"error": str(exc), "error_code": protocol.CODE_UNDO_FAILED},
+            )
+            raise JobError(str(exc), protocol.CODE_UNDO_FAILED, 500) from exc
+        result: dict[str, object] = {"kept_new": kept_new}
+        self._end(job, protocol.STATE_UNDONE, result=result)
+        return result
+
+    def start_finish(self, job_id: str, body: Mapping[str, object]) -> Job:
+        recorded = RecordedInstall.from_json(_mapping(body, "recorded"))
+        remove_old = body.get("remove_old") is not False
+        delete_archive = body.get("delete_archive") is True
+        with self._lock:
+            job = self._job_locked(job_id)
+            placed = self._placed_locked(job)
+            job.state = protocol.STATE_FINISHING
+            job.seen = self._clock()
+        try:
+            self._check_finish(placed, recorded, remove_old, delete_archive)
+        except JobError as exc:
+            self._refused(job, exc)
+            raise
+
+        def run() -> None:
+            try:
+                result = finish_install(
+                    placed,
+                    recorded,
+                    remove_old=remove_old,
+                    delete_archive=delete_archive,
+                    progress_cb=lambda stage: self._stage(job, stage),
+                )
+            except BaseException as exc:
+                _log.exception("Finishing job %s failed", job.id)
+                self._end(job, protocol.STATE_FAILED, error=protocol.error_payload(exc))
+                return
+            self._end(job, protocol.STATE_DONE, result=result)
+
+        threading.Thread(target=run, name=f"finish-{job.id[:8]}", daemon=True).start()
+        return job
+
+    def expire(self) -> None:
+        with self._lock:
+            self._expire_locked()
+
+    # -- checks -----------------------------------------------------------
+
+    def _check_context(self, context: InstallContext) -> None:
+        """Refuse an update whose previous version is outside the served folders."""
+        folders = self.config.folders
+        game = context.game or {}
+        paths = [str(game.get("exe_path") or "")]
+        paths.extend(str(t.get("exe_path") or "") for t in context.targets)
+        for path in paths:
+            if path.strip() and not within(path, folders, strictly=True):
+                raise JobError(
+                    f"{path} is not in a library folder this worker serves.",
+                    protocol.CODE_PATH_REFUSED,
+                    403,
+                )
+        # Other library folders mean nothing here; the ones the worker sees
+        # still decide where the previous install and the trash are.
+        context.library_folders = [
+            folder for folder in context.library_folders if within(folder, folders)
+        ]
+
+    def _check_finish(
+        self,
+        placed: PlacedInstall,
+        recorded: RecordedInstall,
+        remove_old: bool,
+        delete_archive: bool,
+    ) -> None:
+        folders = self.config.folders
+        if recorded.new_default_exe and not within(recorded.new_default_exe, folders):
+            raise JobError(
+                f"{recorded.new_default_exe} is not in a served library folder.",
+                protocol.CODE_PATH_REFUSED,
+                403,
+            )
+        if remove_old:
+            for root in (placed.old_backup, placed.old_install):
+                if root and not within(root, folders, strictly=True):
+                    raise JobError(
+                        f"{root} is not inside a served library folder.",
+                        protocol.CODE_PATH_REFUSED,
+                        403,
+                    )
+        if delete_archive:
+            parts: Sequence[str] = placed.archive_parts or [placed.archive_path]
+            for part in parts:
+                if not within(part, self.config.archive_roots(), strictly=True):
+                    raise JobError(
+                        f"{part} is not in a folder this worker can change.",
+                        protocol.CODE_PATH_REFUSED,
+                        403,
+                    )
+
+    # -- state --------------------------------------------------------------
+
+    def _job_locked(self, job_id: str) -> Job:
+        job = self._jobs.get(job_id)
+        if job is None:
+            raise JobError("No such job.", protocol.CODE_NOT_FOUND, 404)
+        return job
+
+    def _placed_locked(self, job: Job) -> PlacedInstall:
+        if job.state != protocol.STATE_PLACED or job.placed is None:
+            raise JobError(
+                f"The job is {job.state}, not placed.", protocol.CODE_WRONG_STATE, 409
+            )
+        return job.placed
+
+    def _refused(self, job: Job, exc: JobError) -> None:
+        """End a job whose next step was refused, so its folder is free again."""
+        _log.error("Job %s: %s", job.id, exc)
+        self._end(
+            job,
+            protocol.STATE_FAILED,
+            error={"error": str(exc), "error_code": exc.code},
+        )
+
+    def _stage(self, job: Job, stage: str) -> None:
+        with self._lock:
+            job.stage = stage
+
+    def _bytes(self, job: Job, done: int, total: int) -> None:
+        with self._lock:
+            job.done = done
+            job.total = total
+
+    def _end(
+        self,
+        job: Job,
+        state: str,
+        *,
+        result: dict[str, object] | None = None,
+        error: dict[str, object] | None = None,
+    ) -> None:
+        with self._lock:
+            job.state = state
+            if result is not None:
+                job.result = result
+            job.error = error
+            job.placed = None
+            job.ended = self._clock()
+            if self._busy.get(job.folder) == job.id:
+                del self._busy[job.folder]
+
+    def _expire_locked(self) -> None:
+        now = self._clock()
+        for job in list(self._jobs.values()):
+            if (
+                job.state == protocol.STATE_PLACING
+                and now - job.seen > ABANDON_SECONDS
+                and not job.cancel.is_set()
+            ):
+                _log.warning("Job %s was not polled; cancelling it", job.id)
+                job.cancel.set()
+            elif job.state == protocol.STATE_PLACED and now - job.seen > (
+                PLACED_TTL_SECONDS
+            ):
+                _log.warning(
+                    "Job %s got neither finish nor undo; freeing %s",
+                    job.id,
+                    job.folder,
+                )
+                job.state = protocol.STATE_FAILED
+                job.error = {
+                    "error": "The app did not finish this install in time.",
+                    "error_code": protocol.CODE_INTERNAL,
+                }
+                job.ended = now
+                if self._busy.get(job.folder) == job.id:
+                    del self._busy[job.folder]
+            elif job.ended and now - job.ended > KEEP_ENDED_SECONDS:
+                del self._jobs[job.id]
+
+
+def configured_folders(raw: str) -> list[str]:
+    """Folders from an os.pathsep-separated list, as absolute paths."""
+    return [
+        os.path.abspath(os.path.expanduser(part.strip()))
+        for part in raw.split(os.pathsep)
+        if part.strip()
+    ]

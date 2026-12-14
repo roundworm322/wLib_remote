@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# wLib install worker on urithiru: /opt/stacks/wlib-worker/compose.yaml.
+# Replace every <...> before the first start.
+services:
+  wlib-worker:
+    # Built from the same commit as the apps (see worker/Dockerfile).
+    image: local/wlib-worker:<fork-commit>
+    # The uid:gid that owns the library on the NAS. With several devices, the
+    # NFS export squashes every device to this same uid (all_squash,
+    # anonuid, anongid), so files the worker creates stay writable for all.
+    user: "<uid>:<gid>"
+    read_only: true
+    tmpfs: ["/tmp:size=1g"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    # LAN + NetBird only; never forwarded on the router.
+    ports: ["192.168.1.10:7841:7841"]
+    environment:
+      WLIB_WORKER_TOKEN_FILE: /run/secrets/wlib_worker_token
+      # The same path every device mounts the library at.
+      WLIB_WORKER_FOLDERS: /mnt/warm
+      # Stage 6: File Centipede's archives.
+      # WLIB_WORKER_INBOX: /mnt/fc/temp
+    secrets: [wlib_worker_token]
+    volumes:
+      - type: bind
+        source: /mnt/warm # virtiofs mapping of /tank/warm/share
+        target: /mnt/warm
+        bind: { create_host_path: false }
+
+secrets:
+  wlib_worker_token:
+    # 0400, owned by <uid>: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+    file: ./wlib_worker_token

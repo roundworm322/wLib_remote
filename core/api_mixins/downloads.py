@@ -1196,7 +1196,11 @@ class DownloadsMixin(ApiBase):
             NoLauncherChosenError,
             archive_stem,
         )
-        from core.archive_install import install_archive as run_install
+        from core.archive_install import install_archive as local_install
+        from core.remote.client import installer
+
+        # A worker next to the library does the file work when one is set up.
+        run_install = installer(local_install)
         from core.database import (
             DEFAULT_LIBRARY_FOLDER_PATTERN,
             find_game_by_f95_url,

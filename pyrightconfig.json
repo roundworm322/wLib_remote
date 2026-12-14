@@ -2,7 +2,8 @@
   "include": [
     "main.py",
     "core",
-    "catalog_server"
+    "catalog_server",
+    "worker"
   ],
   "exclude": [
     "tests",
@@ -35,12 +36,14 @@
     "core/extension_server.py",
     "core/launcher.py",
     "core/page_server.py",
+    "core/remote",
     "core/scraper.py",
     "core/unity_decensor.py",
     "core/unity_decensor_scan.py",
     "core/webview_threads.py",
     "core/webview_permissions.py",
-    "main.py"
+    "main.py",
+    "worker"
   ],
   "reportMissingTypeStubs": false
 }

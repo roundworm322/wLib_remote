@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""What the app and an install worker send each other.
+
+JSON over HTTP with a bearer token. Both sides must run the same build: the
+handshake (GET /v1/hello) compares PROTOCOL_VERSION, APP_VERSION and, when
+both report one, the build commit.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterable, Mapping
+from typing import cast
+
+from core.app_version import APP_VERSION
+from core.archive_install import (
+    ArchiveInstallError,
+    ArchivePasswordRequired,
+    ArchivePasswordWrong,
+    InstallCancelled,
+    NoLauncherChosenError,
+)
+
+PROTOCOL_VERSION = 1
+# The largest request body either side accepts.
+MAX_BODY_BYTES = 1024 * 1024
+COMMIT_ENV = "WLIB_BUILD_COMMIT"
+
+# Job states (GET /v1/jobs/<id>).
+STATE_PLACING = "placing"
+STATE_PLACED = "placed"
+STATE_FINISHING = "finishing"
+STATE_DONE = "done"
+STATE_UNDONE = "undone"
+STATE_FAILED = "failed"
+
+# error_code values. The install errors match the codes the app's install
+# dialog already handles.
+CODE_CANCELLED = "install_cancelled"
+CODE_NO_LAUNCHER = "no_launcher_chosen"
+CODE_PASSWORD_REQUIRED = ArchivePasswordRequired.error_code
+CODE_PASSWORD_WRONG = ArchivePasswordWrong.error_code
+CODE_INSTALL_ERROR = "archive_install_error"
+CODE_INTERNAL = "internal_error"
+CODE_UNAUTHORIZED = "unauthorized"
+CODE_BAD_REQUEST = "bad_request"
+CODE_NOT_FOUND = "not_found"
+CODE_PATH_REFUSED = "path_refused"
+CODE_BUSY = "busy"
+CODE_WRONG_STATE = "wrong_state"
+CODE_UNDO_FAILED = "undo_failed"
+
+
+class WorkerError(Exception):
+    """The worker could not be used: unreachable, refused or another build."""
+
+    def __init__(self, message: str, code: str = "") -> None:
+        super().__init__(message)
+        self.code: str = code
+
+
+def build_commit() -> str:
+    """The commit this build was made from ("" when unknown)."""
+    value = (os.environ.get(COMMIT_ENV) or "").strip()
+    if value:
+        return value
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "BUILD_COMMIT")
+    try:
+        with open(here, encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def identity() -> dict[str, object]:
+    return {
+        "protocol": PROTOCOL_VERSION,
+        "version": APP_VERSION,
+        "commit": build_commit(),
+    }
+
+
+def version_mismatch(theirs: Mapping[str, object]) -> str:
+    """Why the other side's build cannot be used ("" when it can)."""
+    ours = identity()
+    if theirs.get("protocol") != ours["protocol"]:
+        return (
+            f"protocol {theirs.get('protocol')!r}, this app speaks {ours['protocol']!r}"
+        )
+    if theirs.get("version") != ours["version"]:
+        return f"wLib {theirs.get('version')}, this app is {ours['version']}"
+    their_commit = str(theirs.get("commit") or "")
+    our_commit = str(ours["commit"] or "")
+    if their_commit and our_commit and their_commit != our_commit:
+        return f"build {their_commit[:12]}, this app is {our_commit[:12]}"
+    return ""
+
+
+def error_payload(exc: BaseException) -> dict[str, object]:
+    """An exception from the install code as a job's error fields."""
+    payload: dict[str, object] = {"error": str(exc)}
+    if isinstance(exc, InstallCancelled):
+        payload["error_code"] = CODE_CANCELLED
+    elif isinstance(exc, NoLauncherChosenError):
+        payload["error_code"] = CODE_NO_LAUNCHER
+        payload["launch_candidates"] = list(exc.candidates)
+    elif isinstance(exc, (ArchivePasswordRequired, ArchivePasswordWrong)):
+        payload["error_code"] = exc.error_code
+    elif isinstance(exc, ArchiveInstallError):
+        payload["error_code"] = CODE_INSTALL_ERROR
+    else:
+        payload["error_code"] = CODE_INTERNAL
+    return payload
+
+
+def raise_job_error(payload: Mapping[str, object]) -> None:
+    """Raise the install exception a job's error fields stand for."""
+    message = str(payload.get("error") or "The install worker reported an error.")
+    code = str(payload.get("error_code") or "")
+    if code == CODE_CANCELLED:
+        raise InstallCancelled()
+    if code == CODE_NO_LAUNCHER:
+        raw = payload.get("launch_candidates")
+        candidates = (
+            [str(item) for item in cast(list[object], raw)]
+            if isinstance(raw, list)
+            else []
+        )
+        raise NoLauncherChosenError(candidates)
+    if code == CODE_PASSWORD_REQUIRED:
+        raise ArchivePasswordRequired(message)
+    if code == CODE_PASSWORD_WRONG:
+        raise ArchivePasswordWrong(message)
+    raise ArchiveInstallError(message)
+
+
+def real(path: str) -> str:
+    return os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+
+
+def within(path: str, roots: Iterable[str], *, strictly: bool = False) -> bool:
+    """Whether `path` (resolved) lies in one of `roots` (resolved).
+
+    `strictly` refuses the roots themselves.
+    """
+    if not str(path or "").strip():
+        return False
+    target = real(path)
+    for root in roots:
+        if not str(root or "").strip():
+            continue
+        base = real(root)
+        if target == base:
+            if not strictly:
+                return True
+            continue
+        if target.startswith(base.rstrip(os.sep) + os.sep):
+            return True
+    return False

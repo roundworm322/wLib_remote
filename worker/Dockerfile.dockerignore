@@ -1,0 +1,5 @@
+# Only what the worker image copies.
+*
+!core/
+!worker/
+**/__pycache__
