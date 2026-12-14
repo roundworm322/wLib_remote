@@ -955,6 +955,8 @@ export interface DownloadJobDetails {
   /** "", "awaiting_answer", "seeding" or "ended". */
   seed_state?: string;
   archive_path?: string;
+  /** The install worker on the NAS fetches this file-host download. */
+  on_worker?: boolean;
   folder_path?: string;
   payload_kind?: "archive" | "folder" | "";
   installed?: boolean;
@@ -1122,6 +1124,23 @@ export interface RemoteWorkerTestResult extends ApiBasicResponse {
   library_folders_served?: string[];
   library_folders_local?: string[];
   tools?: Record<string, string>;
+}
+
+export interface NasArchive {
+  path: string;
+  /** Path below its inbox folder. */
+  name: string;
+  folder: string;
+  size: number;
+  /** Unix seconds. */
+  modified: number;
+  parts: number;
+  complete: boolean;
+}
+
+export interface NasArchiveList extends ApiBasicResponse {
+  folders?: string[];
+  archives?: NasArchive[];
 }
 
 export interface DownloadOffer {
@@ -3864,6 +3883,10 @@ class ApiService {
 
   async testRemoteWorker(options: { url?: string; token?: string } = {}): Promise<RemoteWorkerTestResult> {
     return this.invoke<RemoteWorkerTestResult>("test_remote_worker", options);
+  }
+
+  async listNasArchives(): Promise<NasArchiveList> {
+    return this.invoke<NasArchiveList>("list_nas_archives");
   }
 
   async cancelArchiveInstall(): Promise<ApiBasicResponse> {

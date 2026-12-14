@@ -135,7 +135,8 @@ export function stateText(job: DownloadQueueJob): string {
       if (stage === "verifying") return job.kind === "host" && job.bytes_done === 0 ? "Checking the file" : "Verifying archive";
       if (job.details.hint) return job.details.hint;
       const percent = percentOf(job);
-      return percent === null ? "Downloading" : `Downloading ${percent}%`;
+      const where = job.details?.on_worker ? " on NAS" : "";
+      return percent === null ? `Downloading${where}` : `Downloading${where} ${percent}%`;
     }
     case "paused": {
       const percent = percentOf(job);
@@ -381,7 +382,8 @@ export function gameDownloadStatus(job: DownloadQueueJob | undefined): string {
   switch (job.state) {
     case "running": {
       const percent = percentOf(job);
-      return percent === null ? "Downloading" : `Downloading ${percent}%`;
+      const where = job.details?.on_worker ? " on NAS" : "";
+      return percent === null ? `Downloading${where}` : `Downloading${where} ${percent}%`;
     }
     case "preparing":
     case "queued":

@@ -6,7 +6,8 @@
 #     --build-arg WLIB_BUILD_COMMIT="$(git rev-parse HEAD)" \
 #     -t local/wlib-worker:"$(git rev-parse --short HEAD)" .
 #
-# Python standard library and wLib's core/ only: no Qt, no UI.
+# Python standard library, wLib's core/ and cryptography (MEGA downloads
+# decrypt with it): no Qt, no UI.
 FROM python:3.12-slim
 
 # 7-Zip (7zz) reads 7z, rar and the zip methods Python lacks; unrar is in
@@ -17,6 +18,9 @@ RUN . /etc/os-release \
     && apt-get update \
     && apt-get install -y --no-install-recommends 7zip unrar \
     && rm -rf /var/lib/apt/lists/*
+
+# The version uv.lock pins for the app.
+RUN pip install --no-cache-dir "cryptography==50.0.2"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

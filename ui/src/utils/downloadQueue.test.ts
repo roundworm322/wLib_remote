@@ -68,6 +68,10 @@ test("state words", () => {
   assert.equal(stateText(job({ state: "running", bytes_done: 43, bytes_total: 100 })), "Downloading 43%");
   assert.equal(stateText(job({ state: "running" })), "Downloading");
   assert.equal(stateText(job({ state: "running", kind: "torrent", details: { hint: "Finding peers" } })), "Finding peers");
+  assert.equal(
+    stateText(job({ state: "running", bytes_done: 50, bytes_total: 100, details: { stage: "downloading", on_worker: true } })),
+    "Downloading on NAS 50%",
+  );
   assert.equal(stateText(job({ state: "retry_wait", retry_in: 30 })), "Retrying in 30 s");
   assert.equal(stateText(job({ state: "held", reason: "battery" })), "Waiting while on battery");
   assert.equal(stateText(job({ state: "held", reason: "game" })), "Waiting while a game runs");

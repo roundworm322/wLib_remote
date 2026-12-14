@@ -27,7 +27,8 @@ from core.remote import protocol
 from core.remote.client import WorkerClient, install_archive_remote
 from core.remote.protocol import WorkerError
 from worker import jobs as worker_jobs
-from worker.jobs import JobError, JobManager, WorkerConfig
+from worker.common import JobError, WorkerConfig
+from worker.jobs import JobManager
 from worker.server import WorkerServer
 
 TOKEN = "t" * 40
@@ -545,3 +546,155 @@ def test_refused_finish_frees_the_folder(tmp_path, lib, inbox):
         _place_body(_zip(inbox / "h.zip", ENTRIES), lib, title="Other")
     )
     assert _wait(jobs, second.id, {protocol.STATE_PLACED})["state"] == "placed"
+
+
+# -- deletes on the worker (stage 5) --------------------------------------
+
+
+def _wait_gone(path, seconds=5):
+    deadline = time.monotonic() + seconds
+    while os.path.lexists(path) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return not os.path.lexists(path)
+
+
+def test_worker_deletes_only_wlib_trash_in_served_folders(tmp_path, lib, inbox):
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    good = lib / f"{ai.TRASH_PREFIX}{time.time_ns()}"
+    (good / "Game").mkdir(parents=True)
+    (good / "Game" / "a.bin").write_text("x")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    elsewhere = outside / f"{ai.TRASH_PREFIX}{time.time_ns()}"
+    elsewhere.mkdir()
+    linked = lib / f"{ai.TRASH_PREFIX}{time.time_ns() + 1}"
+    os.symlink(elsewhere, linked)
+    game = lib / "Game"
+    game.mkdir()
+    refused = [
+        str(game),
+        str(lib),
+        str(elsewhere),
+        str(linked),
+        str(inbox / f"{ai.TRASH_PREFIX}{time.time_ns()}"),
+        str(lib / f"{ai.TRASH_PREFIX}123"),
+        str(good / ".." / "Game"),
+    ]
+    for path in refused:
+        with pytest.raises(JobError) as info:
+            _ = jobs.delete_trash({"path": path})
+        assert info.value.code == protocol.CODE_PATH_REFUSED, path
+    assert jobs.delete_trash({"path": str(good)}) == {"accepted": True}
+    assert _wait_gone(good)
+    assert game.is_dir() and elsewhere.is_dir()
+
+
+@pytest.fixture
+def worker_process(tmp_path, lib, inbox):
+    """`python -m worker` in its own process, as on the NAS."""
+    import socket
+    import subprocess
+    import sys
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    token_file = tmp_path / "token"
+    token_file.write_text(TOKEN)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "WLIB_WORKER_TOKEN_FILE": str(token_file),
+        "WLIB_WORKER_FOLDERS": str(lib),
+        "WLIB_WORKER_INBOX": str(inbox),
+        "WLIB_WORKER_PORT": str(port),
+        "WLIB_DATA_DIR": str(tmp_path / "worker-data"),
+        "PYTHONPATH": root,
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "worker"],
+        cwd=root,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    url = f"http://127.0.0.1:{port}"
+    client = WorkerClient(url, TOKEN, timeout=2)
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            _ = client.hello()
+            break
+        except WorkerError:
+            if proc.poll() is not None or time.monotonic() > deadline:
+                proc.kill()
+                out = proc.communicate()[0]
+                raise AssertionError(f"the worker did not start:\n{out}") from None
+            time.sleep(0.05)
+    yield url
+    proc.terminate()
+    _ = proc.communicate(timeout=10)
+
+
+def test_old_versions_are_deleted_on_the_worker(lib, worker_process, monkeypatch):
+    database.update_settings(
+        {
+            remote_client.SETTING_ENABLED: "true",
+            remote_client.SETTING_URL: worker_process,
+            remote_client.SETTING_TOKEN: TOKEN,
+        }
+    )
+    offered = []
+    real_offer = remote_client.delete_trash_on_worker
+
+    def offer(trash):
+        taken = real_offer(trash)
+        offered.append((trash, taken))
+        return taken
+
+    monkeypatch.setattr(ai, "remote_trash_delete", offer)
+
+    old = lib / "Game-1.0"
+    (old / "data").mkdir(parents=True)
+    (old / "data" / "x.bin").write_text("x")
+    assert ai.defer_remove_tree(str(old), str(lib))
+    trash = [p for p in lib.iterdir() if ai.is_trash_name(p.name)]
+    assert len(trash) == 1
+    assert _wait_gone(trash[0])
+    assert offered == [(str(trash[0]), True)]
+
+
+def test_worker_resumes_trash_left_from_before(lib, tmp_path, inbox):
+    left = lib / f"{ai.TRASH_PREFIX}{time.time_ns()}"
+    (left / "x").mkdir(parents=True)
+    keep = lib / f"{ai.TRASH_PREFIX}backup"
+    keep.mkdir()
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    assert jobs.sweep_trash() == 1
+    assert _wait_gone(left)
+    assert keep.is_dir()
+
+
+def test_trash_is_deleted_here_when_the_worker_is_away(lib, monkeypatch):
+    database.update_settings(
+        {
+            remote_client.SETTING_ENABLED: "true",
+            remote_client.SETTING_URL: "http://127.0.0.1:9",
+            remote_client.SETTING_TOKEN: TOKEN,
+        }
+    )
+    monkeypatch.setattr(ai, "remote_trash_delete", None)
+    remote_client.install_trash_hook()
+    old = lib / "Game-1.0"
+    old.mkdir()
+    assert ai.defer_remove_tree(str(old), str(lib))
+    assert not (lib / "Game-1.0").exists()
+    assert _wait_gone_all(lib)
+
+
+def _wait_gone_all(folder, seconds=10):
+    deadline = time.monotonic() + seconds
+    while any(folder.iterdir()) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return not any(folder.iterdir())

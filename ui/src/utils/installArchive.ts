@@ -136,3 +136,13 @@ export function formatLibraryFreeSpace(bytes: number | null): string {
   const power = Math.min(4, Math.floor(Math.log(Math.max(1, bytes)) / Math.log(1024)));
   return `${(bytes / 1024 ** power).toFixed(1)} ${units[power]} free`;
 }
+
+/** Size, part count and completeness of an archive waiting on the NAS. */
+export function nasArchiveFacts(item: { size: number; parts: number; complete: boolean }): string {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  const power = Math.min(4, Math.floor(Math.log(Math.max(1, item.size)) / Math.log(1024)));
+  const facts = [`${(item.size / 1024 ** power).toFixed(1)} ${units[power]}`];
+  if (item.parts > 1) facts.push(`${item.parts} parts`);
+  if (!item.complete) facts.push("parts missing");
+  return facts.join(" · ");
+}

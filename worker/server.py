@@ -7,8 +7,17 @@
     POST /v1/jobs/<id>/cancel     -> status
     POST /v1/jobs/<id>/undo       -> {"kept_new"}; undo_placement()
     POST /v1/jobs/<id>/finish     -> status; finish_install() runs
+    POST /v1/trash                -> {"accepted"}; deletes one .wlib-trash-<ns>
+    GET  /v1/inbox                -> archives in the inbox folders
+    POST /v1/inbox/inspect        -> what the install dialog reads from one
+    POST /v1/downloads            -> status; fetches a file-host file
+    GET  /v1/downloads/<id>       -> status: state, stage, bytes, total, archive_path
+    POST /v1/downloads/<id>/pause -> status (keeps the partial file)
+    POST /v1/downloads/<id>/cancel-> status
+    POST /v1/downloads/<id>/rate  -> status; {"rate": bytes per second, 0 = unlimited}
 
-Request bodies are never logged: they carry archive passwords.
+Request bodies are never logged: they carry archive passwords, file-host
+addresses and file-host sessions.
 """
 
 from __future__ import annotations
@@ -21,7 +30,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast, override
 
 from core.remote import protocol
-from worker.jobs import JobError, JobManager
+from worker import inbox
+from worker.downloads import HOSTS, DownloadJobs
+from worker.common import JobError
+from worker.jobs import JobManager
 
 _log = logging.getLogger("wlib.worker")
 
@@ -32,12 +44,18 @@ class WorkerServer(ThreadingHTTPServer):
     daemon_threads: bool = True
 
     def __init__(
-        self, address: tuple[str, int], *, token: str, jobs: JobManager
+        self,
+        address: tuple[str, int],
+        *,
+        token: str,
+        jobs: JobManager,
+        downloads: DownloadJobs | None = None,
     ) -> None:
         if not token:
             raise ValueError("The worker needs a token.")
         self.token: bytes = token.encode("utf-8")
         self.jobs: JobManager = jobs
+        self.downloads: DownloadJobs = downloads or DownloadJobs(jobs.config)
         self._stop_expiry: threading.Event = threading.Event()
         super().__init__(address, _Handler)
         threading.Thread(
@@ -48,6 +66,7 @@ class WorkerServer(ThreadingHTTPServer):
         while not self._stop_expiry.wait(EXPIRE_EVERY_SECONDS):
             try:
                 self.jobs.expire()
+                self.downloads.expire()
             except Exception:
                 _log.exception("Expiring jobs failed")
 
@@ -122,13 +141,20 @@ class _Handler(BaseHTTPRequestHandler):
         jobs = self._server.jobs
         try:
             if parts == ["v1", "hello"]:
-                self._send(200, jobs.hello())
+                self._send(200, {**jobs.hello(), "downloads": list(HOSTS)})
             elif len(parts) == 3 and parts[:2] == ["v1", "jobs"]:
                 self._send(200, jobs.status(parts[2]))
+            elif parts == ["v1", "inbox"]:
+                self._send(200, inbox.list_archives(jobs.config))
+            elif len(parts) == 3 and parts[:2] == ["v1", "downloads"]:
+                self._send(200, self._server.downloads.status(parts[2]))
             else:
                 self._fail(404, "Not found.", protocol.CODE_NOT_FOUND)
         except JobError as exc:
             self._fail(exc.status, str(exc), exc.code)
+        except Exception as exc:
+            _log.error("Request %s failed: %s", self.path, type(exc).__name__)
+            self._fail(500, "The worker failed; see its log.", protocol.CODE_INTERNAL)
 
     def do_POST(self) -> None:
         if not self._authorized():
@@ -138,8 +164,25 @@ class _Handler(BaseHTTPRequestHandler):
             return
         parts = [part for part in self.path.split("?")[0].split("/") if part]
         jobs = self._server.jobs
+        downloads = self._server.downloads
         try:
-            if parts == ["v1", "jobs", "place"]:
+            if parts == ["v1", "inbox", "inspect"]:
+                self._send(200, inbox.inspect(jobs.config, body))
+            elif parts == ["v1", "downloads"]:
+                self._send(202, downloads.start(body).status())
+            elif len(parts) == 4 and parts[:2] == ["v1", "downloads"]:
+                job_id, action = parts[2], parts[3]
+                if action == "pause":
+                    self._send(200, downloads.pause(job_id))
+                elif action == "cancel":
+                    self._send(200, downloads.cancel(job_id))
+                elif action == "rate":
+                    self._send(200, downloads.set_rate(job_id, body))
+                else:
+                    self._fail(404, "Not found.", protocol.CODE_NOT_FOUND)
+            elif parts == ["v1", "trash"]:
+                self._send(202, jobs.delete_trash(body))
+            elif parts == ["v1", "jobs", "place"]:
                 job = jobs.start_place(body)
                 self._send(202, jobs.status(job.id))
             elif len(parts) == 4 and parts[:2] == ["v1", "jobs"]:
@@ -158,5 +201,6 @@ class _Handler(BaseHTTPRequestHandler):
         except JobError as exc:
             self._fail(exc.status, str(exc), exc.code)
         except Exception as exc:
-            _log.exception("Request %s failed", self.path)
-            self._fail(500, str(exc), protocol.CODE_INTERNAL)
+            # No traceback: its frames could quote a file-host address.
+            _log.error("Request %s failed: %s", self.path, type(exc).__name__)
+            self._fail(500, "The worker failed; see its log.", protocol.CODE_INTERNAL)

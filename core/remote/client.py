@@ -17,14 +17,17 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import sqlite3
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Protocol, cast
 
+from core import archive_install
 from core.archive_install import (
     ArchiveInstallError,
     InstallContext,
@@ -34,6 +37,8 @@ from core.archive_install import (
     install_archive,
     record_install,
 )
+from core.downloads.manager import RemoteDownload
+from core.downloads.transfer import DownloadError, DownloadPaused
 from core.remote import protocol
 from core.remote.protocol import WorkerError, within
 
@@ -162,8 +167,33 @@ class WorkerClient:
         )
         return str(result.get("kept_new") or "")
 
+    def delete_trash(self, path: str) -> None:
+        _ = self._call("POST", "/v1/trash", {"path": path})
+
     def start_finish(self, job_id: str, body: Mapping[str, object]) -> None:
         _ = self._call("POST", f"/v1/jobs/{urllib.parse.quote(job_id)}/finish", body)
+
+    def inbox(self) -> dict[str, object]:
+        return self._call("GET", "/v1/inbox")
+
+    def inspect_archive(self, path: str, library_folder: str) -> dict[str, object]:
+        return self._call(
+            "POST",
+            "/v1/inbox/inspect",
+            {"path": path, "library_folder": library_folder},
+        )
+
+    def start_download(self, body: Mapping[str, object]) -> dict[str, object]:
+        return self._call("POST", "/v1/downloads", body)
+
+    def download(
+        self, job_id: str, action: str = "", body: Mapping[str, object] | None = None
+    ) -> dict[str, object]:
+        """A download's status; with `action` (pause, cancel, rate), that request."""
+        path = f"/v1/downloads/{urllib.parse.quote(job_id)}"
+        if not action:
+            return self._call("GET", path)
+        return self._call("POST", f"{path}/{action}", body or {})
 
 
 def _json_object(raw: bytes) -> dict[str, object]:
@@ -189,7 +219,7 @@ def configured_client() -> WorkerClient | None:
             return None
         url = (get_setting(SETTING_URL) or "").strip()
         token = (get_setting(SETTING_TOKEN) or "").strip()
-    except OSError:
+    except (OSError, sqlite3.Error):
         return None
     if not url or not token:
         return None
@@ -542,3 +572,209 @@ def installer(local: InstallFn) -> InstallFn:
     if client is None:
         return local
     return functools.partial(install_archive_remote, client)
+
+
+def delete_trash_on_worker(trash: str) -> bool:
+    """Hand a `.wlib-trash-<ns>` folder to the worker; False to delete it here.
+
+    Runs on the background thread that would delete the folder.
+    """
+    try:
+        client = configured_client()
+    except Exception:
+        return False
+    if client is None:
+        return False
+    try:
+        _ = client.hello()
+        client.delete_trash(trash)
+    except WorkerError as exc:
+        _log.info("Deleting %s here: %s", trash, exc)
+        return False
+    return True
+
+
+def install_trash_hook() -> None:
+    """Let background deletes of old versions run on the worker when one is set up."""
+    archive_install.remote_trash_delete = delete_trash_on_worker
+
+
+# --- downloads -------------------------------------------------------------
+
+
+def transfer_on_worker(
+    request: RemoteDownload,
+    *,
+    client: WorkerClient | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> Path | None:
+    """Run a file-host transfer on the worker; None to run it here.
+
+    The worker must serve the download folder. When it is set up but cannot
+    be reached, the download fails rather than move the file through this
+    device. Raises DownloadError or DownloadPaused like `transfer()`.
+    """
+    from core.downloads import credentials
+
+    client = client or configured_client()
+    if client is None:
+        return None
+    directory = str(request.directory)
+    try:
+        info = client.hello()
+    except WorkerError as exc:
+        raise DownloadError(f"{exc}") from exc
+    hosts = _str_list(info.get("downloads"))
+    readable = [*_str_list(info.get("served_folders")), *_str_list(info.get("inbox"))]
+    if request.host not in hosts or not within(directory, readable):
+        return None
+
+    def wait(seconds: float) -> None:
+        if sleep is not None:
+            sleep(seconds)
+        elif request.interrupt.is_set():
+            time.sleep(seconds)  # stays set once pause or cancel was asked
+        else:
+            _ = request.interrupt.wait(seconds)
+
+    rate = request.rate()
+    body: dict[str, object] = {
+        "id": request.job_id,
+        "host": request.host,
+        "url": request.url,
+        "share_url": request.share_url,
+        "user_agent": request.user_agent,
+        "directory": directory,
+        "rate": rate,
+    }
+    if request.host == "pixeldrain":
+        body["pixeldrain_api_key"] = credentials.get(credentials.PIXELDRAIN_API_KEY)
+    elif request.host == "mega":
+        body["mega_session"] = credentials.get(credentials.MEGA_SESSION)
+    if request.pause.is_set():
+        raise DownloadPaused()
+    if request.cancel.is_set():
+        raise DownloadError("cancelled")
+    try:
+        status = client.start_download(body)
+    except WorkerError as exc:
+        raise DownloadError(
+            f"The install worker did not start the download: {exc}"
+        ) from exc
+    _set_active(1)
+    try:
+        return _follow_download(client, request, status, rate, wait)
+    finally:
+        _set_active(-1)
+
+
+def _follow_download(
+    client: WorkerClient,
+    request: RemoteDownload,
+    status: dict[str, object],
+    rate: float,
+    wait: Callable[[float], None],
+) -> Path:
+    stop_sent = ""
+    failing_since: float | None = None
+    last_stage = ""
+    while True:
+        state = str(status.get("state") or "")
+        stage = str(status.get("stage") or "")
+        if stage and stage != last_stage and stage in ("downloading", "verifying"):
+            last_stage = stage
+            request.stage(stage)
+        part = status.get("part_name")
+        if isinstance(part, str) and part:
+            request.part(part)
+        done, total = status.get("bytes"), status.get("total")
+        if isinstance(done, int) and not isinstance(done, bool):
+            request.progress(done, total if isinstance(total, int) else None)
+        if state == "done":
+            path = str(status.get("archive_path") or "")
+            if not path or not within(path, [str(request.directory)]):
+                raise DownloadError("The install worker saved the file elsewhere")
+            return Path(path)
+        if state == "paused":
+            raise DownloadPaused()
+        if state == "cancelled":
+            raise DownloadError("cancelled")
+        if state == "failed":
+            raise DownloadError(str(status.get("error") or "network error"))
+        # Pause before cancel, as transfer() checks them: forget(keep_partial)
+        # sets both and wants the partial file kept.
+        action = (
+            "pause"
+            if request.pause.is_set()
+            else "cancel"
+            if request.cancel.is_set()
+            else ""
+        )
+        try:
+            if action and action != stop_sent:
+                status = client.download(request.job_id, action)
+                stop_sent = action
+            else:
+                wait(POLL_SECONDS)
+                current = request.rate()
+                if current != rate:
+                    status = client.download(request.job_id, "rate", {"rate": current})
+                    rate = current
+                else:
+                    status = client.download(request.job_id)
+            failing_since = None
+        except WorkerError as exc:
+            if exc.code == protocol.CODE_NOT_FOUND:
+                raise DownloadError(
+                    "The install worker restarted; resume the download"
+                ) from exc
+            now = time.monotonic()
+            failing_since = failing_since or now
+            if exc.code != "unreachable" or now - failing_since > LOST_WORKER_SECONDS:
+                raise DownloadError(f"Lost the install worker: {exc}") from exc
+            wait(POLL_SECONDS)
+
+
+def install_download_hook() -> None:
+    """Let file-host downloads run on the worker when it serves their folder."""
+    from core.downloads import manager
+
+    manager.remote_transfer = transfer_on_worker
+    manager.uses_worker = lambda: configured_client() is not None
+
+
+# --- inbox -----------------------------------------------------------------
+
+
+def nas_archives(client: WorkerClient | None = None) -> dict[str, object]:
+    """Archives waiting in the worker's inbox folders, for "Install from NAS"."""
+    client = client or configured_client()
+    if client is None:
+        return {"success": False, "error": "No install worker is set up."}
+    try:
+        _ = client.hello()
+        listing = client.inbox()
+    except WorkerError as exc:
+        return {"success": False, "error": str(exc)}
+    return {"success": True, **listing}
+
+
+def inspect_on_worker(
+    path: str, library_folder: str, client: WorkerClient | None = None
+) -> dict[str, object] | None:
+    """The worker's reading of an archive this device cannot see; None when
+    no worker serves it (the dialog then reports it missing as before)."""
+    client = client or configured_client()
+    if client is None:
+        return None
+    try:
+        info = client.hello()
+    except WorkerError as exc:
+        return {"success": False, "error": str(exc)}
+    readable = [*_str_list(info.get("served_folders")), *_str_list(info.get("inbox"))]
+    if not within(path, readable):
+        return None
+    try:
+        return client.inspect_archive(path, library_folder)
+    except WorkerError as exc:
+        return {"success": False, "error": str(exc)}

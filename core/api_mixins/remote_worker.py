@@ -15,11 +15,21 @@ from core.remote import client as remote_client
 from core.remote.protocol import WorkerError, within
 
 
+# Old versions and uninstalled games are deleted on the worker when it serves
+# their library folder (the rename into trash still happens here, at once).
+remote_client.install_trash_hook()
+remote_client.install_download_hook()
+
+
 def _clean_url(value: str) -> str:
     return value.strip().rstrip("/")
 
 
 class RemoteWorkerMixin(ApiBase):
+    def list_nas_archives(self) -> dict[str, object]:
+        """Archives in the install worker's inbox folders (File Centipede's)."""
+        return remote_client.nas_archives()
+
     def get_remote_worker(self) -> dict[str, object]:
         from core.database import get_setting
 

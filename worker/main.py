@@ -53,7 +53,8 @@ def main(argv: list[str] | None = None) -> int:
     if not (os.environ.get("WLIB_DATA_DIR") or "").strip():
         os.environ["WLIB_DATA_DIR"] = tempfile.mkdtemp(prefix="wlib-worker-")
 
-    from worker.jobs import JobManager, WorkerConfig, configured_folders
+    from worker.common import WorkerConfig
+    from worker.jobs import JobManager, configured_folders
     from worker.server import WorkerServer
 
     token_file = (os.environ.get("WLIB_WORKER_TOKEN_FILE") or "").strip()
@@ -86,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
 
     _guard_database()
     jobs = JobManager(WorkerConfig(folders=folders, inbox=inbox))
+    swept = jobs.sweep_trash()
+    if swept:
+        log.info("Deleting %s trash folders left from before", swept)
     server = WorkerServer((bind, port), token=token, jobs=jobs)
     log.info("wLib install worker on %s:%s serving %s", bind, port, ", ".join(folders))
     try:

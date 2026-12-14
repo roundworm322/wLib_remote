@@ -8,7 +8,8 @@ import pytest
 from core import database
 from core.api_mixins.remote_worker import RemoteWorkerMixin
 from core.remote import client as remote_client
-from worker.jobs import JobManager, WorkerConfig
+from worker.common import WorkerConfig
+from worker.jobs import JobManager
 from worker.server import WorkerServer
 
 TOKEN = "k" * 40

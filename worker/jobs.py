@@ -18,17 +18,21 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import cast
 
+from core import archive_install
 from core.archive_install import (
     ArchiveInstallError,
     InstallContext,
     PlacedInstall,
     RecordedInstall,
     finish_install,
+    is_trash_name,
     place_files,
     undo_placement,
 )
 from core.remote import protocol
 from core.remote.protocol import within
+from worker import inbox
+from worker.common import JobError, WorkerConfig
 
 _log = logging.getLogger("wlib.worker")
 
@@ -52,26 +56,6 @@ CANCELLABLE_STAGES = frozenset(
         "carrying saves",
     }
 )
-
-
-class JobError(Exception):
-    """A request the worker refuses; `code` is a protocol error code."""
-
-    def __init__(self, message: str, code: str, status: int = 400) -> None:
-        super().__init__(message)
-        self.code: str = code
-        self.status: int = status
-
-
-@dataclass
-class WorkerConfig:
-    # Library folders the worker installs into (as the app names them).
-    folders: list[str]
-    # Further folders it may read archives from.
-    inbox: list[str] = field(default_factory=list)
-
-    def archive_roots(self) -> list[str]:
-        return [*self.folders, *self.inbox]
 
 
 @dataclass
@@ -311,10 +295,44 @@ class JobManager:
                 _log.exception("Finishing job %s failed", job.id)
                 self._end(job, protocol.STATE_FAILED, error=protocol.error_payload(exc))
                 return
+            # An archive from an inbox folder (File Centipede's) leaves the list.
+            moved = inbox.move_installed(self.config, placed)
+            if moved:
+                result = {**result, "archive_moved_to": moved}
             self._end(job, protocol.STATE_DONE, result=result)
 
         threading.Thread(target=run, name=f"finish-{job.id[:8]}", daemon=True).start()
         return job
+
+    def delete_trash(self, body: Mapping[str, object]) -> dict[str, object]:
+        """Delete one wLib trash folder (`.wlib-trash-<ns>`) in the background.
+
+        Only a folder with that name, directly in a folder inside a served
+        library folder, is accepted: this endpoint cannot delete anything else.
+        """
+        path = _text(body, "path")
+        name = os.path.basename(path.rstrip(os.sep))
+        parent = os.path.dirname(path.rstrip(os.sep))
+        if (
+            not is_trash_name(name)
+            or not within(parent, self.config.folders)
+            or protocol.real(path) != os.path.join(protocol.real(parent), name)
+        ):
+            raise JobError(
+                f"{path} is not a wLib trash folder in a served library folder.",
+                protocol.CODE_PATH_REFUSED,
+                403,
+            )
+        if not os.path.isdir(path) or os.path.islink(path):
+            raise JobError(f"{path} was not found.", protocol.CODE_NOT_FOUND, 404)
+        archive_install.delete_trash_here(path)
+        return {"accepted": True}
+
+    def sweep_trash(self) -> int:
+        """Restart deletes of trash folders an interrupted delete left behind."""
+        return sum(
+            archive_install.sweep_trash(folder) for folder in self.config.folders
+        )
 
     def expire(self) -> None:
         with self._lock:

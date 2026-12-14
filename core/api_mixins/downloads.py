@@ -889,7 +889,29 @@ class DownloadsMixin(ApiBase):
                 )
         folder_source = bool(archive_path) and os.path.isdir(archive_path)
         entry_path = archive_path
-        if folder_source:
+        # An archive only the install worker sees (File Centipede's inbox):
+        # the worker reads the file, the rest comes from this database.
+        on_worker: dict[str, object] | None = None
+        if archive_path and not os.path.lexists(archive_path):
+            from core.remote.client import inspect_on_worker
+
+            on_worker = inspect_on_worker(archive_path, library_folder or "")
+            if on_worker is not None and not on_worker.get("success"):
+                failure: dict[str, object] = {
+                    "success": False,
+                    "error": str(
+                        on_worker.get("error") or "Could not read the archive."
+                    ),
+                }
+                if on_worker.get("error_code"):
+                    failure["error_code"] = str(on_worker.get("error_code"))
+                return failure
+        if on_worker is not None:
+            entry_path = str(on_worker.get("entry_path") or archive_path)
+            guessed_title, guessed_version = guess_title_and_version(
+                archive_stem(archive_path)
+            )
+        elif folder_source:
             if not in_torrent_area(archive_path):
                 return {
                     "success": False,
@@ -1019,7 +1041,9 @@ class DownloadsMixin(ApiBase):
             and is_within(os.path.expanduser(str(t["exe_path"])), old_folder)
         ]
         tool_error: str | None = None
-        if not folder_source:
+        if on_worker is not None:
+            tool_error = str(on_worker.get("tool_error") or "")
+        elif not folder_source:
             _tool, tool_error = detect_archive_tool(
                 entry_path, library_folder=os.path.expanduser(library_folder)
             )

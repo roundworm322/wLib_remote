@@ -2029,6 +2029,20 @@ export class MockBackend {
       case "choose_browser_download_file":
       case "reopen_browser_download":
         return this._mockDownloads.browserCommand(method, args[0], args[1]);
+      // `?mock-worker` in the address: an install worker with two inbox archives.
+      case "get_remote_worker":
+        if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-worker")) return unavailable;
+        return { success: true, enabled: true, url: "http://192.168.1.10:7841", token_set: true };
+      case "list_nas_archives":
+        if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-worker")) return unavailable;
+        return {
+          success: true,
+          folders: ["/mnt/fc/temp"],
+          archives: [
+            { path: "/mnt/fc/temp/Demo-0.7.zip", name: "Demo-0.7.zip", folder: "/mnt/fc/temp", size: 1.4 * 1024 ** 3, modified: Date.now() / 1000, parts: 1, complete: true },
+            { path: "/mnt/fc/temp/pkg/Saga-2.1.part1.rar", name: "pkg/Saga-2.1.part1.rar", folder: "/mnt/fc/temp", size: 3.9 * 1024 ** 3, modified: Date.now() / 1000 - 600, parts: 3, complete: false },
+          ],
+        };
       case "inspect_archive": {
         const fileName = String(args[0]).split(/[/\\]/).pop() || "";
         const stem = fileName.replace(/\.(zip|7z|rar|tar|tar\.gz|tgz|tar\.bz2|tbz2?|tar\.xz|txz)$/i, "");

@@ -1,19 +1,20 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useTemplateRef, watch } from "vue";
-import { IconAlertTriangle, IconCheck, IconFolderOpen, IconLoader2, IconX } from "@tabler/icons-vue";
+import { IconAlertTriangle, IconCheck, IconFolderOpen, IconLoader2, IconServer, IconX } from "@tabler/icons-vue";
 import {
   api,
   type ArchiveInstallResponse,
   type GameRecord,
   type LibraryFolder,
   type InstallDestinationOptions,
+  type NasArchive,
 } from "../../services/api";
 import { notify, notifyError } from "../../utils/toast";
 import { turnedOffText, updateModLines } from "../../utils/gameMods";
 import { useOpenGameMods } from "../../composables/useOpenGameMods";
 import { useModalKeyboard } from "../../utils/modalKeyboard";
-import { choicesAfterInspect, createInstallPreview, formatInstallError, knownInstallVersion, mergeArchiveFields, openInstallArchive, preselectLibraryFolder, formatLibraryFreeSpace, type InstallArchiveSeed } from "../../utils/installArchive";
+import { choicesAfterInspect, createInstallPreview, formatInstallError, knownInstallVersion, mergeArchiveFields, nasArchiveFacts, openInstallArchive, preselectLibraryFolder, formatLibraryFreeSpace, type InstallArchiveSeed } from "../../utils/installArchive";
 import { defaultTargetLabel, isWishlisted } from "../../utils/libraryGames";
 import PathStatus from "../PathStatus.vue";
 
@@ -420,6 +421,63 @@ const installIntoDuplicate = () => {
   });
 };
 
+// "From NAS": archives the install worker sees in its inbox folders (File
+// Centipede's), which this device does not mount.
+const workerEnabled = ref(false);
+const nasOpen = ref(false);
+const nasLoading = ref(false);
+const nasError = ref("");
+const nasArchives = ref<NasArchive[]>([]);
+const fromNas = computed(() => nasArchives.value.some((item) => item.path === archive.value.trim()));
+
+const checkWorker = async () => {
+  try {
+    const settings = await api.getRemoteWorker();
+    workerEnabled.value = Boolean(settings?.success && settings.enabled);
+  } catch {
+    workerEnabled.value = false;
+  }
+};
+
+watch(
+  isOpen,
+  (open) => {
+    if (open) {
+      void checkWorker();
+      return;
+    }
+    nasOpen.value = false;
+    nasError.value = "";
+    nasArchives.value = [];
+  },
+  { immediate: true },
+);
+
+const toggleNas = async () => {
+  if (nasOpen.value) {
+    nasOpen.value = false;
+    return;
+  }
+  nasOpen.value = true;
+  nasLoading.value = true;
+  nasError.value = "";
+  try {
+    const listing = await api.listNasArchives();
+    if (listing?.success) nasArchives.value = listing.archives ?? [];
+    else nasError.value = listing?.error || "Could not list the archives on the NAS.";
+  } catch (e) {
+    nasError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    nasLoading.value = false;
+  }
+};
+
+const pickNas = async (item: NasArchive) => {
+  nasOpen.value = false;
+  archive.value = item.path;
+  await inspect();
+};
+
 const browseArchive = async () => {
   try {
     const path = await api.browseArchiveFile(archive.value);
@@ -794,8 +852,41 @@ watch(phase, (next, prev) => {
             <IconFolderOpen class="w-4 h-4 mr-1" />
             Browse
           </button>
+          <button
+            v-if="workerEnabled"
+            type="button"
+            @click="toggleNas"
+            :disabled="phase === 'installing'"
+            :aria-expanded="nasOpen"
+            class="modal-btn"
+            data-testid="install-from-nas"
+            title="Archives waiting in the install worker's inbox folders"
+          >
+            <IconServer class="w-4 h-4 mr-1" />
+            From NAS
+          </button>
         </div>
-        <PathStatus :path="archive" kind="file" />
+        <div v-if="nasOpen" class="mt-2 rounded-lg border max-h-56 overflow-y-auto" style="border-color: var(--border)" data-testid="nas-archives">
+          <p v-if="nasLoading" class="text-sm px-3 py-2" style="color: var(--text-secondary)">Reading the NAS…</p>
+          <p v-else-if="nasError" class="text-sm px-3 py-2" style="color: var(--error-text)">{{ nasError }}</p>
+          <p v-else-if="!nasArchives.length" class="text-sm px-3 py-2" style="color: var(--text-secondary)">No archives are waiting on the NAS.</p>
+          <template v-else>
+            <button
+              v-for="item in nasArchives"
+              :key="item.path"
+              type="button"
+              class="nas-archive w-full text-left px-3 py-1.5 text-sm flex items-center justify-between gap-3"
+              :disabled="!item.complete"
+              :title="item.path"
+              @click="pickNas(item)"
+            >
+              <span class="font-mono truncate">{{ item.name }}</span>
+              <span class="shrink-0 text-xs" style="color: var(--text-secondary)">{{ nasArchiveFacts(item) }}</span>
+            </button>
+          </template>
+        </div>
+        <p v-if="fromNas" class="text-xs mt-1" style="color: var(--text-secondary)" data-testid="archive-on-nas">On the NAS: the install worker reads it.</p>
+        <PathStatus v-else :path="archive" kind="file" />
         </div>
 
         <p v-if="inspectError" class="text-sm" style="color: var(--error-text)">{{ inspectError }}</p>
@@ -999,6 +1090,8 @@ watch(phase, (next, prev) => {
 </template>
 
 <style scoped>
+.nas-archive:hover:not(:disabled) { background: var(--surface-hover); }
+.nas-archive:disabled { opacity: 0.6; cursor: not-allowed; }
 .install-progress { height: 0.375rem; border-radius: 9999px; background: var(--bg-inset); overflow: hidden; }
 .install-progress-bar { height: 100%; background: var(--brand); transition: width 0.3s ease; }
 .modal-content {
