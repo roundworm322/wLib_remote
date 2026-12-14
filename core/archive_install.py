@@ -2588,6 +2588,8 @@ class _StagingHeartbeat:
         self._thread.start()
 
     def _beat(self) -> None:
+        if self._stop.is_set():
+            return
         try:
             with open(self.path, "a", encoding="utf-8"):
                 pass
@@ -2602,8 +2604,41 @@ class _StagingHeartbeat:
     def stop(self) -> None:
         self._stop.set()
         self._thread.join(5)
+        self._remove()
+        if self._thread.is_alive():
+            # A beat stuck on a slow share may write the file once more.
+            threading.Thread(
+                target=self._remove_after_beat,
+                name="staging-heartbeat-end",
+                daemon=True,
+            ).start()
+
+    def _remove(self) -> None:
         try:
             os.remove(self.path)
+        except OSError:
+            pass
+
+    def _remove_after_beat(self) -> None:
+        self._thread.join()
+        self._remove()
+
+
+def _share_now(folder: str) -> float:
+    """The time by the clock that stamps files in `folder`: on a network
+    share that is the server's, which can differ from this device's."""
+    try:
+        fd, probe = tempfile.mkstemp(prefix=".wlib-clock-", dir=folder)
+    except OSError:
+        return time.time()
+    try:
+        os.close(fd)
+        return os.stat(probe).st_mtime
+    except OSError:
+        return time.time()
+    finally:
+        try:
+            os.remove(probe)
         except OSError:
             pass
 
@@ -2613,7 +2648,8 @@ def _staging_in_use(candidate: str, now: float) -> bool:
         beat = os.stat(candidate + STAGING_ALIVE_SUFFIX).st_mtime
     except OSError:
         return False
-    # A clock that runs ahead elsewhere (a network share) reads as in use.
+    # `now` is the share's own clock (see _share_now), so a device whose
+    # clock is off cannot take a live staging for an old one.
     return beat > now - STAGING_LIVE_SECONDS
 
 
@@ -2931,12 +2967,17 @@ def cleanup_stale_staging(library_folder: str) -> int:
     folder instead; when that fails it is kept, never deleted.
     """
     removed = 0
-    now = time.time()
     try:
         base = os.path.abspath(os.path.expanduser(library_folder))
         if not os.path.isdir(base):
             return 0
         names = os.listdir(base)
+        # Read the share's clock only when some staging is marked live.
+        now = (
+            _share_now(base)
+            if any(n.endswith(STAGING_ALIVE_SUFFIX) for n in names)
+            else time.time()
+        )
         for name in names:
             if not name.startswith(STAGING_PREFIX):
                 continue

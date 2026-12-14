@@ -860,3 +860,71 @@ def test_worker_away_blocks_only_its_own_folders(tmp_path, lib, inbox):
 def test_a_successful_contact_remembers_the_folders(lib, inbox, worker):
     _ = remote_client.hello(_client(worker))
     assert remote_client.known_folders() == ([str(lib)], [str(lib), str(inbox)])
+
+
+def test_only_an_unreachable_worker_is_worked_around(tmp_path, lib, inbox, worker):
+    remote_client.remember_folders(
+        {"served_folders": [str(lib)], "inbox": [str(inbox)]}
+    )
+    laptop_lib = tmp_path / "laptop-lib"
+    laptop_lib.mkdir()
+    # A wrong token is reported, even for paths the worker never served.
+    with pytest.raises(ArchiveInstallError, match="token"):
+        install_archive_remote(
+            _client(worker, token="w" * 40),
+            _zip(tmp_path / "g.zip", ENTRIES),
+            library_folder=str(laptop_lib),
+            pattern="{title}",
+            title="Game",
+            sleep=_no_sleep,
+        )
+    assert not (laptop_lib / "Game").exists()
+
+
+def test_remembered_folders_match_as_written(tmp_path, lib):
+    remote_client.remember_folders({"served_folders": [str(lib)], "inbox": []})
+    link = tmp_path / "games-link"
+    link.symlink_to(lib)
+    assert remote_client.worker_serves(str(lib) + "/")
+    assert remote_client.worker_serves(str(lib / "Game"))
+    assert remote_client.worker_serves(str(link / "Game"))
+    assert not remote_client.worker_serves(str(tmp_path / "libx"))
+
+
+def test_slow_request_is_dropped(lib, inbox, monkeypatch):
+    import socket
+
+    from worker import server as worker_server
+
+    monkeypatch.setattr(worker_server, "REQUEST_READ_SECONDS", 0.5)
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    server = WorkerServer(("127.0.0.1", 0), token=TOKEN, jobs=jobs)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        sock = socket.create_connection(server.server_address[:2], timeout=5)
+        started = time.monotonic()
+        closed = False
+        for char in b"GET /v1/hello HTTP/1.1\r\nHost: x\r\n":
+            try:
+                sock.sendall(bytes([char]))
+                time.sleep(0.1)
+            except OSError:
+                closed = True
+                break
+            if time.monotonic() - started > 3:
+                break
+        if not closed:
+            sock.settimeout(2)
+            try:
+                closed = sock.recv(1) == b""
+            except OSError:
+                closed = True
+        assert closed
+        assert time.monotonic() - started < 3
+        sock.close()
+        # Well-behaved clients are still served.
+        assert _client(server).hello()["protocol"] == protocol.PROTOCOL_VERSION
+    finally:
+        server.shutdown()
+        server.server_close()

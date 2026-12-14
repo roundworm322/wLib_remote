@@ -426,7 +426,7 @@ def test_cleanup_keeps_fresh_partial_files_when_a_worker_is_used(tmp_path, monke
     assert not fresh.exists()
 
 
-def test_cleanup_keeps_every_partial_file_in_a_served_folder(tmp_path, monkeypatch):
+def test_cleanup_keeps_partial_files_in_a_served_folder(tmp_path, monkeypatch):
     import os
 
     from core.downloads import roots
@@ -437,18 +437,28 @@ def test_cleanup_keeps_every_partial_file_in_a_served_folder(tmp_path, monkeypat
     local.mkdir()
     monkeypatch.setattr(roots, "known_roots", lambda: [served, local])
     paused_elsewhere = served / "resume-paused-on-another-device.part"
+    forgotten = served / "resume-forgotten.part"
     old_archive = served / "Old.zip"
     stale_here = local / "resume-stale.part"
-    for path in (paused_elsewhere, old_archive, stale_here):
+    now = time.time()
+    week_ago = now - 7 * 86400
+    long_ago = now - manager_module.SERVED_PART_KEEP_SECONDS - 86400
+    for path, when in (
+        (paused_elsewhere, week_ago),
+        (forgotten, long_ago),
+        (old_archive, long_ago),
+        (stale_here, week_ago),
+    ):
         path.write_bytes(b"x")
-        os.utime(path, (1, 1))
+        os.utime(path, (when, when))
     monkeypatch.setattr(manager_module, "uses_worker", lambda: True)
     monkeypatch.setattr(
         manager_module, "worker_serves", lambda folder: folder == str(served)
     )
-    DownloadManager(limiter=SpeedLimiter()).cleanup()
+    DownloadManager(limiter=SpeedLimiter()).cleanup(now=now)
     # Any device's paused download may own a partial file in a served folder.
     assert paused_elsewhere.exists()
+    assert not forgotten.exists()
     assert not old_archive.exists()
     assert not stale_here.exists()
 

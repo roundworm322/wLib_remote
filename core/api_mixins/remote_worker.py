@@ -179,7 +179,10 @@ class RemoteWorkerMixin(ApiBase):
                 # never trusted without the user entering it.
                 result["fingerprint"] = remote_client.presented_fingerprint(url)
             return result
-        if url == saved_url:
+        if url == saved_url and clean_fingerprint(cert) == (
+            get_setting(remote_client.SETTING_CERT) or ""
+        ):
+            # Only what the saved settings reach is remembered.
             remote_client.remember_folders(info)
         served = [
             str(item)

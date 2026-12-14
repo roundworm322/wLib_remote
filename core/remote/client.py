@@ -24,6 +24,7 @@ import hmac
 import http.client
 import json
 import logging
+import os
 import socket
 import sqlite3
 import ssl
@@ -159,7 +160,9 @@ def presented_fingerprint(url: str, timeout: float = 10.0) -> str:
         with socket.create_connection(
             (parsed.hostname, parsed.port or 443), timeout=timeout
         ) as raw:
-            with _unverified_context().wrap_socket(raw) as tls:
+            with _unverified_context().wrap_socket(
+                raw, server_hostname=parsed.hostname
+            ) as tls:
                 der = tls.getpeercert(binary_form=True)
     except (OSError, ValueError):
         return ""
@@ -390,17 +393,40 @@ def known_folders() -> tuple[list[str], list[str]] | None:
     return served, [*served, *_str_list(value.get("inbox"))]
 
 
+def _lexically_within(path: str, roots: Sequence[str]) -> bool:
+    """within() without resolving `roots`: with the worker away, its folders
+    may be on an NFS mount that hangs when touched. `path` is resolved only
+    when it is not plainly inside a root (then it is likely on this device)."""
+    clean = [os.path.normpath(r) for r in roots if r and os.path.isabs(r)]
+
+    def inside(candidate: str) -> bool:
+        return any(
+            candidate == root or candidate.startswith(root.rstrip(os.sep) + os.sep)
+            for root in clean
+        )
+
+    if not path or not clean:
+        return False
+    plain = os.path.normpath(os.path.abspath(os.path.expanduser(path)))
+    return inside(plain) or inside(os.path.realpath(plain))
+
+
 def unreachable_but_unneeded(
-    *, readable: Sequence[str], served: Sequence[str] = ()
+    exc: WorkerError, *, readable: Sequence[str], served: Sequence[str] = ()
 ) -> bool:
-    """Whether the paths were outside the worker's folders when it was last
-    reached: then a worker that cannot be reached now is not needed."""
+    """Whether the worker could not be reached but the paths were outside its
+    folders when it last was: then the work runs here.
+
+    Any other failure (wrong token, another build, a certificate that does
+    not match) is reported, never worked around."""
+    if exc.code != protocol.CODE_UNREACHABLE:
+        return False
     known = known_folders()
     if known is None:
         return False
     served_folders, readable_folders = known
-    return not all(within(p, readable_folders) for p in readable) or not all(
-        within(p, served_folders) for p in served
+    return not all(_lexically_within(p, readable_folders) for p in readable) or not all(
+        _lexically_within(p, served_folders) for p in served
     )
 
 
@@ -408,7 +434,7 @@ def worker_serves(folder: str) -> bool:
     """Whether `folder` was in the worker's folders when it was last reached;
     True when it never was (then nothing is known to be safe)."""
     known = known_folders()
-    return known is None or within(folder, known[1])
+    return known is None or _lexically_within(folder, known[1])
 
 
 def served_by(
@@ -576,7 +602,9 @@ def install_archive_remote(
     try:
         info = hello(client)
     except WorkerError as exc:
-        if unreachable_but_unneeded(readable=[archive_path], served=[library_folder]):
+        if unreachable_but_unneeded(
+            exc, readable=[archive_path], served=[library_folder]
+        ):
             _log.info("The install worker does not serve these paths; installing here")
             return local()
         raise ArchiveInstallError(str(exc)) from exc
@@ -819,7 +847,7 @@ def transfer_on_worker(
     try:
         info = hello(client)
     except WorkerError as exc:
-        if unreachable_but_unneeded(readable=[directory]):
+        if unreachable_but_unneeded(exc, readable=[directory]):
             return None
         raise DownloadError(f"{exc}") from exc
     hosts = _str_list(info.get("downloads"))
@@ -969,7 +997,7 @@ def inspect_on_worker(
     try:
         info = hello(client)
     except WorkerError as exc:
-        if unreachable_but_unneeded(readable=[path]):
+        if unreachable_but_unneeded(exc, readable=[path]):
             return None
         return {"success": False, "error": str(exc)}
     readable = [*_str_list(info.get("served_folders")), *_str_list(info.get("inbox"))]

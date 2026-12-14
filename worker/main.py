@@ -66,13 +66,16 @@ def tls_context(cert: str, key: str) -> tuple[ssl.SSLContext, str]:
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.options |= ssl.OP_NO_RENEGOTIATION
     context.load_cert_chain(cert, key)
     with open(cert, encoding="ascii") as handle:
         pem = handle.read()
-    end = "-----END CERTIFICATE-----"
-    if end not in pem:
+    begin, end = "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"
+    start = pem.find(begin)
+    if start < 0 or end not in pem[start:]:
         raise ValueError("no certificate in the file")
-    first = pem[: pem.index(end) + len(end)]
+    # The first certificate (the server's), after any text or key before it.
+    first = pem[start : pem.index(end, start) + len(end)]
     return context, fingerprint(ssl.PEM_cert_to_DER_cert(first))
 
 

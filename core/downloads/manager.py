@@ -79,9 +79,12 @@ remote_transfer: Callable[[RemoteDownload], Path | None] | None = None
 # through the worker, so cleanup keeps any written to lately.
 uses_worker: Callable[[], bool] | None = None
 SHARED_PART_GRACE_SECONDS = 15 * 60
+# Partial files in a folder the worker serves stay this long since their
+# last write (any device's paused download may continue them).
+SERVED_PART_KEEP_SECONDS = 30 * 86400
 # Set by core.remote.client: whether a folder is one the worker serves (as
 # far as this device knows). Partial files there may be any device's paused
-# download, so cleanup never deletes them.
+# download, so cleanup leaves them for SERVED_PART_KEEP_SECONDS.
 worker_serves: Callable[[str], bool] | None = None
 
 # Outcomes (what the queue reads)
@@ -804,6 +807,12 @@ class DownloadManager:
                         continue
                     if path.suffix == ".part":
                         if keep_all_parts:
+                            if (
+                                path.name not in keep
+                                and path.stat().st_mtime
+                                < now - SERVED_PART_KEEP_SECONDS
+                            ):
+                                path.unlink()
                             continue
                         if path.name not in keep and not (
                             shared

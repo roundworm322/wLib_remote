@@ -2675,8 +2675,10 @@ def test_7z_listing_reports_tar_symlinks(tmp_path, monkeypatch):
 
 def test_install_same_folder_refuses_when_another_game_is_inside(tmp_path, monkeypatch):
     db = _isolated_db(tmp_path, monkeypatch)
+    import core.database as database
     from core.archive_install import ArchiveInstallError, install_archive
 
+    database.init_db()
     lib = tmp_path / "lib"
     dest = lib / "Game"
     nested = dest / "DLC"
@@ -4147,3 +4149,18 @@ def test_find_download_offers_includes_tarballs(tmp_path, monkeypatch):
         offers[0]["archive_version"]
     )
     assert offers[0]["guessed_title"] == "Eternum"
+
+
+def test_failed_install_leaves_no_live_marker(tmp_path, monkeypatch):
+    from core.archive_install import ArchiveInstallError, install_archive
+
+    _ = _isolated_db(tmp_path, monkeypatch)
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    broken = tmp_path / "broken.zip"
+    broken.write_bytes(b"PK\x03\x04 not really a zip")
+    with pytest.raises((ArchiveInstallError, OSError, ValueError)):
+        install_archive(
+            str(broken), library_folder=str(lib), pattern="{title}", title="G"
+        )
+    assert not [p for p in lib.iterdir() if p.name.endswith(".alive")]

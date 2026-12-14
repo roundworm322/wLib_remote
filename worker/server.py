@@ -46,6 +46,10 @@ MAX_CONNECTIONS = 64
 # A client that sends nothing for this long is dropped (before the token is
 # even read), so idle connections cannot pile up.
 IDLE_TIMEOUT_SECONDS = 30.0
+# The TLS handshake, then each request's line, headers and body, must arrive
+# within this, however slowly the bytes trickle in: a client cannot hold a
+# connection slot by sending a byte now and then.
+REQUEST_READ_SECONDS = 60.0
 
 
 class WorkerServer(ThreadingHTTPServer):
@@ -148,13 +152,47 @@ class _Handler(BaseHTTPRequestHandler):
     def _server(self) -> WorkerServer:
         return cast(WorkerServer, self.server)
 
+    _deadline: threading.Timer | None = None
+
+    def _arm(self) -> None:
+        self._disarm()
+        self._deadline = threading.Timer(REQUEST_READ_SECONDS, self._drop)
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    def _disarm(self) -> None:
+        if self._deadline is not None:
+            self._deadline.cancel()
+            self._deadline = None
+
+    def _drop(self) -> None:
+        try:
+            cast(socket.socket, self.request).shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
     @override
     def setup(self) -> None:
         connection = cast(object, self.request)
         if isinstance(connection, ssl.SSLSocket):
             connection.settimeout(self.timeout)
+            self._arm()
             connection.do_handshake()
+            self._disarm()
         super().setup()
+
+    @override
+    def handle_one_request(self) -> None:
+        self._arm()
+        try:
+            super().handle_one_request()
+        finally:
+            self._disarm()
+
+    @override
+    def finish(self) -> None:
+        self._disarm()
+        super().finish()
 
     @override
     def log_message(self, format: str, *args: object) -> None:
@@ -195,6 +233,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return None
         raw = self.rfile.read(length) if length else b"{}"
+        self._disarm()  # the request is in; handling it may take longer
         try:
             body = cast(object, json.loads(raw or b"{}"))
         except (ValueError, UnicodeDecodeError):
@@ -208,6 +247,7 @@ class _Handler(BaseHTTPRequestHandler):
         return cast(dict[str, object], body)
 
     def do_GET(self) -> None:
+        self._disarm()  # a GET has no body: the request is in
         if not self._authorized():
             return
         parts = [part for part in self.path.split("?")[0].split("/") if part]

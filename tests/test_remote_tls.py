@@ -205,3 +205,23 @@ def test_worker_refuses_a_key_that_does_not_match(tmp_path):
     _cert, other_key, _fp2 = _certificate(tmp_path, "two")
     with pytest.raises(ssl.SSLError):
         _ = tls_context(cert, other_key)
+
+
+def test_certificate_after_other_text_is_read(tmp_path):
+    cert, key, fingerprint = _certificate(tmp_path)
+    combined = tmp_path / "combined.pem"
+    with open(key) as k, open(cert) as c:
+        combined.write_text(
+            "Bag Attributes\n    friendlyName: wlib\n" + k.read() + c.read()
+        )
+    _context, read = tls_context(str(combined), key)
+    assert read == fingerprint
+
+
+def test_a_typed_certificate_is_not_remembered_with_the_folders(tls_worker):
+    server, fingerprint = tls_worker
+    bridge = _Bridge()
+    _ = bridge.save_remote_worker({"url": _url(server), "token": TOKEN})
+    # Tested with a fingerprint typed but not saved: nothing is remembered.
+    assert bridge.test_remote_worker({"cert_sha256": fingerprint})["success"] is True
+    assert remote_client.known_folders() is None

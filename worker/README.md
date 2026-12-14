@@ -72,12 +72,14 @@ Each device remembers which folders the worker served the last time it
 answered. When the worker cannot be reached, work in those folders fails with
 a clear message (it never falls back to moving the archive through the
 device), and work anywhere else runs on the device as if no worker were set
-up. A device that has never reached its worker waits for it everywhere.
+up. A device that has never reached its worker waits for it everywhere. Any
+other refusal (a wrong token, another build, a certificate that does not
+match) is always reported, never worked around.
 
 Several devices may install into one shared library at the same time: an
 install marks its `.wlib-staging-*` folder live (`<folder>.alive`, touched
 every minute), and the cleanup of leftovers from crashed installs leaves
-folders touched in the last 15 minutes alone.
+folders touched in the last 15 minutes (by the share's own clock) alone.
 
 ## Downloads
 
@@ -104,8 +106,8 @@ nobody polls for two minutes pauses; the app's next start continues it.
 Torrents (RPDL) and DLsite downloads still run in the app.
 
 Partial files (`*.part`) in a folder the worker serves may belong to a paused
-download on any device, so the app's cleanup never deletes them there; an
-abandoned one can be deleted by hand. Finished archives older than seven days
+download on any device, so the app's cleanup leaves them there for 30 days
+after their last write. Finished archives older than seven days
 are still cleaned up as before.
 
 Each download has its own speed limit, so two downloads from one device can
@@ -184,6 +186,10 @@ maps them.
   the inbox, for archives): the library folder, the archive, the previous
   version's launch files, the folders it removes and the archive parts it
   deletes. Links inside archives are checked as in the app.
+- Connections are capped (64), idle ones closed after 30 seconds, and the
+  TLS handshake and each request must arrive within 60 seconds however
+  slowly they trickle in. Keep the port on the LAN: the cap is shared by
+  every client.
 - One install at a time per library folder (`409 busy` for the others). A
   place job nobody polls for two minutes is cancelled.
 - The worker never opens a library database (`get_connection` raises).
