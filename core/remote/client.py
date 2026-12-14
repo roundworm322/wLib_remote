@@ -170,6 +170,9 @@ class WorkerClient:
     def delete_trash(self, path: str) -> None:
         _ = self._call("POST", "/v1/trash", {"path": path})
 
+    def recording(self, job_id: str) -> None:
+        _ = self._call("POST", f"/v1/jobs/{urllib.parse.quote(job_id)}/recording", {})
+
     def start_finish(self, job_id: str, body: Mapping[str, object]) -> None:
         _ = self._call("POST", f"/v1/jobs/{urllib.parse.quote(job_id)}/finish", body)
 
@@ -507,6 +510,18 @@ def _run_remote(
                 f"The install worker could not undo the install: {exc}"
             ) from exc
 
+    try:
+        # Tells the worker the database may name the new version from now
+        # on, so a lost app never gets its files undone under it.
+        client.recording(job_id)
+    except WorkerError as exc:
+        try:
+            _ = client.undo(job_id, False, "", None)
+        except WorkerError:
+            pass  # The worker undoes it itself after a while.
+        raise ArchiveInstallError(
+            f"Lost the install worker before the library was updated: {exc}"
+        ) from exc
     recorded = record_install(
         placed,
         cover_image=cover_image,

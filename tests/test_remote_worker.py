@@ -446,7 +446,8 @@ def test_unpolled_place_job_is_cancelled(lib, inbox, monkeypatch):
     while job.state == protocol.STATE_PLACING and time.monotonic() < deadline:
         time.sleep(0.01)
     assert job.state == protocol.STATE_FAILED
-    assert job.error and job.error["error_code"] == protocol.CODE_CANCELLED
+    # Said as what it is: the worker stopped it, not the user.
+    assert job.error and job.error["error_code"] == protocol.CODE_ABANDONED
     assert list(lib.iterdir()) == []
 
 
@@ -533,19 +534,69 @@ def test_app_install_goes_through_the_worker(lib, inbox, worker, monkeypatch):
     assert sorted(result["launch_candidates"]) == ["x/a.exe", "y/b.exe"]
 
 
-def test_refused_finish_frees_the_folder(tmp_path, lib, inbox):
+def test_finish_does_what_it_may_and_keeps_the_rest(tmp_path, lib, inbox):
     jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
     job = jobs.start_place(_place_body(_zip(inbox / "g.zip", ENTRIES), lib))
     _ = _wait(jobs, job.id, {protocol.STATE_PLACED})
+    # A launch file outside the served folders: the mods stay where they are
+    # and the finish still runs, so the folder is free again.
     recorded = RecordedInstall(game_id=1, new_default_exe=str(tmp_path / "x.exe"))
-    with pytest.raises(JobError) as info:
-        _ = jobs.start_finish(job.id, {"recorded": recorded.to_json()})
-    assert info.value.code == protocol.CODE_PATH_REFUSED
-    assert jobs.status(job.id)["state"] == protocol.STATE_FAILED
+    _ = jobs.start_finish(job.id, {"recorded": recorded.to_json()})
+    assert _wait(jobs, job.id, {protocol.STATE_DONE})["state"] == "done"
     second = jobs.start_place(
         _place_body(_zip(inbox / "h.zip", ENTRIES), lib, title="Other")
     )
     assert _wait(jobs, second.id, {protocol.STATE_PLACED})["state"] == "placed"
+
+
+def _update_job(jobs, lib, inbox, now):
+    """A placed in-place update of an installed game (old version 1.0)."""
+    old = lib / "Game"
+    old.mkdir()
+    (old / "game.sh").write_text("old")
+    context = gather_install_context(None, None)
+    context.game = {"exe_path": str(old / "game.sh"), "title": "Game", "version": "1.0"}
+    context.library_folders = [str(lib)]
+    body = _place_body(
+        _zip(inbox / "g2.zip", {"Game/game.sh": "new"}),
+        lib,
+        title="Game",
+        version="2.0",
+        game_id=1,
+        context=context.to_json(),
+    )
+    job = jobs.start_place(body)
+    status = _wait(jobs, job.id, {protocol.STATE_PLACED})
+    return job, status, old
+
+
+@pytest.mark.parametrize("recording", [False, True])
+def test_abandoned_placed_install_is_closed_by_the_worker(lib, inbox, recording):
+    now = [1000.0]
+    jobs = JobManager(
+        WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]), clock=lambda: now[0]
+    )
+    job, status, old = _update_job(jobs, lib, inbox, now)
+    assert status["state"] == "placed", status
+    if recording:
+        _ = jobs.recording(job.id)
+    now[0] += worker_jobs.PLACED_ABANDON_SECONDS + 1
+    jobs.expire()
+    end = _wait(jobs, job.id, {protocol.STATE_UNDONE, protocol.STATE_DONE})
+    if recording:
+        # The app may already name the new version: it stays, and so does
+        # every earlier file.
+        assert end["state"] == protocol.STATE_DONE
+        assert "nothing was removed" in str(end["result"]["kept_old_folder_reason"])
+    else:
+        assert end["state"] == protocol.STATE_UNDONE
+        assert end["error_code"] == protocol.CODE_ABANDONED
+        assert (old / "game.sh").read_text() == "old"
+    # The folder is free again.
+    again = jobs.start_place(
+        _place_body(_zip(inbox / "h.zip", ENTRIES), lib, title="Other")
+    )
+    assert _wait(jobs, again.id, {protocol.STATE_PLACED})["state"] == "placed"
 
 
 # -- deletes on the worker (stage 5) --------------------------------------
@@ -662,6 +713,9 @@ def test_old_versions_are_deleted_on_the_worker(lib, worker_process, monkeypatch
     trash = [p for p in lib.iterdir() if ai.is_trash_name(p.name)]
     assert len(trash) == 1
     assert _wait_gone(trash[0])
+    deadline = time.monotonic() + 5
+    while not offered and time.monotonic() < deadline:
+        time.sleep(0.01)  # The worker can delete it before the offer returns.
     assert offered == [(str(trash[0]), True)]
 
 
@@ -698,3 +752,64 @@ def _wait_gone_all(folder, seconds=10):
     while any(folder.iterdir()) and time.monotonic() < deadline:
         time.sleep(0.02)
     return not any(folder.iterdir())
+
+
+@pytest.mark.parametrize("path", ["relative/x", " /etc", "/etc ", ""])
+def test_paths_must_be_absolute_and_unpadded(path, lib):
+    assert not protocol.within(path, [str(lib)])
+    assert protocol.within(str(lib / "x"), [str(lib)])
+
+
+def test_launch_file_for_mods_is_strictly_inside(lib):
+    ok = worker_jobs._launch_file_ok
+    assert ok(str(lib / "Game" / "game.sh"), [str(lib)])
+    assert ok(str(lib / "game.sh"), [str(lib)])
+    assert not ok(str(lib), [str(lib)])
+    assert not ok(str(lib) + "/.", [str(lib)])
+    assert not ok(str(lib.parent / "x" / "game.sh"), [str(lib)])
+
+
+def test_unauthorized_request_closes_the_connection(worker):
+    import socket
+
+    host, port = worker.server_address[:2]
+    with socket.create_connection((host, port), timeout=5) as conn:
+        body = b'{"a": 1}'
+        smuggled = b"GET /v1/hello HTTP/1.1\r\nHost: x\r\n\r\n"
+        conn.sendall(
+            b"POST /v1/trash HTTP/1.1\r\nHost: x\r\nContent-Length: "
+            + str(len(body + smuggled)).encode()
+            + b"\r\n\r\n"
+            + body
+            + smuggled
+        )
+        data = b""
+        while chunk := conn.recv(4096):
+            data += chunk
+    assert data.count(b"HTTP/1.1 ") == 1
+    assert b"401" in data.split(b"\r\n", 1)[0]
+
+
+def test_connections_beyond_the_cap_are_closed(lib, inbox, monkeypatch):
+    import socket
+
+    from worker import server as server_module
+
+    monkeypatch.setattr(server_module, "MAX_CONNECTIONS", 2)
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    server = WorkerServer(("127.0.0.1", 0), token=TOKEN, jobs=jobs)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    host, port = server.server_address[:2]
+    idle = [socket.create_connection((host, port), timeout=5) for _ in range(2)]
+    try:
+        time.sleep(0.2)
+        with socket.create_connection((host, port), timeout=5) as extra:
+            extra.sendall(b"GET /v1/hello HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert extra.recv(100) == b""
+        for conn in idle:
+            conn.close()
+        time.sleep(0.2)
+        assert _client(server).hello()["served_folders"] == [str(lib)]
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -25,9 +25,10 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import cast, override
+from typing import ClassVar, cast, final, override
 
 from core.remote import protocol
 from worker import inbox
@@ -38,6 +39,12 @@ from worker.jobs import JobManager
 _log = logging.getLogger("wlib.worker")
 
 EXPIRE_EVERY_SECONDS = 10.0
+# Connections served at once; more are closed at once. Every app polls with
+# one request at a time per job, so this is far above normal use.
+MAX_CONNECTIONS = 64
+# A client that sends nothing for this long is dropped (before the token is
+# even read), so idle connections cannot pile up.
+IDLE_TIMEOUT_SECONDS = 30.0
 
 
 class WorkerServer(ThreadingHTTPServer):
@@ -57,6 +64,9 @@ class WorkerServer(ThreadingHTTPServer):
         self.jobs: JobManager = jobs
         self.downloads: DownloadJobs = downloads or DownloadJobs(jobs.config)
         self._stop_expiry: threading.Event = threading.Event()
+        self._slots: threading.BoundedSemaphore = threading.BoundedSemaphore(
+            MAX_CONNECTIONS
+        )
         super().__init__(address, _Handler)
         threading.Thread(
             target=self._expire_loop, name="expire-jobs", daemon=True
@@ -71,15 +81,43 @@ class WorkerServer(ThreadingHTTPServer):
                 _log.exception("Expiring jobs failed")
 
     @override
+    def process_request(
+        self,
+        request: socket.socket | tuple[bytes, socket.socket],
+        client_address: object,
+    ) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    @override
+    def process_request_thread(
+        self,
+        request: socket.socket | tuple[bytes, socket.socket],
+        client_address: object,
+    ) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    @override
     def server_close(self) -> None:
         self._stop_expiry.set()
         super().server_close()
 
 
+@final
 class _Handler(BaseHTTPRequestHandler):
     server_version: str = "wlib-worker"
     sys_version: str = ""
     protocol_version: str = "HTTP/1.1"
+    timeout: ClassVar[float | None] = IDLE_TIMEOUT_SECONDS
 
     @property
     def _server(self) -> WorkerServer:
@@ -109,6 +147,8 @@ class _Handler(BaseHTTPRequestHandler):
             given.strip().encode("utf-8"), self._server.token
         )
         if not ok:
+            # The body was not read: never parse it as the next request.
+            self.close_connection = True
             self._fail(401, "A valid worker token is required.", "unauthorized")
         return ok
 
@@ -119,7 +159,7 @@ class _Handler(BaseHTTPRequestHandler):
             length = -1
         if length < 0 or length > protocol.MAX_BODY_BYTES:
             self._fail(413, "The request body is too large.", protocol.CODE_BAD_REQUEST)
-            self.close_connection = True  # pyright: ignore[reportUnannotatedClassAttribute]
+            self.close_connection = True
             return None
         raw = self.rfile.read(length) if length else b"{}"
         try:
@@ -189,6 +229,8 @@ class _Handler(BaseHTTPRequestHandler):
                 job_id, action = parts[2], parts[3]
                 if action == "cancel":
                     self._send(200, jobs.cancel(job_id))
+                elif action == "recording":
+                    self._send(200, jobs.recording(job_id))
                 elif action == "undo":
                     self._send(200, jobs.undo(job_id, body))
                 elif action == "finish":

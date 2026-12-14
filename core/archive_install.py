@@ -5327,6 +5327,10 @@ def _finish_install(
     old_backup = placed.old_backup
     library_folders = placed.library_folders
     guard: dict[str, object] = dict(recorded.guard)
+    if not placed.guard.get("removable", True):
+        # The file side's own verdict holds even when the database side
+        # (possibly another machine) says the folder can go.
+        guard = dict(placed.guard)
     kept_reason = ""
 
     mods_reason: str = _carry_mods(

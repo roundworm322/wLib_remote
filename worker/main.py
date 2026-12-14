@@ -95,6 +95,14 @@ def main(argv: list[str] | None = None) -> int:
         log.error("Library folders not found: %s", ", ".join(missing))
         return 2
     inbox = configured_folders(os.environ.get("WLIB_WORKER_INBOX") or "")
+    missing = [folder for folder in inbox if not os.path.isdir(folder)]
+    if missing:
+        log.error("Inbox folders not found: %s", ", ".join(missing))
+        return 2
+    roots = [f for f in [*folders, *inbox] if os.path.realpath(f) == os.sep]
+    if roots:
+        log.error("Serving the whole filesystem (/) is refused.")
+        return 2
     try:
         depth = int(os.environ.get("WLIB_WORKER_INBOX_DEPTH") or 2)
     except ValueError:

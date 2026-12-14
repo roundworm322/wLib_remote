@@ -113,8 +113,12 @@ class RemoteWorkerMixin(ApiBase):
         url = _clean_url(raw_url) if isinstance(raw_url, str) else ""
         token = raw_token.strip() if isinstance(raw_token, str) else ""
         try:
-            url = url or get_setting(remote_client.SETTING_URL) or ""
-            token = token or get_setting(remote_client.SETTING_TOKEN) or ""
+            saved_url = get_setting(remote_client.SETTING_URL) or ""
+            # The saved token goes only to the saved address, never to one
+            # typed but not saved.
+            if not token and (not url or url == saved_url):
+                token = get_setting(remote_client.SETTING_TOKEN) or ""
+            url = url or saved_url
         except OSError as exc:
             return {"success": False, "error": str(exc)}
         if not url or not token:

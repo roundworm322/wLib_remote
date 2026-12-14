@@ -99,3 +99,24 @@ def test_connection_test_reports_served_library_folders(bridge, tmp_path):
 def test_connection_test_without_settings(bridge):
     result = bridge.test_remote_worker({})
     assert result["success"] is False
+
+
+def test_saved_token_goes_only_to_the_saved_address(bridge, monkeypatch):
+    sent: list[tuple[str, str]] = []
+
+    class Recorder:
+        def __init__(self, url: str, token: str, timeout: float = 0) -> None:
+            del timeout
+            if token != "-":  # Saving checks the address with a placeholder.
+                sent.append((url, token))
+
+        def hello(self) -> dict[str, object]:
+            return {"served_folders": []}
+
+    monkeypatch.setattr(remote_client, "WorkerClient", Recorder)
+    _ = bridge.save_remote_worker({"url": "http://nas.lan:7841", "token": TOKEN})
+    assert bridge.test_remote_worker({})["success"] is True
+    assert bridge.test_remote_worker({"url": "http://nas.lan:7841"})["success"] is True
+    typo = bridge.test_remote_worker({"url": "http://nas.lna:7841"})
+    assert typo["success"] is False
+    assert sent == [("http://nas.lan:7841", TOKEN)] * 2

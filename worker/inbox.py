@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from core.archive_formats import archive_suffix
 from core.archive_install import (
@@ -110,6 +110,12 @@ def inspect(config: WorkerConfig, body: Mapping[str, object]) -> dict[str, objec
         return {"success": False, "error": "Archive file was not found."}
     entry_path = path
     volumes = volume_set(path)
+    if volumes is not None and not _parts_served(volumes.parts, config):
+        raise JobError(
+            "A part of this archive is not in a folder this worker serves.",
+            protocol.CODE_PATH_REFUSED,
+            403,
+        )
     if volumes is not None:
         try:
             check_volume_set(volumes)
@@ -121,6 +127,13 @@ def inspect(config: WorkerConfig, body: Mapping[str, object]) -> dict[str, objec
     served_library = library_folder if within(library_folder, config.folders) else ""
     _tool, tool_error = detect_archive_tool(entry_path, library_folder=served_library)
     return {"success": True, "entry_path": entry_path, "tool_error": tool_error or ""}
+
+
+def _parts_served(parts: Sequence[str], config: WorkerConfig) -> bool:
+    return all(
+        not os.path.islink(part) and within(part, config.archive_roots())
+        for part in parts
+    )
 
 
 def move_installed(config: WorkerConfig, placed: PlacedInstall) -> str:
@@ -136,7 +149,14 @@ def move_installed(config: WorkerConfig, placed: PlacedInstall) -> str:
     parts = [p for p in (placed.archive_parts or [archive]) if os.path.isfile(p)]
     if not all(within(p, [folder]) for p in parts):
         return ""
+    if any(os.path.islink(p) for p in parts):
+        return ""
     target = os.path.join(folder, config.installed_folder)
+    if os.path.islink(target) or (
+        os.path.lexists(target) and not os.path.isdir(target)
+    ):
+        _log.warning("%s is not a plain folder; installed archives stay put", target)
+        return ""
     if any(os.path.lexists(os.path.join(target, os.path.basename(p))) for p in parts):
         # Names taken by an earlier install: keep this set together, renamed
         # parts would no longer form a set.
@@ -146,6 +166,14 @@ def move_installed(config: WorkerConfig, placed: PlacedInstall) -> str:
     moved = ""
     try:
         os.makedirs(target, exist_ok=True)
+        # Inbox folders are written by other programs: the folder must still
+        # be the plain one inside the inbox folder, not a link elsewhere.
+        expected = os.path.join(real(folder), os.path.relpath(target, folder))
+        if os.path.islink(target) or real(target) != expected:
+            _log.warning(
+                "%s is not a plain folder; installed archives stay put", target
+            )
+            return ""
         for part in parts:
             destination = os.path.join(target, os.path.basename(part))
             os.rename(part, destination)

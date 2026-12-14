@@ -316,3 +316,28 @@ def test_installed_folder_setting(raw, expected):
     from worker.main import installed_folder
 
     assert installed_folder(raw) == expected
+
+
+def test_installed_folder_that_is_a_link_is_not_followed(config, inbox_dir, tmp_path):
+    from core.archive_install import PlacedInstall
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (inbox_dir / "wlib-installed").symlink_to(outside)
+    archive = _zip(inbox_dir / "Alpha.zip")
+    assert (
+        worker_inbox.move_installed(config, PlacedInstall(archive_path=str(archive)))
+        == ""
+    )
+    assert archive.exists() and not list(outside.iterdir())
+
+
+def test_parts_outside_the_served_folders_are_refused(config, inbox_dir, tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "Gamma.part1.rar").write_bytes(b"Rar!")
+    (inbox_dir / "Gamma.part1.rar").symlink_to(elsewhere / "Gamma.part1.rar")
+    (inbox_dir / "Gamma.part2.rar").write_bytes(b"Rar!")
+    with pytest.raises(JobError) as caught:
+        _ = worker_inbox.inspect(config, {"path": str(inbox_dir / "Gamma.part2.rar")})
+    assert caught.value.code == "path_refused"

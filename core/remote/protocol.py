@@ -49,6 +49,7 @@ CODE_PATH_REFUSED = "path_refused"
 CODE_BUSY = "busy"
 CODE_WRONG_STATE = "wrong_state"
 CODE_UNDO_FAILED = "undo_failed"
+CODE_ABANDONED = "abandoned"
 
 
 class WorkerError(Exception):
@@ -143,9 +144,14 @@ def within(path: str, roots: Iterable[str], *, strictly: bool = False) -> bool:
 
     `strictly` refuses the roots themselves.
     """
-    if not str(path or "").strip():
+    text = str(path or "")
+    # A path is used as given: one that is relative, or that strip() would
+    # change, could resolve here to another place than where it is used.
+    if not text.strip() or text != text.strip():
         return False
-    target = real(path)
+    if not os.path.isabs(os.path.expanduser(text)):
+        return False
+    target = real(text)
     for root in roots:
         if not str(root or "").strip():
             continue
