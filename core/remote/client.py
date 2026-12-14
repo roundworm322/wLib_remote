@@ -8,7 +8,7 @@ here; the worker places the files, and finishes or undoes them on request.
 Settings (this device only; backups and sync leave them out):
 
     remote_worker_enabled  "true" to use a worker
-    remote_worker_url      e.g. http://192.168.1.10:7841
+    remote_worker_url      e.g. http://nas.lan:7841
     remote_worker_token    the worker's bearer token
 """
 

@@ -37,6 +37,23 @@ def _guard_database() -> None:
     database.get_connection = refuse
 
 
+def installed_folder(raw: str | None) -> str | None:
+    """The WLIB_WORKER_INBOX_INSTALLED folder name; "" for keep; None if invalid."""
+    value = (raw if raw is not None else "wlib-installed").strip()
+    if value.lower() == "keep":
+        return ""
+    if (
+        not value
+        or value in (".", "..")
+        or value.startswith(".")
+        or "/" in value
+        or "\\" in value
+        or "\0" in value
+    ):
+        return None
+    return value
+
+
 def _read_token(path: str) -> str:
     with open(path, encoding="utf-8") as handle:
         return handle.read().strip()
@@ -78,6 +95,19 @@ def main(argv: list[str] | None = None) -> int:
         log.error("Library folders not found: %s", ", ".join(missing))
         return 2
     inbox = configured_folders(os.environ.get("WLIB_WORKER_INBOX") or "")
+    try:
+        depth = int(os.environ.get("WLIB_WORKER_INBOX_DEPTH") or 2)
+    except ValueError:
+        depth = 0
+    if not 1 <= depth <= 8:
+        log.error("WLIB_WORKER_INBOX_DEPTH must be a number from 1 to 8.")
+        return 2
+    installed = installed_folder(os.environ.get("WLIB_WORKER_INBOX_INSTALLED"))
+    if installed is None:
+        log.error(
+            "WLIB_WORKER_INBOX_INSTALLED must be a folder name (no slashes) or 'keep'."
+        )
+        return 2
     bind = (os.environ.get("WLIB_WORKER_BIND") or "127.0.0.1").strip()
     try:
         port = int(os.environ.get("WLIB_WORKER_PORT") or DEFAULT_PORT)
@@ -86,12 +116,21 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     _guard_database()
-    jobs = JobManager(WorkerConfig(folders=folders, inbox=inbox))
+    jobs = JobManager(
+        WorkerConfig(
+            folders=folders,
+            inbox=inbox,
+            inbox_depth=depth,
+            installed_folder=installed,
+        )
+    )
     swept = jobs.sweep_trash()
     if swept:
         log.info("Deleting %s trash folders left from before", swept)
     server = WorkerServer((bind, port), token=token, jobs=jobs)
     log.info("wLib install worker on %s:%s serving %s", bind, port, ", ".join(folders))
+    if inbox:
+        log.info("Inbox folders: %s", ", ".join(inbox))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

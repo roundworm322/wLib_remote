@@ -1,9 +1,39 @@
 # wLib install worker
 
-Runs the file side of archive installs (extraction, the move into place,
-mods, save carry-over, removal of the old version) on a machine next to the
-library's storage. Each wLib app keeps its own library database and only
-sends instructions; no game data crosses the app's network link.
+For a library on a NAS (or any server) that devices mount over NFS: the
+worker runs next to the storage and does the heavy file work there:
+downloads, archive extraction, installs and updates, deletes. Each wLib app
+keeps its own library database and only sends instructions, so no game data
+crosses the device's network link.
+
+Without a worker set up, wLib works as before. Everything machine-specific
+is configured, not built in: the worker's folders, address and owner in its
+compose `.env`, and the worker's address and token in each app's settings.
+
+## Set up
+
+1. **Storage.** Export the library over NFS and mount it at the **same
+   path** on every device (`/mnt/games`, say). Squash every device to one
+   uid on the export (`all_squash,anonuid=<uid>,anongid=<gid>`); the worker
+   runs as that uid (see Requirements).
+2. **Image.** On a machine with Docker, at the commit the apps are built
+   from:
+
+   ```bash
+   docker build -f worker/Dockerfile --build-arg WLIB_BUILD_COMMIT="$(git rev-parse HEAD)" -t local/wlib-worker:"$(git rev-parse --short HEAD)" .
+   ```
+
+3. **Worker.** On the machine that holds the library, put
+   `compose.example.yaml` (as `compose.yaml`) and `env.example` (as `.env`)
+   in one folder, fill in `.env`, create the token file (the compose file
+   says how) and run `docker compose up -d`.
+4. **Apps.** In each app: Settings → Install worker: the worker's address
+   (`http://<address>:7841`) and the token, then *Test connection*, which
+   lists the library folders the worker serves. These settings stay on the
+   device: backups and library sync do not include them.
+5. **Downloads (optional).** Set the app's download folder to a folder the
+   worker serves (inside the library, or an inbox folder) so downloads run
+   on the worker too.
 
 ## How an install runs
 
@@ -38,7 +68,7 @@ fetched by the worker:
    (only for that host). The worker fetches the file with the app's own host
    code, into the same folder and under the same names as the app would.
 3. The app polls `GET /v1/downloads/<id>` into its queue (the row says
-   *on NAS*). Pause (`/pause`) keeps the resumable partial file; cancel
+   *Downloading on NAS*). Pause (`/pause`) keeps the resumable partial file; cancel
    (`/cancel`) deletes it; a changed speed limit goes to `/rate`.
 4. The finished archive is in a folder the worker serves, so its install
    runs on the worker too.
@@ -51,21 +81,25 @@ DLsite downloads still run in the app.
 Each download has its own speed limit, so two downloads from one device can
 use twice that device's limit.
 
-## File Centipede inbox
+## Inbox folders
 
-Folders in `WLIB_WORKER_INBOX` (File Centipede's `temp/`) need not be
-mounted on any device. The install dialog's **From NAS** button lists their
-archives (`GET /v1/inbox`: the inbox folders and one level of subfolders,
-each multi-part archive once). Picking one reads it on the worker
+An inbox folder is any folder on the worker's machine that archives arrive
+in, typically a download manager's output folder (JDownloader, File
+Centipede, a browser's download folder on the NAS...). Inbox folders
+(`WLIB_WORKER_INBOX`) need not be mounted on any device. The install
+dialog's **From NAS** button lists their archives (`GET /v1/inbox`: each
+inbox folder and `WLIB_WORKER_INBOX_DEPTH` levels below it, each multi-part
+archive once). Picking one reads it on the worker
 (`POST /v1/inbox/inspect`: parts, format, extraction tool); title, version
 and destination come from the app's database as for any archive. The
 install itself is an ordinary worker install.
 
-After the install the worker moves the archive, with every part, into
-`wlib-installed/` inside its inbox folder, so the list shows only what is
-left to install (a second set with the same names goes into a dated
-subfolder). That needs write access to the inbox folder; on a read-only
-mount the archive stays where it is. Ticking *Delete the archive* in the
+After the install the worker moves the archive, with every part, into the
+`WLIB_WORKER_INBOX_INSTALLED` folder inside its inbox folder
+(`wlib-installed/` by default; `keep` leaves it in place), so the list shows
+only what is left to install (a second set with the same names goes into a
+dated subfolder). That needs write access to the inbox folder; on a
+read-only mount the archive stays where it is. Ticking *Delete the archive* in the
 dialog deletes it instead.
 
 ## Deletes
@@ -80,8 +114,8 @@ also finishes trash left over from before it last stopped.
 
 ## Requirements
 
-- Every device mounts the library at the **same path** as the worker
-  (`/mnt/warm`). Paths are never translated.
+- Every device mounts the library at the **same path** as the worker.
+  Paths are never translated.
 - The worker and every app are built from the same commit.
 - Files the worker creates must be writable by every device. Extraction
   keeps the archive's modes and adds owner write only, so group write is not
@@ -94,13 +128,14 @@ also finishes trash left over from before it last stopped.
 | --- | --- |
 | `WLIB_WORKER_TOKEN_FILE` | File with the bearer token, at least 32 characters (required) |
 | `WLIB_WORKER_FOLDERS` | Library folders to serve, `:`-separated (required) |
-| `WLIB_WORKER_INBOX` | Further folders to read archives from and download into (the apps' download folder) |
+| `WLIB_WORKER_INBOX` | Inbox folders: archives to install with *From NAS*, and download folders outside the library, `:`-separated |
+| `WLIB_WORKER_INBOX_DEPTH` | Folder levels of an inbox folder listed (default `2`: its files and one level of subfolders) |
+| `WLIB_WORKER_INBOX_INSTALLED` | Folder inside an inbox folder that installed archives move into (default `wlib-installed`), or `keep` |
 | `WLIB_WORKER_BIND` | Listen address (image default `0.0.0.0`; publish the port on one LAN address only) |
 | `WLIB_WORKER_PORT` | Port (default `7841`) |
 
-In each app: Settings → Install worker (address `http://192.168.1.10:7841`,
-the token, then *Test connection*). These settings stay on the device:
-backups and library sync do not include them.
+With Docker, set these through `.env` (see `env.example`); the compose file
+maps them.
 
 ## Safety
 
@@ -117,11 +152,8 @@ backups and library sync do not include them.
   the file-host address must belong to the named host. Addresses, keys and
   sessions arrive in request bodies and are never logged.
 
-## Build and run
+## Without Docker
 
-```bash
-docker build -f worker/Dockerfile --build-arg WLIB_BUILD_COMMIT="$(git rev-parse HEAD)" -t local/wlib-worker:"$(git rev-parse --short HEAD)" .
-```
-
-See `compose.example.yaml`. Without Docker: `python -m worker` from the
-repository root, with the variables above.
+`python -m worker` from the repository root (Python 3.12 with
+`cryptography`, plus `7zz`/`7z` and `unrar` for 7z and rar archives), with
+the variables above. Run it as the library's uid, never as root.

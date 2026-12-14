@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Archives in the install worker's inbox folders (File Centipede's temp/)."""
+"""Archives in the install worker's inbox folders."""
 
 import os
 import threading
@@ -33,15 +33,15 @@ def lib(tmp_path):
 
 
 @pytest.fixture
-def fc(tmp_path):
-    folder = tmp_path / "fc-temp"
+def inbox_dir(tmp_path):
+    folder = tmp_path / "inbox_dir-temp"
     folder.mkdir()
     return folder
 
 
 @pytest.fixture
-def config(lib, fc):
-    return WorkerConfig(folders=[str(lib)], inbox=[str(fc)])
+def config(lib, inbox_dir):
+    return WorkerConfig(folders=[str(lib)], inbox=[str(inbox_dir)])
 
 
 @pytest.fixture
@@ -71,22 +71,22 @@ def _names(listing):
     return sorted(str(entry["name"]) for entry in listing["archives"])
 
 
-def test_listing_shows_each_archive_once(config, fc, tmp_path):
-    _zip(fc / "Alpha-1.0.zip")
-    _zip(fc / "pkg" / "Beta-2.0.zip")
-    _zip(fc / "pkg" / "deeper" / "too-deep.zip")
+def test_listing_shows_each_archive_once(config, inbox_dir, tmp_path):
+    _zip(inbox_dir / "Alpha-1.0.zip")
+    _zip(inbox_dir / "pkg" / "Beta-2.0.zip")
+    _zip(inbox_dir / "pkg" / "deeper" / "too-deep.zip")
     for n in (1, 2):
-        (fc / f"Gamma.part{n}.rar").write_bytes(b"Rar!\x1a\x07\x00")
-    (fc / "Delta.part2.rar").write_bytes(b"Rar!\x1a\x07\x00")  # part 1 missing
-    (fc / "notes.txt").write_text("not an archive")
-    (fc / ".hidden.zip").write_bytes(b"PK")
-    _zip(fc / "wlib-installed" / "Old-0.9.zip")
+        (inbox_dir / f"Gamma.part{n}.rar").write_bytes(b"Rar!\x1a\x07\x00")
+    (inbox_dir / "Delta.part2.rar").write_bytes(b"Rar!\x1a\x07\x00")  # part 1 missing
+    (inbox_dir / "notes.txt").write_text("not an archive")
+    (inbox_dir / ".hidden.zip").write_bytes(b"PK")
+    _zip(inbox_dir / "wlib-installed" / "Old-0.9.zip")
     outside = _zip(tmp_path / "elsewhere" / "Linked.zip")
-    (fc / "Linked.zip").symlink_to(outside)
+    (inbox_dir / "Linked.zip").symlink_to(outside)
 
     listing = worker_inbox.list_archives(config)
 
-    assert listing["folders"] == [str(fc)]
+    assert listing["folders"] == [str(inbox_dir)]
     assert _names(listing) == [
         "Alpha-1.0.zip",
         "Delta.part2.rar",
@@ -97,31 +97,31 @@ def test_listing_shows_each_archive_once(config, fc, tmp_path):
     assert by_name["Gamma.part1.rar"]["parts"] == 2
     assert by_name["Gamma.part1.rar"]["complete"] is True
     assert by_name["Delta.part2.rar"]["complete"] is False
-    assert by_name["Alpha-1.0.zip"]["path"] == str(fc / "Alpha-1.0.zip")
+    assert by_name["Alpha-1.0.zip"]["path"] == str(inbox_dir / "Alpha-1.0.zip")
 
 
-def test_inspect_reads_the_archive_on_the_worker(config, fc, lib, tmp_path):
-    archive = _zip(fc / "Alpha-1.0.zip")
+def test_inspect_reads_the_archive_on_the_worker(config, inbox_dir, lib, tmp_path):
+    archive = _zip(inbox_dir / "Alpha-1.0.zip")
     assert worker_inbox.inspect(config, {"path": str(archive)}) == {
         "success": True,
         "entry_path": str(archive),
         "tool_error": "",
     }
-    (fc / "Gamma.part2.rar").write_bytes(b"Rar!")
-    missing = worker_inbox.inspect(config, {"path": str(fc / "Gamma.part2.rar")})
+    (inbox_dir / "Gamma.part2.rar").write_bytes(b"Rar!")
+    missing = worker_inbox.inspect(config, {"path": str(inbox_dir / "Gamma.part2.rar")})
     assert missing["success"] is False
     assert missing["error_code"] == "parts_missing"
-    (fc / "readme.txt").write_text("x")
+    (inbox_dir / "readme.txt").write_text("x")
     assert (
-        worker_inbox.inspect(config, {"path": str(fc / "readme.txt")})["success"]
+        worker_inbox.inspect(config, {"path": str(inbox_dir / "readme.txt")})["success"]
         is False
     )
-    assert worker_inbox.inspect(config, {"path": str(fc / "gone.zip")}) == {
+    assert worker_inbox.inspect(config, {"path": str(inbox_dir / "gone.zip")}) == {
         "success": False,
         "error": "Archive file was not found.",
     }
     outside = _zip(tmp_path / "elsewhere" / "Other.zip")
-    for path in (str(outside), str(fc / ".." / "elsewhere" / "Other.zip")):
+    for path in (str(outside), str(inbox_dir / ".." / "elsewhere" / "Other.zip")):
         with pytest.raises(JobError) as caught:
             _ = worker_inbox.inspect(config, {"path": path})
         assert caught.value.code == "path_refused"
@@ -129,8 +129,8 @@ def test_inspect_reads_the_archive_on_the_worker(config, fc, lib, tmp_path):
         _ = worker_inbox.inspect(config, {"path": "relative.zip"})
 
 
-def test_inbox_over_http_and_through_the_client(worker, fc, monkeypatch):
-    archive = _zip(fc / "Alpha-1.0.zip")
+def test_inbox_over_http_and_through_the_client(worker, inbox_dir, monkeypatch):
+    archive = _zip(inbox_dir / "Alpha-1.0.zip")
     client = _client(worker)
     listing = nas_archives(client)
     assert listing["success"] is True
@@ -163,17 +163,19 @@ def _use_worker(server, lib):
     )
 
 
-def test_dialog_reads_an_archive_this_device_cannot_see(worker, fc, lib, monkeypatch):
+def test_dialog_reads_an_archive_this_device_cannot_see(
+    worker, inbox_dir, lib, monkeypatch
+):
     from core.api import Api
     from core.api_mixins import downloads as downloads_mixin
 
     _use_worker(worker, lib)
-    archive = _zip(fc / "Alpha-1.0.zip")
+    archive = _zip(inbox_dir / "Alpha-1.0.zip")
     real_lexists = os.path.lexists
 
     def device_view(path):
         # This device does not mount the inbox folder.
-        if str(path).startswith(str(fc)):
+        if str(path).startswith(str(inbox_dir)):
             return False
         return real_lexists(path)
 
@@ -185,24 +187,24 @@ def test_dialog_reads_an_archive_this_device_cannot_see(worker, fc, lib, monkeyp
     assert (info["title"], info["version"]) == ("Alpha", "1.0")
     assert info["destination"] == str(lib / "Alpha" / "1.0")
     assert info["tool_error"] == ""
-    missing = api.inspect_archive(str(fc / "Beta.part2.rar"))
+    missing = api.inspect_archive(str(inbox_dir / "Beta.part2.rar"))
     assert missing["success"] is False
 
 
-def test_installed_inbox_archive_leaves_the_list(worker, fc, lib, monkeypatch):
+def test_installed_inbox_archive_leaves_the_list(worker, inbox_dir, lib, monkeypatch):
     from core.api import Api
 
     monkeypatch.setattr(Api, "_fetch_added_game_metadata", lambda *_args: None)
     monkeypatch.setattr(remote_client, "POLL_SECONDS", 0.01)
     _use_worker(worker, lib)
-    archive = _zip(fc / "pkg" / "Alpha-1.0.zip")
+    archive = _zip(inbox_dir / "pkg" / "Alpha-1.0.zip")
     api = Api()
     result = api.install_archive(
         {"archive_path": str(archive), "title": "Alpha", "version": "1.0"}
     )
     assert result["success"] is True, result
     assert (lib / "Alpha" / "1.0" / "game.sh").is_file()
-    moved = fc / "wlib-installed" / "Alpha-1.0.zip"
+    moved = inbox_dir / "wlib-installed" / "Alpha-1.0.zip"
     deadline = time.monotonic() + 5
     while not moved.exists() and time.monotonic() < deadline:
         time.sleep(0.02)
@@ -210,7 +212,7 @@ def test_installed_inbox_archive_leaves_the_list(worker, fc, lib, monkeypatch):
     assert api.list_nas_archives()["archives"] == []
 
 
-def test_move_keeps_a_multi_part_set_together(config, fc):
+def test_move_keeps_a_multi_part_set_together(config, inbox_dir):
     from core.archive_install import PlacedInstall
 
     def placed(parts):
@@ -219,22 +221,24 @@ def test_move_keeps_a_multi_part_set_together(config, fc):
         )
 
     def rar_set():
-        parts = [fc / f"Gamma.part{n}.rar" for n in (1, 2)]
+        parts = [inbox_dir / f"Gamma.part{n}.rar" for n in (1, 2)]
         for part in parts:
             part.write_bytes(b"Rar!")
         return parts
 
     first = worker_inbox.move_installed(config, placed(rar_set()))
-    assert first == str(fc / "wlib-installed" / "Gamma.part1.rar")
+    assert first == str(inbox_dir / "wlib-installed" / "Gamma.part1.rar")
     # The same names again: the second set goes to its own folder, unrenamed.
     second = worker_inbox.move_installed(config, placed(rar_set()))
     assert second.endswith(os.path.join("", "Gamma.part1.rar"))
     assert os.path.dirname(second) != os.path.dirname(first)
     assert os.path.isfile(os.path.join(os.path.dirname(second), "Gamma.part2.rar"))
-    assert not list(fc.glob("Gamma*"))
+    assert not list(inbox_dir.glob("Gamma*"))
 
 
-def test_move_leaves_library_and_read_only_inboxes_alone(config, fc, lib, monkeypatch):
+def test_move_leaves_library_and_read_only_inboxes_alone(
+    config, inbox_dir, lib, monkeypatch
+):
     from core.archive_install import PlacedInstall
 
     in_lib = _zip(lib / "Lib.zip")
@@ -244,7 +248,7 @@ def test_move_leaves_library_and_read_only_inboxes_alone(config, fc, lib, monkey
     )
     assert in_lib.exists()
 
-    archive = _zip(fc / "Alpha.zip")
+    archive = _zip(inbox_dir / "Alpha.zip")
 
     def read_only(*_args):
         raise OSError(30, "Read-only file system")
@@ -255,3 +259,60 @@ def test_move_leaves_library_and_read_only_inboxes_alone(config, fc, lib, monkey
         == ""
     )
     assert archive.exists()
+
+
+def test_inbox_depth_and_installed_folder_are_configured(lib, inbox_dir):
+    from core.archive_install import PlacedInstall
+
+    _zip(inbox_dir / "Top.zip")
+    _zip(inbox_dir / "pkg" / "Nested.zip")
+    _zip(inbox_dir / "a" / "b" / "Deep.zip")
+    _zip(inbox_dir / "done" / "Installed.zip")
+
+    def config(**extra):
+        return WorkerConfig(folders=[str(lib)], inbox=[str(inbox_dir)], **extra)
+
+    flat = worker_inbox.list_archives(config(inbox_depth=1))
+    assert _names(flat) == ["Top.zip"]
+    deep = worker_inbox.list_archives(config(inbox_depth=3, installed_folder="done"))
+    assert _names(deep) == sorted(
+        [
+            os.path.join("a", "b", "Deep.zip"),
+            os.path.join("pkg", "Nested.zip"),
+            "Top.zip",
+        ]
+    )
+    moved = worker_inbox.move_installed(
+        config(installed_folder="done"),
+        PlacedInstall(archive_path=str(inbox_dir / "Top.zip")),
+    )
+    assert moved == str(inbox_dir / "done" / "Top.zip")
+    kept = _zip(inbox_dir / "Kept.zip")
+    assert (
+        worker_inbox.move_installed(
+            config(installed_folder=""), PlacedInstall(archive_path=str(kept))
+        )
+        == ""
+    )
+    assert kept.exists()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, "wlib-installed"),
+        ("done", "done"),
+        (" Installed ", "Installed"),
+        ("keep", ""),
+        ("KEEP", ""),
+        ("", None),
+        ("a/b", None),
+        ("..", None),
+        (".hidden", None),
+        ("a\\b", None),
+    ],
+)
+def test_installed_folder_setting(raw, expected):
+    from worker.main import installed_folder
+
+    assert installed_folder(raw) == expected

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Archives other programs leave on the NAS (File Centipede's `temp/`).
+"""Archives waiting in the worker's inbox folders.
 
-The apps cannot see these folders: the worker lists them, reads what the
-install dialog needs from an archive, and after an install moves the archive
-(every part of it) into `wlib-installed/` inside its inbox folder, so the
-list shows only what is still to install. The move needs write access to
+An inbox folder is any folder the worker is told about (WLIB_WORKER_INBOX),
+typically where a download manager puts finished archives. The apps need not
+mount it: the worker lists it, reads what the install dialog needs from an
+archive, and after an install moves the archive (every part of it) into the
+configured folder inside its inbox folder (`wlib-installed/` by default), so
+the list shows only what is still to install. The move needs write access to
 the inbox folder only; when it is mounted read-only, the archive stays.
 """
 
@@ -31,9 +33,6 @@ from worker.common import JobError, WorkerConfig
 
 _log = logging.getLogger("wlib.worker")
 
-INSTALLED_FOLDER = "wlib-installed"
-# Folders below an inbox folder that are listed (FC keeps one per package).
-LIST_DEPTH = 2
 LIST_LIMIT = 1000
 
 
@@ -41,7 +40,7 @@ def list_archives(config: WorkerConfig) -> dict[str, object]:
     """Archives in the inbox folders, one entry per archive (first part only)."""
     archives: list[dict[str, object]] = []
     for folder in config.inbox:
-        for path in _archive_files(folder):
+        for path in _archive_files(folder, config):
             volumes = volume_set(path)
             # Listed once: under its first part, or its lowest part present
             # when the first is missing.
@@ -71,7 +70,7 @@ def list_archives(config: WorkerConfig) -> dict[str, object]:
     return {"folders": list(config.inbox), "archives": archives}
 
 
-def _archive_files(folder: str) -> list[str]:
+def _archive_files(folder: str, config: WorkerConfig) -> list[str]:
     found: list[str] = []
     base_depth = folder.rstrip(os.sep).count(os.sep)
     for current, dirs, files in os.walk(folder):
@@ -79,9 +78,9 @@ def _archive_files(folder: str) -> list[str]:
         dirs[:] = [
             d
             for d in sorted(dirs)
-            if depth < LIST_DEPTH - 1
+            if depth < config.inbox_depth - 1
             and not d.startswith(".")
-            and not (depth == 0 and d == INSTALLED_FOLDER)
+            and not (depth == 0 and d == config.installed_folder)
             and not os.path.islink(os.path.join(current, d))
         ]
         for name in sorted(files):
@@ -127,6 +126,8 @@ def inspect(config: WorkerConfig, body: Mapping[str, object]) -> dict[str, objec
 def move_installed(config: WorkerConfig, placed: PlacedInstall) -> str:
     """Move an installed inbox archive aside; its new path, or "" if it stayed."""
     archive = placed.archive_path
+    if not config.installed_folder:
+        return ""  # Configured to leave installed archives in place.
     if not archive or not os.path.isfile(archive):
         return ""  # Deleted by the install, or never a file.
     folder = next((f for f in config.inbox if within(archive, [f])), "")
@@ -135,7 +136,7 @@ def move_installed(config: WorkerConfig, placed: PlacedInstall) -> str:
     parts = [p for p in (placed.archive_parts or [archive]) if os.path.isfile(p)]
     if not all(within(p, [folder]) for p in parts):
         return ""
-    target = os.path.join(folder, INSTALLED_FOLDER)
+    target = os.path.join(folder, config.installed_folder)
     if any(os.path.lexists(os.path.join(target, os.path.basename(p))) for p in parts):
         # Names taken by an earlier install: keep this set together, renamed
         # parts would no longer form a set.

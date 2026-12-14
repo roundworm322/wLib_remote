@@ -1,42 +1,50 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# wLib install worker on urithiru: /opt/stacks/wlib-worker/compose.yaml.
-# Replace every <...> before the first start.
+# wLib install worker. Copy this file and env.example (as .env) next to each
+# other on the machine that holds the library, fill in .env, then start it
+# with `docker compose up -d`. Nothing here needs editing for one library
+# folder; for more folders, add volumes and list them in WLIB_WORKER_FOLDERS.
 services:
   wlib-worker:
     # Built from the same commit as the apps (see worker/Dockerfile).
-    image: local/wlib-worker:<fork-commit>
-    # The uid:gid that owns the library on the NAS. With several devices, the
+    image: local/wlib-worker:${WLIB_WORKER_TAG:?set WLIB_WORKER_TAG in .env}
+    # The uid:gid that owns the library files. With several devices, the
     # NFS export squashes every device to this same uid (all_squash,
     # anonuid, anongid), so files the worker creates stay writable for all.
-    user: "<uid>:<gid>"
+    user: "${WLIB_WORKER_UID:?set WLIB_WORKER_UID in .env}:${WLIB_WORKER_GID:?set WLIB_WORKER_GID in .env}"
     read_only: true
     tmpfs: ["/tmp:size=1g"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
-    # LAN + NetBird only; never forwarded on the router.
-    ports: ["192.168.1.10:7841:7841"]
+    # Published on one LAN address only; never forward this port on a router.
+    ports: ["${WLIB_WORKER_ADDRESS:?set WLIB_WORKER_ADDRESS in .env}:${WLIB_WORKER_PORT:-7841}:7841"]
     environment:
       WLIB_WORKER_TOKEN_FILE: /run/secrets/wlib_worker_token
-      # The same path every device mounts the library at.
-      WLIB_WORKER_FOLDERS: /mnt/warm
-      # File Centipede's archives (Install dialog: From NAS). wLib downloads
-      # can go here too: set the apps' download folder to a served folder.
-      WLIB_WORKER_INBOX: /mnt/fc/temp
+      # The path every device mounts the library at (paths are not translated).
+      WLIB_WORKER_FOLDERS: ${WLIB_LIBRARY_PATH:?set WLIB_LIBRARY_PATH in .env}
+      # Optional: folders to install from with "From NAS" (a download
+      # manager's output folder). Empty: no inbox.
+      WLIB_WORKER_INBOX: ${WLIB_INBOX_PATH:-}
+      WLIB_WORKER_INBOX_DEPTH: ${WLIB_INBOX_DEPTH:-2}
+      # Where installed inbox archives go, inside the inbox folder; "keep"
+      # leaves them in place.
+      WLIB_WORKER_INBOX_INSTALLED: ${WLIB_INBOX_INSTALLED:-wlib-installed}
     secrets: [wlib_worker_token]
     volumes:
       - type: bind
-        source: /mnt/warm # virtiofs mapping of /tank/warm/share
-        target: /mnt/warm
+        source: ${WLIB_LIBRARY_HOST_PATH:?set WLIB_LIBRARY_HOST_PATH in .env}
+        target: ${WLIB_LIBRARY_PATH}
         bind: { create_host_path: false }
-      # File Centipede's folder. Writable so installed archives can be moved
-      # into temp/wlib-installed/; mount it read-only to keep them in place.
-      - type: bind
-        source: /mnt/fc # virtiofs mapping of /scratch/fc
-        target: /mnt/fc
-        bind: { create_host_path: false }
+      # Optional inbox: uncomment and set WLIB_INBOX_HOST_PATH and
+      # WLIB_INBOX_PATH in .env. Add `read_only: true` to keep installed
+      # archives where they are.
+      # - type: bind
+      #   source: ${WLIB_INBOX_HOST_PATH}
+      #   target: ${WLIB_INBOX_PATH}
+      #   bind: { create_host_path: false }
 
 secrets:
   wlib_worker_token:
-    # 0400, owned by <uid>: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
-    file: ./wlib_worker_token
+    # Mode 0400, owned by WLIB_WORKER_UID. Create it with:
+    #   python3 -c "import secrets; print(secrets.token_urlsafe(32))" > wlib_worker_token
+    file: ${WLIB_WORKER_TOKEN_PATH:-./wlib_worker_token}

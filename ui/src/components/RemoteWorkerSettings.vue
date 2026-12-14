@@ -96,9 +96,9 @@ onMounted(() => onWebviewReady(() => { void load(); }));
     </SettingRow>
 
     <SettingRow data-settings-row="install-worker-address" data-keywords="install worker address url host port" data-settings-bound v-show="settingsRowVisible('install-worker-address')"
-      layout="stacked" label="Worker address" control-id="install-worker-url" help="For example http://192.168.1.10:7841."
+      layout="stacked" label="Worker address" control-id="install-worker-url" help="The worker's address on your network, with its port (7841 unless you changed it)."
       :save-state="urlState" :save-error="urlError">
-      <input id="install-worker-url" :value="url" class="settings-input w-full" placeholder="http://192.168.1.10:7841" spellcheck="false" autocomplete="off" :disabled="!loaded" @input="onUrlInput" @change="commitUrl" />
+      <input id="install-worker-url" :value="url" class="settings-input w-full" placeholder="http://nas.lan:7841" spellcheck="false" autocomplete="off" :disabled="!loaded" @input="onUrlInput" @change="commitUrl" />
     </SettingRow>
 
     <SettingRow data-settings-row="install-worker-token" data-keywords="install worker token password secret" data-settings-bound v-show="settingsRowVisible('install-worker-token')"

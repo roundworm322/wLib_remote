@@ -421,8 +421,8 @@ const installIntoDuplicate = () => {
   });
 };
 
-// "From NAS": archives the install worker sees in its inbox folders (File
-// Centipede's), which this device does not mount.
+// "From NAS": archives waiting in the install worker's inbox folders, which
+// this device need not mount.
 const workerEnabled = ref(false);
 const nasOpen = ref(false);
 const nasLoading = ref(false);

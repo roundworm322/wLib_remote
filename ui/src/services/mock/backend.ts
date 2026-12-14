@@ -2032,15 +2032,15 @@ export class MockBackend {
       // `?mock-worker` in the address: an install worker with two inbox archives.
       case "get_remote_worker":
         if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-worker")) return unavailable;
-        return { success: true, enabled: true, url: "http://192.168.1.10:7841", token_set: true };
+        return { success: true, enabled: true, url: "http://nas.lan:7841", token_set: true };
       case "list_nas_archives":
         if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-worker")) return unavailable;
         return {
           success: true,
-          folders: ["/mnt/fc/temp"],
+          folders: ["/srv/downloads/done"],
           archives: [
-            { path: "/mnt/fc/temp/Demo-0.7.zip", name: "Demo-0.7.zip", folder: "/mnt/fc/temp", size: 1.4 * 1024 ** 3, modified: Date.now() / 1000, parts: 1, complete: true },
-            { path: "/mnt/fc/temp/pkg/Saga-2.1.part1.rar", name: "pkg/Saga-2.1.part1.rar", folder: "/mnt/fc/temp", size: 3.9 * 1024 ** 3, modified: Date.now() / 1000 - 600, parts: 3, complete: false },
+            { path: "/srv/downloads/done/Demo-0.7.zip", name: "Demo-0.7.zip", folder: "/srv/downloads/done", size: 1.4 * 1024 ** 3, modified: Date.now() / 1000, parts: 1, complete: true },
+            { path: "/srv/downloads/done/pkg/Saga-2.1.part1.rar", name: "pkg/Saga-2.1.part1.rar", folder: "/srv/downloads/done", size: 3.9 * 1024 ** 3, modified: Date.now() / 1000 - 600, parts: 3, complete: false },
           ],
         };
       case "inspect_archive": {

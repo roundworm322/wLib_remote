@@ -27,7 +27,7 @@ def _clean_url(value: str) -> str:
 
 class RemoteWorkerMixin(ApiBase):
     def list_nas_archives(self) -> dict[str, object]:
-        """Archives in the install worker's inbox folders (File Centipede's)."""
+        """Archives waiting in the install worker's inbox folders."""
         return remote_client.nas_archives()
 
     def get_remote_worker(self) -> dict[str, object]:

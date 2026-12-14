@@ -889,7 +889,7 @@ class DownloadsMixin(ApiBase):
                 )
         folder_source = bool(archive_path) and os.path.isdir(archive_path)
         entry_path = archive_path
-        # An archive only the install worker sees (File Centipede's inbox):
+        # An archive only the install worker sees (one of its inbox folders):
         # the worker reads the file, the rest comes from this database.
         on_worker: dict[str, object] | None = None
         if archive_path and not os.path.lexists(archive_path):

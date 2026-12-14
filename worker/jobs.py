@@ -295,7 +295,7 @@ class JobManager:
                 _log.exception("Finishing job %s failed", job.id)
                 self._end(job, protocol.STATE_FAILED, error=protocol.error_payload(exc))
                 return
-            # An archive from an inbox folder (File Centipede's) leaves the list.
+            # An archive from an inbox folder leaves the inbox list.
             moved = inbox.move_installed(self.config, placed)
             if moved:
                 result = {**result, "archive_moved_to": moved}
