@@ -27,6 +27,8 @@ import zlib
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
+from dataclasses import fields as dataclass_fields
 from typing import TYPE_CHECKING, Self, cast, override
 
 from core.archive_formats import ARCHIVE_SUFFIXES, TAR_COMPRESSION_MODULES
@@ -3429,6 +3431,8 @@ def old_install_root(
     names: Sequence[tuple[str, str]],
     engine: str,
     game_id: int | None,
+    *,
+    others: Sequence[str] | None = None,
 ) -> str:
     """Find the folder the previous version was installed into.
 
@@ -3436,7 +3440,8 @@ def old_install_root(
     level below the install folder, so its own folder is not the install
     root. Rebuild the old destination from the stored version and use it
     when it holds the executable and no other game; otherwise fall back to
-    the executable's folder.
+    the executable's folder. `others` is other_game_paths(game_id) when the
+    caller already has it.
     """
     exe_dir = os.path.dirname(os.path.abspath(old_exe))
     exe_real = _real(old_exe)
@@ -3446,7 +3451,10 @@ def old_install_root(
         *names,
         (str(old_game.get("developer") or ""), str(old_game.get("title") or "")),
     ]
-    others = [_real(path) for path in other_game_paths(game_id)]
+    others_real = [
+        _real(path)
+        for path in (other_game_paths(game_id) if others is None else others)
+    ]
     best = best_real = ""
     for folder in library_folders:
         if not folder:
@@ -3462,7 +3470,7 @@ def old_install_root(
                 root_real in library_reals
                 or _is_root(root_real)
                 or not _is_within(exe_real, root_real)
-                or any(_is_within(other, root_real) for other in others)
+                or any(_is_within(other, root_real) for other in others_real)
             ):
                 continue
             if len(root_real) > len(best_real):
@@ -3843,58 +3851,370 @@ def _undo_mod_carry(carry: UpdateCarry | None, root: str) -> None:
         _log.error("Could not turn the mods on again in %s: %s", root, exc)
 
 
-def install_archive(
-    archive_path: str,
-    *,
-    library_folder: str,
-    pattern: str,
-    title: str,
-    version: str = "",
-    creator: str = "",
-    engine: str = "",
-    cover_image: str = "",
-    tags: str | list[str] = "",
-    rating: str = "",
-    lc_url: str = "",
-    lc_dismissed: str = "",
-    screenshots: Sequence[str] = (),
-    game_id: int | None = None,
-    target_id: int | None = None,
-    remove_old: bool = True,
-    delete_archive: bool = False,
-    progress_cb: Callable[[str], None] | None = None,
-    bytes_cb: Callable[[int, int], None] | None = None,
-    cancel: threading.Event | None = None,
-    source_kind: str = "archive",
-    exe_relpath: str = "",
-    password: str = "",
-) -> dict[str, object]:
-    """Full install orchestration per design §7 (filesystem + DB).
+# Fields of the updated game's library row that an install reads.
+_UPDATE_GAME_FIELDS = (
+    "id",
+    "title",
+    "developer",
+    "version",
+    "engine",
+    "exe_path",
+    "save_path_override",
+    "default_target_label",
+)
 
-    `source_kind="folder"` installs a folder downloaded by wLib's torrent
-    downloads (refused anywhere else) instead of extracting an archive.
 
-    `bytes_cb(done, total)` reports extracted bytes about once a second
-    (total 0 when the archive does not say). Setting `cancel` stops the
-    install with InstallCancelled at any point before the new version moves
-    into place; after that it has no effect.
+def _json_value(value: object) -> object:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
 
-    `exe_relpath` is the launch file inside the extracted archive that an
-    update uses when the automatic pick found none (see NoLauncherChosenError).
 
-    Returns {"game_id", "exe_path", "destination", "unmoved_targets",
-    "kept_old_folder_reason", "removed_old", "old_folder"}.
-    Raises ArchiveInstallError on failure; staging is always cleaned and the
-    previous install is untouched until the new tree is in place.
+def _str_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in cast(list[object], value) if item is not None]
+
+
+def _optional_int(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass
+class InstallContext:
+    """What an install reads from the library database, as plain data.
+
+    gather_install_context() reads it where the database is; place_files()
+    only uses it, so the file work can run on another machine.
     """
-    import time
 
+    # get_library_folders(), as configured.
+    library_folders: list[str] = dataclass_field(default_factory=list)
+    downloads_folder: str = ""
+    # The updated game's row (_UPDATE_GAME_FIELDS only); None for a new game.
+    game: dict[str, object] | None = None
+    # The updated game's launch targets: {"id", "label", "exe_path"}.
+    targets: list[dict[str, object]] = dataclass_field(default_factory=list)
+    # other_game_paths() for the updated game.
+    other_paths: list[str] = dataclass_field(default_factory=list)
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "library_folders": list(self.library_folders),
+            "downloads_folder": self.downloads_folder,
+            "game": dict(self.game) if self.game is not None else None,
+            "targets": [dict(target) for target in self.targets],
+            "other_paths": list(self.other_paths),
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, object]) -> InstallContext:
+        raw_game = data.get("game")
+        game: dict[str, object] | None = None
+        if isinstance(raw_game, Mapping):
+            row = cast(Mapping[str, object], raw_game)
+            game = {key: _json_value(row.get(key)) for key in _UPDATE_GAME_FIELDS}
+        raw_targets = data.get("targets")
+        targets: list[dict[str, object]] = []
+        if isinstance(raw_targets, list):
+            for item in cast(list[object], raw_targets):
+                if isinstance(item, Mapping):
+                    target = cast(Mapping[str, object], item)
+                    targets.append(
+                        {
+                            "id": _optional_int(target.get("id")),
+                            "label": str(target.get("label") or ""),
+                            "exe_path": str(target.get("exe_path") or ""),
+                        }
+                    )
+        return cls(
+            library_folders=_str_list(data.get("library_folders")),
+            downloads_folder=str(data.get("downloads_folder") or ""),
+            game=game,
+            targets=targets,
+            other_paths=_str_list(data.get("other_paths")),
+        )
+
+
+def gather_install_context(
+    game_id: int | None, target_id: int | None
+) -> InstallContext:
+    """Read what place_files() needs from the library database.
+
+    Raises ArchiveInstallError when the game or the launch target to update
+    is not in the library.
+    """
     from core.database import (
         get_all_games,
+        get_library_folders,
+        get_setting,
         list_game_launch_targets,
-        update_game_launch_target,
     )
 
+    game: dict[str, object] | None = None
+    targets: list[dict[str, object]] = []
+    other_paths: list[str] = []
+    if game_id is not None:
+        for row in get_all_games():
+            try:
+                if int(str(row.get("id"))) == int(game_id):
+                    game = {
+                        key: _json_value(row.get(key)) for key in _UPDATE_GAME_FIELDS
+                    }
+                    break
+            except (TypeError, ValueError):
+                continue
+        if game is None:
+            raise ArchiveInstallError("The game to update was not found.")
+        if target_id is not None:
+            rows = list_game_launch_targets(game_id)
+            if not any(t["id"] == target_id for t in rows):
+                raise ArchiveInstallError(
+                    "The launch target does not belong to this game."
+                )
+        else:
+            try:
+                rows = list_game_launch_targets(int(str(game_id)))
+            except (OSError, TypeError, ValueError):
+                rows = []
+        targets = [
+            {"id": t["id"], "label": t["label"], "exe_path": t["exe_path"]}
+            for t in rows
+        ]
+        other_paths = other_game_paths(game_id)
+    elif target_id is not None:
+        raise ArchiveInstallError("A game is required when choosing a launch target.")
+    library_folders, _default = get_library_folders()
+    try:
+        downloads_folder = str(get_setting("downloads_folder") or "")
+    except OSError:
+        downloads_folder = ""
+    return InstallContext(
+        library_folders=list(library_folders),
+        downloads_folder=downloads_folder,
+        game=game,
+        targets=targets,
+        other_paths=other_paths,
+    )
+
+
+def _checked_install_source(
+    archive_path: str,
+    *,
+    source_kind: str,
+    library_folder: str,
+    library_folders: Sequence[str] | None,
+) -> tuple[str, VolumeSet | None, str]:
+    """Check the archive (or torrent folder) to install.
+
+    Returns the path to extract from, its volume set and its format.
+    `library_folders` None reads them from the database when needed.
+    """
+    archive_path = os.path.expanduser(str(archive_path or "").strip())
+    if source_kind == "folder":
+        # An earlier failed install can still hold this download in staging.
+        if library_folders is None:
+            from core.database import get_library_folders as _library_folders
+
+            library_folders = _library_folders()[0]
+        _ = recover_moved_download(archive_path, [library_folder, *library_folders])
+        return _checked_torrent_folder(archive_path), None, "folder"
+    if not archive_path or not os.path.isfile(archive_path):
+        raise ArchiveInstallError("Archive file was not found.")
+    volumes = volume_set(archive_path)
+    if volumes is not None:
+        check_volume_set(volumes)
+        # Any part may be chosen; extraction always starts from the first.
+        archive_path = volumes.first
+    fmt = archive_format(archive_path)
+    if fmt not in ("zip", "7z", "rar", "tar"):
+        raise ArchiveInstallError(UNSUPPORTED_FORMAT_MESSAGE)
+    if fmt == "tar":
+        codec_error = _tar_codec_error(archive_path)
+        if codec_error:
+            raise ArchiveInstallError(codec_error)
+    return archive_path, volumes, fmt
+
+
+def _check_install_names(title: str, library_folder: str) -> None:
+    if not title.strip():
+        raise ArchiveInstallError("A title is required.")
+    if not library_folder.strip():
+        raise ArchiveInstallError("Choose a library folder first.")
+
+
+# PlacedInstall fields that only mean something in the process that placed
+# the files; to_json() leaves them out.
+_PLACED_LOCAL_FIELDS = frozenset(
+    {"mod_carry", "mods_handled", "mods_moved", "mods_turned_off"}
+)
+
+
+@dataclass
+class PlacedInstall:
+    """A new version moved into place, before the library database knows of it.
+
+    place_files() returns it; record_install() writes the database from it;
+    finish_install() and undo_placement() do the file work after (or instead
+    of) that. Everything but the _PLACED_LOCAL_FIELDS survives to_json(), so
+    the database side can run on another machine than the file side.
+    """
+
+    archive_path: str = ""
+    # Every part of a multi-part archive, for delete_archive.
+    archive_parts: list[str] = dataclass_field(default_factory=list)
+    source_kind: str = "archive"
+    library_folder: str = ""
+    library_folders: list[str] = dataclass_field(default_factory=list)
+    game_id: int | None = None
+    target_id: int | None = None
+    title: str = ""
+    version: str = ""
+    creator: str = ""
+    # The engine to store: the caller's, the stored one, or detected for {engine}.
+    engine: str = ""
+    destination: str = ""
+    dest_real: str = ""
+    # The launch file in the new version ("" with needs_executable).
+    exe_path: str = ""
+    needs_executable: bool = False
+    # The folder the game runs from: saves and targets are relative to it.
+    new_install_dir: str = ""
+    detected_engine: str = ""
+    # The game row's executable before the update.
+    default_exe: str = ""
+    # The executable being updated: the row's, or the chosen target's.
+    old_exe: str = ""
+    # The chosen target's stored path, as stored, for a rollback.
+    old_target_exe: str = ""
+    old_root: str = ""
+    old_install: str = ""
+    old_override: str = ""
+    old_version: str = ""
+    default_target_label: str = ""
+    # An in-place update's previous folder, renamed to .wlib-old-<ts>.
+    old_backup: str = ""
+    old_root_for_targets: str = ""
+    override_rel: str | None = None
+    override_from_install: bool = False
+    # can_remove_old_folder() as the file work left it.
+    guard: dict[str, object] = dataclass_field(default_factory=dict)
+    # The previous install had mods, turned off for the update.
+    carries_mods: bool = False
+    mods_rel: str = ""
+    mod_carry: UpdateCarry | None = dataclass_field(
+        default=None, repr=False, compare=False
+    )
+    mods_handled: bool = False
+    mods_moved: int = 0
+    mods_turned_off: int = 0
+
+    def to_json(self) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for item in dataclass_fields(self):
+            if item.name in _PLACED_LOCAL_FIELDS:
+                continue
+            value = cast(object, getattr(self, item.name))
+            if isinstance(value, list):
+                value = list(cast(list[object], value))
+            elif isinstance(value, dict):
+                value = dict(cast(dict[str, object], value))
+            out[item.name] = value
+        return out
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, object]) -> PlacedInstall:
+        """Rebuild from to_json(); wrong types fall back to the defaults."""
+        placed = cls()
+        for item in dataclass_fields(cls):
+            if item.name in _PLACED_LOCAL_FIELDS or item.name not in data:
+                continue
+            default = cast(object, getattr(placed, item.name))
+            value = data[item.name]
+            if item.name in ("game_id", "target_id"):
+                setattr(placed, item.name, _optional_int(value))
+            elif item.name == "override_rel":
+                placed.override_rel = None if value is None else str(value)
+            elif isinstance(default, bool):
+                setattr(placed, item.name, value is True)
+            elif isinstance(default, str):
+                setattr(placed, item.name, "" if value is None else str(value))
+            elif isinstance(default, list):
+                setattr(placed, item.name, _str_list(value))
+            elif isinstance(default, dict) and isinstance(value, Mapping):
+                setattr(
+                    placed,
+                    item.name,
+                    {
+                        str(key): _json_value(val)
+                        for key, val in cast(Mapping[object, object], value).items()
+                    },
+                )
+        return placed
+
+
+@dataclass
+class RecordedInstall:
+    """What record_install() wrote, for finish_install()."""
+
+    game_id: int | None = None
+    exe_path: str = ""
+    unmoved_targets: list[dict[str, object]] = dataclass_field(default_factory=list)
+    guard: dict[str, object] = dataclass_field(default_factory=dict)
+    # The game row's executable after the update, where the mods go.
+    new_default_exe: str = ""
+    # Why the row could not be read back (None when it was).
+    new_default_error: str | None = None
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "game_id": self.game_id,
+            "exe_path": self.exe_path,
+            "unmoved_targets": [dict(t) for t in self.unmoved_targets],
+            "guard": dict(self.guard),
+            "new_default_exe": self.new_default_exe,
+            "new_default_error": self.new_default_error,
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, object]) -> RecordedInstall:
+        raw_unmoved = data.get("unmoved_targets")
+        unmoved: list[dict[str, object]] = []
+        if isinstance(raw_unmoved, list):
+            for item in cast(list[object], raw_unmoved):
+                if isinstance(item, Mapping):
+                    unmoved.append(
+                        {
+                            str(key): _json_value(val)
+                            for key, val in cast(Mapping[object, object], item).items()
+                        }
+                    )
+        raw_guard = data.get("guard")
+        guard: dict[str, object] = {}
+        if isinstance(raw_guard, Mapping):
+            guard = {
+                str(key): _json_value(val)
+                for key, val in cast(Mapping[object, object], raw_guard).items()
+            }
+        error = data.get("new_default_error")
+        return cls(
+            game_id=_optional_int(data.get("game_id")),
+            exe_path=str(data.get("exe_path") or ""),
+            unmoved_targets=unmoved,
+            guard=guard,
+            new_default_exe=str(data.get("new_default_exe") or ""),
+            new_default_error=None if error is None else str(error),
+        )
+
+
+def _quiet_progress(
+    progress_cb: Callable[[str], None] | None,
+) -> Callable[[str], None]:
     def _progress(stage: str) -> None:
         if progress_cb is not None:
             try:
@@ -3902,38 +4222,53 @@ def install_archive(
             except Exception:
                 pass
 
+    return _progress
+
+
+def place_files(
+    archive_path: str,
+    *,
+    context: InstallContext,
+    library_folder: str,
+    pattern: str,
+    title: str,
+    version: str = "",
+    creator: str = "",
+    engine: str = "",
+    game_id: int | None = None,
+    target_id: int | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+    bytes_cb: Callable[[int, int], None] | None = None,
+    cancel: threading.Event | None = None,
+    source_kind: str = "archive",
+    exe_relpath: str = "",
+    password: str = "",
+) -> PlacedInstall:
+    """The file half of install_archive(): extract and move into place.
+
+    Everything up to and including moving the new version to its
+    destination: staging, extraction, safety checks, execute bits,
+    flattening, the launch file, turning mods off and carrying saves. It
+    never opens the library database; what it needs from it comes in
+    `context` (gather_install_context()).
+
+    Raises ArchiveInstallError (InstallCancelled on cancel) with staging
+    cleaned and the previous install as it was. After it returns the new
+    version is in place: record_install() writes the database, then
+    finish_install() moves the mods and removes the old version, or
+    undo_placement() puts the previous version back.
+    """
+    _progress = _quiet_progress(progress_cb)
+
     folder_source = source_kind == "folder"
     chosen_relpath = _checked_exe_relpath(exe_relpath) if exe_relpath.strip() else ""
-    archive_path = os.path.expanduser(str(archive_path or "").strip())
-    volumes: VolumeSet | None = None
-    if folder_source:
-        # An earlier failed install can still hold this download in staging.
-        from core.database import get_library_folders as _library_folders
-
-        _ = recover_moved_download(
-            archive_path, [library_folder, *_library_folders()[0]]
-        )
-        archive_path = _checked_torrent_folder(archive_path)
-        fmt = "folder"
-    else:
-        if not archive_path or not os.path.isfile(archive_path):
-            raise ArchiveInstallError("Archive file was not found.")
-        volumes = volume_set(archive_path)
-        if volumes is not None:
-            check_volume_set(volumes)
-            # Any part may be chosen; extraction always starts from the first.
-            archive_path = volumes.first
-        fmt = archive_format(archive_path)
-        if fmt not in ("zip", "7z", "rar", "tar"):
-            raise ArchiveInstallError(UNSUPPORTED_FORMAT_MESSAGE)
-        if fmt == "tar":
-            codec_error = _tar_codec_error(archive_path)
-            if codec_error:
-                raise ArchiveInstallError(codec_error)
-    if not title.strip():
-        raise ArchiveInstallError("A title is required.")
-    if not library_folder.strip():
-        raise ArchiveInstallError("Choose a library folder first.")
+    archive_path, volumes, fmt = _checked_install_source(
+        archive_path,
+        source_kind=source_kind,
+        library_folder=library_folder,
+        library_folders=context.library_folders,
+    )
+    _check_install_names(title, library_folder)
 
     default_exe = ""
     old_exe = ""
@@ -3946,43 +4281,34 @@ def install_archive(
     old_install = ""
     old_override = ""
     old_game: dict[str, object] = {}
-    game_found = game_id is None
     if game_id is not None:
-        for game in get_all_games():
-            try:
-                if int(str(game.get("id"))) == int(game_id):
-                    old_exe = _absolute_game_path(game.get("exe_path"))
-                    old_override = _absolute_game_path(game.get("save_path_override"))
-                    # Updates keep the stored engine unless the caller sent one.
-                    if not engine.strip():
-                        engine = str(game.get("engine") or "")
-                    old_game = game
-                    game_found = True
-                    break
-            except (TypeError, ValueError):
-                continue
-        if not game_found:
+        if context.game is None:
             raise ArchiveInstallError("The game to update was not found.")
+        old_game = dict(context.game)
+        old_exe = _absolute_game_path(old_game.get("exe_path"))
+        old_override = _absolute_game_path(old_game.get("save_path_override"))
+        # Updates keep the stored engine unless the caller sent one.
+        if not engine.strip():
+            engine = str(old_game.get("engine") or "")
         default_exe = old_exe
         if target_id is not None:
             chosen = next(
-                (t for t in list_game_launch_targets(game_id) if t["id"] == target_id),
+                (t for t in context.targets if t.get("id") == target_id),
                 None,
             )
             if chosen is None:
                 raise ArchiveInstallError(
                     "The launch target does not belong to this game."
                 )
-            old_exe = _absolute_game_path(chosen["exe_path"])
-            old_target_exe = str(chosen["exe_path"] or "")
+            old_exe = _absolute_game_path(chosen.get("exe_path"))
+            old_target_exe = str(chosen.get("exe_path") or "")
     elif target_id is not None:
         raise ArchiveInstallError("A game is required when choosing a launch target.")
 
-    from core.database import get_setting, get_library_folders
-
-    library_folders, _default = get_library_folders()
+    library_folders = list(context.library_folders)
     if library_folder not in library_folders:
         library_folders.append(library_folder)
+    others = list(context.other_paths)
     if old_exe:
         old_root = os.path.dirname(os.path.abspath(old_exe))
         old_install = _old_install_root(
@@ -3993,6 +4319,7 @@ def install_archive(
             [(creator, title)],
             engine,
             game_id,
+            others=others,
         )
     # The previous-install root is ambiguous when it is a parent of the
     # executable's folder and also holds another target of this game.
@@ -4001,14 +4328,11 @@ def install_archive(
         own_paths: list[str] = []
         if target_id is not None and default_exe:
             own_paths.append(default_exe)
-        try:
-            own_paths.extend(
-                _absolute_game_path(t["exe_path"])
-                for t in list_game_launch_targets(int(str(game_id)))
-                if t["id"] != target_id
-            )
-        except (OSError, TypeError, ValueError):
-            pass
+        own_paths.extend(
+            _absolute_game_path(t.get("exe_path"))
+            for t in context.targets
+            if t.get("id") != target_id
+        )
         install_real = _real(old_install)
         exe_dir_real = _real(old_root)
         root_ambiguous = any(
@@ -4017,11 +4341,7 @@ def install_archive(
             and not _is_within(_real(path), exe_dir_real)
             for path in own_paths
         )
-    downloads_folder = ""
-    try:
-        downloads_folder = str(get_setting("downloads_folder") or "")
-    except OSError:
-        downloads_folder = ""
+    downloads_folder = context.downloads_folder
 
     def _resolve_destination(
         resolved_engine: str,
@@ -4037,7 +4357,7 @@ def install_archive(
         if old_root and dest_real == old_real and os.path.lexists(destination):
             # An in-place update renames the whole folder aside, which would
             # break any other library game stored inside it.
-            for other in other_game_paths(game_id):
+            for other in others:
                 if other and _is_within(_real(other), dest_real):
                     raise ArchiveInstallError(
                         f"{destination} also contains another library game. Change the destination pattern so the update goes to a new folder."
@@ -4048,7 +4368,7 @@ def install_archive(
                 destination,
                 library_folders,
                 downloads_folder,
-                other_game_paths(game_id),
+                others,
                 old_exe,
             )
             if old_root
@@ -4511,66 +4831,37 @@ def install_archive(
             raise ArchiveInstallError(long_path) from exc
         raise
 
-    # Destination is in place from here on; failures below keep the update.
-    kept_reason = ""
-    mods_moved = 0
-    mods_turned_off = 0
-    mods_handled = mod_carry is None
-
-    def _carry_mods() -> str:
-        """Move the mods into the new version. Returns why the old folder stays, or ""."""
-        nonlocal mods_moved, mods_turned_off, mods_handled
-        if mod_carry is None or mods_handled:
-            return ""
-        mods_handled = True
-        from core.database import get_game
-
-        old_mods_root = (
-            os.path.join(old_backup, mods_rel) if old_backup else old_root
-        ).rstrip(os.sep)
-        try:
-            row = get_game(int(str(game_id))) or {}
-            new_default = _absolute_game_path(row.get("exe_path"))
-            new_mods_root = (
-                os.path.dirname(os.path.abspath(new_default)) if new_default else ""
-            )
-        except Exception as exc:
-            # Nothing moved yet: the mods go back on where they are.
-            _log.error("Could not find the new version's folder for the mods: %s", exc)
-            _undo_mod_carry(mod_carry, old_mods_root)
-            return (
-                f"Could not move the mods to the new version: {exc} "
-                + "The previous version was kept with its mods."
-            )
-        if not new_mods_root or _real(new_mods_root) == _real(old_mods_root):
-            # The game still runs from the previous folder.
-            _undo_mod_carry(mod_carry, old_mods_root)
-            return ""
-        _progress("moving mods")
-        try:
-            move_mods_folder(old_mods_root, new_mods_root)
-        except ModError as exc:
-            _undo_mod_carry(mod_carry, old_mods_root)
-            return (
-                f"Could not move the mods to the new version: {exc} "
-                + "The previous version was kept with its mods."
-            )
-        try:
-            _ = finish_update(
-                new_mods_root,
-                mod_carry,
-                from_version=str(old_game.get("version") or ""),
-                to_version=version.strip(),
-            )
-        except (ModError, OSError) as exc:
-            _log.error("Could not save the mod list after the update: %s", exc)
-        mods_moved = mod_carry.mod_count
-        mods_turned_off = len(mod_carry.enabled)
-        return ""
-
-    unmoved: list[dict[str, object]] = []
-    library_updated = False
-    target_rewritten = False
+    placed = PlacedInstall(
+        archive_path=archive_path,
+        archive_parts=list(volumes.parts) if volumes is not None else [archive_path],
+        source_kind="folder" if folder_source else "archive",
+        library_folder=library_folder,
+        library_folders=library_folders,
+        game_id=game_id,
+        target_id=target_id,
+        title=title,
+        version=version,
+        creator=creator,
+        engine=engine,
+        destination=destination,
+        dest_real=dest_real,
+        default_exe=default_exe,
+        old_exe=old_exe,
+        old_target_exe=old_target_exe,
+        old_root=old_root,
+        old_install=old_install,
+        old_override=old_override,
+        old_version=str(old_game.get("version") or ""),
+        default_target_label=str(old_game.get("default_target_label") or ""),
+        old_backup=old_backup,
+        old_root_for_targets=old_root_for_targets,
+        override_rel=override_rel,
+        override_from_install=override_from_install,
+        guard=dict(guard),
+        carries_mods=mod_carry is not None,
+        mods_rel=mods_rel,
+        mod_carry=mod_carry,
+    )
     try:
         _progress("updating library")
         from core.game_scan import detect_engine as _detect_engine
@@ -4596,10 +4887,6 @@ def install_archive(
             raise ArchiveInstallError(
                 "No launchable file was found. The extracted folder was kept; choose the executable manually."
             )
-        # Where the game actually runs from. For archives that keep the game
-        # below the archive root this is not `destination`, and saves, the
-        # saves override and launch targets are relative to it.
-        new_install_dir = (os.path.dirname(exe_path) if exe_path else "") or destination
         detected_engine = ""
         try:
             detected_engine = _detect_engine(
@@ -4607,16 +4894,201 @@ def install_archive(
             )
         except OSError:
             detected_engine = ""
+    except Exception as exc:
+        kept_new = undo_placement(placed)
+        if kept_new:
+            raise ArchiveInstallError(
+                f"{str(exc) or 'The update could not be completed.'} The extracted folder was kept at {kept_new} and the previous version was restored."
+            ) from exc
+        raise
+    placed.exe_path = exe_path
+    placed.needs_executable = needs_executable
+    # Where the game actually runs from. For archives that keep the game
+    # below the archive root this is not `destination`, and saves, the
+    # saves override and launch targets are relative to it.
+    placed.new_install_dir = (
+        os.path.dirname(exe_path) if exe_path else ""
+    ) or destination
+    placed.detected_engine = detected_engine
+    return placed
 
+
+def undo_placement(
+    placed: PlacedInstall,
+    *,
+    library_updated: bool = False,
+    new_default_exe: str = "",
+    new_default_error: str | None = None,
+) -> str:
+    """The library database could not take a placed install: undo the file side.
+
+    Before the library changed (`library_updated` False) an in-place
+    update's previous folder goes back to its name, the new version is kept
+    beside it, and the mods go back on in the previous install. Returns the
+    folder the new version was kept in ("" when nothing was renamed).
+    Raises OSError when the previous folder could not go back.
+
+    After the library changed it points at the new version, so the mods
+    follow it there (to `new_default_exe`'s folder) and nothing raises.
+    """
+    if library_updated:
+        with contextlib.suppress(Exception):
+            _ = _carry_mods(placed, new_default_exe, new_default_error, None)
+        return ""
+    kept_new = ""
+    if placed.old_backup:
+        destination = placed.destination
+        kept_new = f"{destination}.wlib-new-{time.time_ns()}"
+        try:
+            os.rename(destination, kept_new)
+            os.rename(placed.old_backup, destination)
+        except OSError:
+            # Put the new tree back so the state matches the original error.
+            try:
+                if not os.path.lexists(destination):
+                    os.rename(kept_new, destination)
+            except OSError:
+                pass
+            raise
+    _undo_mod_carry(placed.mod_carry, placed.old_root)
+    return kept_new
+
+
+def _new_default_exe(game_id: int | None) -> tuple[str, str | None]:
+    """The game row's executable after the update, or why it could not be read."""
+    from core.database import get_game
+
+    try:
+        row = get_game(int(str(game_id))) or {}
+        return _absolute_game_path(row.get("exe_path")), None
+    except Exception as exc:
+        return "", str(exc)
+
+
+def _carry_mods(
+    placed: PlacedInstall,
+    new_default_exe: str,
+    new_default_error: str | None,
+    progress: Callable[[str], None] | None,
+) -> str:
+    """Move the mods into the new version. Returns why the old folder stays, or ""."""
+    mod_carry = placed.mod_carry
+    if mod_carry is None or placed.mods_handled:
+        return ""
+    placed.mods_handled = True
+    old_mods_root = (
+        os.path.join(placed.old_backup, placed.mods_rel)
+        if placed.old_backup
+        else placed.old_root
+    ).rstrip(os.sep)
+    if new_default_error is not None:
+        # Nothing moved yet: the mods go back on where they are.
+        _log.error(
+            "Could not find the new version's folder for the mods: %s",
+            new_default_error,
+        )
+        _undo_mod_carry(mod_carry, old_mods_root)
+        return (
+            f"Could not move the mods to the new version: {new_default_error} "
+            + "The previous version was kept with its mods."
+        )
+    new_mods_root = (
+        os.path.dirname(os.path.abspath(new_default_exe)) if new_default_exe else ""
+    )
+    if not new_mods_root or _real(new_mods_root) == _real(old_mods_root):
+        # The game still runs from the previous folder.
+        _undo_mod_carry(mod_carry, old_mods_root)
+        return ""
+    if progress is not None:
+        progress("moving mods")
+    try:
+        move_mods_folder(old_mods_root, new_mods_root)
+    except ModError as exc:
+        _undo_mod_carry(mod_carry, old_mods_root)
+        return (
+            f"Could not move the mods to the new version: {exc} "
+            + "The previous version was kept with its mods."
+        )
+    try:
+        _ = finish_update(
+            new_mods_root,
+            mod_carry,
+            from_version=placed.old_version,
+            to_version=placed.version.strip(),
+        )
+    except (ModError, OSError) as exc:
+        _log.error("Could not save the mod list after the update: %s", exc)
+    placed.mods_moved = mod_carry.mod_count
+    placed.mods_turned_off = len(mod_carry.enabled)
+    return ""
+
+
+UndoPlacement = Callable[[bool, str, "str | None"], str]
+
+
+def record_install(
+    placed: PlacedInstall,
+    *,
+    cover_image: str = "",
+    tags: str | list[str] = "",
+    rating: str = "",
+    lc_url: str = "",
+    lc_dismissed: str = "",
+    screenshots: Sequence[str] = (),
+    undo: UndoPlacement | None = None,
+) -> RecordedInstall:
+    """The database half of install_archive(): add or update the library row.
+
+    Writes the game row and its launch targets for a version place_files()
+    moved into place. It reads the new tree only to repoint launch targets.
+    When a write fails it puts the database back as it was and calls
+    `undo(library_updated, new_default_exe, new_default_error)` (default:
+    undo_placement() in this process), which returns the folder the new
+    version was kept in, then raises.
+    """
+    from core.database import (
+        get_all_games,
+        list_game_launch_targets,
+        update_game_launch_target,
+    )
+
+    if undo is None:
+
+        def _local_undo(updated: bool, exe: str, error: str | None) -> str:
+            return undo_placement(
+                placed,
+                library_updated=updated,
+                new_default_exe=exe,
+                new_default_error=error,
+            )
+
+        undo = _local_undo
+
+    game_id = placed.game_id
+    target_id = placed.target_id
+    exe_path = placed.exe_path
+    destination = placed.destination
+    new_install_dir = placed.new_install_dir or destination
+    detected_engine = placed.detected_engine
+    engine = placed.engine
+    old_root = placed.old_root
+    old_install = placed.old_install
+    old_backup = placed.old_backup
+    default_exe = placed.default_exe
+    guard: dict[str, object] = dict(placed.guard)
+    unmoved: list[dict[str, object]] = []
+    library_updated = False
+    target_rewritten = False
+    try:
         from core import database as _db
 
         last_installed_at = _db.local_now_iso()
         if game_id is None:
             new_id = _db.add_game(
-                title.strip(),
+                placed.title.strip(),
                 exe_path,
-                version=version.strip(),
-                developer=creator.strip(),
+                version=placed.version.strip(),
+                developer=placed.creator.strip(),
                 engine=engine.strip() or detected_engine,
                 cover_image=cover_image,
                 tags=tags,
@@ -4630,7 +5102,7 @@ def install_archive(
             library_updated = game_id is not None
         else:
             fields: dict[str, object] = {
-                "version": version.strip(),
+                "version": placed.version.strip(),
                 "last_installed_at": last_installed_at,
             }
             if target_id is None:
@@ -4651,18 +5123,20 @@ def install_archive(
                             break
                     except (TypeError, ValueError):
                         continue
-            if override_rel is not None:
+            if placed.override_rel is not None:
                 new_override = os.path.normpath(
                     os.path.join(
-                        destination if override_from_install else new_install_dir,
-                        override_rel,
+                        destination
+                        if placed.override_from_install
+                        else new_install_dir,
+                        placed.override_rel,
                     )
                 )
-                if new_override != os.path.normpath(old_override):
+                if new_override != os.path.normpath(placed.old_override):
                     fields["save_path_override"] = new_override
             _ = _db.update_game(int(game_id), fields)
             library_updated = True
-            if old_root_for_targets and os.path.isdir(destination):
+            if placed.old_root_for_targets and os.path.isdir(destination):
                 try:
                     targets = list_game_launch_targets(int(game_id))
                 except OSError:
@@ -4676,10 +5150,7 @@ def install_archive(
                     target_dicts.append(
                         {
                             "id": None,
-                            "label": str(
-                                old_game.get("default_target_label") or ""
-                            ).strip()
-                            or "Default",
+                            "label": placed.default_target_label.strip() or "Default",
                             "exe_path": default_exe,
                         }
                     )
@@ -4736,136 +5207,286 @@ def install_archive(
                         "removable": False,
                         "reason": f'The folder still contains this game\'s "{inside["label"]}" target.',
                     }
-
-        mods_reason: str = _carry_mods()
-        if mods_reason:
-            guard = {"removable": False, "reason": mods_reason}
-            if not remove_old:
-                kept_reason = mods_reason
-
-        _progress("cleaning up")
-        removed_old = False
-        if game_id is not None and old_root and remove_old:
-            if guard.get("removable"):
-                cleanup_root = old_backup or old_install
-                if _real(cleanup_root) != dest_real:
-                    cleanup_trash = _trash_root_for(cleanup_root, library_folders)
-                    if _is_windows() and cleanup_trash and os.path.isdir(cleanup_root):
-                        # Windows refuses the rename while a program has a file
-                        # open in the folder, often a game that wLib did not
-                        # start. Deleting in place would remove only the files
-                        # it is not using, so the folder is kept instead.
-                        if defer_remove_tree(cleanup_root, cleanup_trash):
-                            removed_old = True
-                        else:
-                            kept_reason = (
-                                f"{cleanup_root} could not be moved to the trash, so it "
-                                + "was kept. A program may still use it: close it, "
-                                + "then delete the folder."
-                            )
-                    else:
-                        errors: list[str] = []
-                        # On a network share deleting thousands of files takes
-                        # as long as extracting them; move the old version
-                        # aside (instant) and delete it in the background.
-                        if not (
-                            is_network_filesystem(cleanup_root)
-                            and defer_remove_tree(cleanup_root, cleanup_trash)
-                        ):
-                            errors = remove_tree_collect(cleanup_root)
-                        if errors:
-                            kept_reason = (
-                                f"Could not fully remove {cleanup_root}: {errors[0]}"
-                            )
-                        else:
-                            removed_old = True
-                else:
-                    kept_reason = "The old and new folders are the same."
-            else:
-                kept_reason = str(guard.get("reason") or "")
-        elif old_backup:
-            # Same-folder update with remove unticked: the old contents were
-            # already replaced, so report where the renamed backup was kept.
-            kept_reason = f"Previous contents kept at {old_backup}."
-            if mods_reason:
-                kept_reason = f"{mods_reason} {kept_reason}"
-
-        # Archive deletion is always last and only on success.
-        # A torrent's files go with the torrent (see TorrentSupervisor), never here.
-        if delete_archive and not folder_source and not in_torrent_area(archive_path):
-            try:
-                # Every part of a multi-part set goes, not only the first.
-                for part in volumes.parts if volumes is not None else (archive_path,):
-                    os.remove(part)
-            except OSError as exc:
-                kept_reason = (
-                    f"{kept_reason}; could not delete archive: {exc}"
-                    if kept_reason
-                    else f"Could not delete archive: {exc}"
-                )
-
-        return {
-            "success": True,
-            "game_id": game_id,
-            "exe_path": exe_path,
-            "destination": destination,
-            "unmoved_targets": unmoved,
-            "kept_old_folder_reason": kept_reason,
-            "removed_old": removed_old,
-            "old_folder": old_install,
-            "needs_executable": needs_executable,
-            "mods_moved": mods_moved,
-            "mods_turned_off": mods_turned_off,
-        }
+        new_default, new_default_error = (
+            _new_default_exe(game_id) if placed.carries_mods else ("", None)
+        )
     except Exception as exc:
-        # Step 5 failure after the move: the previous install was renamed aside
-        # for an in-place update and the library still points into it. Restore
-        # it so the game stays usable, and keep the extracted tree beside it
-        # for the manual-executable flow the message offers.
+        # The previous install was renamed aside for an in-place update and
+        # the library still points into it. Restore it so the game stays
+        # usable, and keep the extracted tree beside it for the
+        # manual-executable flow the message offers.
         def _restore_target() -> None:
             # The target was pointed at the new version before the game row
             # failed; the previous version is what stays installed.
-            if not (target_rewritten and target_id is not None and old_target_exe):
+            if not (
+                target_rewritten and target_id is not None and placed.old_target_exe
+            ):
                 return
             try:
-                _ = update_game_launch_target(target_id, {"exe_path": old_target_exe})
+                _ = update_game_launch_target(
+                    target_id, {"exe_path": placed.old_target_exe}
+                )
             except Exception as target_exc:
                 _log.error(
                     "Could not restore launch target %s to %s: %s",
                     target_id,
-                    old_target_exe,
+                    placed.old_target_exe,
                     target_exc,
                 )
 
-        if old_backup and not library_updated:
-            kept_new = f"{destination}.wlib-new-{time.time_ns()}"
-            try:
-                os.rename(destination, kept_new)
-                os.rename(old_backup, destination)
-            except OSError:
-                # Put the new tree back so the state matches the original error.
-                try:
-                    if not os.path.lexists(destination):
-                        os.rename(kept_new, destination)
-                except OSError:
-                    pass
-                raise
-            _restore_target()
-            _undo_mod_carry(mod_carry, old_root)
+        if library_updated:
+            # The library points at the new version: the mods go with it.
+            exe, error = (
+                _new_default_exe(game_id) if placed.carries_mods else ("", None)
+            )
+            with contextlib.suppress(Exception):
+                _ = undo(True, exe, error)
+            raise
+        kept_new = undo(False, "", None)
+        _restore_target()
+        if kept_new:
             raise ArchiveInstallError(
                 f"{str(exc) or 'The update could not be completed.'} The extracted folder was kept at {kept_new} and the previous version was restored."
             ) from exc
-        if not library_updated:
-            # The previous folder was left as it was, so the target goes back to it.
-            _restore_target()
-            _undo_mod_carry(mod_carry, old_root)
-        else:
-            # The library points at the new version: the mods go with it.
-            with contextlib.suppress(Exception):
-                _ = _carry_mods()
-        # Step 6 failures are reported in the result, not raised; nothing else
-        # after the library update is allowed to abandon the new version.
         raise
+    return RecordedInstall(
+        game_id=game_id,
+        exe_path=exe_path,
+        unmoved_targets=unmoved,
+        guard=guard,
+        new_default_exe=new_default,
+        new_default_error=new_default_error,
+    )
+
+
+def finish_install(
+    placed: PlacedInstall,
+    recorded: RecordedInstall,
+    *,
+    remove_old: bool = True,
+    delete_archive: bool = False,
+    progress_cb: Callable[[str], None] | None = None,
+) -> dict[str, object]:
+    """The file work after record_install(): mods, the old version, the archive.
+
+    Moves the mods into the new version, removes the previous version when
+    `remove_old` and the checks allow it, and deletes the archive when
+    `delete_archive` (the caller rules out torrent downloads). Failures here
+    are reported, not raised: the library already points at the new version.
+
+    Returns {"kept_old_folder_reason", "removed_old", "mods_moved",
+    "mods_turned_off"}.
+    """
+    _progress = _quiet_progress(progress_cb)
+    try:
+        return _finish_install(placed, recorded, remove_old, delete_archive, _progress)
+    except Exception:
+        # The library points at the new version: the mods go with it.
+        with contextlib.suppress(Exception):
+            _ = _carry_mods(
+                placed, recorded.new_default_exe, recorded.new_default_error, None
+            )
+        raise
+
+
+def _finish_install(
+    placed: PlacedInstall,
+    recorded: RecordedInstall,
+    remove_old: bool,
+    delete_archive: bool,
+    _progress: Callable[[str], None],
+) -> dict[str, object]:
+    game_id = recorded.game_id
+    old_root = placed.old_root
+    old_install = placed.old_install
+    old_backup = placed.old_backup
+    library_folders = placed.library_folders
+    guard: dict[str, object] = dict(recorded.guard)
+    kept_reason = ""
+
+    mods_reason: str = _carry_mods(
+        placed, recorded.new_default_exe, recorded.new_default_error, _progress
+    )
+    if mods_reason:
+        guard = {"removable": False, "reason": mods_reason}
+        if not remove_old:
+            kept_reason = mods_reason
+
+    _progress("cleaning up")
+    removed_old = False
+    if game_id is not None and old_root and remove_old:
+        if guard.get("removable"):
+            cleanup_root = old_backup or old_install
+            if _real(cleanup_root) != placed.dest_real:
+                cleanup_trash = _trash_root_for(cleanup_root, library_folders)
+                if _is_windows() and cleanup_trash and os.path.isdir(cleanup_root):
+                    # Windows refuses the rename while a program has a file
+                    # open in the folder, often a game that wLib did not
+                    # start. Deleting in place would remove only the files
+                    # it is not using, so the folder is kept instead.
+                    if defer_remove_tree(cleanup_root, cleanup_trash):
+                        removed_old = True
+                    else:
+                        kept_reason = (
+                            f"{cleanup_root} could not be moved to the trash, so it "
+                            + "was kept. A program may still use it: close it, "
+                            + "then delete the folder."
+                        )
+                else:
+                    errors: list[str] = []
+                    # On a network share deleting thousands of files takes
+                    # as long as extracting them; move the old version
+                    # aside (instant) and delete it in the background.
+                    if not (
+                        is_network_filesystem(cleanup_root)
+                        and defer_remove_tree(cleanup_root, cleanup_trash)
+                    ):
+                        errors = remove_tree_collect(cleanup_root)
+                    if errors:
+                        kept_reason = (
+                            f"Could not fully remove {cleanup_root}: {errors[0]}"
+                        )
+                    else:
+                        removed_old = True
+            else:
+                kept_reason = "The old and new folders are the same."
+        else:
+            kept_reason = str(guard.get("reason") or "")
+    elif old_backup:
+        # Same-folder update with remove unticked: the old contents were
+        # already replaced, so report where the renamed backup was kept.
+        kept_reason = f"Previous contents kept at {old_backup}."
+        if mods_reason:
+            kept_reason = f"{mods_reason} {kept_reason}"
+
+    # Archive deletion is always last and only on success.
+    if delete_archive and placed.source_kind != "folder":
+        try:
+            # Every part of a multi-part set goes, not only the first.
+            for part in placed.archive_parts or [placed.archive_path]:
+                os.remove(part)
+        except OSError as exc:
+            kept_reason = (
+                f"{kept_reason}; could not delete archive: {exc}"
+                if kept_reason
+                else f"Could not delete archive: {exc}"
+            )
+
+    return {
+        "kept_old_folder_reason": kept_reason,
+        "removed_old": removed_old,
+        "mods_moved": placed.mods_moved,
+        "mods_turned_off": placed.mods_turned_off,
+    }
+
+
+def install_archive(
+    archive_path: str,
+    *,
+    library_folder: str,
+    pattern: str,
+    title: str,
+    version: str = "",
+    creator: str = "",
+    engine: str = "",
+    cover_image: str = "",
+    tags: str | list[str] = "",
+    rating: str = "",
+    lc_url: str = "",
+    lc_dismissed: str = "",
+    screenshots: Sequence[str] = (),
+    game_id: int | None = None,
+    target_id: int | None = None,
+    remove_old: bool = True,
+    delete_archive: bool = False,
+    progress_cb: Callable[[str], None] | None = None,
+    bytes_cb: Callable[[int, int], None] | None = None,
+    cancel: threading.Event | None = None,
+    source_kind: str = "archive",
+    exe_relpath: str = "",
+    password: str = "",
+) -> dict[str, object]:
+    """Full install orchestration per design §7 (filesystem + DB).
+
+    `source_kind="folder"` installs a folder downloaded by wLib's torrent
+    downloads (refused anywhere else) instead of extracting an archive.
+
+    `bytes_cb(done, total)` reports extracted bytes about once a second
+    (total 0 when the archive does not say). Setting `cancel` stops the
+    install with InstallCancelled at any point before the new version moves
+    into place; after that it has no effect.
+
+    `exe_relpath` is the launch file inside the extracted archive that an
+    update uses when the automatic pick found none (see NoLauncherChosenError).
+
+    Runs gather_install_context(), place_files(), record_install() and
+    finish_install() in turn; a remote worker runs the file steps elsewhere.
+
+    Returns {"game_id", "exe_path", "destination", "unmoved_targets",
+    "kept_old_folder_reason", "removed_old", "old_folder"}.
+    Raises ArchiveInstallError on failure; staging is always cleaned and the
+    previous install is untouched until the new tree is in place.
+    """
+    if exe_relpath.strip():
+        _ = _checked_exe_relpath(exe_relpath)
+    _ = _checked_install_source(
+        archive_path,
+        source_kind=source_kind,
+        library_folder=library_folder,
+        library_folders=None,
+    )
+    _check_install_names(title, library_folder)
+    context = gather_install_context(game_id, target_id)
+    placed = place_files(
+        archive_path,
+        context=context,
+        library_folder=library_folder,
+        pattern=pattern,
+        title=title,
+        version=version,
+        creator=creator,
+        engine=engine,
+        game_id=game_id,
+        target_id=target_id,
+        progress_cb=progress_cb,
+        bytes_cb=bytes_cb,
+        cancel=cancel,
+        source_kind=source_kind,
+        exe_relpath=exe_relpath,
+        password=password,
+    )
+    recorded = record_install(
+        placed,
+        cover_image=cover_image,
+        tags=tags,
+        rating=rating,
+        lc_url=lc_url,
+        lc_dismissed=lc_dismissed,
+        screenshots=screenshots,
+    )
+    # A torrent's files go with the torrent (see TorrentSupervisor), never here.
+    finished = finish_install(
+        placed,
+        recorded,
+        remove_old=remove_old,
+        delete_archive=delete_archive
+        and placed.source_kind != "folder"
+        and not in_torrent_area(placed.archive_path),
+        progress_cb=progress_cb,
+    )
+    return {
+        "success": True,
+        "game_id": recorded.game_id,
+        "exe_path": recorded.exe_path,
+        "destination": placed.destination,
+        "unmoved_targets": recorded.unmoved_targets,
+        "kept_old_folder_reason": finished["kept_old_folder_reason"],
+        "removed_old": finished["removed_old"],
+        "old_folder": placed.old_install,
+        "needs_executable": placed.needs_executable,
+        "mods_moved": finished["mods_moved"],
+        "mods_turned_off": finished["mods_turned_off"],
+    }
 
 
 def _squash_key(value: str) -> str:
