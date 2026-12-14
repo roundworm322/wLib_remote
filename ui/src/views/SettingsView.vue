@@ -101,6 +101,7 @@ import CatalogSettings from "../components/CatalogSettings.vue";
 import SteamSettings from "../components/SteamSettings.vue";
 import FileHostAccounts from "../components/FileHostAccounts.vue";
 import TorrentSettings from "../components/TorrentSettings.vue";
+import RemoteWorkerSettings from "../components/RemoteWorkerSettings.vue";
 import { MAX_ACTIVE_DOWNLOADS, clampLimitKib, limitInMegabytes } from "../utils/downloadQueue";
 import type { SandboxStatus } from "../services/api";
 
@@ -2241,6 +2242,8 @@ const browseUrm = async () => {
         <FileHostAccounts />
 
         <TorrentSettings />
+
+        <RemoteWorkerSettings />
       </section>
 
       <section v-show="sectionVisible('running-games')" id="running-games" class="settings-card rounded-xl p-6 space-y-5">

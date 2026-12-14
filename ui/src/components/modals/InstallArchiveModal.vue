@@ -86,6 +86,7 @@ const installError = ref("");
 // Launch files in the archive, listed when an update could not pick one.
 const launchCandidates = ref<string[]>([]);
 const installStage = ref("");
+const installOnWorker = ref(false);
 const installDone = ref(0);
 const installTotal = ref(0);
 const installCancellable = ref(false);
@@ -511,6 +512,7 @@ const pollStatus = () => {
       installDone.value = status?.done ?? 0;
       installTotal.value = status?.total ?? 0;
       installCancellable.value = Boolean(status?.cancellable);
+      installOnWorker.value = Boolean(status?.on_worker);
     } catch (e) {
       console.error("Failed to poll install status", e);
     }
@@ -539,6 +541,7 @@ const install = async (exeRelpath = "") => {
   installError.value = "";
   launchCandidates.value = [];
   installStage.value = "starting";
+  installOnWorker.value = false;
   installDone.value = installTotal.value = 0;
   installCancellable.value = true;
   cancelRequested.value = false;
@@ -875,6 +878,7 @@ watch(phase, (next, prev) => {
             <span class="flex-1">
               {{ installStage || "Working…" }}{{ installPercent !== null ? ` ${installPercent}%` : "" }}
             </span>
+            <span v-if="installOnWorker" class="text-xs px-2 py-0.5 rounded-full" style="background: var(--surface-muted, var(--bg-tertiary)); color: var(--text-secondary)" data-testid="install-on-worker" title="The install worker on the NAS does the file work">on NAS</span>
             <button
               v-if="installCancellable || cancelRequested"
               type="button"

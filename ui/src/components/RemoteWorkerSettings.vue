@@ -1,0 +1,129 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Install worker on the NAS (core/remote): extraction and clean-up run next to
+     the library instead of over this device's network. This device only. -->
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import { api, onWebviewReady, type RemoteWorkerSettingsInput, type RemoteWorkerTestResult } from "../services/api";
+import { useSettingsRowVisibility } from "../utils/settingsVisibility";
+import { useSaveStatus } from "../composables/useSaveStatus";
+import SettingRow from "./settings/SettingRow.vue";
+import SettingsGroup from "./settings/SettingsGroup.vue";
+
+const settingsRowVisible = useSettingsRowVisibility();
+
+const loaded = ref(false);
+const enabled = ref(false);
+const url = ref("");
+const tokenSet = ref(false);
+const tokenText = ref("");
+const testing = ref(false);
+const testResult = ref<RemoteWorkerTestResult | null>(null);
+
+const enabledSave = useSaveStatus();
+const urlSave = useSaveStatus();
+const tokenSave = useSaveStatus();
+const { state: enabledState, error: enabledError } = enabledSave;
+const { state: urlState, error: urlError } = urlSave;
+const { state: tokenState, error: tokenError } = tokenSave;
+
+const load = async () => {
+  try {
+    const data = await api.getRemoteWorker();
+    if (!data.success) return;
+    enabled.value = Boolean(data.enabled);
+    url.value = data.url || "";
+    tokenSet.value = Boolean(data.token_set);
+    loaded.value = true;
+  } catch (error) {
+    console.error("Could not load install worker settings", error);
+  }
+};
+
+const save = (rowStatus: ReturnType<typeof useSaveStatus>, payload: RemoteWorkerSettingsInput): Promise<boolean> => rowStatus.run(async () => {
+  const result = await api.saveRemoteWorker(payload);
+  if (!result.success) throw new Error(result.error || "Unknown error");
+  enabled.value = Boolean(result.enabled);
+  url.value = result.url || "";
+  tokenSet.value = Boolean(result.token_set);
+});
+
+const saveEnabled = async (event: Event) => {
+  const input = event.target as HTMLInputElement;
+  if (!(await save(enabledSave, { enabled: input.checked }))) input.checked = enabled.value;
+};
+
+const onUrlInput = (event: Event) => { url.value = (event.target as HTMLInputElement).value; };
+
+const commitUrl = (event: Event) => {
+  void save(urlSave, { url: (event.target as HTMLInputElement).value });
+};
+
+const commitToken = async () => {
+  if (!tokenText.value.trim()) return;
+  if (await save(tokenSave, { token: tokenText.value })) tokenText.value = "";
+};
+
+const clearToken = () => { void save(tokenSave, { clear_token: true }); };
+
+const canTest = computed(() => loaded.value && !testing.value && Boolean(url.value.trim()) && (tokenSet.value || Boolean(tokenText.value.trim())));
+
+const test = async () => {
+  testing.value = true;
+  testResult.value = null;
+  try {
+    testResult.value = await api.testRemoteWorker({ url: url.value, token: tokenText.value });
+  } catch (error) {
+    testResult.value = { success: false, error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    testing.value = false;
+  }
+};
+
+onMounted(() => onWebviewReady(() => { void load(); }));
+</script>
+
+<template>
+  <SettingsGroup id="install-worker" title="Install worker">
+
+    <SettingRow data-settings-row="install-worker-enabled" data-keywords="install worker nas server remote extract network share" data-settings-bound v-show="settingsRowVisible('install-worker-enabled')"
+      label="Install on the NAS" control-id="install-worker-enabled"
+      help="Extraction, updates and clean-up of games in a library folder the worker serves run on the NAS, so the game files never cross this device's network. Other installs run here as before. This device only."
+      :save-state="enabledState" :save-error="enabledError">
+      <span class="relative inline-flex">
+        <input id="install-worker-enabled" type="checkbox" role="switch" :checked="enabled" :disabled="!loaded" class="sr-only peer" aria-label="Install on the NAS" @change="saveEnabled" />
+        <span class="ui-toggle"></span>
+      </span>
+    </SettingRow>
+
+    <SettingRow data-settings-row="install-worker-address" data-keywords="install worker address url host port" data-settings-bound v-show="settingsRowVisible('install-worker-address')"
+      layout="stacked" label="Worker address" control-id="install-worker-url" help="For example http://192.168.1.10:7841."
+      :save-state="urlState" :save-error="urlError">
+      <input id="install-worker-url" :value="url" class="settings-input w-full" placeholder="http://192.168.1.10:7841" spellcheck="false" autocomplete="off" :disabled="!loaded" @input="onUrlInput" @change="commitUrl" />
+    </SettingRow>
+
+    <SettingRow data-settings-row="install-worker-token" data-keywords="install worker token password secret" data-settings-bound v-show="settingsRowVisible('install-worker-token')"
+      layout="stacked" label="Worker token" control-id="install-worker-token" help="The token from the worker's secret file. It is kept on this device only and never shown again."
+      :save-state="tokenState" :save-error="tokenError">
+      <div class="flex flex-wrap gap-2">
+        <input id="install-worker-token" v-model="tokenText" type="password" class="settings-input flex-1 min-w-0" :placeholder="tokenSet ? 'Saved. Enter a new one to replace it.' : 'Not set'" spellcheck="false" autocomplete="off" :disabled="!loaded" @change="commitToken" />
+        <button v-if="tokenSet" class="ui-card-btn" :disabled="!loaded" @click="clearToken">Clear</button>
+      </div>
+    </SettingRow>
+
+    <SettingRow data-settings-row="install-worker-test" data-keywords="install worker test connection check version" data-settings-bound v-show="settingsRowVisible('install-worker-test')"
+      layout="stacked" label="Connection" help="Checks the address and token, that the worker runs the same wLib build, and which of your library folders it serves.">
+      <div class="space-y-2">
+        <button class="ui-card-btn" :disabled="!canTest" data-testid="install-worker-test" @click="test">{{ testing ? "Testing…" : "Test connection" }}</button>
+        <div v-if="testResult" class="text-xs space-y-1" role="status" data-testid="install-worker-result">
+          <template v-if="testResult.success">
+            <p style="color:var(--text-primary)">Connected to wLib {{ testResult.version }}{{ testResult.commit ? ` (${testResult.commit.slice(0, 12)})` : "" }}.</p>
+            <p v-if="testResult.library_folders_served?.length" style="color:var(--text-muted)">Installs on the NAS: {{ testResult.library_folders_served.join(", ") }}</p>
+            <p v-else style="color:var(--warning-text)">The worker serves none of your library folders ({{ (testResult.served_folders || []).join(", ") || "none" }}). Mount the library at the same path on this device.</p>
+            <p v-if="testResult.library_folders_local?.length" style="color:var(--text-muted)">Installs here: {{ testResult.library_folders_local.join(", ") }}</p>
+          </template>
+          <p v-else class="save-status-error">{{ testResult.error || "The worker could not be reached." }}</p>
+        </div>
+      </div>
+    </SettingRow>
+  </SettingsGroup>
+</template>

@@ -344,6 +344,7 @@
   "get_recipe_apply_status": [
     "game_id"
   ],
+  "get_remote_worker": [],
   "get_rpdl_magnet": [
     "torrent_id"
   ],
@@ -676,6 +677,9 @@
   "save_library_filter_presets": [
     "presets"
   ],
+  "save_remote_worker": [
+    "options"
+  ],
   "save_rpdl_torrent": [
     "torrent_id",
     "folder"
@@ -844,6 +848,9 @@
   "sync_steam_shortcuts": [],
   "take_abandoned_notices": [],
   "take_mod_notices": [],
+  "test_remote_worker": [
+    "options"
+  ],
   "uninstall_bepinex": [
     "game_id",
     "options"

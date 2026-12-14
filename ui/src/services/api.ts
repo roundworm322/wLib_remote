@@ -1097,6 +1097,31 @@ export interface ArchiveInstallStatus {
   total: number;
   /** True until the new version starts moving into place. */
   cancellable?: boolean;
+  /** True while the install worker on the NAS does the file work. */
+  on_worker?: boolean;
+}
+
+/** Install worker settings (this device only); the token itself never comes back. */
+export interface RemoteWorkerSettings extends ApiBasicResponse {
+  enabled?: boolean;
+  url?: string;
+  token_set?: boolean;
+}
+
+export interface RemoteWorkerSettingsInput {
+  enabled?: boolean;
+  url?: string;
+  token?: string;
+  clear_token?: boolean;
+}
+
+export interface RemoteWorkerTestResult extends ApiBasicResponse {
+  version?: string;
+  commit?: string;
+  served_folders?: string[];
+  library_folders_served?: string[];
+  library_folders_local?: string[];
+  tools?: Record<string, string>;
 }
 
 export interface DownloadOffer {
@@ -3827,6 +3852,18 @@ class ApiService {
 
   async getArchiveInstallStatus(): Promise<ArchiveInstallStatus> {
     return this.invoke<ArchiveInstallStatus>("get_archive_install_status");
+  }
+
+  async getRemoteWorker(): Promise<RemoteWorkerSettings> {
+    return this.invoke<RemoteWorkerSettings>("get_remote_worker");
+  }
+
+  async saveRemoteWorker(options: RemoteWorkerSettingsInput): Promise<RemoteWorkerSettings> {
+    return this.invoke<RemoteWorkerSettings>("save_remote_worker", options);
+  }
+
+  async testRemoteWorker(options: { url?: string; token?: string } = {}): Promise<RemoteWorkerTestResult> {
+    return this.invoke<RemoteWorkerTestResult>("test_remote_worker", options);
   }
 
   async cancelArchiveInstall(): Promise<ApiBasicResponse> {

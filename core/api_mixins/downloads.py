@@ -1110,8 +1110,10 @@ class DownloadsMixin(ApiBase):
         ) and self._download_queue.owns_browser_archive(path)
 
     def get_archive_install_status(self) -> dict[str, object]:
+        from core.remote.client import active as on_worker
+
         with self._status_lock:
-            return dict(self._archive_install_status)
+            return {**self._archive_install_status, "on_worker": on_worker()}
 
     # Stages before the library changes; the install can still be cancelled.
     _CANCELLABLE_INSTALL_STAGES: frozenset[str] = frozenset(

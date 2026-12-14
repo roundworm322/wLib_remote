@@ -44,6 +44,8 @@ SETTING_URL = "remote_worker_url"
 SETTING_TOKEN = "remote_worker_token"
 
 POLL_SECONDS = 0.5
+_active_lock = threading.Lock()
+_active_jobs = 0
 REQUEST_TIMEOUT_SECONDS = 30.0
 # How long polling may fail in a row before the install gives up on the worker.
 LOST_WORKER_SECONDS = 60.0
@@ -222,6 +224,18 @@ def _str_list(value: object) -> list[str]:
     return [str(item) for item in cast(list[object], value) if item]
 
 
+def active() -> bool:
+    """Whether an install on a worker is running in this process."""
+    with _active_lock:
+        return _active_jobs > 0
+
+
+def _set_active(delta: int) -> None:
+    global _active_jobs
+    with _active_lock:
+        _active_jobs += delta
+
+
 def _poll(
     client: WorkerClient,
     job_id: str,
@@ -362,6 +376,67 @@ def install_archive_remote(
         _log.info("The install worker does not serve these paths; installing here")
         return local()
 
+    _set_active(1)
+    try:
+        return _run_remote(
+            client,
+            context,
+            archive_path,
+            library_folder=library_folder,
+            pattern=pattern,
+            title=title,
+            version=version,
+            creator=creator,
+            engine=engine,
+            cover_image=cover_image,
+            tags=tags,
+            rating=rating,
+            lc_url=lc_url,
+            lc_dismissed=lc_dismissed,
+            screenshots=screenshots,
+            game_id=game_id,
+            target_id=target_id,
+            remove_old=remove_old,
+            delete_archive=delete_archive,
+            progress_cb=progress_cb,
+            bytes_cb=bytes_cb,
+            cancel=cancel,
+            exe_relpath=exe_relpath,
+            password=password,
+            sleep=sleep,
+        )
+    finally:
+        _set_active(-1)
+
+
+def _run_remote(
+    client: WorkerClient,
+    context: InstallContext,
+    archive_path: str,
+    *,
+    library_folder: str,
+    pattern: str,
+    title: str,
+    version: str,
+    creator: str,
+    engine: str,
+    cover_image: str,
+    tags: str | list[str],
+    rating: str,
+    lc_url: str,
+    lc_dismissed: str,
+    screenshots: Sequence[str],
+    game_id: int | None,
+    target_id: int | None,
+    remove_old: bool,
+    delete_archive: bool,
+    progress_cb: Callable[[str], None] | None,
+    bytes_cb: Callable[[int, int], None] | None,
+    cancel: threading.Event | None,
+    exe_relpath: str,
+    password: str,
+    sleep: Callable[[float], None],
+) -> dict[str, object]:
     try:
         job_id = client.start_place(
             {
@@ -374,7 +449,7 @@ def install_archive_remote(
                 "engine": engine,
                 "game_id": game_id,
                 "target_id": target_id,
-                "source_kind": source_kind,
+                "source_kind": "archive",
                 "exe_relpath": exe_relpath,
                 "password": password,
                 "context": context.to_json(),

@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Settings bridge for the install worker."""
+
+import threading
+
+import pytest
+
+from core import database
+from core.api_mixins.remote_worker import RemoteWorkerMixin
+from core.remote import client as remote_client
+from worker.jobs import JobManager, WorkerConfig
+from worker.server import WorkerServer
+
+TOKEN = "k" * 40
+
+
+class _Bridge(RemoteWorkerMixin):
+    def __init__(self) -> None:  # ApiBase needs nothing for these methods
+        pass
+
+
+@pytest.fixture
+def bridge():
+    database.init_db()
+    return _Bridge()
+
+
+def test_settings_start_off_and_never_return_the_token(bridge):
+    assert bridge.get_remote_worker() == {
+        "success": True,
+        "enabled": False,
+        "url": "",
+        "token_set": False,
+    }
+    saved = bridge.save_remote_worker(
+        {"url": " http://192.168.1.10:7841/ ", "token": TOKEN}
+    )
+    assert saved == {
+        "success": True,
+        "enabled": False,
+        "url": "http://192.168.1.10:7841",
+        "token_set": True,
+    }
+    assert TOKEN not in repr(saved)
+    assert database.get_setting(remote_client.SETTING_TOKEN) == TOKEN
+
+
+def test_enabling_needs_address_and_token(bridge):
+    result = bridge.save_remote_worker({"enabled": True})
+    assert result["success"] is False
+    assert "address and token" in str(result["error"])
+    _ = bridge.save_remote_worker({"url": "http://nas:7841", "token": TOKEN})
+    assert bridge.save_remote_worker({"enabled": True})["enabled"] is True
+    assert remote_client.configured_client() is not None
+    cleared = bridge.save_remote_worker({"clear_token": True})
+    assert cleared["token_set"] is False
+    assert remote_client.configured_client() is None
+
+
+def test_bad_values_are_refused(bridge):
+    assert bridge.save_remote_worker("x")["success"] is False
+    assert bridge.save_remote_worker({"url": "ftp://nas"})["success"] is False
+    assert bridge.save_remote_worker({"url": 5})["success"] is False
+    assert bridge.save_remote_worker({"token": ["a"]})["success"] is False
+    # A blank token leaves the saved one alone.
+    _ = bridge.save_remote_worker({"token": TOKEN})
+    assert bridge.save_remote_worker({"token": "  "})["token_set"] is True
+
+
+def test_connection_test_reports_served_library_folders(bridge, tmp_path):
+    served = tmp_path / "warm"
+    local = tmp_path / "local"
+    served.mkdir()
+    local.mkdir()
+    database.update_settings(
+        {"library_folders": f'["{served}", "{local}"]', "library_folder": str(served)}
+    )
+    jobs = JobManager(WorkerConfig(folders=[str(served)]))
+    server = WorkerServer(("127.0.0.1", 0), token=TOKEN, jobs=jobs)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        host, port = server.server_address[:2]
+        url = f"http://{host}:{port}"
+        result = bridge.test_remote_worker({"url": url, "token": TOKEN})
+        assert result["success"] is True, result
+        assert result["served_folders"] == [str(served)]
+        assert str(served) in result["library_folders_served"]
+        assert str(local) in result["library_folders_local"]
+
+        wrong = bridge.test_remote_worker({"url": url, "token": "x" * 40})
+        assert wrong["success"] is False
+        assert wrong["error_code"] == "unauthorized"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_connection_test_without_settings(bridge):
+    result = bridge.test_remote_worker({})
+    assert result["success"] is False
