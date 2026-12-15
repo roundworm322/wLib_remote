@@ -14,6 +14,7 @@ import {
   limitInMegabytes,
   downloadPollMs,
   moveOrder,
+  nasCanDownload,
   runQueueCommand,
   chartSummary,
   failureInfo,
@@ -69,7 +70,7 @@ test("state words", () => {
   assert.equal(stateText(job({ state: "running" })), "Downloading");
   assert.equal(stateText(job({ state: "running", kind: "torrent", details: { hint: "Finding peers" } })), "Finding peers");
   assert.equal(
-    stateText(job({ state: "running", bytes_done: 50, bytes_total: 100, details: { stage: "downloading", on_worker: true } })),
+    stateText(job({ state: "running", on_nas: true, bytes_done: 50, bytes_total: 100, details: { stage: "downloading" } })),
     "Downloading on NAS 50%",
   );
   assert.equal(stateText(job({ state: "retry_wait", retry_in: 30 })), "Retrying in 30 s");
@@ -455,4 +456,22 @@ test("a mod browser row asks with the mod's name", () => {
     details: { stage: "ask", candidate: "u.7z" },
   });
   assert.equal(stateText(row), "Is u.7z the mod Uncensor Patch for Wanted?");
+});
+
+test("a download on the NAS says so and offers only what the worker can do", () => {
+  const nas = (patch: Partial<DownloadQueueJob>) => job({ on_nas: true, ...patch });
+  assert.equal(sourceLabel(nas({ source: { host: "mega" } })), "MEGA on the NAS");
+  assert.equal(sourceLabel(nas({ kind: "torrent" })), "RPDL torrent on the NAS");
+  assert.deepEqual(rowActions(nas({ state: "running" })), ["pause", "remove"]);
+  assert.deepEqual(rowActions(nas({ state: "queued" })), ["pause", "remove"]);
+  assert.deepEqual(rowActions(nas({ state: "paused" })), ["resume", "remove"]);
+  assert.deepEqual(rowActions(nas({ state: "ready" })), ["install", "remove"]);
+});
+
+test("the NAS is offered only for what it can download", () => {
+  const offer = { hosts: ["pixeldrain", "mega"], torrents: false };
+  assert.equal(nasCanDownload(offer, { torrent: false, host: "Pixeldrain" }), true);
+  assert.equal(nasCanDownload(offer, { torrent: false, host: "gofile" }), false);
+  assert.equal(nasCanDownload(offer, { torrent: true }), false);
+  assert.equal(nasCanDownload(null, { torrent: false, host: "mega" }), false);
 });

@@ -27,9 +27,11 @@ from core.archive_install import (
     detect_archive_tool,
 )
 from core.archive_volumes import volume_set
+from core.downloads.roots import SUBFOLDER
 from core.remote import protocol
 from core.remote.protocol import real, within
 from worker.common import JobError, WorkerConfig
+from worker.downloads import Downloads
 
 _log = logging.getLogger("wlib.worker")
 
@@ -81,6 +83,7 @@ def _archive_files(folder: str, config: WorkerConfig) -> list[str]:
             if depth < config.inbox_depth - 1
             and not d.startswith(".")
             and not (depth == 0 and d == config.installed_folder)
+            and not (d == "torrents" and os.path.basename(current) == SUBFOLDER)
             and not os.path.islink(os.path.join(current, d))
         ]
         for name in sorted(files):
@@ -92,7 +95,9 @@ def _archive_files(folder: str, config: WorkerConfig) -> list[str]:
     return found
 
 
-def inspect(config: WorkerConfig, body: Mapping[str, object]) -> dict[str, object]:
+def inspect(
+    config: WorkerConfig, downloads: Downloads, body: Mapping[str, object]
+) -> dict[str, object]:
     """What the install dialog reads from the archive file itself."""
     path = body.get("path")
     library_folder = body.get("library_folder") or ""
@@ -106,6 +111,18 @@ def inspect(config: WorkerConfig, body: Mapping[str, object]) -> dict[str, objec
             protocol.CODE_PATH_REFUSED,
             403,
         )
+    torrent = {
+        "torrent_source": downloads.in_torrents(path),
+        "torrent_seeding": downloads.seeding(path),
+    }
+    if torrent["torrent_source"] and os.path.isdir(path):
+        return {
+            "success": True,
+            "source_kind": "folder",
+            "entry_path": path,
+            "tool_error": "",
+            **torrent,
+        }
     if not os.path.isfile(path):
         return {"success": False, "error": "Archive file was not found."}
     entry_path = path
@@ -126,7 +143,13 @@ def inspect(config: WorkerConfig, body: Mapping[str, object]) -> dict[str, objec
         return {"success": False, "error": UNSUPPORTED_FORMAT_MESSAGE}
     served_library = library_folder if within(library_folder, config.served()) else ""
     _tool, tool_error = detect_archive_tool(entry_path, library_folder=served_library)
-    return {"success": True, "entry_path": entry_path, "tool_error": tool_error or ""}
+    return {
+        "success": True,
+        "source_kind": "archive",
+        "entry_path": entry_path,
+        "tool_error": tool_error or "",
+        **torrent,
+    }
 
 
 def _parts_served(parts: Sequence[str], config: WorkerConfig) -> bool:

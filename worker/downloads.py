@@ -1,35 +1,48 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""File-host downloads on the worker.
+"""Downloads the worker owns: file hosts and RPDL torrents.
 
-The app resolves a mirror to its file-host address (a masked F95/LC link
-needs the app's browser extension) and sends that address here; the worker
-fetches the file into a served download folder with the app's own host code
-(`probe()` and `transfer()`), so the bytes never cross the app's link.
+An app resolves a link (a masked F95/LewdCorner link needs its browser
+extension) or fetches a `.torrent` (it has the RPDL sign-in) and hands it
+over. From then on the download is the worker's: it needs no app to finish,
+continues after a worker restart, and every device sees the same list.
 
-A job keeps the app's download id. Pause keeps a resumable partial file and
-cancel deletes it, as in the app. A job nobody polls for two minutes pauses:
-its app is gone, and a later start with the same id continues the file.
+Everything lives in wLib's subfolder of the downloads folder:
+
+    wLib downloads/               finished archives, partial files
+    wLib downloads/.wlib-jobs/    one private JSON record per download
+    wLib downloads/torrents/      the torrent engine's own folders
+
+A download whose record is gone (something cleaned the folder) is gone too.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import errno
+import hashlib
+import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import ClassVar, cast
 from urllib.parse import urlsplit
 
+from core.downloads import failures, seeding
 from core.downloads.hosts import buzzheavier, mega, pixeldrain
 from core.downloads.pacing import SpeedLimiter
+from core.downloads.torrents import SeedPolicy, TorrentSupervisor
 from core.downloads.transfer import (
     DownloadError,
     DownloadPaused,
     FileInfo,
+    delete_part,
     resume_part_name,
     transfer,
 )
@@ -40,20 +53,22 @@ from worker.common import JobError, WorkerConfig
 _log = logging.getLogger("wlib.worker")
 
 HOSTS = ("pixeldrain", "mega", "buzzheavier")
+RESUMABLE_HOSTS = ("pixeldrain", "buzzheavier")
 MEGA_HOSTS = ("mega.nz", "www.mega.nz", "mega.co.nz", "www.mega.co.nz")
-ABANDON_SECONDS = 120.0
-KEEP_ENDED_SECONDS = 3600.0
-# How long a new start waits for the same id's earlier run to stop: well
-# under the app's request timeout, so a slow stop is a clear "busy".
-REPLACE_WAIT_SECONDS = 10.0
-_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+RECORDS = ".wlib-jobs"
+DEFAULT_ACTIVE = 2
+RETRY_DELAYS = (30.0, 120.0, 600.0)
+SPEED_WINDOW_SECONDS = 3.0
+_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_NAME_RE = re.compile(r"[^\x00-\x1f\x7f]*")
+# Text about the game that the apps show; never used as a path.
+_GAME_KEYS = ("title", "version", "f95_url", "lc_url")
 
+QUEUED = "queued"
 RUNNING = "running"
-DONE = "done"
 PAUSED = "paused"
-CANCELLED = "cancelled"
+DONE = "done"
 FAILED = "failed"
-ENDED = frozenset({DONE, PAUSED, CANCELLED, FAILED})
 
 
 @dataclass
@@ -65,49 +80,686 @@ class _Signals:
 
 @dataclass
 class Download:
+    """One download. Torrents keep their state in the torrent engine; here
+    only what the apps need to show them."""
+
     id: str
-    host: str
-    directory: str
-    started: float
-    polled: float
-    state: str = RUNNING
-    stage: str = "starting"
+    engine: str  # "host" or "torrent"
+    host: str = ""
+    game: dict[str, str] = field(default_factory=dict)
+    # The app's own description of the download (build, mirror, password).
+    source: dict[str, object] = field(default_factory=dict)
+    device: str = ""
+    created: float = 0.0
+    # File hosts only, from here on. The address is kept in the private record.
+    url: str = ""
+    share_url: str = ""
+    user_agent: str = ""
+    state: str = QUEUED
     bytes: int = 0
     total: int | None = None
     error: str = ""
-    archive_path: str = ""
+    retries: int = 0
+    archive: str = ""  # file name inside the downloads folder
     part_name: str = ""
-    ended: float = 0.0
+    # In memory only. An account is optional, so it is never written down:
+    # after a restart a download goes on without it.
+    stage: str = ""
+    speed: float = 0.0
+    retry_at: float = 0.0
+    pixeldrain_api_key: str = ""
+    mega_session: str = ""
     signals: _Signals = field(default_factory=_Signals)
-    limiter: SpeedLimiter = field(default_factory=SpeedLimiter)
     thread: threading.Thread | None = None
+    samples: list[tuple[float, int]] = field(default_factory=list)
 
-    def status(self) -> dict[str, object]:
+    SAVED: ClassVar[tuple[str, ...]] = (
+        "id",
+        "engine",
+        "host",
+        "game",
+        "source",
+        "device",
+        "created",
+        "url",
+        "share_url",
+        "user_agent",
+        "state",
+        "bytes",
+        "total",
+        "error",
+        "archive",
+        "part_name",
+    )
+
+    def busy(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+
+Probe = Callable[[Download, threading.Event], FileInfo]
+
+
+class Downloads:
+    def __init__(
+        self,
+        config: WorkerConfig,
+        *,
+        torrents: TorrentSupervisor | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        probe: Probe | None = None,
+        max_active: int = DEFAULT_ACTIVE,
+        limit_kib: int = 0,
+    ) -> None:
+        self.config: WorkerConfig = config
+        self.torrents: TorrentSupervisor | None = torrents
+        self._clock: Callable[[], float] = clock
+        self._probe: Probe = probe or _probe
+        self._max_active: int = max(1, max_active)
+        self._limiter: SpeedLimiter = SpeedLimiter()
+        self._limiter.set_rate(max(0, limit_kib) * 1024)
+        self._limit_kib: int = max(0, limit_kib)
+        self._lock: threading.RLock = threading.RLock()
+        self._jobs: dict[str, Download] = {}
+        self._loaded: bool = False
+        self._closing: bool = False
+
+    # -- folder ------------------------------------------------------------
+
+    def _root(self, *, create: bool = False) -> Path | None:
+        root = self.config.downloads_root()
+        if root is None:
+            return None
+        if create and not root.is_dir():
+            root.mkdir(exist_ok=True)
+            # Like the folder around it, so whoever manages that one (a
+            # group, a clean-up job) can manage this one too.
+            try:
+                root.chmod(stat.S_IMODE(root.parent.stat().st_mode))
+            except OSError:
+                pass
+        return root
+
+    def _records(self, *, create: bool = False) -> Path | None:
+        root = self._root(create=create)
+        if root is None:
+            return None
+        records = root / RECORDS
+        if create:
+            records.mkdir(mode=0o700, exist_ok=True)
+        return records
+
+    def roots(self) -> list[Path]:
+        """For core.downloads.roots.fixed_roots: where torrents live."""
+        root = self._root()
+        return [root] if root is not None else []
+
+    def _save(self, job: Download) -> None:
+        try:
+            records = self._records(create=True)
+            if records is None:
+                return
+            data = json.dumps({key: getattr(job, key) for key in Download.SAVED})
+            tmp = records / f"{job.id}.tmp"
+            tmp.unlink(missing_ok=True)
+            # Private from the start: it holds the link and archive password.
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                _ = handle.write(data)
+            os.replace(tmp, records / f"{job.id}.json")
+        except OSError as exc:
+            _log.warning("Could not save download %s: %s", job.id, type(exc).__name__)
+
+    def _forget(self, job: Download) -> None:
+        _ = self._jobs.pop(job.id, None)
+        records = self._records()
+        if records is not None:
+            try:
+                (records / f"{job.id}.json").unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _load(self) -> None:
+        """Read the saved downloads once their folder is there."""
+        records = self._records()
+        if self._loaded or records is None:
+            return
+        self._loaded = True
+        if self.torrents is not None:
+            self.torrents.load()
+            self.torrents.cleanup()
+            self.torrents.set_download_limit(self._limit_kib)
+        try:
+            files = sorted(records.glob("*.json"))
+        except OSError:
+            files = []
+        for path in files:
+            job = _read_record(path)
+            if job is None or job.id in self._jobs:
+                continue
+            if job.state == RUNNING:
+                job.state = QUEUED
+            self._jobs[job.id] = job
+            if job.engine == "torrent" and self.torrents is not None:
+                status = self.torrents.status_for(job.id)
+                # The engine restores every unfinished torrent paused.
+                if (
+                    status is not None
+                    and status.get("stage") == "paused"
+                    and not status.get("loaded_paused")
+                ):
+                    _ = self.torrents.resume(job.id)
+        if self._jobs:
+            _log.info("Continuing with %s saved downloads", len(self._jobs))
+
+    # -- requests ----------------------------------------------------------
+
+    def offer(self) -> dict[str, object]:
+        """What hello() says about downloads ("folder" "" when there are none)."""
+        root = self._root()
         return {
-            "id": self.id,
-            "host": self.host,
-            "state": self.state,
-            "stage": self.stage,
-            "bytes": self.bytes,
-            "total": self.total,
-            "error": self.error,
-            "archive_path": self.archive_path,
-            "part_name": self.part_name,
+            "folder": str(root) if root is not None else "",
+            "hosts": list(HOSTS) if root is not None else [],
+            "torrents": root is not None and self.torrents is not None,
+        }
+
+    def listing(self) -> dict[str, object]:
+        self.tick()
+        with self._lock:
+            statuses = [self._status(job) for job in self._jobs.values()]
+        return {"downloads": [s for s in statuses if s], **self.offer()}
+
+    def submit(self, body: Mapping[str, object]) -> dict[str, object]:
+        """Take over a download. The same id again continues it, with the
+        newer link when one is given."""
+        job_id = _text(body, "id", 64)
+        if not _ID_RE.fullmatch(job_id):
+            raise JobError("id is not a download id.", protocol.CODE_BAD_REQUEST)
+        root = self._root(create=True)
+        if root is None:
+            raise JobError(
+                "The worker's downloads folder is not available.",
+                protocol.CODE_NOT_FOUND,
+                404,
+            )
+        self._load()
+        game = {key: _text(_mapping(body, "game"), key, 2048) for key in _GAME_KEYS}
+        job = Download(
+            id=job_id,
+            engine=_text(body, "engine", 16),
+            host=_text(body, "host", 32),
+            game=game,
+            source=dict(_mapping(body, "source")),
+            device=_text(body, "device", 128),
+            created=time.time(),
+        )
+        if job.engine == "torrent":
+            return self._submit_torrent(job, body, root)
+        if job.engine != "host":
+            raise JobError("Unknown download kind.", protocol.CODE_BAD_REQUEST)
+        job.url = _text(body, "url")
+        job.share_url = _text(body, "share_url")
+        job.user_agent = _text(body, "user_agent", 512)
+        job.pixeldrain_api_key = _text(body, "pixeldrain_api_key", 256)
+        job.mega_session = _text(body, "mega_session", 4096)
+        if job.host not in HOSTS or _host_of(job.url) != job.host:
+            raise JobError(
+                "The worker downloads Pixeldrain, MEGA and Buzzheavier links only.",
+                protocol.CODE_BAD_REQUEST,
+            )
+        if job.host == "buzzheavier" and not buzzheavier.matches(job.share_url):
+            raise JobError(
+                "share_url must be the Buzzheavier page.", protocol.CODE_BAD_REQUEST
+            )
+        with self._lock:
+            old = self._jobs.get(job_id)
+            if old is not None:
+                if old.state == DONE:
+                    return self._status(old) or {}
+                # The partial file belongs to the host's file, not to the
+                # link, so a new link continues it.
+                self._stop(old, pause=True)
+                job.created, job.bytes, job.total = old.created, old.bytes, old.total
+                job.part_name = old.part_name
+                # Until the old transfer has ended the new one waits: both
+                # would write the same partial file.
+                job.thread = old.thread
+            self._jobs[job_id] = job
+            self._save(job)
+            self._pump()
+            _log.info("Download %s added (%s)", job.id, job.host)
+            return self._status(job) or {}
+
+    def _submit_torrent(
+        self, job: Download, body: Mapping[str, object], root: Path
+    ) -> dict[str, object]:
+        if self.torrents is None:
+            raise JobError(
+                "Torrent downloads are unavailable on this worker.",
+                protocol.CODE_BAD_REQUEST,
+            )
+        try:
+            data = base64.b64decode(
+                _text(body, "torrent", protocol.MAX_TORRENT_BODY_BYTES), validate=True
+            )
+        except (binascii.Error, ValueError):
+            data = b""
+        if not data.startswith(b"d"):
+            raise JobError("torrent is not a torrent.", protocol.CODE_BAD_REQUEST)
+        seed = _mapping(body, "seed")
+        mode = str(seed.get("mode") or "")
+        policy = SeedPolicy(
+            mode if mode in seeding.SEED_MODES else seeding.MODE_ASK,
+            _number(seed.get("ratio")),
+            _number(seed.get("hours")),
+        )
+        with self._lock:
+            old = self._jobs.get(job.id)
+            status = self.torrents.status_for(job.id)
+            if old is not None and status is not None and status["stage"] == "done":
+                return self._status(old) or {}
+            if status is not None:
+                _ = self.torrents.cancel(job.id)
+            self.torrents.set_policy(job.id, policy)
+            try:
+                _ = self.torrents.start(
+                    # The engine allows one download per game. The worker does
+                    # not know the apps' games, so each download is its own.
+                    int.from_bytes(hashlib.sha256(job.id.encode()).digest()[:6]),
+                    job.game["title"],
+                    job.game["version"],
+                    0,
+                    lambda: data,
+                    job_id=job.id,
+                    root=root,
+                )
+            except DownloadError as exc:
+                raise JobError(str(exc), protocol.CODE_BAD_REQUEST) from exc
+            self._jobs[job.id] = job
+            self._save(job)
+            _log.info("Download %s added (torrent)", job.id)
+            return self._status(job) or {}
+
+    def act(
+        self, job_id: str, action: str, body: Mapping[str, object]
+    ) -> dict[str, object]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise JobError("No such download.", protocol.CODE_NOT_FOUND, 404)
+            if job.engine == "torrent":
+                self._act_torrent(job, action, body)
+            elif action == "pause":
+                if job.state in (QUEUED, RUNNING):
+                    self._stop(job, pause=True)
+                    job.state, job.retry_at, job.speed = PAUSED, 0.0, 0.0
+                    self._save(job)
+            elif action == "resume":
+                if job.state in (PAUSED, FAILED, QUEUED):
+                    job.state, job.error = QUEUED, ""
+                    job.retries, job.retry_at = 0, 0.0
+                    self._save(job)
+            elif action == "remove":
+                self._remove_host(job)
+            else:
+                raise JobError("Unknown action.", protocol.CODE_NOT_FOUND, 404)
+            self._pump()
+            return self._status(job) or {"id": job_id, "state": "removed"}
+
+    def _act_torrent(
+        self, job: Download, action: str, body: Mapping[str, object]
+    ) -> None:
+        engine = self.torrents
+        if engine is None:
+            raise JobError("Torrents are unavailable.", protocol.CODE_NOT_FOUND, 404)
+        if action == "pause":
+            _ = engine.pause(job.id)
+        elif action == "resume":
+            if not engine.resume(job.id):
+                raise JobError(
+                    str((engine.status_for(job.id) or {}).get("error") or "")
+                    or "The torrent cannot continue.",
+                    protocol.CODE_WRONG_STATE,
+                    409,
+                )
+        elif action == "remove":
+            _ = engine.remove(job.id)
+            status = engine.status_for(job.id)
+            if status is None or not status.get("queue_removed"):
+                self._forget(job)
+        elif action == "seed":
+            _ = engine.answer_seed(job.id, body.get("seed") is True)
+        elif action == "stop_seeding":
+            _ = engine.stop_seeding(job.id)
+        else:
+            raise JobError("Unknown action.", protocol.CODE_NOT_FOUND, 404)
+
+    def _remove_host(self, job: Download) -> None:
+        busy = job.busy()
+        self._stop(job, pause=False)  # A cancelled transfer deletes its own file.
+        root = self._root()
+        if root is not None:
+            if (
+                job.part_name
+                and not busy
+                and not any(
+                    other is not job and other.part_name == job.part_name
+                    for other in self._jobs.values()
+                )
+            ):
+                _ = delete_part(job.part_name, directory=root)
+            if job.archive:
+                try:
+                    (root / job.archive).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self._forget(job)
+
+    # -- installs ----------------------------------------------------------
+
+    def in_torrents(self, path: str) -> bool:
+        """Whether `path` is a torrent's: it goes with the torrent, never alone."""
+        return any(
+            within(path, [str(root / "torrents")], strictly=True)
+            for root in self.roots()
+        )
+
+    def seeding(self, path: str) -> bool:
+        return self.torrents is not None and self.torrents.is_seeding_path(path)
+
+    def install_started(self, path: str) -> None:
+        if self.torrents is not None and self.in_torrents(path):
+            self.torrents.mark_open(path)
+
+    def install_ended(self, path: str, *, installed: bool) -> None:
+        """An install of `path` is over; an installed download leaves the list."""
+        if self.in_torrents(path):
+            if self.torrents is not None:
+                self.torrents.release(path, installed=installed)
+            self.tick()
+            return
+        if not installed:
+            return
+        with self._lock:
+            for job in list(self._jobs.values()):
+                if job.archive and any(
+                    protocol.real(str(root / job.archive)) == protocol.real(path)
+                    for root in self.roots()
+                ):
+                    self._forget(job)
+
+    # -- work --------------------------------------------------------------
+
+    def tick(self) -> None:
+        """Load once the folder is there, drop what was cleaned, start waiting ones."""
+        with self._lock:
+            self._load()
+            records = self._records()
+            if records is None:
+                return
+            for job in list(self._jobs.values()):
+                if not (records / f"{job.id}.json").exists():
+                    _log.info("Download %s is gone from its folder", job.id)
+                    if job.engine == "torrent" and self.torrents is not None:
+                        _ = self.torrents.stop_seeding(job.id)
+                        _ = self.torrents.remove(job.id)
+                    else:
+                        self._stop(job, pause=False)
+                    _ = self._jobs.pop(job.id, None)
+                elif job.engine == "torrent" and self.torrents is not None:
+                    status = self.torrents.status_for(job.id)
+                    if status is None or (
+                        status.get("installed")
+                        and status.get("seed_state") in ("", "ended")
+                    ):
+                        _ = self.torrents.discard(job.id)
+                        self._forget(job)
+            self._pump()
+
+    def shutdown(self) -> None:
+        """Stop cleanly: partial files and torrents are kept for the next start."""
+        with self._lock:
+            self._closing = True
+            running = [job for job in self._jobs.values() if job.busy()]
+            for job in running:
+                job.signals.pause.set()
+                job.signals.interrupt.set()
+        for job in running:
+            if job.thread is not None:
+                job.thread.join(5)
+        if self.torrents is not None:
+            self.torrents.shutdown()
+
+    def _pump(self) -> None:
+        """Start waiting downloads while there is room. Call with the lock held."""
+        if self._closing:
+            return
+        now = self._clock()
+        active = sum(1 for job in self._jobs.values() if job.busy())
+        waiting = sorted(
+            (
+                job
+                for job in self._jobs.values()
+                if job.engine == "host" and job.state == QUEUED and not job.busy()
+            ),
+            key=lambda job: job.created,
+        )
+        for job in waiting:
+            if active >= self._max_active:
+                return
+            if job.retry_at > now:
+                continue
+            root = self._root(create=True)
+            if root is None:
+                return
+            active += 1
+            job.signals = _Signals()
+            job.state, job.stage, job.error = RUNNING, "downloading", ""
+            job.samples.clear()
+            job.thread = threading.Thread(
+                target=self._run,
+                args=(job, job.signals, root),
+                name=f"download-{job.id[:8]}",
+                daemon=True,
+            )
+            self._save(job)
+            job.thread.start()
+
+    @staticmethod
+    def _stop(job: Download, *, pause: bool) -> None:
+        """Tell a running transfer to stop. It ends by itself shortly after;
+        busy() stays true until then, so nothing starts in its place."""
+        if job.busy():
+            (job.signals.pause if pause else job.signals.cancel).set()
+            job.signals.interrupt.set()
+
+    def _run(self, job: Download, signals: _Signals, root: Path) -> None:
+        try:
+            info = self._probe(job, signals.cancel)
+            with self._lock:
+                job.part_name = resume_part_name(info)
+                job.total = info.size
+                self._save(job)
+            if signals.pause.is_set() or signals.cancel.is_set():
+                if info.close:
+                    info.close()
+                if signals.pause.is_set():
+                    raise DownloadPaused()
+                raise DownloadError("cancelled")
+
+            def progress(current: int, total: int | None) -> None:
+                now = self._clock()
+                with self._lock:
+                    job.bytes, job.total = current, total
+                    job.samples.append((now, current))
+                    while now - job.samples[0][0] > SPEED_WINDOW_SECONDS:
+                        _ = job.samples.pop(0)
+                    start, first = job.samples[0]
+                    job.speed = (current - first) / max(now - start, 0.25)
+
+            def verify() -> None:
+                with self._lock:
+                    job.stage = "verifying"
+
+            path = transfer(
+                info,
+                job.id,
+                signals.cancel,
+                progress,
+                verify,
+                directory=root,
+                pause=signals.pause,
+                limiter=self._limiter,
+                interrupt=signals.interrupt,
+            )
+        except BaseException as exc:
+            self._end(job, signals, exc)
+            return
+        with self._lock:
+            if self._jobs.get(job.id) is not job:
+                # Removed in the moment it finished.
+                path.unlink(missing_ok=True)
+                return
+            job.archive, job.part_name = path.name, ""
+            job.state, job.stage, job.speed = DONE, "done", 0.0
+            job.bytes = job.total = path.stat().st_size if path.exists() else job.bytes
+            job.url = job.share_url = job.user_agent = ""
+            job.pixeldrain_api_key = job.mega_session = ""
+            self._save(job)
+        _log.info("Download %s done", job.id)
+
+    def _end(self, job: Download, signals: _Signals, exc: BaseException) -> None:
+        with self._lock:
+            job.speed = 0.0
+            if signals.cancel.is_set() or self._jobs.get(job.id) is not job:
+                return  # Removed, cleaned away or replaced.
+            if isinstance(exc, DownloadPaused) or signals.pause.is_set():
+                # A stop for shutdown keeps "running" in the record, so the
+                # next start continues it; act() sets PAUSED itself.
+                if job.state == RUNNING and not self._closing:
+                    job.state = QUEUED
+                return
+            job.error = (
+                str(exc)
+                if isinstance(exc, DownloadError)
+                else "Not enough disk space for the download"
+                if isinstance(exc, OSError)
+                and exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1))
+                else "network error"
+            )
+            if not isinstance(exc, DownloadError):
+                # The type only: a message could quote the file-host address.
+                _log.warning("Download %s failed: %s", job.id, type(exc).__name__)
+            if failures.retryable(failures.classify(job.error)) and job.retries < len(
+                RETRY_DELAYS
+            ):
+                job.retry_at = self._clock() + RETRY_DELAYS[job.retries]
+                job.retries += 1
+                job.state = QUEUED
+            else:
+                job.state = FAILED
+            self._save(job)
+
+    # -- status ------------------------------------------------------------
+
+    def _status(self, job: Download) -> dict[str, object] | None:
+        if self._jobs.get(job.id) is not job:
+            return None
+        base: dict[str, object] = {
+            "id": job.id,
+            "engine": job.engine,
+            "host": job.host,
+            "game": job.game,
+            "source": job.source,
+            "device": job.device,
+            "created": job.created,
+            "archive_path": "",
+            "folder_path": "",
+        }
+        if job.engine == "torrent":
+            return self._torrent_status(job, base)
+        root = self._root()
+        return {
+            **base,
+            "state": job.state,
+            "stage": job.stage if job.state == RUNNING else "",
+            "bytes": job.bytes,
+            "total": job.total,
+            "speed": job.speed if job.state == RUNNING else 0.0,
+            "error": job.error,
+            "retry_in": max(0, int(job.retry_at - self._clock()))
+            if job.state == QUEUED and job.retry_at
+            else None,
+            "can_continue": job.host in RESUMABLE_HOSTS,
+            "archive_path": str(root / job.archive) if root and job.archive else "",
+        }
+
+    def _torrent_status(
+        self, job: Download, base: dict[str, object]
+    ) -> dict[str, object] | None:
+        status = self.torrents.status_for(job.id) if self.torrents else None
+        if status is None or status.get("stage") == "cancelled":
+            return None
+        stage = str(status.get("stage") or "")
+        state = {"paused": PAUSED, "done": DONE, "failed": FAILED}.get(stage, RUNNING)
+        if status.get("auto_paused"):
+            state = FAILED
+        keep = (
+            "peers",
+            "upload_speed",
+            "ratio",
+            "ratio_target",
+            "seed_state",
+            "hint",
+            "restarting",
+            "installed",
+            "payload_kind",
+            "archive_path",
+            "folder_path",
+            "speed",
+            "error",
+            "bytes",
+            "total",
+        )
+        return {
+            **base,
+            **{key: status.get(key) for key in keep},
+            "state": state,
+            "stage": stage,
+            "retry_in": None,
+            "can_continue": True,
         }
 
 
-@dataclass(frozen=True)
-class _Request:
-    id: str
-    host: str
-    url: str
-    share_url: str
-    user_agent: str
-    directory: str  # resolved, written to
-    requested_directory: str  # as the app named it, reported back
-    rate: float
-    pixeldrain_api_key: str
-    mega_session: str
+def _read_record(path: Path) -> Download | None:
+    try:
+        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    data = cast(dict[str, object], value)
+    job_id, engine = data.get("id"), data.get("engine")
+    if (
+        not isinstance(job_id, str)
+        or not _ID_RE.fullmatch(job_id)
+        or path.stem != job_id
+        or engine not in ("host", "torrent")
+    ):
+        return None
+    job = Download(id=job_id, engine=str(engine))
+    for key in Download.SAVED[2:]:
+        wanted = cast(object, getattr(job, key))
+        found = data.get(key)
+        if key == "total":
+            job.total = found if isinstance(found, int) else None
+        elif isinstance(wanted, float) and isinstance(found, int | float):
+            setattr(job, key, float(found))
+        elif type(found) is type(wanted):
+            setattr(job, key, found)
+    # Names only: a changed record must not point outside the folder.
+    job.archive = os.path.basename(job.archive)
+    job.part_name = os.path.basename(job.part_name)
+    return job
 
 
 def _text(body: Mapping[str, object], key: str, limit: int = 8192) -> str:
@@ -116,13 +768,23 @@ def _text(body: Mapping[str, object], key: str, limit: int = 8192) -> str:
         return ""
     if not isinstance(value, str) or len(value) > limit:
         raise JobError(f"{key} must be a string.", protocol.CODE_BAD_REQUEST)
-    return value
+    return (
+        value if _NAME_RE.fullmatch(value) else re.sub(r"[\x00-\x1f\x7f]", " ", value)
+    )
 
 
-def _rate(body: Mapping[str, object]) -> float:
-    value = body.get("rate", 0)
-    if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
-        raise JobError("rate must be a number.", protocol.CODE_BAD_REQUEST)
+def _mapping(body: Mapping[str, object], key: str) -> Mapping[str, object]:
+    value = body.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise JobError(f"{key} must be an object.", protocol.CODE_BAD_REQUEST)
+    return cast(Mapping[str, object], value)
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+        return None
     return float(value)
 
 
@@ -136,246 +798,14 @@ def _host_of(url: str) -> str:
     return ""
 
 
-class DownloadJobs:
-    def __init__(
-        self,
-        config: WorkerConfig,
-        *,
-        clock: Callable[[], float] = time.monotonic,
-        probe: Callable[[_Request, threading.Event], FileInfo] | None = None,
-    ) -> None:
-        self.config: WorkerConfig = config
-        self._clock: Callable[[], float] = clock
-        self._probe: Callable[[_Request, threading.Event], FileInfo] = probe or _probe
-        self._lock: threading.Lock = threading.Lock()
-        self._jobs: dict[str, Download] = {}
-        self._starting: set[str] = set()
-
-    # -- requests ---------------------------------------------------------
-
-    def start(self, body: Mapping[str, object]) -> Download:
-        request = self._request(body)
-        with self._lock:
-            if request.id in self._starting:
-                raise JobError(
-                    "The download is already starting.", protocol.CODE_BUSY, 409
-                )
-            self._starting.add(request.id)
-            previous = self._jobs.get(request.id)
-        try:
-            return self._start(request, previous)
-        finally:
-            with self._lock:
-                self._starting.discard(request.id)
-
-    def _start(self, request: _Request, previous: Download | None) -> Download:
-        if previous is not None and previous.thread is not None:
-            # The app restarted this download (after its own restart, or a
-            # pause and resume): stop the earlier run first, keeping its
-            # partial file, so two runs never write one file.
-            previous.signals.pause.set()
-            previous.signals.interrupt.set()
-            previous.thread.join(REPLACE_WAIT_SECONDS)
-            if previous.thread.is_alive():
-                raise JobError(
-                    "The download's earlier run is still stopping.",
-                    protocol.CODE_BUSY,
-                    409,
-                )
-        now = self._clock()
-        job = Download(
-            id=request.id,
-            host=request.host,
-            directory=request.requested_directory,
-            started=now,
-            polled=now,
-        )
-        job.limiter.set_rate(request.rate)
-        thread = threading.Thread(
-            target=self._run,
-            args=(job, request),
-            name=f"download-{job.id}",
-            daemon=True,
-        )
-        job.thread = thread
-        with self._lock:
-            self._jobs[job.id] = job
-        thread.start()
-        _log.info("Download %s started (%s)", job.id, job.host)
-        return job
-
-    def status(self, job_id: str) -> dict[str, object]:
-        with self._lock:
-            job = self._job_locked(job_id)
-            job.polled = self._clock()
-            return job.status()
-
-    def pause(self, job_id: str) -> dict[str, object]:
-        return self._stop(job_id, pause=True)
-
-    def cancel(self, job_id: str) -> dict[str, object]:
-        return self._stop(job_id, pause=False)
-
-    def set_rate(self, job_id: str, body: Mapping[str, object]) -> dict[str, object]:
-        rate = _rate(body)
-        with self._lock:
-            job = self._job_locked(job_id)
-            job.polled = self._clock()
-            job.limiter.set_rate(rate)
-            return job.status()
-
-    def expire(self) -> None:
-        now = self._clock()
-        with self._lock:
-            for job in list(self._jobs.values()):
-                if job.state == RUNNING and now - job.polled > ABANDON_SECONDS:
-                    _log.warning("Download %s was not polled; pausing it", job.id)
-                    job.signals.pause.set()
-                    job.signals.interrupt.set()
-                elif job.state in ENDED and now - job.ended > KEEP_ENDED_SECONDS:
-                    del self._jobs[job.id]
-
-    # -- work -------------------------------------------------------------
-
-    def _run(self, job: Download, request: _Request) -> None:
-        signals = job.signals
-        try:
-            info = self._probe(request, signals.cancel)
-            with self._lock:
-                job.part_name = resume_part_name(info)
-                job.stage = "downloading"
-            if signals.pause.is_set() or signals.cancel.is_set():
-                if info.close:
-                    info.close()
-                if signals.pause.is_set():
-                    raise DownloadPaused()
-                raise DownloadError("cancelled")
-
-            def progress(current: int, total: int | None) -> None:
-                with self._lock:
-                    job.bytes, job.total = current, total
-
-            def verify() -> None:
-                with self._lock:
-                    job.stage = "verifying"
-
-            path = transfer(
-                info,
-                job.id,
-                signals.cancel,
-                progress,
-                verify,
-                directory=Path(request.directory),
-                pause=signals.pause,
-                limiter=job.limiter,
-                interrupt=signals.interrupt,
-            )
-        except BaseException as exc:
-            self._end(job, exc)
-            return
-        with self._lock:
-            # In the app's own spelling of the folder (it may reach the
-            # files through a link the worker resolves).
-            job.archive_path = os.path.join(request.requested_directory, path.name)
-            job.part_name = ""
-            job.state, job.stage, job.ended = DONE, "done", self._clock()
-        _log.info("Download %s done", job.id)
-
-    def _end(self, job: Download, exc: BaseException) -> None:
-        signals = job.signals
-        with self._lock:
-            job.ended = self._clock()
-            if isinstance(exc, DownloadPaused) or signals.pause.is_set():
-                job.state, job.stage = PAUSED, "paused"
-            elif signals.cancel.is_set() or str(exc) == "cancelled":
-                job.state, job.stage, job.part_name = CANCELLED, "cancelled", ""
-            else:
-                job.state, job.stage = FAILED, "failed"
-                job.error = (
-                    str(exc)
-                    if isinstance(exc, DownloadError)
-                    else "Not enough disk space for the download"
-                    if isinstance(exc, OSError)
-                    and exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1))
-                    else "network error"
-                )
-        if job.state == FAILED and not isinstance(exc, DownloadError):
-            # The type only: a message could quote the file-host address.
-            _log.warning("Download %s failed: %s", job.id, type(exc).__name__)
-
-    def _stop(self, job_id: str, *, pause: bool) -> dict[str, object]:
-        with self._lock:
-            job = self._job_locked(job_id)
-            job.polled = self._clock()
-            if job.state == RUNNING:
-                (job.signals.pause if pause else job.signals.cancel).set()
-                job.signals.interrupt.set()
-            return job.status()
-
-    def _job_locked(self, job_id: str) -> Download:
-        job = self._jobs.get(job_id)
-        if job is None:
-            raise JobError("No such download.", protocol.CODE_NOT_FOUND, 404)
-        return job
-
-    def _request(self, body: Mapping[str, object]) -> _Request:
-        job_id = _text(body, "id", 128)
-        if not _ID_RE.fullmatch(job_id):
-            raise JobError("id is not a download id.", protocol.CODE_BAD_REQUEST)
-        host = _text(body, "host", 32)
-        url = _text(body, "url")
-        if host not in HOSTS or _host_of(url) != host:
-            raise JobError(
-                "The worker downloads Pixeldrain, MEGA and Buzzheavier links only.",
-                protocol.CODE_BAD_REQUEST,
-            )
-        share_url = _text(body, "share_url")
-        if host == "buzzheavier" and not buzzheavier.matches(share_url):
-            raise JobError(
-                "share_url must be the Buzzheavier page.", protocol.CODE_BAD_REQUEST
-            )
-        directory = _text(body, "directory", 4096)
-        if not directory or not os.path.isabs(directory):
-            raise JobError(
-                "directory must be an absolute path.", protocol.CODE_BAD_REQUEST
-            )
-        if not within(directory, self.config.archive_roots()):
-            raise JobError(
-                f"{directory} is not in a folder this worker serves.",
-                protocol.CODE_PATH_REFUSED,
-                403,
-            )
-        if not os.path.isdir(directory):
-            raise JobError(f"{directory} was not found.", protocol.CODE_NOT_FOUND, 404)
-        return _Request(
-            id=job_id,
-            host=host,
-            url=url,
-            share_url=share_url,
-            user_agent=_text(body, "user_agent", 512),
-            directory=os.path.realpath(directory),
-            requested_directory=os.path.normpath(directory),
-            rate=_rate(body),
-            pixeldrain_api_key=_text(body, "pixeldrain_api_key", 256),
-            mega_session=_text(body, "mega_session", 4096),
-        )
-
-
-def _probe(request: _Request, cancel: threading.Event) -> FileInfo:
+def _probe(job: Download, cancel: threading.Event) -> FileInfo:
     # Explicit credentials: the worker has no settings of its own.
-    if request.host == "pixeldrain":
+    if job.host == "pixeldrain":
         return pixeldrain.probe(
-            request.url,
-            api_key=request.pixeldrain_api_key,
-            user_agent=request.user_agent,
+            job.url, api_key=job.pixeldrain_api_key, user_agent=job.user_agent
         )
-    if request.host == "mega":
+    if job.host == "mega":
         return mega.probe(
-            request.url,
-            cancel,
-            user_agent=request.user_agent,
-            sid=request.mega_session,
+            job.url, cancel, user_agent=job.user_agent, sid=job.mega_session
         )
-    return buzzheavier.probe(
-        request.url, request.share_url, user_agent=request.user_agent
-    )
+    return buzzheavier.probe(job.url, job.share_url, user_agent=job.user_agent)

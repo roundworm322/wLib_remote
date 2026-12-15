@@ -10,6 +10,11 @@ line):
     WLIB_WORKER_FOLDERS     library folders to serve, os.pathsep-separated,
                             at the same paths the apps use (required)
     WLIB_WORKER_INBOX       further folders to read archives from (optional)
+    WLIB_WORKER_DOWNLOADS   the folder downloads on the worker go into
+                            (default: the first inbox folder; "off" for none)
+    WLIB_WORKER_MAX_DOWNLOADS   file-host downloads at the same time (default 2)
+    WLIB_WORKER_DOWNLOAD_LIMIT  KiB/s for file hosts and for torrents, each
+                            (default 0: no limit)
     WLIB_WORKER_MOUNTS      mount points that must be mounted before the
                             folders below them are used (optional)
     WLIB_WORKER_BIND        address to listen on (default 127.0.0.1)
@@ -25,9 +30,14 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import ssl
 import sys
 import tempfile
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from core.downloads.torrents import TorrentSupervisor
 
 DEFAULT_PORT = 7841
 
@@ -81,6 +91,52 @@ def tls_context(cert: str, key: str) -> tuple[ssl.SSLContext, str]:
     return context, fingerprint(ssl.PEM_cert_to_DER_cert(first))
 
 
+def _number(name: str, default: int, low: int, high: int) -> int | None:
+    """A whole number from the environment; None when it is not one in range."""
+    try:
+        value = int((os.environ.get(name) or "").strip() or default)
+    except ValueError:
+        return None
+    return value if low <= value <= high else None
+
+
+def _torrent_engine() -> object:
+    """The app's torrent supervisor, running its helper from this package."""
+    import importlib.util
+
+    if importlib.util.find_spec("libtorrent") is None:
+        return None
+    from core.downloads import torrents
+
+    def command() -> tuple[list[str], dict[str, str]]:
+        # The helper is this package again, wherever the worker was started.
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return [sys.executable, "-m", "worker", "--torrent-helper"], {
+            **os.environ,
+            "PYTHONPATH": here,
+        }
+
+    limit = _number("WLIB_WORKER_DOWNLOAD_LIMIT", 0, 0, 10**9) or 0
+    engine = torrents.TorrentSupervisor(
+        command,
+        options=lambda: {"download_kib": limit, "upload_kib": 0},
+    )
+    # The install code asks this module-level engine what is seeding.
+    torrents.supervisor = engine
+    return engine
+
+
+def _stop_on_signals() -> None:
+    """End like Ctrl+C on SIGTERM too. As a container's first process the
+    worker would otherwise ignore it, and `docker stop` would wait and kill."""
+
+    def stop(*_args: object) -> None:
+        raise KeyboardInterrupt
+
+    _ = signal.signal(signal.SIGTERM, stop)
+    _ = signal.signal(signal.SIGINT, stop)
+
+
 def _read_token(path: str) -> str:
     with open(path, encoding="utf-8") as handle:
         return handle.read().strip()
@@ -88,6 +144,7 @@ def _read_token(path: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     del argv
+    _stop_on_signals()
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
@@ -98,8 +155,10 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["WLIB_DATA_DIR"] = tempfile.mkdtemp(prefix="wlib-worker-")
 
     from worker.common import WorkerConfig
+    from worker.downloads import DEFAULT_ACTIVE, Downloads
     from worker.jobs import JobManager, configured_folders
     from worker.server import WorkerServer
+    from core.remote.protocol import within
 
     token_file = (os.environ.get("WLIB_WORKER_TOKEN_FILE") or "").strip()
     if not token_file:
@@ -136,6 +195,26 @@ def main(argv: list[str] | None = None) -> int:
             "WLIB_WORKER_INBOX_INSTALLED must be a folder name (no slashes) or 'keep'."
         )
         return 2
+    raw_downloads = (os.environ.get("WLIB_WORKER_DOWNLOADS") or "").strip()
+    if raw_downloads.lower() == "off":
+        downloads_folder = ""
+    elif raw_downloads:
+        downloads_folder = os.path.abspath(raw_downloads)
+        if any(within(downloads_folder, [f]) for f in folders):
+            log.error("WLIB_WORKER_DOWNLOADS must not be inside a library folder.")
+            return 2
+        if downloads_folder not in inbox:
+            inbox.append(downloads_folder)  # "From NAS" lists it too.
+    else:
+        downloads_folder = inbox[0] if inbox else ""
+    max_downloads = _number("WLIB_WORKER_MAX_DOWNLOADS", DEFAULT_ACTIVE, 1, 10)
+    limit = _number("WLIB_WORKER_DOWNLOAD_LIMIT", 0, 0, 10**9)
+    if max_downloads is None or limit is None:
+        log.error(
+            "WLIB_WORKER_MAX_DOWNLOADS must be 1 to 10, and"
+            + " WLIB_WORKER_DOWNLOAD_LIMIT a number of KiB/s."
+        )
+        return 2
     bind = (os.environ.get("WLIB_WORKER_BIND") or "127.0.0.1").strip()
     try:
         port = int(os.environ.get("WLIB_WORKER_PORT") or DEFAULT_PORT)
@@ -166,15 +245,22 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     _guard_database()
-    jobs = JobManager(
-        WorkerConfig(
-            folders=folders,
-            inbox=inbox,
-            inbox_depth=depth,
-            installed_folder=installed,
-            mounts=mounts,
-        )
+    from core.downloads import roots
+
+    config = WorkerConfig(
+        folders=folders,
+        inbox=inbox,
+        inbox_depth=depth,
+        installed_folder=installed,
+        mounts=mounts,
+        downloads=downloads_folder,
     )
+    engine = cast("TorrentSupervisor | None", _torrent_engine())
+    downloads = Downloads(
+        config, torrents=engine, max_active=max_downloads, limit_kib=limit
+    )
+    roots.fixed_roots = downloads.roots
+    jobs = JobManager(config, downloads=downloads)
     missing = jobs.config.unavailable()
     if missing:
         # A locked dataset or a share not mounted yet: those folders are
@@ -187,12 +273,20 @@ def main(argv: list[str] | None = None) -> int:
     log.info("wLib install worker on %s:%s for %s", bind, port, ", ".join(folders))
     if inbox:
         log.info("Inbox folders: %s", ", ".join(inbox))
+    if downloads_folder:
+        log.info(
+            "Downloads go into %s (torrents: %s)",
+            downloads_folder,
+            "yes" if engine is not None else "no, libtorrent is missing",
+        )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
+        downloads.shutdown()
+        log.info("Stopped")
     return 0
 
 

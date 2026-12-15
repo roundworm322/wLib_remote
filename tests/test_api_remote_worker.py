@@ -30,6 +30,7 @@ def test_settings_start_off_and_never_return_the_token(bridge):
     assert bridge.get_remote_worker() == {
         "success": True,
         "enabled": False,
+        "downloads": True,
         "url": "",
         "token_set": False,
         "cert_sha256": "",
@@ -40,6 +41,7 @@ def test_settings_start_off_and_never_return_the_token(bridge):
     assert saved == {
         "success": True,
         "enabled": False,
+        "downloads": True,
         "url": "http://192.168.1.10:7841",
         "token_set": True,
         "cert_sha256": "",

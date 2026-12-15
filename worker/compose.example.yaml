@@ -26,13 +26,13 @@ services:
       # manager's output folder). Empty: no inbox.
       WLIB_WORKER_INBOX: ${WLIB_INBOX_PATH:-}
       WLIB_WORKER_INBOX_DEPTH: ${WLIB_INBOX_DEPTH:-2}
+      # Optional: where the worker's own downloads go (Pixeldrain, MEGA,
+      # Buzzheavier, RPDL). Empty: the inbox folder above; "off": none.
+      WLIB_WORKER_DOWNLOADS: ${WLIB_DOWNLOADS_PATH:-}
       # Where installed inbox archives go, inside the inbox folder; "keep"
       # leaves them in place.
       WLIB_WORKER_INBOX_INSTALLED: ${WLIB_INBOX_INSTALLED:-wlib-installed}
-      # Optional: mount points that must be mounted before the folders below
-      # them are served (README, Configuration). Inside a container this
-      # works only for mounts that appear under a bind mount with
-      # `propagation: rslave`, not for the bind mount's own target.
+      # Only for storage that can be absent while this runs; see the README.
       WLIB_WORKER_MOUNTS: ${WLIB_MOUNTS:-}
       # Optional https (recommended): the certificate and key inside the
       # container (see the TLS volume below). Empty: plain http.

@@ -965,8 +965,8 @@ export interface DownloadJobDetails {
   /** "", "awaiting_answer", "seeding" or "ended". */
   seed_state?: string;
   archive_path?: string;
-  /** The install worker on the NAS fetches this file-host download. */
-  on_worker?: boolean;
+  /** The device that handed a NAS download over. */
+  device?: string;
   folder_path?: string;
   payload_kind?: "archive" | "folder" | "";
   installed?: boolean;
@@ -979,6 +979,8 @@ export interface DownloadJobSource { site?: DownloadSite; label?: string; sectio
 export interface DownloadQueueJob {
   job_id: string;
   kind: "host" | "torrent" | "browser";
+  /** The install worker owns this download: it runs on the NAS, not here. */
+  on_nas?: boolean;
   game_id: number;
   game_wishlisted?: boolean;
   title: string;
@@ -1114,7 +1116,18 @@ export interface ArchiveInstallStatus {
 }
 
 /** Install worker settings (this device only); the token itself never comes back. */
+/** What the install worker can download, asked when the picker opens. */
+export interface NasDownloads extends ApiBasicResponse {
+  configured?: boolean;
+  /** New downloads start on the NAS unless the user picks this device. */
+  default?: boolean;
+  /** "" when the worker has no downloads folder or did not answer. */
+  folder?: string;
+  hosts?: string[];
+  torrents?: boolean;
+}
 export interface RemoteWorkerSettings extends ApiBasicResponse {
+  downloads?: boolean;
   enabled?: boolean;
   url?: string;
   token_set?: boolean;
@@ -1123,6 +1136,7 @@ export interface RemoteWorkerSettings extends ApiBasicResponse {
 }
 
 export interface RemoteWorkerSettingsInput {
+  downloads?: boolean;
   enabled?: boolean;
   url?: string;
   token?: string;
@@ -1131,6 +1145,7 @@ export interface RemoteWorkerSettingsInput {
 }
 
 export interface RemoteWorkerTestResult extends ApiBasicResponse {
+  downloads?: { folder: string; hosts: string[]; torrents: boolean };
   error_code?: string;
   /** On a certificate error: the fingerprint the address presented, to compare with the worker's log. */
   fingerprint?: string;
@@ -3950,8 +3965,9 @@ class ApiService {
     return this.invoke<ApiBasicResponse>("close_update_download_links", gameId);
   }
   /** Adds the mirror to the download queue; `replaces` is a failed download's id. */
-  async startUpdateDownload(gameId: number, linkId: string, replaces: string | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
-    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_update_download", gameId, linkId, replaces);
+  /** `onNas`: true on the NAS, false on this device, null as set in Settings. */
+  async startUpdateDownload(gameId: number, linkId: string, replaces: string | null = null, onNas: boolean | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
+    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_update_download", gameId, linkId, replaces, onNas);
   }
   /** A mirror of a mod build ("Get mod from thread"); it may run beside the game's own download. */
   async startModDownload(gameId: number, linkId: string, replaces: string | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
@@ -3988,8 +4004,8 @@ class ApiService {
   async findRpdlTorrents(gameId: number, version = "", refresh = false): Promise<RpdlSearchResponse> {
     return this.invoke<RpdlSearchResponse>("find_rpdl_torrents", gameId, version, refresh);
   }
-  async startRpdlDownload(gameId: number, torrentId: number, version = "", replaces: string | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
-    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_rpdl_download", gameId, torrentId, version, replaces);
+  async startRpdlDownload(gameId: number, torrentId: number, version = "", replaces: string | null = null, onNas: boolean | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
+    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_rpdl_download", gameId, torrentId, version, replaces, onNas);
   }
   async saveRpdlTorrent(torrentId: number, folder: string): Promise<RpdlTorrentExportResponse> {
     return this.invoke<RpdlTorrentExportResponse>("save_rpdl_torrent", torrentId, folder);
@@ -4032,6 +4048,10 @@ class ApiService {
 
   async getArchiveInstallStatus(): Promise<ArchiveInstallStatus> {
     return this.invoke<ArchiveInstallStatus>("get_archive_install_status");
+  }
+
+  async getNasDownloads(): Promise<NasDownloads> {
+    return this.invoke<NasDownloads>("get_nas_downloads");
   }
 
   async getRemoteWorker(): Promise<RemoteWorkerSettings> {

@@ -342,6 +342,7 @@
     "choice"
   ],
   "get_move_status": [],
+  "get_nas_downloads": [],
   "get_onboarding_state": [],
   "get_performance_tools": [
     "refresh"
@@ -842,13 +843,15 @@
     "game_id",
     "torrent_id",
     "version",
-    "replaces"
+    "replaces",
+    "on_nas"
   ],
   "start_storage_scan": [],
   "start_update_download": [
     "game_id",
     "link_id",
-    "replaces"
+    "replaces",
+    "on_nas"
   ],
   "start_web_media_conversion": [
     "game_id"

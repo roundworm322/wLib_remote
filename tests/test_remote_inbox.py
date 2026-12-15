@@ -12,6 +12,7 @@ import core.database as database
 from core.remote import client as remote_client
 from core.remote.client import WorkerClient, inspect_on_worker, nas_archives
 from worker import inbox as worker_inbox
+from worker.downloads import Downloads
 from worker.common import JobError, WorkerConfig
 from worker.jobs import JobManager
 from worker.server import WorkerServer
@@ -102,31 +103,40 @@ def test_listing_shows_each_archive_once(config, inbox_dir, tmp_path):
 
 def test_inspect_reads_the_archive_on_the_worker(config, inbox_dir, lib, tmp_path):
     archive = _zip(inbox_dir / "Alpha-1.0.zip")
-    assert worker_inbox.inspect(config, {"path": str(archive)}) == {
+    assert worker_inbox.inspect(config, Downloads(config), {"path": str(archive)}) == {
         "success": True,
+        "source_kind": "archive",
         "entry_path": str(archive),
         "tool_error": "",
+        "torrent_source": False,
+        "torrent_seeding": False,
     }
     (inbox_dir / "Gamma.part2.rar").write_bytes(b"Rar!")
-    missing = worker_inbox.inspect(config, {"path": str(inbox_dir / "Gamma.part2.rar")})
+    missing = worker_inbox.inspect(
+        config, Downloads(config), {"path": str(inbox_dir / "Gamma.part2.rar")}
+    )
     assert missing["success"] is False
     assert missing["error_code"] == "parts_missing"
     (inbox_dir / "readme.txt").write_text("x")
     assert (
-        worker_inbox.inspect(config, {"path": str(inbox_dir / "readme.txt")})["success"]
+        worker_inbox.inspect(
+            config, Downloads(config), {"path": str(inbox_dir / "readme.txt")}
+        )["success"]
         is False
     )
-    assert worker_inbox.inspect(config, {"path": str(inbox_dir / "gone.zip")}) == {
+    assert worker_inbox.inspect(
+        config, Downloads(config), {"path": str(inbox_dir / "gone.zip")}
+    ) == {
         "success": False,
         "error": "Archive file was not found.",
     }
     outside = _zip(tmp_path / "elsewhere" / "Other.zip")
     for path in (str(outside), str(inbox_dir / ".." / "elsewhere" / "Other.zip")):
         with pytest.raises(JobError) as caught:
-            _ = worker_inbox.inspect(config, {"path": path})
+            _ = worker_inbox.inspect(config, Downloads(config), {"path": path})
         assert caught.value.code == "path_refused"
     with pytest.raises(JobError):
-        _ = worker_inbox.inspect(config, {"path": "relative.zip"})
+        _ = worker_inbox.inspect(config, Downloads(config), {"path": "relative.zip"})
 
 
 def test_inbox_over_http_and_through_the_client(worker, inbox_dir, monkeypatch):
@@ -339,5 +349,7 @@ def test_parts_outside_the_served_folders_are_refused(config, inbox_dir, tmp_pat
     (inbox_dir / "Gamma.part1.rar").symlink_to(elsewhere / "Gamma.part1.rar")
     (inbox_dir / "Gamma.part2.rar").write_bytes(b"Rar!")
     with pytest.raises(JobError) as caught:
-        _ = worker_inbox.inspect(config, {"path": str(inbox_dir / "Gamma.part2.rar")})
+        _ = worker_inbox.inspect(
+            config, Downloads(config), {"path": str(inbox_dir / "Gamma.part2.rar")}
+        )
     assert caught.value.code == "path_refused"

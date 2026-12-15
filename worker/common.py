@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
+
+from core.downloads.roots import SUBFOLDER
 
 
 class JobError(Exception):
@@ -20,8 +23,8 @@ class JobError(Exception):
 class WorkerConfig:
     # Library folders the worker installs into (as the app names them).
     folders: list[str]
-    # Further folders it may read archives from and download into (a
-    # download manager's output folder, the apps' download folder).
+    # Further folders it may read archives from (a download manager's
+    # output folder).
     inbox: list[str] = field(default_factory=list)
     # Folder levels of an inbox folder that "From NAS" lists (1: only its
     # own files).
@@ -30,21 +33,28 @@ class WorkerConfig:
     # "" leaves them where they are.
     installed_folder: str = "wlib-installed"
     # Mount points that must be mounted before folders at or below them are
-    # used (an encrypted dataset that is still locked, a share not yet
-    # mounted): writing to the bare mount point would fill the wrong disk.
+    # used (a share not mounted yet, an encrypted dataset still locked):
+    # writing to the bare mount point would fill the wrong disk.
     mounts: list[str] = field(default_factory=list)
+    # The folder the worker's own downloads go into (always one of `inbox`);
+    # "" turns downloads on the worker off.
+    downloads: str = ""
 
     def available(self, folder: str) -> bool:
         """Whether a configured folder can be used now."""
         try:
-            if not os.path.isdir(folder):
-                return False
             for mount in self.mounts:
-                if _at_or_below(folder, mount) and not os.path.ismount(mount):
-                    return False
+                if _at_or_below(folder, mount):
+                    # Walking into it first: a mount that appears inside a
+                    # container's bind mount (or an automount) is only made
+                    # when something enters it, not by a plain stat.
+                    with os.scandir(mount):
+                        pass
+                    if not os.path.ismount(mount):
+                        return False
+            return os.path.isdir(folder)
         except OSError:
             return False
-        return True
 
     def served(self) -> list[str]:
         """The library folders that are there now (checked on each call)."""
@@ -60,6 +70,13 @@ class WorkerConfig:
 
     def archive_roots(self) -> list[str]:
         return [*self.served(), *self.inboxes()]
+
+    def downloads_root(self) -> Path | None:
+        """wLib's own subfolder of the downloads folder, or None when the
+        downloads folder is not set or not there. Creates nothing."""
+        if not self.downloads or not self.available(self.downloads):
+            return None
+        return Path(self.downloads) / SUBFOLDER
 
 
 def _at_or_below(folder: str, mount: str) -> bool:

@@ -18,7 +18,6 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
 from os.path import expanduser
 from pathlib import Path
 from typing import cast, final
@@ -45,47 +44,6 @@ MEGA_HOSTS = ("mega.nz", "www.mega.nz", "mega.co.nz", "www.mega.co.nz")
 # Hosts that can continue a file from a byte position.
 RESUMABLE_HOSTS = ("pixeldrain", "buzzheavier", "dlsite")
 SPEED_WINDOW_SECONDS = 3.0
-
-# Hosts an install worker can fetch from once the app resolved the link.
-WORKER_HOSTS = ("pixeldrain", "mega", "buzzheavier")
-
-
-@dataclass(frozen=True)
-class RemoteDownload:
-    """One file-host transfer, as handed to the install worker."""
-
-    job_id: str
-    host: str
-    url: str
-    share_url: str
-    user_agent: str
-    directory: Path
-    cancel: threading.Event
-    pause: threading.Event
-    interrupt: threading.Event
-    rate: Callable[[], float]
-    progress: Callable[[int, int | None], None]
-    stage: Callable[[str], None]
-    part: Callable[[str], None]
-
-
-# Set by core.remote.client: runs a transfer on the install worker and
-# returns the file it published, or None when the worker does not serve the
-# download folder (the transfer then runs here). Raises DownloadError or
-# DownloadPaused like `transfer()`.
-remote_transfer: Callable[[RemoteDownload], Path | None] | None = None
-# Set by core.remote.client: whether this device uses an install worker.
-# Then other devices' downloads may write partial files in the same folders
-# through the worker, so cleanup keeps any written to lately.
-uses_worker: Callable[[], bool] | None = None
-SHARED_PART_GRACE_SECONDS = 15 * 60
-# Partial files in a folder the worker serves stay this long since their
-# last write (any device's paused download may continue them).
-SERVED_PART_KEEP_SECONDS = 30 * 86400
-# Set by core.remote.client: whether a folder is one the worker serves (as
-# far as this device knows). Partial files there may be any device's paused
-# download, so cleanup leaves them for SERVED_PART_KEEP_SECONDS.
-worker_serves: Callable[[str], bool] | None = None
 
 # Outcomes (what the queue reads)
 IDLE = "idle"
@@ -187,8 +145,6 @@ class _Job:
         self.signals = _Signals()
         self.thread: threading.Thread | None = None
         self.samples: deque[tuple[float, int]] = deque()
-        # The install worker runs this job's transfer.
-        self.on_worker = False
 
     def snapshot(self) -> dict[str, object]:
         return {
@@ -207,7 +163,6 @@ class _Job:
             "can_continue": self.can_continue,
             "resolved": bool(self.url),
             "archive_parts": list(self.archive_parts),
-            "on_worker": self.on_worker,
         }
 
 
@@ -324,6 +279,18 @@ class DownloadManager:
                 return None, ""
             address = job.url if _keep_address(job.host, job.url) else ""
             return job.snapshot(), address
+
+    def handoff(self, job_id: str) -> dict[str, str] | None:
+        """A resolved link for the install worker to fetch; never saved or logged."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or not job.url:
+                return None
+            return {
+                "url": job.url,
+                "share_url": job.share_url,
+                "user_agent": job.user_agent,
+            }
 
     def restore_address(self, job_id: str, address: str) -> bool:
         with self._lock:
@@ -491,18 +458,6 @@ class DownloadManager:
                     job.outcome, job.stage = RUNNING, "downloading"
             if signals.pause.is_set():
                 raise DownloadPaused()
-            remote = (
-                self._run_remote(job, signals, target_dir)
-                if job.host in WORKER_HOSTS and remote_transfer is not None
-                else None
-            )
-            if remote is not None:
-                with self._lock:
-                    job.archive_path = str(remote)
-                    job.part_name = ""
-                    if job.signals is signals:
-                        job.outcome, job.stage, job.speed = DONE, "done", 0.0
-                return
             if job.host == "dlsite":
                 path = self._run_parts(job, signals, target_dir)
                 with self._lock:
@@ -558,55 +513,6 @@ class DownloadManager:
             job.archive_path = str(path)
             if job.signals is signals:
                 job.outcome, job.stage, job.speed = DONE, "done", 0.0
-
-    def _run_remote(
-        self, job: _Job, signals: _Signals, target_dir: Path
-    ) -> Path | None:
-        hook = remote_transfer
-        if hook is None:
-            return None
-
-        def stage(name: str) -> None:
-            with self._lock:
-                if job.signals is signals:
-                    if name == "downloading" and job.stage != name:
-                        job.samples.clear()
-                    job.stage = name
-
-        def part(name: str) -> None:
-            with self._lock:
-                if job.signals is signals and name:
-                    job.part_name = name
-                    job.can_continue = True
-
-        def progress(current: int, total: int | None) -> None:
-            self._record_progress(job, current, total)
-
-        with self._lock:
-            url, share_url, user_agent = job.url, job.share_url, job.user_agent
-        request = RemoteDownload(
-            job_id=job.id,
-            host=job.host,
-            url=url,
-            share_url=share_url,
-            user_agent=user_agent,
-            directory=target_dir,
-            cancel=signals.cancel,
-            pause=signals.pause,
-            interrupt=signals.interrupt,
-            rate=lambda: self._limiter.rate,
-            progress=progress,
-            stage=stage,
-            part=part,
-        )
-        with self._lock:
-            job.on_worker = True
-        try:
-            path = hook(request)
-        finally:
-            with self._lock:
-                job.on_worker = False
-        return path
 
     def _record_progress(self, job: _Job, current: int, total: int | None) -> None:
         now = time.monotonic()
@@ -775,24 +681,12 @@ class DownloadManager:
         """
         now = now if now is not None else time.time()
         keep = set(keep_parts)
-        try:
-            shared = uses_worker is not None and uses_worker()
-        except Exception:
-            shared = True
-
-        def served(root: Path) -> bool:
-            try:
-                return worker_serves is not None and worker_serves(str(root))
-            except Exception:
-                return True
-
         with self._lock:
             protected = set(self._open_archives)
             keep.update(job.part_name for job in self._jobs.values() if job.part_name)
         for root in roots.known_roots():
             if not roots.is_available(root) or not root.is_dir():
                 continue
-            keep_all_parts = shared and served(root)
             try:
                 entries = list(root.iterdir())
             except OSError:
@@ -806,18 +700,7 @@ class DownloadManager:
                     ):
                         continue
                     if path.suffix == ".part":
-                        if keep_all_parts:
-                            if (
-                                path.name not in keep
-                                and path.stat().st_mtime
-                                < now - SERVED_PART_KEEP_SECONDS
-                            ):
-                                path.unlink()
-                            continue
-                        if path.name not in keep and not (
-                            shared
-                            and path.stat().st_mtime > now - SHARED_PART_GRACE_SECONDS
-                        ):
+                        if path.name not in keep:
                             path.unlink()
                     elif (
                         archive_suffix(path.name)

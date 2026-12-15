@@ -24,9 +24,11 @@ from core.archive_install import (
     NoLauncherChosenError,
 )
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 # The largest request body either side accepts.
 MAX_BODY_BYTES = 1024 * 1024
+# A new download can carry a .torrent (RPDL's reach 14 MiB), as base64.
+MAX_TORRENT_BODY_BYTES = 20 * 1024 * 1024
 COMMIT_ENV = "WLIB_BUILD_COMMIT"
 
 # Job states (GET /v1/jobs/<id>).

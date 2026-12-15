@@ -375,7 +375,7 @@ def test_worker_refuses_paths_outside_its_folders(tmp_path, lib, inbox):
         assert info.value.code == protocol.CODE_PATH_REFUSED, body
     with pytest.raises(JobError) as info:
         _ = jobs.start_place(_place_body(archive, lib, source_kind="folder"))
-    assert info.value.code == protocol.CODE_BAD_REQUEST
+    assert info.value.code == protocol.CODE_PATH_REFUSED
     assert sorted(p.name for p in lib.iterdir()) == ["link"]
 
 
@@ -882,13 +882,15 @@ def test_only_an_unreachable_worker_is_worked_around(tmp_path, lib, inbox, worke
 
 
 def test_remembered_folders_match_as_written(tmp_path, lib):
-    remote_client.remember_folders({"served_folders": [str(lib)], "inbox": []})
+    def served(path):
+        return remote_client._lexically_within(path, [str(lib)])
+
     link = tmp_path / "games-link"
     link.symlink_to(lib)
-    assert remote_client.worker_serves(str(lib) + "/")
-    assert remote_client.worker_serves(str(lib / "Game"))
-    assert remote_client.worker_serves(str(link / "Game"))
-    assert not remote_client.worker_serves(str(tmp_path / "libx"))
+    assert served(str(lib) + "/")
+    assert served(str(lib / "Game"))
+    assert served(str(link / "Game"))
+    assert not served(str(tmp_path / "libx"))
 
 
 def test_slow_request_is_dropped(lib, inbox, monkeypatch):

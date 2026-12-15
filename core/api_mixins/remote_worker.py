@@ -24,7 +24,6 @@ from core.remote.protocol import (
 # Old versions and uninstalled games are deleted on the worker when it serves
 # their library folder (the rename into trash still happens here, at once).
 remote_client.install_trash_hook()
-remote_client.install_download_hook()
 
 
 def _clean_url(value: str) -> str:
@@ -36,6 +35,10 @@ class RemoteWorkerMixin(ApiBase):
         """Archives waiting in the install worker's inbox folders."""
         return remote_client.nas_archives()
 
+    def get_nas_downloads(self) -> dict[str, object]:
+        """Whether the download picker can offer the NAS, and the default."""
+        return {"success": True, **remote_client.download_choice()}
+
     def get_remote_worker(self) -> dict[str, object]:
         from core.database import get_setting
 
@@ -44,18 +47,21 @@ class RemoteWorkerMixin(ApiBase):
             url = get_setting(remote_client.SETTING_URL) or ""
             token = get_setting(remote_client.SETTING_TOKEN) or ""
             cert = get_setting(remote_client.SETTING_CERT) or ""
+            downloads = get_setting(remote_client.SETTING_DOWNLOADS) or "true"
         except OSError as exc:
             return {"success": False, "error": str(exc)}
         return {
             "success": True,
             "enabled": enabled,
+            "downloads": downloads == "true",
             "url": url,
             "token_set": bool(token),
             "cert_sha256": cert,
         }
 
     def save_remote_worker(self, options: object = None) -> dict[str, object]:
-        """Save {"enabled"?, "url"?, "token"?, "clear_token"?, "cert_sha256"?};
+        """Save {"enabled"?, "downloads"?, "url"?, "token"?, "clear_token"?,
+        "cert_sha256"?};
         others stay as they are."""
         from core.database import get_setting, update_settings
 
@@ -105,6 +111,10 @@ class RemoteWorkerMixin(ApiBase):
                 "success": False,
                 "error": "A certificate fingerprint needs an https:// worker address.",
             }
+        if "downloads" in payload:
+            values[remote_client.SETTING_DOWNLOADS] = (
+                "true" if payload.get("downloads") is True else "false"
+            )
         if "enabled" in payload:
             enabled = payload.get("enabled") is True
             if enabled:
@@ -213,4 +223,5 @@ class RemoteWorkerMixin(ApiBase):
                 if not within(f, served) and not within(f, unavailable)
             ],
             "tools": tools if isinstance(tools, dict) else {},
+            "downloads": remote_client.downloads_offered(info),
         }

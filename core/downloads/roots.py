@@ -13,7 +13,7 @@ import os
 import sqlite3
 import threading
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -27,6 +27,10 @@ SUBFOLDER = "wLib downloads"
 MSG_ROOT_MISSING = "Download folder not available"
 
 _roots_lock = threading.Lock()
+
+# Set only in the install worker (worker/main.py), which has no settings
+# database: the download roots it uses. None: this device's settings decide.
+fixed_roots: Callable[[], list[Path]] | None = None
 
 if TYPE_CHECKING:
     DEFAULT_ROOT: Path
@@ -137,6 +141,8 @@ def remembered_roots() -> list[Path]:
 
 def known_roots() -> list[Path]:
     """Default root, current root, and all remembered roots (unique by real path)."""
+    if fixed_roots is not None:
+        return fixed_roots()
     seen: set[str] = set()
     result: list[Path] = []
     for candidate in (default_root(), current_root(), *remembered_roots()):
@@ -156,6 +162,8 @@ def is_known_root(path: Path | str) -> bool:
 
 def remember(root: Path | str) -> None:
     """Add `root` to the device-local remembered roots list (idempotent)."""
+    if fixed_roots is not None:
+        return
     path = Path(os.path.abspath(os.path.expanduser(str(root))))
     if is_default_root(path):
         return

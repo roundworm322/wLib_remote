@@ -2,8 +2,7 @@
 # /etc/systemd/system/wlib-worker.service, fill in the <...> values, then
 #   systemctl daemon-reload && systemctl enable --now wlib-worker
 # Close to the container's limits: own uid, no privileges, read-only
-# system folders; elsewhere the uid's own permissions apply, so a library
-# that is unlocked or mounted after the service starts is usable at once.
+# system folders; elsewhere the uid's own permissions apply.
 [Unit]
 Description=wLib install worker
 After=network-online.target

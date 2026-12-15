@@ -91,9 +91,15 @@ class DownloadsMixin(ApiBase):
         return {"success": True}
 
     def start_update_download(
-        self, game_id: int, link_id: str, replaces: object = None
+        self,
+        game_id: int,
+        link_id: str,
+        replaces: object = None,
+        on_nas: object = None,
     ) -> dict[str, object]:
-        """Add the chosen mirror to the download queue (`replaces`: a failed job's id)."""
+        """Add the chosen mirror to the download queue (`replaces`: a failed job's id).
+
+        `on_nas`: True on the install worker, False here, None as set in Settings."""
         from core.downloads.transfer import DownloadError
 
         if game_id in self.get_running_games():
@@ -103,16 +109,23 @@ class DownloadsMixin(ApiBase):
             }
         replaced = replaces if isinstance(replaces, str) and replaces else None
         try:
-            job = self._update_downloads.start(game_id, link_id, replaced)
+            job = self._update_downloads.start(
+                game_id, link_id, replaced, on_nas=on_nas
+            )
         except (DownloadError, QueueError) as exc:
             return {"success": False, "error": str(exc)}
         _save_wishlist_download_version(job)
         return {"success": True, "job_id": job.id}
 
     def start_mod_download(
-        self, game_id: object, link_id: object, replaces: object = None
+        self,
+        game_id: object,
+        link_id: object,
+        replaces: object = None,
     ) -> dict[str, object]:
-        """Add a mirror of a mod build to the queue (Mods tab, "Get mod from thread")."""
+        """Add a mirror of a mod build to the queue (Mods tab, "Get mod from thread").
+
+        Always on this device: mods are added to the game from here."""
         from core.downloads.transfer import DownloadError
 
         wanted = self._coerce_db_id(game_id)
@@ -120,7 +133,9 @@ class DownloadsMixin(ApiBase):
             return {"success": False, "error": "Choose a game and a download link"}
         replaced = replaces if isinstance(replaces, str) and replaces else None
         try:
-            job = self._update_downloads.start(wanted, link_id, replaced, mod=True)
+            job = self._update_downloads.start(
+                wanted, link_id, replaced, mod=True, on_nas=False
+            )
         except (DownloadError, QueueError) as exc:
             return {"success": False, "error": str(exc)}
         return {"success": True, "job_id": job.id}
@@ -168,6 +183,7 @@ class DownloadsMixin(ApiBase):
             for job in supervisor.status()
             if job.get("stage") == "done" and job.get("seed_state") == "seeding"
         ]
+        seeding.extend(self._nas_downloads.seeding())
         return {"success": True, **status, "seeding": seeding}
 
     def reorder_downloads(self, job_ids: object = None) -> dict[str, object]:
@@ -471,12 +487,16 @@ class DownloadsMixin(ApiBase):
         torrent_id: object = None,
         version: object = None,
         replaces: object = None,
+        on_nas: object = None,
     ) -> dict[str, object]:
         """Add an RPDL torrent to the download queue (`replaces`: a failed job's id)."""
         from core.downloads import credentials
         from core.downloads.hosts import rpdl
-        from core.downloads.queue import QueueError
+        from core.downloads.nas import NasContext
+        from core.downloads.queue import NAS_KIND, QueueError
         from core.downloads.workers import TorrentContext
+        from core.remote.client import runs_on_worker
+        from core.remote.protocol import WorkerError
 
         coerced_id = self._coerce_db_id(game_id)
         game = database.get_game(coerced_id) if coerced_id is not None else None
@@ -508,13 +528,17 @@ class DownloadsMixin(ApiBase):
             return self._fetch_checked_rpdl_torrent(wanted_id)
 
         try:
+            nas = runs_on_worker(on_nas, "", torrent=True)
+        except WorkerError as exc:
+            return {"success": False, "error": str(exc)}
+        try:
             job = self._download_queue.add(
-                "torrent",
+                NAS_KIND if nas else "torrent",
                 coerced_id,
                 str(game.get("title") or ""),
                 version.strip() if isinstance(version, str) else "",
-                {"rpdl_id": wanted_id},
-                TorrentContext(fetch),
+                {"rpdl_id": wanted_id, **({"engine": "torrent"} if nas else {})},
+                NasContext(fetch=fetch) if nas else TorrentContext(fetch),
                 replaces=replaces if isinstance(replaces, str) and replaces else None,
             )
         except QueueError as exc:
@@ -654,6 +678,15 @@ class DownloadsMixin(ApiBase):
 
         if not isinstance(job_id, str) or not isinstance(seed, bool):
             return {"success": False, "error": "Choose Seed or Don't seed"}
+        if self._nas_downloads.answer_seed(job_id, seed):
+            if remember is True:
+                from core.downloads import seeding, torrent_settings
+
+                database.update_setting(
+                    torrent_settings.SEED_MODE_KEY,
+                    seeding.MODE_ALWAYS if seed else seeding.MODE_NEVER,
+                )
+            return {"success": True}
         if not supervisor.answer_seed(job_id, seed, remember is True):
             return {"success": False, "error": "That question was already answered"}
         self._prune_unused_download_roots()
@@ -662,6 +695,8 @@ class DownloadsMixin(ApiBase):
     def stop_seeding(self, job_id: object = None) -> dict[str, object]:
         from core.downloads.torrents import supervisor
 
+        if isinstance(job_id, str) and self._nas_downloads.stop_seeding(job_id):
+            return {"success": True}
         if not isinstance(job_id, str) or not supervisor.stop_seeding(job_id):
             return {"success": False, "error": "The torrent is not seeding"}
         self._prune_unused_download_roots()
@@ -910,8 +945,11 @@ class DownloadsMixin(ApiBase):
                 return failure
         if on_worker is not None:
             entry_path = str(on_worker.get("entry_path") or archive_path)
+            folder_source = on_worker.get("source_kind") == "folder"
             guessed_title, guessed_version = guess_title_and_version(
-                archive_stem(archive_path)
+                os.path.basename(archive_path.rstrip("/\\"))
+                if folder_source
+                else archive_stem(archive_path)
             )
         elif folder_source:
             if not in_torrent_area(archive_path):
@@ -1104,9 +1142,12 @@ class DownloadsMixin(ApiBase):
             "source_kind": "folder" if folder_source else "archive",
             "outside_library_folders": outside_library_folders,
             "suggested_library_folder": suggested_library_folder,
-            "torrent_source": in_torrents,
-            "torrent_seeding": in_torrents
-            and torrent_supervisor.is_seeding_path(archive_path),
+            "torrent_source": in_torrents
+            or (on_worker or {}).get("torrent_source") is True,
+            "torrent_seeding": (
+                in_torrents and torrent_supervisor.is_seeding_path(archive_path)
+            )
+            or (on_worker or {}).get("torrent_seeding") is True,
             "downloaded_by_wlib": downloaded_by_wlib,
             "browser_file": browser_file,
             "title": title,
@@ -1547,6 +1588,12 @@ class DownloadsMixin(ApiBase):
                     ).start()
 
         self._refresh_synced_library()
+        if isinstance(installed_id, int):
+            from core.remote.installed import share_game
+
+            threading.Thread(
+                target=share_game, args=(installed_id,), daemon=True
+            ).start()
         if isinstance(installed_id, int):
             from core.storage_usage import notify_storage_game_changed
 

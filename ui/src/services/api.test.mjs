@@ -890,13 +890,13 @@ test('RPDL bridge methods have browser mocks and forward arguments to the deskto
     await api.connectRpdlAccount('kim','pw');
     await api.disconnectRpdlAccount();
     await api.findRpdlTorrents(3,'1.0',true);
-    await api.startRpdlDownload(3,9,'1.0','old');
+    await api.startRpdlDownload(3,9,'1.0','old',true);
     await api.pauseDownload('a');
     await api.resumeDownload('a');
     await api.answerSeedPrompt('a',true,true);
     await api.stopSeeding('a');
     assert.deepEqual(calls,[
-      ['connect','kim','pw'],['disconnect'],['find',3,'1.0',true],['start',3,9,'1.0','old'],
+      ['connect','kim','pw'],['disconnect'],['find',3,'1.0',true],['start',3,9,'1.0','old',true],
       ['pause','a'],['resume','a'],['answer','a',true,true],['stop','a'],
     ]);
   } finally { await bridge.close(); delete globalThis.window; }

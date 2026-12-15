@@ -34,6 +34,7 @@ from core.remote import protocol
 from core.remote.protocol import within
 from worker import inbox
 from worker.common import JobError, WorkerConfig
+from worker.downloads import Downloads
 
 _log = logging.getLogger("wlib.worker")
 
@@ -139,8 +140,10 @@ class JobManager:
         config: WorkerConfig,
         *,
         clock: Callable[[], float] = time.monotonic,
+        downloads: Downloads | None = None,
     ) -> None:
         self.config: WorkerConfig = config
+        self.downloads: Downloads = downloads or Downloads(config)
         self._clock: Callable[[], float] = clock
         self._lock: threading.Lock = threading.Lock()
         self._jobs: dict[str, Job] = {}
@@ -160,14 +163,20 @@ class JobManager:
             # Configured but not there now (a locked or unmounted share).
             "unavailable_folders": self.config.unavailable(),
             "tools": tools,
+            "downloads": self.downloads.offer(),
         }
 
     def start_place(self, body: Mapping[str, object]) -> Job:
         archive_path = _text(body, "archive_path")
         library_folder = _text(body, "library_folder")
-        if _text(body, "source_kind") not in ("", "archive"):
+        source_kind = _text(body, "source_kind") or "archive"
+        if source_kind not in ("archive", "folder"):
+            raise JobError("Unknown source_kind.", protocol.CODE_BAD_REQUEST)
+        if source_kind == "folder" and not self.downloads.in_torrents(archive_path):
             raise JobError(
-                "The worker installs archives only.", protocol.CODE_BAD_REQUEST
+                "Only folders of the worker's own torrents can be installed.",
+                protocol.CODE_PATH_REFUSED,
+                403,
             )
         if not within(library_folder, self.config.served()):
             raise JobError(
@@ -181,7 +190,7 @@ class JobManager:
                 protocol.CODE_PATH_REFUSED,
                 403,
             )
-        volumes = volume_set(archive_path)
+        volumes = volume_set(archive_path) if source_kind == "archive" else None
         if volumes is not None and not all(
             not os.path.islink(part) and within(part, self.config.archive_roots())
             for part in volumes.parts
@@ -210,6 +219,10 @@ class JobManager:
             self._jobs[job.id] = job
             self._busy[folder] = job.id
 
+        # Held until the install is over, so a torrent that stops seeding
+        # meanwhile does not delete the files under it.
+        self.downloads.install_started(archive_path)
+
         def run() -> None:
             try:
                 placed = place_files(
@@ -226,7 +239,7 @@ class JobManager:
                     progress_cb=lambda stage: self._stage(job, stage),
                     bytes_cb=lambda done, total: self._bytes(job, done, total),
                     cancel=job.cancel,
-                    source_kind="archive",
+                    source_kind=source_kind,
                     exe_relpath=_text(body, "exe_relpath"),
                     password=_text(body, "password"),
                 )
@@ -236,6 +249,7 @@ class JobManager:
                 error = protocol.error_payload(exc)
                 if job.abandoned:
                     error = _abandoned_error()
+                self.downloads.install_ended(archive_path, installed=False)
                 self._end(job, protocol.STATE_FAILED, error=error)
                 return
             with self._lock:
@@ -289,12 +303,14 @@ class JobManager:
             )
         except OSError as exc:
             _log.error("Undo of job %s failed: %s", job.id, exc)
+            self.downloads.install_ended(placed.archive_path, installed=False)
             self._end(
                 job,
                 protocol.STATE_FAILED,
                 error={"error": str(exc), "error_code": protocol.CODE_UNDO_FAILED},
             )
             raise JobError(str(exc), protocol.CODE_UNDO_FAILED, 500) from exc
+        self.downloads.install_ended(placed.archive_path, installed=False)
         result: dict[str, object] = {"kept_new": kept_new}
         self._end(job, protocol.STATE_UNDONE, result=result)
         return result
@@ -345,6 +361,7 @@ class JobManager:
                 )
             except BaseException as exc:
                 _log.exception("Finishing job %s failed", job.id)
+                self.downloads.install_ended(placed.archive_path, installed=True)
                 self._end(job, protocol.STATE_FAILED, error=protocol.error_payload(exc))
                 return
             if notes:
@@ -354,9 +371,12 @@ class JobManager:
                     "kept_old_folder_reason": " ".join([*notes, kept]).strip(),
                 }
             # An archive from an inbox folder leaves the inbox list.
-            moved = inbox.move_installed(self.config, placed)
-            if moved:
-                result = {**result, "archive_moved_to": moved}
+            # A torrent's files stay with the torrent.
+            if not self.downloads.in_torrents(placed.archive_path):
+                moved = inbox.move_installed(self.config, placed)
+                if moved:
+                    result = {**result, "archive_moved_to": moved}
+            self.downloads.install_ended(placed.archive_path, installed=True)
             self._end(job, protocol.STATE_DONE, result=result)
 
         threading.Thread(target=run, name=f"finish-{job.id[:8]}", daemon=True).start()
@@ -446,6 +466,8 @@ class JobManager:
                         + "library folder the install worker serves."
                     )
                     break
+        if delete_archive and self.downloads.in_torrents(placed.archive_path):
+            delete_archive = False
         if delete_archive:
             parts: Sequence[str] = placed.archive_parts or [placed.archive_path]
             if not all(
@@ -524,6 +546,7 @@ class JobManager:
                 _ = undo_placement(placed, library_updated=False)
             except BaseException as exc:
                 _log.error("Undoing abandoned job %s failed: %s", job.id, exc)
+            self.downloads.install_ended(placed.archive_path, installed=False)
             self._end(job, protocol.STATE_UNDONE, error=_abandoned_error())
 
         threading.Thread(target=run, name=f"undo-{job.id[:8]}", daemon=True).start()

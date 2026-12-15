@@ -598,7 +598,6 @@ class HostWorker:
                 "stage": snapshot.get("stage"),
                 "host": self._host(job),
                 "archive_path": archive,
-                "on_worker": bool(snapshot.get("on_worker")),
             },
         )
 

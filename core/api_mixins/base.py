@@ -61,6 +61,7 @@ from core.api_mixins.types import (
 )
 
 if TYPE_CHECKING:
+    from core.downloads.nas import NasWorker
     from webview import Window
 
     from core.game_files import GameHooks, MoveJob, MoveOutcome
@@ -203,6 +204,25 @@ class UpdateCheckSink:
         )
 
 
+def _links_of_game(game_id: int) -> dict[str, str]:
+    """The thread links that name a game on every device."""
+    game = database.get_game(game_id) or {}
+    return {key: str(game.get(key) or "") for key in ("f95_url", "lc_url")}
+
+
+def _game_by_links(game: Mapping[str, object]) -> int | None:
+    """This device's game with the same thread, for a download from another one."""
+    for key, find in (
+        ("f95_url", database.find_game_by_f95_url),
+        ("lc_url", database.find_game_by_lc_url),
+    ):
+        url = game.get(key)
+        found = find(url) if isinstance(url, str) and url else None
+        if found is not None and isinstance(found.get("id"), int):
+            return cast(int, found["id"])
+    return None
+
+
 class ApiBase:
     def __init__(self) -> None:
         self.window: Window | None = None
@@ -300,6 +320,7 @@ class ApiBase:
             print(f"[wLib] Torrent startup failed: {type(exc).__name__}")
         self.scraper: Scraper = hide_from_js(Scraper())
         self.launcher: Launcher = hide_from_js(Launcher())
+        self._nas_downloads: NasWorker = self._build_nas_downloads(download_manager)
         self._download_queue: DownloadQueue = self._build_download_queue(
             download_manager
         )
@@ -502,6 +523,7 @@ class ApiBase:
             and not self._onboarding_finished()
             and not self.catalog.installed_sha256()
         )
+        self._find_games_on_nas()
         if self._catalog_enabled():
             _ = self._start_catalog()
             if not self._sources_resolved_once():
@@ -1162,8 +1184,27 @@ class ApiBase:
     def _on_sources_resolved(self, _changed_ids: list[int]) -> None:
         self._refresh_synced_library()
 
+    def _find_games_on_nas(self) -> None:
+        """Link games other devices installed on the NAS, in the background."""
+        from core.remote.client import configured_client
+
+        if configured_client() is None:
+            return
+
+        def run() -> None:
+            from core.remote.installed import sync_installed
+
+            try:
+                if sync_installed():
+                    self._refresh_synced_library()
+            except Exception as exc:
+                print(f"[wLib] Could not read the games on the NAS: {exc}")
+
+        threading.Thread(target=run, name="wlib-nas-games", daemon=True).start()
+
     def _on_sync_pull(self) -> None:
         self.source_resolver.enqueue(None)
+        self._find_games_on_nas()
         self._refresh_synced_library()
 
     @staticmethod
@@ -2170,6 +2211,23 @@ class ApiBase:
         if self.steam_sync is not None:
             self.steam_sync.schedule()
 
+    def _rpdl_fetch(self, rpdl_id: int) -> Callable[[], bytes]:
+        return lambda: self._fetch_checked_rpdl_torrent(rpdl_id)
+
+    def _build_nas_downloads(self, download_manager: DownloadManager) -> NasWorker:
+        """Downloads that the install worker owns (core/downloads/nas.py)."""
+        from core.downloads.nas import NasWorker
+        from core.remote.client import configured_client
+
+        return NasWorker(
+            download_manager,
+            configured_client,
+            relink=self._update_downloads.relink,
+            fetch_for=self._rpdl_fetch,
+            game_for=_game_by_links,
+            links_for=_links_of_game,
+        )
+
     def _build_download_queue(self, download_manager: DownloadManager) -> DownloadQueue:
         """Build the download queue and restore its saved rows."""
         from core import power
@@ -2177,14 +2235,12 @@ class ApiBase:
         from core.downloads.queue import DownloadQueue
         from core.downloads.workers import BrowserWorker, HostWorker, TorrentWorker
 
-        def fetch_for(rpdl_id: int) -> Callable[[], bytes]:
-            return lambda: self._fetch_checked_rpdl_torrent(rpdl_id)
-
         queue = DownloadQueue(
             [
                 HostWorker(download_manager, self._update_downloads.relink),
-                TorrentWorker(lambda: torrents.supervisor, fetch_for),
+                TorrentWorker(lambda: torrents.supervisor, self._rpdl_fetch),
                 BrowserWorker(),
+                self._nas_downloads,
             ],
             running_games=self.get_running_games,
             on_battery=power.on_battery,

@@ -1,0 +1,682 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Downloads the install worker owns, from the app's queue to the install."""
+
+import io
+import json
+import logging
+import os
+import stat
+import sys
+import threading
+import time
+import zipfile
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+import core.database as database
+from core.downloads import roots, torrents
+from core.downloads.manager import DownloadManager
+from core.downloads.nas import NasContext, NasWorker
+from core.downloads.queue import (
+    ATTENTION,
+    NAS_KIND,
+    PAUSED,
+    READY,
+    RUNNING,
+    DownloadQueue,
+)
+from core.downloads.transfer import DownloadError, FileInfo
+from core.remote import client as remote_client
+from core.remote.client import WorkerClient, install_archive_remote
+from core.remote.protocol import WorkerError
+from worker.common import JobError, WorkerConfig
+from worker.downloads import RECORDS, Downloads
+from worker.jobs import JobManager
+from worker.server import WorkerServer
+
+TOKEN = "t" * 40
+URL = "https://pixeldrain.com/u/abcDEF12"
+THREAD = "https://f95zone.to/threads/some-game.12345/"
+
+
+def _zip(size=400_000, name="Some Game/game.sh"):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as zf:
+        zf.writestr(name, "#!/bin/sh\n")
+        zf.writestr("Some Game/data.bin", bytes(range(256)) * (size // 256))
+    return buffer.getvalue()
+
+
+class FakeHost:
+    """A file host that serves from any offset and can stall at `hold_at`."""
+
+    def __init__(self):
+        self.payload = _zip()
+        self.hold_at = None
+        self.release = threading.Event()
+        self.offsets = []
+        self.jobs = []
+        self.error = None
+
+    def probe(self, job, cancel):
+        del cancel
+        self.jobs.append(job)
+        if self.error is not None:
+            raise self.error
+        host = self
+
+        def stream(offset):
+            host.offsets.append(offset)
+
+            class Stream(io.RawIOBase):
+                pos = offset
+
+                def read(self, size=-1):
+                    if host.hold_at is not None and self.pos >= host.hold_at:
+                        host.release.wait(5)
+                    chunk = host.payload[self.pos : self.pos + min(size, 16384)]
+                    self.pos += len(chunk)
+                    return chunk
+
+            return Stream()
+
+        return FileInfo(
+            name="Some Game v1.zip",
+            size=len(self.payload),
+            stream_factory=lambda: stream(0),
+            resume_factory=stream,
+            resume_key="pixeldrain:abcDEF12",
+        )
+
+
+class Nas:
+    """A worker that can be stopped and started again on the same folders."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.lib, self.temp = tmp_path / "lib", tmp_path / "temp"
+        self.lib.mkdir()
+        self.temp.mkdir()
+        self.host = FakeHost()
+        self.engine = None
+        self.server = None
+        self._patch = monkeypatch
+        self.address = ("127.0.0.1", 0)
+
+    @property
+    def folder(self):
+        return self.temp / "wLib downloads"
+
+    def start(self, *, engine=None, **options):
+        config = WorkerConfig(
+            folders=[str(self.lib)], inbox=[str(self.temp)], downloads=str(self.temp)
+        )
+        self.engine = engine
+        self.downloads = Downloads(
+            config, torrents=engine, probe=self.host.probe, **options
+        )
+        self.server = WorkerServer(
+            self.address, token=TOKEN, jobs=JobManager(config, downloads=self.downloads)
+        )
+        self.address = self.server.server_address[:2]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def stop(self):
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+            self.downloads.shutdown()
+            self.server = None
+
+    def client(self):
+        host, port = self.address
+        return WorkerClient(f"http://{host}:{port}", TOKEN, timeout=5)
+
+    def all(self):
+        return self.client().downloads()["downloads"]
+
+
+@pytest.fixture
+def nas(tmp_path, monkeypatch):
+    database.init_db()
+    nas = Nas(tmp_path, monkeypatch).start()
+    yield nas
+    nas.host.release.set()
+    nas.stop()
+
+
+class Device:
+    """The app's queue on one device, ticked by hand."""
+
+    def __init__(self, nas, game_id=1):
+        self.nas = NasWorker(
+            DownloadManager(),
+            nas.client,
+            links_for=lambda _id: {"f95_url": THREAD, "lc_url": ""},
+            game_for=lambda game: game_id if game.get("f95_url") == THREAD else None,
+            run_thread=False,
+        )
+        self.queue = DownloadQueue([self.nas], run_thread=False)
+        self.queue.load()
+
+    def add(self, **source):
+        return self.queue.add(
+            NAS_KIND,
+            1,
+            "Some Game",
+            "1.0",
+            {"engine": "host", "host": "pixeldrain", **source},
+            NasContext(resolve=lambda *_: {"ok": True, "url": URL}),
+        )
+
+    def sync(self):
+        self.nas.read_list()
+        self.queue.refresh()
+        self.queue.tick()
+
+    def until(self, check, seconds=15):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self.sync()
+            if check():
+                return True
+            time.sleep(0.03)
+        raise AssertionError([(j.state, j.error_text, j.details) for j in self.rows()])
+
+    def rows(self):
+        return self.queue.jobs()
+
+
+def test_the_worker_downloads_and_the_row_follows(nas):
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == READY)
+    archive = nas.folder / "Some Game v1.zip"
+    assert archive.read_bytes() == nas.host.payload
+    assert job.details["archive_path"] == str(archive)
+    payload = device.queue.status()["jobs"][0]
+    assert payload["on_nas"] is True and payload["kind"] == "host"
+
+
+def test_a_closed_app_does_not_stop_the_download(nas):
+    nas.host.hold_at = 100_000
+    first = Device(nas)
+    job = first.add()
+    first.until(lambda: job.state == RUNNING and job.bytes_done >= 100_000)
+    del first  # The laptop sleeps; nobody asks the worker any more.
+    nas.host.release.set()
+    end = time.monotonic() + 10
+    while not (nas.folder / "Some Game v1.zip").exists():
+        assert time.monotonic() < end
+        time.sleep(0.05)
+    again = Device(nas)
+    again.until(lambda: again.rows() and again.rows()[0].state == READY)
+    assert again.rows()[0].id == job.id
+
+
+def test_a_worker_restart_continues_the_partial_file(nas):
+    nas.host.hold_at = 150_000
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.bytes_done >= 150_000)
+    threading.Timer(2, nas.host.release.set).start()
+    nas.stop()
+    nas.host.hold_at = None
+    assert list(nas.folder.glob("*.part"))
+    nas.start()
+    device.until(lambda: job.state == READY)
+    assert nas.host.offsets[-1] >= 150_000
+    assert (nas.folder / "Some Game v1.zip").read_bytes() == nas.host.payload
+
+
+def test_pause_and_resume(nas):
+    nas.host.hold_at = 100_000
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.bytes_done >= 100_000)
+    assert device.queue.pause(job.id)
+    assert job.state == PAUSED
+    device.until(lambda: nas.all()[0]["state"] == "paused")
+    nas.host.release.set()
+    nas.host.hold_at = None
+    assert device.queue.resume(job.id)
+    device.until(lambda: job.state == READY)
+    assert nas.host.offsets[-1] >= 100_000
+
+
+def test_a_second_device_sees_and_removes_it(nas, tmp_path, monkeypatch):
+    laptop = Device(nas)
+    job = laptop.add(label="Win/Linux")
+    laptop.until(lambda: job.state == READY)
+    monkeypatch.setattr(database, "list_download_jobs", lambda: [])
+    other = Device(nas, game_id=77)
+    other.until(lambda: len(other.rows()) == 1 and other.rows()[0].state == READY)
+    row = other.rows()[0]
+    assert (row.game_id, row.title, row.source["label"]) == (
+        77,
+        "Some Game",
+        "Win/Linux",
+    )
+    assert other.queue.remove(row.id)
+    other.until(lambda: not nas.all())
+    assert not list(nas.folder.glob("*.zip"))
+    laptop.until(lambda: not laptop.rows())
+    assert not other.rows()  # It does not come back from an older list.
+
+
+def test_a_game_this_device_does_not_have_is_not_shown(nas):
+    laptop = Device(nas)
+    job = laptop.add()
+    laptop.until(lambda: job.state == READY)
+    stranger = Device(nas, game_id=None)
+    for row in stranger.rows():
+        stranger.queue._jobs.pop(row.id)
+    stranger.nas._known.clear()
+    stranger.sync()
+    assert stranger.rows() == []
+
+
+def test_a_cleaned_folder_takes_the_rows_with_it(nas):
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == READY)
+    import shutil
+
+    shutil.rmtree(nas.folder)  # A nightly job empties the downloads folder.
+    device.until(lambda: not device.rows())
+    assert nas.all() == []
+    again = device.add()  # ... and the next download makes it again.
+    device.until(lambda: again.state == READY)
+
+
+def test_a_row_stays_while_the_worker_does_not_answer(nas):
+    nas.host.hold_at = 100_000
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == RUNNING)
+    nas.server.shutdown()
+    nas.server.server_close()
+    device.sync()
+    assert device.rows() == [job] and job.state == RUNNING
+    assert "does not answer" in str(job.details["hint"])
+
+
+def test_failures_reach_the_row_and_retry_hands_it_over_again(nas):
+    nas.host.error = DownloadError("link expired or removed")
+    device = Device(nas)
+    asked = []
+    device.nas._relink = lambda job, user: (
+        asked.append(user) or (lambda *_: {"ok": True, "url": URL})
+    )
+    job = device.add()
+    device.until(lambda: job.state == ATTENTION)
+    assert job.error_code == "removed"
+    nas.host.error = None
+    assert device.queue.retry(job.id)
+    device.until(lambda: job.state == READY)
+    assert asked == [True]
+
+
+def test_nas_rows_use_no_slot_and_ignore_the_game_hold(nas):
+    device = Device(nas)
+    device.queue._running_games = lambda: [1]
+    device.queue._pause_while_playing = True
+    job = device.add()
+    device.until(lambda: job.state == READY)
+    assert device.queue.status()["queue"]["active"] == 0
+
+
+def test_the_worker_retries_a_network_error_itself(tmp_path, monkeypatch):
+    database.init_db()
+    now = [1000.0]
+    nas = Nas(tmp_path, monkeypatch).start(clock=lambda: now[0])
+    try:
+        nas.host.error = DownloadError("network error")
+        _ = nas.client().submit_download(_body())
+        for _ in range(100):
+            if nas.all()[0]["retry_in"]:
+                break
+            time.sleep(0.02)
+        assert nas.all()[0]["state"] == "queued"
+        nas.host.error = None
+        now[0] += 31
+        for _ in range(200):
+            if nas.all()[0]["state"] == "done":
+                break
+            time.sleep(0.02)
+        assert nas.all()[0]["state"] == "done"
+    finally:
+        nas.stop()
+
+
+def _body(**change):
+    return {
+        "id": "job-1",
+        "engine": "host",
+        "host": "pixeldrain",
+        "url": URL,
+        "game": {"title": "Some Game", "f95_url": THREAD},
+        **change,
+    }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"id": "../x"},
+        {"id": ""},
+        {"engine": "other"},
+        {"host": "gofile"},
+        {"url": "https://example.com/u/abc"},
+        {"url": "http://127.0.0.1:8080/u/abc"},
+        {"host": "mega"},
+        {"host": "buzzheavier", "url": "https://buzzheavier.com/f/abc"},
+        {"game": "text"},
+        {"engine": "torrent", "torrent": "bm90IGEgdG9ycmVudA=="},
+    ],
+)
+def test_the_worker_refuses_bad_requests(nas, change):
+    with pytest.raises(WorkerError):
+        _ = nas.client().submit_download(_body(**change))
+    assert nas.all() == []
+
+
+def test_a_changed_record_cannot_point_outside_the_folder(nas, tmp_path):
+    outside = tmp_path / "keep.zip"
+    outside.write_bytes(b"x")
+    nas.stop()
+    records = nas.folder / RECORDS
+    records.mkdir(parents=True)
+    (records / "job-1.json").write_text(
+        json.dumps(
+            {
+                "id": "job-1",
+                "engine": "host",
+                "host": "pixeldrain",
+                "state": "done",
+                "archive": "../../keep.zip",
+            }
+        )
+    )
+    nas.start()
+    assert nas.all()[0]["archive_path"] == str(nas.folder / "keep.zip")
+    _ = nas.client().download_action("job-1", "remove")
+    assert outside.exists()
+
+
+def test_records_are_private_and_logs_hold_no_link_or_account(nas, caplog):
+    caplog.set_level(logging.DEBUG)
+    _ = nas.client().submit_download(_body(pixeldrain_api_key="very-secret"))
+    record = nas.folder / RECORDS / "job-1.json"
+    assert stat.S_IMODE(record.stat().st_mode) == 0o600
+    assert "very-secret" not in record.read_text()
+    for _ in range(100):
+        if nas.all()[0]["state"] == "done":
+            break
+        time.sleep(0.02)
+    assert "abcDEF12" not in record.read_text()  # Finished: no link is kept.
+    assert "abcDEF12" not in caplog.text and "very-secret" not in caplog.text
+
+
+def test_no_downloads_folder_means_no_offer(tmp_path):
+    (tmp_path / "lib").mkdir()
+    config = WorkerConfig(folders=[str(tmp_path / "lib")])
+    downloads = Downloads(config)
+    assert downloads.offer() == {"folder": "", "hosts": [], "torrents": False}
+    with pytest.raises(JobError):
+        _ = downloads.submit(_body())
+
+
+def test_a_missing_mount_is_not_filled(tmp_path):
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    config = WorkerConfig(
+        folders=[], inbox=[str(temp)], mounts=[str(temp)], downloads=str(temp)
+    )
+    with pytest.raises(JobError):
+        _ = Downloads(config).submit(_body())
+    assert list(temp.iterdir()) == []
+
+
+# --- where a download runs -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("wanted", "default", "expected"),
+    [
+        (True, "false", True),
+        (False, "true", False),
+        (None, "true", True),
+        (None, "false", False),
+    ],
+)
+def test_the_user_chooses_where_a_download_runs(nas, wanted, default, expected):
+    host, port = nas.address
+    database.update_settings(
+        {
+            remote_client.SETTING_ENABLED: "true",
+            remote_client.SETTING_URL: f"http://{host}:{port}",
+            remote_client.SETTING_TOKEN: TOKEN,
+            remote_client.SETTING_DOWNLOADS: default,
+        }
+    )
+    assert remote_client.download_choice()["hosts"]
+    assert remote_client.runs_on_worker(wanted, "pixeldrain") is expected
+    # A host the worker cannot do stays here, unless the NAS was asked for.
+    if wanted is True:
+        with pytest.raises(WorkerError):
+            _ = remote_client.runs_on_worker(True, "dlsite")
+    else:
+        assert remote_client.runs_on_worker(wanted, "dlsite") is False
+
+
+# --- RPDL torrents, with the real engine ------------------------------------
+
+lt = pytest.importorskip("libtorrent")
+
+
+def _torrent(folder: Path, port: int) -> bytes:
+    """A private torrent of `folder` whose tracker is a local one."""
+    storage = lt.file_storage()
+    lt.add_files(storage, str(folder))
+    made = lt.create_torrent(storage)
+    made.set_priv(True)
+    # libtorrent asks a local tracker only at plain /announce.
+    made.add_tracker(f"http://127.0.0.1:{port}/announce", 0)
+    made.add_tracker("http://tracker.invalid/passkey-123/announce", 1)
+    lt.set_piece_hashes(made, str(folder.parent))
+    return lt.bencode(made.generate())
+
+
+class Swarm:
+    """A seeder and a tiny tracker that always names it."""
+
+    def __init__(self, folder: Path):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.session = lt.session(
+            {
+                "listen_interfaces": "127.0.0.1:0",
+                "enable_dht": False,
+                "enable_lsd": False,
+                "allow_multiple_connections_per_ip": True,
+            }
+        )
+        swarm = self
+
+        class Tracker(BaseHTTPRequestHandler):
+            def do_GET(self):
+                port = swarm.session.listen_port()
+                peers = bytes([127, 0, 0, 1]) + port.to_bytes(2, "big")
+                body = lt.bencode({b"interval": 2, b"min interval": 1, b"peers": peers})
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.tracker = ThreadingHTTPServer(("127.0.0.1", 0), Tracker)
+        threading.Thread(target=self.tracker.serve_forever, daemon=True).start()
+        self.data = _torrent(folder, self.tracker.server_address[1])
+        params = lt.add_torrent_params()
+        params.ti = lt.torrent_info(self.data)
+        params.save_path = str(folder.parent)
+        self.session.add_torrent(params)
+
+    def close(self):
+        self.session.pause()
+        self.tracker.shutdown()
+
+
+def _engine():
+    repo = str(Path(__file__).resolve().parent.parent)
+    return torrents.TorrentSupervisor(
+        lambda: (
+            [sys.executable, "-m", "worker", "--torrent-helper"],
+            {**os.environ, "PYTHONPATH": repo},
+        ),
+        options=lambda: {"download_kib": 0, "upload_kib": 0},
+    )
+
+
+@pytest.fixture
+def torrent_nas(tmp_path, monkeypatch):
+    database.init_db()
+    nas = Nas(tmp_path, monkeypatch)
+
+    def start():
+        engine = _engine()
+        nas.start(engine=engine)
+        monkeypatch.setattr(roots, "fixed_roots", nas.downloads.roots)
+        monkeypatch.setattr(torrents, "supervisor", engine)
+
+    nas.start_engine = start
+    start()
+    yield nas
+    nas.stop()
+
+
+def _game_folder(tmp_path, *, archive: bool):
+    folder = tmp_path / "seed" / "Some Game v1"
+    folder.mkdir(parents=True)
+    if archive:
+        (folder / "Some Game v1.zip").write_bytes(_zip())
+    else:
+        (folder / "game.sh").write_text("#!/bin/sh\n")
+        (folder / "data.bin").write_bytes(os.urandom(300_000))
+    return folder
+
+
+def _add_torrent(device, swarm):
+    return device.queue.add(
+        NAS_KIND,
+        1,
+        "Some Game",
+        "1.0",
+        {"engine": "torrent", "rpdl_id": 5},
+        NasContext(fetch=lambda: swarm.data),
+    )
+
+
+@pytest.mark.parametrize("archive", [True, False])
+def test_an_rpdl_torrent_downloads_and_installs_on_the_worker(
+    torrent_nas, tmp_path, archive
+):
+    nas = torrent_nas
+    database.update_settings({"torrent_seed_mode": "never"})
+    swarm = Swarm(_game_folder(tmp_path, archive=archive))
+    try:
+        device = Device(nas)
+        job = _add_torrent(device, swarm)
+        device.until(lambda: job.state == READY, 40)
+        path = str(job.details["archive_path"] or job.details["folder_path"])
+        assert path.startswith(str(nas.folder / "torrents"))
+        assert bool(job.details["archive_path"]) is archive
+        seen = nas.client().inspect_archive(path, str(nas.lib))
+        assert seen["source_kind"] == ("archive" if archive else "folder")
+        assert seen["torrent_source"] is True
+        result = install_archive_remote(
+            nas.client(),
+            path,
+            library_folder=str(nas.lib),
+            pattern="{title}/{version}",
+            title="Some Game",
+            version="1.0",
+            source_kind=str(seen["source_kind"]),
+            delete_archive=True,
+            sleep=lambda _s: time.sleep(0.02),
+        )
+        assert Path(str(result["exe_path"])).is_file()
+        assert str(result["exe_path"]).startswith(str(nas.lib))
+        # Installed and not seeding: the torrent and its row are gone.
+        device.until(lambda: not device.rows() and not nas.all())
+        assert list((nas.folder / "torrents").iterdir()) == []
+    finally:
+        swarm.close()
+
+
+def test_a_seeding_torrent_survives_a_restart_and_its_install(torrent_nas, tmp_path):
+    nas = torrent_nas
+    database.update_settings({"torrent_seed_mode": "always", "torrent_seed_ratio": "5"})
+    swarm = Swarm(_game_folder(tmp_path, archive=False))
+    try:
+        device = Device(nas)
+        job = _add_torrent(device, swarm)
+        device.until(lambda: job.state == READY, 40)
+        nas.stop()
+        nas.start_engine()
+        device.until(lambda: nas.all() and nas.all()[0]["seed_state"] == "seeding")
+        assert nas.all()[0]["ratio_target"] == 5
+        path = str(job.details["folder_path"])
+        _ = install_archive_remote(
+            nas.client(),
+            path,
+            library_folder=str(nas.lib),
+            pattern="{title}",
+            title="Some Game",
+            source_kind="folder",
+            sleep=lambda _s: time.sleep(0.02),
+        )
+        assert (Path(path) / "data.bin").is_file()  # Copied: still shared.
+        device.nas.read_list()
+        assert [item["title"] for item in device.nas.seeding()] == ["Some Game"]
+        assert device.nas.stop_seeding(job.id)
+        device.until(lambda: not nas.all())
+        assert not Path(path).exists()
+    finally:
+        swarm.close()
+
+
+def test_torrent_files_are_private_and_the_passkey_stays_out_of_logs(
+    torrent_nas, tmp_path, caplog
+):
+    nas = torrent_nas
+    caplog.set_level(logging.DEBUG)
+    swarm = Swarm(_game_folder(tmp_path, archive=True))
+    try:
+        device = Device(nas)
+        job = _add_torrent(device, swarm)
+        device.until(lambda: job.state == READY, 40)
+        meta = next((nas.folder / "torrents").glob("*/meta.torrent"))
+        assert stat.S_IMODE(meta.stat().st_mode) == 0o600
+        assert b"passkey-123" in meta.read_bytes()
+        assert "passkey-123" not in caplog.text
+        assert "passkey-123" not in json.dumps(nas.all())
+    finally:
+        swarm.close()
+
+
+def test_without_a_worker_nothing_asks_for_its_downloads():
+    asked: list[str] = []
+
+    def none_set_up() -> None:
+        asked.append("settings")
+
+    nas = NasWorker(cast(DownloadManager, object()), none_set_up)
+    assert nas.unclaimed(set()) == []
+    assert asked == ["settings"]
+    assert nas._thread is None  # pyright: ignore[reportPrivateUsage]

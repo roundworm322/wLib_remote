@@ -8,16 +8,17 @@
     POST /v1/jobs/<id>/undo       -> {"kept_new"}; undo_placement()
     POST /v1/jobs/<id>/finish     -> status; finish_install() runs
     POST /v1/trash                -> {"accepted"}; deletes one .wlib-trash-<ns>
+    GET  /v1/installed            -> where the games in the library folders are
+    POST /v1/installed            -> {"added"}; an app names games it installed
     GET  /v1/inbox                -> archives in the inbox folders
     POST /v1/inbox/inspect        -> what the install dialog reads from one
-    POST /v1/downloads            -> status; fetches a file-host file
-    GET  /v1/downloads/<id>       -> status: state, stage, bytes, total, archive_path
-    POST /v1/downloads/<id>/pause -> status (keeps the partial file)
-    POST /v1/downloads/<id>/cancel-> status
-    POST /v1/downloads/<id>/rate  -> status; {"rate": bytes per second, 0 = unlimited}
+    GET  /v1/downloads            -> every download the worker has, from any device
+    POST /v1/downloads            -> status; takes over a file-host link or a torrent
+    POST /v1/downloads/<id>/<action> -> status; pause, resume, remove, and for
+                                     torrents seed {"seed": bool}, stop_seeding
 
 Request bodies are never logged: they carry archive passwords, file-host
-addresses and file-host sessions.
+addresses, file-host sessions and torrents with the user's passkey.
 """
 
 from __future__ import annotations
@@ -33,13 +34,14 @@ from typing import ClassVar, cast, final, override
 
 from core.remote import protocol
 from worker import inbox
-from worker.downloads import HOSTS, DownloadJobs
+from worker.downloads import Downloads
+from worker.installed import Installed
 from worker.common import JobError
 from worker.jobs import JobManager
 
 _log = logging.getLogger("wlib.worker")
 
-EXPIRE_EVERY_SECONDS = 10.0
+EXPIRE_EVERY_SECONDS = 2.0
 # Connections served at once; more are closed at once. Every app polls with
 # one request at a time per job, so this is far above normal use.
 MAX_CONNECTIONS = 64
@@ -61,14 +63,14 @@ class WorkerServer(ThreadingHTTPServer):
         *,
         token: str,
         jobs: JobManager,
-        downloads: DownloadJobs | None = None,
         tls: ssl.SSLContext | None = None,
     ) -> None:
         if not token:
             raise ValueError("The worker needs a token.")
         self.token: bytes = token.encode("utf-8")
         self.jobs: JobManager = jobs
-        self.downloads: DownloadJobs = downloads or DownloadJobs(jobs.config)
+        self.downloads: Downloads = jobs.downloads
+        self.installed: Installed = Installed(jobs.config)
         self._stop_expiry: threading.Event = threading.Event()
         self._slots: threading.BoundedSemaphore = threading.BoundedSemaphore(
             MAX_CONNECTIONS
@@ -89,7 +91,7 @@ class WorkerServer(ThreadingHTTPServer):
         while not self._stop_expiry.wait(EXPIRE_EVERY_SECONDS):
             try:
                 self.jobs.expire()
-                self.downloads.expire()
+                self.downloads.tick()
             except Exception:
                 _log.exception("Expiring jobs failed")
 
@@ -197,7 +199,10 @@ class _Handler(BaseHTTPRequestHandler):
     @override
     def log_message(self, format: str, *args: object) -> None:
         # Method and path only (the default also logs nothing from the body).
-        _log.info("%s %s", self.address_string(), format % args)
+        # The apps read the download list every second: not worth a line.
+        polling = self.command == "GET" and self.path == "/v1/downloads"
+        level = logging.DEBUG if polling else logging.INFO
+        _log.log(level, "%s %s", self.address_string(), format % args)
 
     def _send(self, status: int, payload: dict[str, object]) -> None:
         data = json.dumps(payload).encode("utf-8")
@@ -223,12 +228,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._fail(401, "A valid worker token is required.", "unauthorized")
         return ok
 
-    def _body(self) -> dict[str, object] | None:
+    def _body(self, limit: int) -> dict[str, object] | None:
         try:
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
             length = -1
-        if length < 0 or length > protocol.MAX_BODY_BYTES:
+        if length < 0 or length > limit:
             self._fail(413, "The request body is too large.", protocol.CODE_BAD_REQUEST)
             self.close_connection = True
             return None
@@ -254,13 +259,15 @@ class _Handler(BaseHTTPRequestHandler):
         jobs = self._server.jobs
         try:
             if parts == ["v1", "hello"]:
-                self._send(200, {**jobs.hello(), "downloads": list(HOSTS)})
+                self._send(200, jobs.hello())
             elif len(parts) == 3 and parts[:2] == ["v1", "jobs"]:
                 self._send(200, jobs.status(parts[2]))
+            elif parts == ["v1", "installed"]:
+                self._send(200, self._server.installed.listing())
             elif parts == ["v1", "inbox"]:
                 self._send(200, inbox.list_archives(jobs.config))
-            elif len(parts) == 3 and parts[:2] == ["v1", "downloads"]:
-                self._send(200, self._server.downloads.status(parts[2]))
+            elif parts == ["v1", "downloads"]:
+                self._send(200, self._server.downloads.listing())
             else:
                 self._fail(404, "Not found.", protocol.CODE_NOT_FOUND)
         except JobError as exc:
@@ -272,27 +279,25 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._authorized():
             return
-        body = self._body()
+        parts = [part for part in self.path.split("?")[0].split("/") if part]
+        body = self._body(
+            protocol.MAX_TORRENT_BODY_BYTES
+            if parts == ["v1", "downloads"]
+            else protocol.MAX_BODY_BYTES
+        )
         if body is None:
             return
-        parts = [part for part in self.path.split("?")[0].split("/") if part]
         jobs = self._server.jobs
         downloads = self._server.downloads
         try:
             if parts == ["v1", "inbox", "inspect"]:
-                self._send(200, inbox.inspect(jobs.config, body))
+                self._send(200, inbox.inspect(jobs.config, downloads, body))
+            elif parts == ["v1", "installed"]:
+                self._send(200, self._server.installed.add(body))
             elif parts == ["v1", "downloads"]:
-                self._send(202, downloads.start(body).status())
+                self._send(202, downloads.submit(body))
             elif len(parts) == 4 and parts[:2] == ["v1", "downloads"]:
-                job_id, action = parts[2], parts[3]
-                if action == "pause":
-                    self._send(200, downloads.pause(job_id))
-                elif action == "cancel":
-                    self._send(200, downloads.cancel(job_id))
-                elif action == "rate":
-                    self._send(200, downloads.set_rate(job_id, body))
-                else:
-                    self._fail(404, "Not found.", protocol.CODE_NOT_FOUND)
+                self._send(200, downloads.act(parts[2], parts[3], body))
             elif parts == ["v1", "trash"]:
                 self._send(202, jobs.delete_trash(body))
             elif parts == ["v1", "jobs", "place"]:

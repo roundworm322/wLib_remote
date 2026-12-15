@@ -3,7 +3,7 @@
 import {computed, ref, useId, useTemplateRef, watch} from 'vue';
 import {IconAlertTriangle, IconCheck, IconChevronRight, IconCircleCheck, IconCopy, IconDeviceFloppy, IconDownload, IconExternalLink, IconInfoCircle, IconLoader2, IconPuzzle, IconRefresh, IconSend, IconSettings, IconX} from '@tabler/icons-vue';
 import {useRouter} from 'vue-router';
-import {api, type DownloadSite, type DownloadSiteOption, type RpdlSearchResponse, type RpdlTorrent, type UpdateBuild, type UpdateMirror} from '../../services/api';
+import {api, type DownloadSite, type DownloadSiteOption, type NasDownloads, type RpdlSearchResponse, type RpdlTorrent, type UpdateBuild, type UpdateMirror} from '../../services/api';
 import {useUpdateDownloads} from '../../composables/useUpdateDownloads';
 import {DOWNLOAD_SITE_NAMES, downloadFailureMessage, inAppMirror, needsExtensionSwitch, orderBuilds, pickerBuilds, pickerTargetVersion, pickerTitle, pickerVersionLine, preselect, selectableBuild, settlePickerStart, siteUnavailable, suitable, visibleArchivePassword, type HostPlatform} from '../../utils/updateDownloads';
 import UpdateBuildGroup from '../downloads/UpdateBuildGroup.vue';
@@ -11,7 +11,7 @@ import {IDLE_ROW, INSTALL_FIRST_NOTE, settleExtraStart, type ExtraRowStatus} fro
 import {isWishlisted} from '../../utils/libraryGames';
 import {loadPlatformCapabilities} from '../../utils/platformCapabilities';
 import {formatSize, formatUploadDate, keepTorrentChoice, RPDL_SETTINGS_ROUTE, rpdlCanChoose, rpdlMarks, rpdlNote, rpdlOpenByDefault, rpdlPreselected, rpdlPrimaryAction, rpdlPrimaryLabel, rpdlSummary, torrentSentMessage} from '../../utils/torrentDownloads';
-import {addedNotice, FAILURE_ACTION_LABELS} from '../../utils/downloadQueue';
+import {addedNotice, FAILURE_ACTION_LABELS, nasCanDownload} from '../../utils/downloadQueue';
 import {SITE_SETTINGS_ROUTE} from '../../utils/extensionSiteSettings';
 import {notify} from '../../utils/toast';
 import {confirmAction} from '../../utils/confirm';
@@ -51,6 +51,20 @@ const exporting = ref(false);
 const exportNotice = ref('');
 const exportError = ref('');
 const sentMessage = ref('');
+// Downloading on the NAS (install worker): offered only when it can take the
+// picked mirror or torrent. Null until the user picks: then Settings decide.
+const nas = ref<NasDownloads | null>(null);
+const nasChoice = ref<boolean | null>(null);
+const nasOffered = computed(() => !modMode.value && nasCanDownload(nas.value, {torrent: !!chosenTorrent.value, host: chosenMirror.value?.host}));
+const onNas = computed(() => nasOffered.value && (nasChoice.value ?? nas.value?.default === true));
+async function loadNas() {
+  const session = pickerSession;
+  nas.value = null; nasChoice.value = null;
+  try {
+    const answer = await api.getNasDownloads();
+    if (session === pickerSession && answer.success) nas.value = answer;
+  } catch { /* Downloads here still work. */ }
+}
 const primaryAction = computed(()=>chosenTorrent.value ? rpdlPrimaryAction(watchFolder.value) : 'download');
 const platform = ref<HostPlatform>('linux');
 const modal = useTemplateRef<HTMLElement>("modal");
@@ -149,6 +163,7 @@ function openPicker() {
   userChose = false;
   exportNotice.value = ''; exportError.value = ''; sentMessage.value = '';
   void loadLinks(downloads.initialSite.value);
+  void loadNas();
   if (modMode.value) { rpdl.value = null; return; }
   void loadRpdl(false);
   void loadExportSettings();
@@ -252,17 +267,17 @@ async function start(inApp = false) {
   const stillOpen = () => session === pickerSession;
   try {
     const request = chosenTorrent.value
-      ? api.startRpdlDownload(current.id,chosenTorrent.value.id,updateVersion.value,replaces)
+      ? api.startRpdlDownload(current.id,chosenTorrent.value.id,updateVersion.value,replaces,onNas.value)
       : modMode.value
         ? api.startModDownload(current.id,chosenMirror.value!.link_id,replaces)
-        : api.startUpdateDownload(current.id,chosenMirror.value!.link_id,replaces);
+        : api.startUpdateDownload(current.id,chosenMirror.value!.link_id,replaces,onNas.value);
     await settlePickerStart(request, {
       stillOpen,
       refresh: () => { downloads.refresh(); },
       close,
       notify: () => {
         const settings = downloads.queue.value?.settings;
-        const waits = !!settings?.download_pause_while_playing && downloads.runningGames.value.includes(current.id);
+        const waits = !onNas.value && !!settings?.download_pause_while_playing && downloads.runningGames.value.includes(current.id);
         notify(addedNotice(current.title, waits), 'success', '', {label: 'Open Downloads', run: () => { void router.push('/downloads'); }});
       },
       showError: message => { error.value = message; },
@@ -627,6 +642,11 @@ async function copyArchivePassword() {
 
       </div>
 
+      <div v-if="nasOffered && !loading && primaryAction === 'download'" class="px-6 py-3 flex flex-wrap items-center gap-2" style="border-top: 1px solid var(--border)" role="group" aria-label="Where to download" data-testid="download-place">
+        <span class="text-sm" style="color: var(--text-secondary)">Download on</span>
+        <button type="button" class="mirror site-option" :class="{ selected: onNas }" :aria-pressed="onNas" :disabled="busy || exporting" @click="nasChoice = true">The NAS</button>
+        <button type="button" class="mirror site-option" :class="{ selected: !onNas }" :aria-pressed="!onNas" :disabled="busy || exporting" @click="nasChoice = false">This device</button>
+      </div>
       <footer class="picker-footer" data-testid="update-download-footer" style="border-top: 1px solid var(--border); background: var(--bg-inset)">
         <button
           type="button"

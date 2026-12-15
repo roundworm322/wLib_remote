@@ -1,14 +1,24 @@
 # wLib install worker
 
-For a library on a NAS (or any server) that devices mount over NFS: the
-worker runs next to the storage and does the heavy file work there:
-downloads, archive extraction, installs and updates, deletes. Each wLib app
-keeps its own library database and only sends instructions, so no game data
-crosses the device's network link.
+For a library on a NAS (or any server). What is expensive on a laptop and
+cheap next to the storage runs there: downloads, archive extraction, installs,
+updates and deletes. The devices only say what to do, so no game data crosses
+their network link, and a download goes on when the laptop sleeps.
 
-Without a worker set up, wLib works as before. Everything machine-specific
-is configured, not built in: the worker's folders, address and owner in its
-compose `.env`, and the worker's address and token in each app's settings.
+| Job | Runs on the worker |
+| --- | --- |
+| Installing or updating from an archive on the NAS | always, for library folders the worker serves |
+| Pixeldrain, MEGA and Buzzheavier downloads | when the user picks *The NAS* (per download; the default is a setting) |
+| RPDL torrents, with their seeding | the same |
+| Archives any other program puts on the NAS | *From NAS* in the install dialog |
+| Deleting old versions and removed games | always, for library folders the worker serves |
+
+DLsite downloads and mods stay on the device. Without a worker set up, wLib
+works as before, and with one the user can still download to the device.
+
+Everything machine-specific is configured, not built in: the worker's
+folders, address and owner in its compose `.env`, and the worker's address
+and token in each app's settings.
 
 ## Set up
 
@@ -45,9 +55,27 @@ compose `.env`, and the worker's address and token in each app's settings.
    for a self-signed certificate, its fingerprint; then *Test connection*,
    which lists the library folders the worker serves. These settings stay
    on the device: backups and library sync do not include them.
-6. **Downloads (optional).** Set the app's download folder to a folder the
-   worker serves (inside the library, or an inbox folder) so downloads run
-   on the worker too.
+6. **Downloads (optional).** Give the worker an inbox folder (or set
+   `WLIB_WORKER_DOWNLOADS`): its downloads go into `wLib downloads` inside
+   it. No device needs that folder mounted.
+
+## More than one device
+
+Every device with the library mounted at the same path, wLib and the worker's
+address and token works on the same games:
+
+- **Downloads** belong to the worker, so each device lists them, whichever
+  started them, for the games in its own library.
+- **Installed games:** the worker keeps a small index in each library folder
+  (`.wlib-installed.json`) of where games are. At start and after a library
+  sync, a device links the games it knows but has no working launch file for.
+  A game that launches now is never changed.
+- **The game list itself** (titles, notes, play state) comes from wLib's own
+  library sync.
+
+Away from home, a VPN that reaches the NAS is enough: the share and the
+worker's port. Managing the library needs little bandwidth; playing reads the
+game's files over the link.
 
 ## How an install runs
 
@@ -83,35 +111,28 @@ folders touched in the last 15 minutes (by the share's own clock) alone.
 
 ## Downloads
 
-File-host downloads (Pixeldrain, MEGA, Buzzheavier) whose download folder
-the worker serves (a library folder or a `WLIB_WORKER_INBOX` folder) are
-fetched by the worker:
+The device does only what needs it: it resolves the link (a masked F95 or
+LewdCorner link goes through its browser extension) or fetches the `.torrent`
+(it has the RPDL sign-in). It then hands the download over with
+`POST /v1/downloads`, and the worker owns it:
 
-1. The app resolves the link as before: a masked F95/LewdCorner link goes
-   through the browser extension on the device, which yields the file-host
-   address.
-2. The app posts `POST /v1/downloads` with that address, the download
-   folder, the speed limit and this device's Pixeldrain key or MEGA session
-   (only for that host). The worker fetches the file with the app's own host
-   code, into the same folder and under the same names as the app would.
-3. The app polls `GET /v1/downloads/<id>` into its queue (the row says
-   *Downloading on NAS*). Pause (`/pause`) keeps the resumable partial file; cancel
-   (`/cancel`) deletes it; a changed speed limit goes to `/rate`.
-4. The finished archive is in a folder the worker serves, so its install
-   runs on the worker too.
+- It finishes with no app running, and continues after a worker restart.
+- It retries network errors itself. A link that expired needs the device
+  again: the row says so, and *Retry* resolves a new one.
+- `GET /v1/downloads` lists all of them for every device. Their rows use none
+  of the device's download slots, speed limit or pause while a game runs.
+- A finished archive or torrent installs like anything else in an inbox
+  folder, on the worker.
 
-When the worker is set up but does not answer, a download into one of its
-folders fails rather than pass the file through the device. A download
-nobody polls for two minutes pauses; the app's next start continues it.
-Torrents (RPDL) and DLsite downloads still run in the app.
+Files are in `<downloads folder>/wLib downloads/`: archives and partial files,
+private records in `.wlib-jobs/`, and torrents in `torrents/`. Something may
+clean that folder at any time (a nightly job, the user): a download whose
+record is gone leaves every device's list.
 
-Partial files (`*.part`) in a folder the worker serves may belong to a paused
-download on any device, so the app's cleanup leaves them there for 30 days
-after their last write. Finished archives older than seven days
-are still cleaned up as before.
-
-Each download has its own speed limit, so two downloads from one device can
-use twice that device's limit.
+Torrents use the app's own engine, in a process of its own. Each keeps the
+seeding rules (ask, always or never; ratio; hours) of the device that added
+it. They leave from the worker's address. Peers reach it only if the machine
+lets them; without that, torrents still download over outgoing connections.
 
 ## Inbox folders
 
@@ -170,11 +191,14 @@ also finishes trash left over from before it last stopped.
 | Variable | Meaning |
 | --- | --- |
 | `WLIB_WORKER_TOKEN_FILE` | File with the bearer token, at least 32 characters (required) |
-| `WLIB_WORKER_FOLDERS` | Library folders to serve, `:`-separated (required). A folder that is not there (a locked or unmounted share) is not served, and is served from the first request after it appears |
-| `WLIB_WORKER_INBOX` | Inbox folders: archives to install with *From NAS*, and download folders outside the library, `:`-separated |
+| `WLIB_WORKER_FOLDERS` | Library folders to serve, `:`-separated (required). A folder that is not there is not served until it appears |
+| `WLIB_WORKER_INBOX` | Inbox folders: archives to install with *From NAS*, `:`-separated |
+| `WLIB_WORKER_DOWNLOADS` | Folder the worker downloads into, outside the library (default: the first inbox folder; `off`: no downloads on the worker) |
+| `WLIB_WORKER_MAX_DOWNLOADS` | File-host downloads at the same time, 1 to 10 (default `2`); torrents do not count |
+| `WLIB_WORKER_DOWNLOAD_LIMIT` | KiB/s for the file hosts together, and for the torrents together (default `0`: no limit) |
 | `WLIB_WORKER_INBOX_DEPTH` | Folder levels of an inbox folder listed (default `2`: its files and one level of subfolders) |
 | `WLIB_WORKER_INBOX_INSTALLED` | Folder inside an inbox folder that installed archives move into (default `wlib-installed`), or `keep` |
-| `WLIB_WORKER_MOUNTS` | Mount points, `:`-separated, that must be mounted before folders at or below them are served: an encrypted dataset or automount whose bare mount point folder exists while it is locked, where writing would fill the wrong disk (optional) |
+| `WLIB_WORKER_MOUNTS` | Optional, for storage that can be absent while the worker runs (an encrypted dataset, an automount): mount points, `:`-separated, that must be mounted before folders at or below them are used, so nothing is written to the bare folder. Most setups leave it empty |
 | `WLIB_WORKER_BIND` | Listen address (image default `0.0.0.0`; publish the port on one LAN address only) |
 | `WLIB_WORKER_PORT` | Port (default `7841`) |
 | `WLIB_WORKER_TLS_CERT` | Certificate (PEM) to serve https with; set with `WLIB_WORKER_TLS_KEY`, or neither for plain http |
@@ -187,6 +211,10 @@ maps them.
 
 - Every request needs the token (constant-time compare). Request bodies,
   which can carry archive passwords, are never logged.
+- The torrents' files hold the user's RPDL passkey and the records the
+  file-host links: both are readable by the worker's user only. Links are
+  dropped from a record when the file is there. Accounts (a Pixeldrain key, a
+  MEGA session) are used from memory and never written.
 - With a certificate the worker serves https only (TLS 1.2 or later). The
   app checks the certificate against the fingerprint saved in its settings
   (or, with none saved, against the device's trusted CAs and the host
@@ -205,15 +233,15 @@ maps them.
 - One install at a time per library folder (`409 busy` for the others). A
   place job nobody polls for two minutes is cancelled.
 - The worker never opens a library database (`get_connection` raises).
-- Downloads go only to served folders and only from the three file hosts;
-  the file-host address must belong to the named host. Addresses, keys and
-  sessions arrive in request bodies and are never logged.
+- Downloads go only into the worker's downloads folder and only from the three
+  file hosts and from torrents. The file-host address must belong to the named
+  host. None of it is logged.
 
 ## Without Docker
 
 `python -m worker` from a checkout of the same commit as the apps (Python
-3.12 or later; besides the standard library it needs only `cryptography`,
-for MEGA downloads, which the distribution's package provides; plus
+3.12 or later; besides the standard library it needs `cryptography` for MEGA
+and `libtorrent` 2.x for RPDL, which without it stays on the devices; plus
 `7zz`/`7z` and `unrar` for 7z and rar archives), with the variables above.
 Run it as the library's uid, never as root. `wlib-worker.service.example`
 is a systemd unit with restrictions close to the container's.
