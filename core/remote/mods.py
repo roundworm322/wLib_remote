@@ -92,7 +92,9 @@ def _worker(root: str) -> WorkerClient | None:
     if not enabled():
         return None
     known = remote_client.library_roots()
-    if known is not None and not remote_client.lexically_within(root, known):
+    if known is not None and not remote_client.lexically_within(
+        root, [*known, *remote_client.folders_to_compare()]
+    ):
         return None
     client = remote_client.configured_client()
     if client is None:
@@ -284,6 +286,9 @@ def tidy(root: str, keep: Iterable[str] = ()) -> None:
         client = _worker(root)
         if client is not None:
             _ = _run(client, root, "tidy", {"keep": kept, "session": _SESSION})
+        else:  # Asked just now: the folder is not the worker's.
+            _ = game_mods.recover_root(root)
+            game_mods.discard_all_staged(root, keep=kept)
     except game_mods.ModStateDamaged:
         raise
     except ModError as exc:
@@ -329,6 +334,8 @@ def recover_on_worker(
             game_mods.remove_pending_change(pending.root)
         if isinstance(recovered, bool) and on_repaired is not None:
             on_repaired(RecoveredChange(pending.game_id, pending.root, recovered))
+    # Folders that turned out not to be the worker's.
+    _ = game_mods.recover_pending_changes(on_repaired, skip=on_worker)
 
 
 # --- adding a mod -----------------------------------------------------------
@@ -550,7 +557,7 @@ def discard_staged(root: str, staged_id: str) -> None:
             client = _worker(root)
             if client is not None:
                 _ = _run(client, root, "discard", {"staged_id": staged_id})
-            return
+                return
         except ModError as exc:
             # The worker deletes it later (tidy).
             _log.info("A mod preview was not deleted yet: %s", exc)

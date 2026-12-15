@@ -189,9 +189,10 @@ class RemoteWorkerMixin(ApiBase):
                 "error": "Enter the worker address and token first.",
             }
         try:
-            info = remote_client.WorkerClient(
+            client = remote_client.WorkerClient(
                 url, token, timeout=10, cert_sha256=cert
-            ).hello()
+            )
+            info = remote_client.seen_from_here(client, client.hello())
         except WorkerError as exc:
             result: dict[str, object] = {
                 "success": False,
@@ -231,6 +232,11 @@ class RemoteWorkerMixin(ApiBase):
             "served_folders": served,
             "unavailable_folders": unavailable,
             "library_folders_served": [f for f in folders if within(f, served)],
+            "library_folders_renamed": [
+                {"here": here, "there": there}
+                for here, there in cast(list[list[str]], info["shares"])
+                if here != there
+            ],
             "library_folders_local": [
                 f
                 for f in folders

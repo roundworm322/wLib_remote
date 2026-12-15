@@ -48,6 +48,7 @@ from core.archive_install import (
     record_install,
 )
 from core.remote import protocol
+from core.remote import shares
 from core.remote.nfs_cache import refresh_folders
 from core.remote.protocol import WorkerError, within
 
@@ -199,8 +200,18 @@ class WorkerClient:
         self.token_key: str = hashlib.sha256(self._token.encode()).hexdigest()
         self._timeout: float = timeout
         self._open: _Opener = open_url or _opener(pin)
+        # This device's library folders as the worker names them (shares.py).
+        self.shares: shares.Pairs = ()
 
     def _call(
+        self, method: str, path: str, body: Mapping[str, object] | None = None
+    ) -> dict[str, object]:
+        """One request, in this device's paths on this side."""
+        sent = shares.to_worker(body, self.shares) if body is not None else None
+        answer = self._send(method, path, cast(Mapping[str, object] | None, sent))
+        return cast(dict[str, object], shares.from_worker(answer, self.shares))
+
+    def _send(
         self, method: str, path: str, body: Mapping[str, object] | None = None
     ) -> dict[str, object]:
         data = json.dumps(dict(body)).encode("utf-8") if body is not None else None
@@ -247,9 +258,17 @@ class WorkerClient:
             ) from exc
         return _json_object(raw)
 
+    def locate(self, marker: str) -> str:
+        """The worker's library folder (or a folder in it) that holds the file
+        `marker`, in its own paths; "" for none."""
+        found = self._send("POST", "/v1/locate", {"name": marker}).get("folder")
+        return found if isinstance(found, str) else ""
+
     def hello(self) -> dict[str, object]:
-        """The worker's identity; WorkerError when it runs another build."""
-        info = self._call("GET", "/v1/hello")
+        """The worker's identity; WorkerError when it runs another build.
+
+        Its folders are in its own paths: hello() below gives this device's."""
+        info = self._send("GET", "/v1/hello")
         mismatch = protocol.version_mismatch(info)
         if mismatch:
             raise WorkerError(
@@ -374,17 +393,70 @@ def configured_client(
     if not url or not token:
         return None
     try:
-        return WorkerClient(url, token, timeout=timeout, cert_sha256=cert)
+        client = WorkerClient(url, token, timeout=timeout, cert_sha256=cert)
     except WorkerError as exc:
         _log.error("%s", exc)
         return None
+    client.shares = _known_shares()
+    return client
+
+
+def _known_shares() -> shares.Pairs:
+    pairs = _remembered().get("shares")
+    if not isinstance(pairs, list):
+        return ()
+    return tuple(
+        (here, there)
+        for pair in cast(list[object], pairs)
+        if len(found := _str_list(pair)) == 2
+        for here, there in [(found[0], found[1])]
+    )
+
+
+def _remembered() -> dict[str, object]:
+    """What the worker said when last reached; {} when it never was."""
+    from core.database import get_setting
+
+    try:
+        raw = get_setting(SETTING_FOLDERS) or ""
+        return _as_object(cast(object, json.loads(raw))) if raw else {}
+    except (OSError, sqlite3.Error, ValueError):
+        return {}
 
 
 def hello(client: WorkerClient) -> dict[str, object]:
-    """client.hello(), remembering the folders the worker serves."""
-    info = client.hello()
+    """client.hello() in this device's paths, remembering the worker's folders."""
+    info = seen_from_here(client, client.hello())
     remember_folders(info)
     return info
+
+
+def seen_from_here(
+    client: WorkerClient, info: Mapping[str, object]
+) -> dict[str, object]:
+    """`info` with the worker's library folders as this device has them, and
+    `client` translating to and from them."""
+    from core.database import get_library_folders
+
+    try:
+        library, _default = get_library_folders()
+    except (OSError, sqlite3.Error):
+        library = []
+    view = shares.look(
+        client,
+        served=_str_list(info.get("served_folders")),
+        away=_str_list(info.get("unavailable_folders")),
+        library=library,
+        before=client.shares,
+    )
+    client.shares = view.pairs
+    return {
+        **info,
+        "served_folders": view.served,
+        "unavailable_folders": view.away,
+        "other_folders": view.other,
+        "shares": [list(pair) for pair in view.pairs],
+    }
 
 
 def remember_folders(info: Mapping[str, object]) -> None:
@@ -396,6 +468,9 @@ def remember_folders(info: Mapping[str, object]) -> None:
             "inbox": _str_list(info.get("inbox")),
             # Configured there but away at the moment (a locked share).
             "away": _str_list(info.get("unavailable_folders")),
+            # Here at the same path, but not the worker's when last compared.
+            "other": _str_list(info.get("other_folders")),
+            "shares": info.get("shares") or [],
             "downloads": downloads_offered(info),
         },
         sort_keys=True,
@@ -410,13 +485,7 @@ def remember_folders(info: Mapping[str, object]) -> None:
 def known_folders() -> tuple[list[str], list[str]] | None:
     """(served, served + inbox) from the last time the worker was reached,
     or None when it never was."""
-    from core.database import get_setting
-
-    try:
-        raw = get_setting(SETTING_FOLDERS) or ""
-        value = _as_object(cast(object, json.loads(raw))) if raw else {}
-    except (OSError, sqlite3.Error, ValueError):
-        return None
+    value = _remembered()
     if not value:
         return None
     served = _str_list(value.get("served"))
@@ -426,14 +495,15 @@ def known_folders() -> tuple[list[str], list[str]] | None:
 def library_roots() -> list[str] | None:
     """The folders whose games the worker looks after, whether or not they were
     there when it was last reached; None when it never was."""
-    from core.database import get_setting
-
-    known = known_folders()
-    if known is None:
+    value = _remembered()
+    if not value:
         return None
-    raw = get_setting(SETTING_FOLDERS) or ""
-    value = _as_object(cast(object, json.loads(raw))) if raw else {}
-    return [*known[0], *_str_list(value.get("away"))]
+    return [*_str_list(value.get("served")), *_str_list(value.get("away"))]
+
+
+def folders_to_compare() -> list[str]:
+    """Folders here that were not the worker's, but may be after a mount."""
+    return _str_list(_remembered().get("other"))
 
 
 def lexically_within(path: str, roots: Sequence[str]) -> bool:
@@ -938,14 +1008,7 @@ def runs_on_worker(wanted: object, host: str, *, torrent: bool = False) -> bool:
 
 
 def _remembered_downloads() -> dict[str, object]:
-    from core.database import get_setting
-
-    try:
-        raw = get_setting(SETTING_FOLDERS) or ""
-        value = _as_object(cast(object, json.loads(raw))) if raw else {}
-    except (OSError, sqlite3.Error, ValueError):
-        return {}
-    return _as_object(value.get("downloads"))
+    return _as_object(_remembered().get("downloads"))
 
 
 # --- inbox -----------------------------------------------------------------

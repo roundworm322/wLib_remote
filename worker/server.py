@@ -8,6 +8,7 @@
     POST /v1/jobs/<id>/undo       -> {"kept_new"}; undo_placement()
     POST /v1/jobs/<id>/finish     -> status; finish_install() runs
     POST /v1/trash                -> {"accepted"}; deletes one .wlib-trash-<ns>
+    POST /v1/locate               -> {"folder"}: the library folder holding a marker
     GET  /v1/installed            -> where the games in the library folders are
     POST /v1/installed            -> {"added"}; an app names games it installed
     GET  /v1/inbox                -> archives in the inbox folders
@@ -297,6 +298,8 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             if parts == ["v1", "inbox", "inspect"]:
                 self._send(200, inbox.inspect(jobs.config, downloads, body))
+            elif parts == ["v1", "locate"]:
+                self._send(200, jobs.locate(body))
             elif parts == ["v1", "installed"]:
                 self._send(200, self._server.installed.add(body))
             elif parts == ["v1", "downloads"]:

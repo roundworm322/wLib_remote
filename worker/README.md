@@ -14,7 +14,7 @@ their network link, and a download goes on when the laptop sleeps.
 | Archives any other program puts on the NAS | *From NAS* in the install dialog |
 | Deleting old versions and removed games | always, for library folders the worker serves |
 
-DLsite downloads and mods stay on the device. Without a worker set up, wLib
+DLsite downloads stay on the device. Without a worker set up, wLib
 works as before, and with one the user can still download to the device.
 
 Everything machine-specific is configured, not built in: the worker's
@@ -23,8 +23,9 @@ and token in each app's settings.
 
 ## Set up
 
-1. **Storage.** Export the library over NFS and mount it at the **same
-   path** on every device (`/mnt/games`, say). Squash every device to one
+1. **Storage.** Share the library with every device (NFS is what is tested)
+   and add it in wLib as a library folder. Its path may differ between the
+   worker and the devices. On NFS, squash every device to one
    uid on the export (`all_squash,anonuid=<uid>,anongid=<gid>`); the worker
    runs as that uid (see Requirements).
 2. **Image.** On a machine with Docker, at the commit the apps are built
@@ -62,8 +63,8 @@ and token in each app's settings.
 
 ## More than one device
 
-Every device with the library mounted at the same path, wLib and the worker's
-address and token works on the same games:
+Every device with the library mounted, wLib and the worker's address and token
+works on the same games:
 
 - **Downloads** belong to the worker, so each device lists them, whichever
   started them, for the games in its own library.
@@ -194,8 +195,15 @@ also finishes trash left over from before it last stopped.
 
 ## Requirements
 
-- Every device mounts the library at the **same path** as the worker.
-  Paths are never translated.
+- The library folder is the same storage on both sides; its path does not
+  matter. At each contact the app puts an empty `.wlib-marker-*` file in its
+  library folders, asks the worker where it sees it (`POST /v1/locate`) and
+  deletes it. Paths are then translated in every request and answer
+  (`core/remote/shares.py`). *Test connection* shows folders with another path.
+- A folder that only has the same path as one of the worker's, such as a local
+  `/mnt/games`, is recognised that way and is never touched by the worker. On
+  a share this device cannot write to, where no marker fits, wLib's own
+  network share detection (`is_network_filesystem()`) decides.
 - The worker and every app are built from the same commit. The worker
   image records it at build time; an app or worker run from a git checkout
   reads the checkout's HEAD (uncommitted changes are not seen); a packaged

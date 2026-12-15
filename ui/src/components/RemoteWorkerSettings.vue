@@ -180,6 +180,7 @@ onMounted(() => onWebviewReady(() => { void load(); }));
             <p v-if="testResult.library_folders_served?.length" style="color:var(--text-muted)">Installs on the NAS: {{ testResult.library_folders_served.join(", ") }}</p>
             <p v-else style="color:var(--warning-text)">The worker serves none of your library folders ({{ (testResult.served_folders || []).join(", ") || "none" }}). Mount the library at the same path on this device.</p>
             <p v-if="testResult.library_folders_local?.length" style="color:var(--text-muted)">Installs here: {{ testResult.library_folders_local.join(", ") }}</p>
+            <p v-for="folder in testResult.library_folders_renamed ?? []" :key="folder.here" style="color:var(--text-muted)" data-testid="install-worker-renamed">{{ folder.here }} is {{ folder.there }} on the NAS.</p>
             <p v-if="testResult.downloads" style="color:var(--text-muted)" data-testid="install-worker-downloads-offer">{{ testResult.downloads.folder ? `Downloads on the NAS go into ${testResult.downloads.folder}${testResult.downloads.torrents ? "" : " (no torrents)"}` : "The worker has no downloads folder, so downloads run on this device." }}</p>
             <p v-if="testResult.unavailable_folders?.length" style="color:var(--warning-text)" data-testid="install-worker-unavailable">Not available on the NAS right now: {{ testResult.unavailable_folders.join(", ") }}</p>
           </template>

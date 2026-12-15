@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -39,6 +40,8 @@ from worker.downloads import Downloads
 from worker.mods import ModJobs
 
 _log = logging.getLogger("wlib.worker")
+
+_MARKER_RE = re.compile(re.escape(protocol.MARKER_PREFIX) + r"[0-9a-f]{32}")
 
 # A place job that nobody polled for this long is cancelled: the app that
 # started it is gone and would never record it.
@@ -170,6 +173,29 @@ class JobManager:
             "tools": tools,
             "downloads": self.downloads.offer(),
         }
+
+    def locate(self, body: Mapping[str, object]) -> dict[str, object]:
+        """Where an app put its marker file: a served folder or one directly
+        in it. Looks twice, since a share can show a new file a moment late."""
+        name = _text(body, "name")
+        if not _MARKER_RE.fullmatch(name):
+            raise JobError("Not a marker file.", protocol.CODE_BAD_REQUEST)
+        for wait in (0.0, 0.5):
+            time.sleep(wait)
+            for folder in self.config.served():
+                if os.path.lexists(os.path.join(folder, name)):
+                    return {"folder": folder}
+                try:
+                    with os.scandir(folder) as scan:
+                        inner = [
+                            e.path for e in scan if e.is_dir(follow_symlinks=False)
+                        ]
+                except OSError:
+                    continue
+                for path in inner:
+                    if os.path.lexists(os.path.join(path, name)):
+                        return {"folder": path}
+        return {"folder": ""}
 
     def start_place(self, body: Mapping[str, object]) -> Job:
         archive_path = _text(body, "archive_path")

@@ -1153,6 +1153,8 @@ export interface RemoteWorkerSettingsInput {
 }
 
 export interface RemoteWorkerTestResult extends ApiBasicResponse {
+  /** Library folders that have another path on the worker. */
+  library_folders_renamed?: { here: string; there: string }[];
   downloads?: { folder: string; hosts: string[]; torrents: boolean };
   error_code?: string;
   /** On a certificate error: the fingerprint the address presented, to compare with the worker's log. */

@@ -2,10 +2,10 @@
 """Where the games in each served library folder are installed.
 
 Every app has its own library database, and wLib's sync leaves out paths,
-since they usually differ between devices. In a folder the worker serves they
-do not: every device mounts it at the same path. The worker keeps one small
-index inside each such folder; an app adds what it installs and reads where
-other devices installed theirs.
+since they usually differ between devices. The worker keeps one small index
+inside each folder it serves, with paths relative to that folder; an app adds
+what it installs and reads where other devices installed theirs, each in its
+own paths (core/remote/shares.py).
 """
 
 from __future__ import annotations

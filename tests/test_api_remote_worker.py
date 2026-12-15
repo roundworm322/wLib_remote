@@ -111,6 +111,8 @@ def test_saved_token_goes_only_to_the_saved_address(bridge, monkeypatch):
     sent: list[tuple[str, str]] = []
 
     class Recorder:
+        shares = ()
+
         def __init__(
             self, url: str, token: str, timeout: float = 0, cert_sha256: str = ""
         ) -> None:
