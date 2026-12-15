@@ -92,9 +92,12 @@ const installDone = ref(0);
 const installTotal = ref(0);
 const installCancellable = ref(false);
 const cancelRequested = ref(false);
-// Whole percent of the archive extracted, or null while the size is unknown.
+// Stages that report bytes: extracting, and copying an archive on this
+// device to the NAS before the install worker extracts it there.
+const BYTE_STAGES = new Set(["extracting", "copying to the NAS"]);
+// Whole percent of the stage's bytes, or null while the size is unknown.
 const installPercent = computed(() =>
-  installStage.value === "extracting" && installTotal.value > 0
+  BYTE_STAGES.has(installStage.value) && installTotal.value > 0
     ? Math.min(99, Math.floor((installDone.value / installTotal.value) * 100))
     : null,
 );
@@ -633,6 +636,14 @@ const install = async (exeRelpath = "") => {
       exe_relpath: exeRelpath || undefined,
       archive_password: sourceKind.value === "archive" && archivePassword.value ? archivePassword.value : undefined,
     });
+    if (!res?.success && res?.error_code === "install_continues_on_worker") {
+      // The NAS goes on with the install; wLib adds the game when it is done.
+      notify(res.error || "The install goes on on the NAS.", "info", title.value.trim());
+      emit("installed", archive.value.trim());
+      phase.value = "ready";
+      isOpen.value = false;
+      return;
+    }
     if (!res?.success) {
       installError.value = formatInstallError(res);
       launchCandidates.value = Array.isArray(res?.launch_candidates) ? res.launch_candidates : [];

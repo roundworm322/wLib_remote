@@ -8,12 +8,16 @@ their network link, and a download goes on when the laptop sleeps.
 | Job | Runs on the worker |
 | --- | --- |
 | Installing or updating from an archive on the NAS | always, for library folders the worker serves |
+| Installing from an archive on the device (DLsite, a browser download...) | the device copies the archive to the library share, the worker extracts it there |
+| Moving a game between library folders | when the worker serves both |
+| Measuring game folders for the Storage page | for folders the worker serves |
 | Pixeldrain, MEGA and Buzzheavier downloads | when the user picks *The NAS* (per download; the default is a setting) |
 | RPDL torrents, with their seeding | the same |
 | Archives any other program puts on the NAS | *From NAS* in the install dialog |
 | Deleting old versions and removed games | always, for library folders the worker serves |
 
-DLsite downloads and mods stay on the device. Without a worker set up, wLib
+DLsite downloads and mods stay on the device (a DLsite archive then installs
+like any archive on the device). Without a worker set up, wLib
 works as before, and with one the user can still download to the device.
 
 Everything machine-specific is configured, not built in: the worker's
@@ -92,6 +96,39 @@ game's files over the link.
 5. The app posts `POST /v1/jobs/<id>/finish`: mods into the new version,
    the old version removed, the archive deleted when asked.
 
+An archive on the device (not in a served or inbox folder) is first copied,
+through the device's own mount of the library share, into a hidden
+`.wlib-staging-upload-*` folder in the library folder; the copy shows as
+*copying to the NAS* with a percent and can be cancelled. The worker then
+installs from it as from an inbox archive, and removes the copy when the job
+ends however it ends (a failed or cancelled copy is removed by the device).
+*Delete the archive* deletes the device's original once the install is done.
+
+### Installs outlive the device
+
+The worker writes each install job to
+`<library folder>/.wlib-worker/installs/<id>.json` (readable by the worker's
+user only; the archive password is not kept once the files are placed), and
+the device keeps its own list (`nas-installs.json` in its data folder). So an
+install goes on when the laptop sleeps, the app is closed or crashes, or the
+worker restarts:
+
+- The worker never stops a job because nobody polls it. A job whose files are
+  placed waits for its app for 7 days, then is closed: the new version stays,
+  the old one is kept.
+- After a worker restart, a job that was extracting starts over; one that was
+  moving files into place is reported as interrupted (the library folder is
+  left as it was found); one waiting for its app waits again; one finishing
+  finishes.
+- When the app is closed, or loses the worker mid-install, the dialog says the
+  install goes on on the NAS. When the app runs again (and while it runs) it
+  writes the library entry, finishes the job and shows a notification;
+  ended jobs are forgotten after 7 days.
+
+One install or move per game at a time: the previous version's folders and
+the title in its library folder are held, so a second install of the same
+game gets `409 busy`, while other games install in parallel.
+
 Errors keep the app's own error codes (`install_cancelled`,
 `no_launcher_chosen`, `archive_password_required`, `archive_password_wrong`),
 so the install dialog behaves as for a local install.
@@ -154,6 +191,29 @@ only what is left to install (a second set with the same names goes into a
 dated subfolder). That needs write access to the inbox folder; on a
 read-only mount the archive stays where it is. Ticking *Delete the archive* in the
 dialog deletes it instead.
+
+## Moves
+
+Two NFS exports are two filesystems to a device, so moving a game between
+library folders used to copy every byte through it. When the worker serves
+both folders the device posts `POST /v1/moves {"source", "target"}` and the
+worker copies the game into `<target>/.wlib-move-<number>` next to its disks
+(or, when both are one filesystem there, only renames). The device shows the
+progress and then commits (`POST /v1/moves/<id>/commit`): the copy (or the
+folder) gets its final name, the library points at it, and the old folder
+goes to the trash. If the library cannot take the new place, `revert` puts
+everything back. The device records the copy's name first; a copy left by a
+crash is removed with `POST /v1/moves/discard` on the next start (kept for a
+later start while the worker is away). A copy never committed is dropped
+after 7 days. When the worker cannot be reached, the move runs on the device
+as before.
+
+## Storage page
+
+The Storage page measures a folder in a served or inbox folder on the worker
+(`POST /v1/measure {"path"}`: bytes, files, skipped), one stat per file on its
+own disk instead of one network round trip each. A worker that does not
+answer is left alone for five minutes, and the device measures meanwhile.
 
 ## Deletes
 
@@ -230,8 +290,8 @@ maps them.
   TLS handshake and each request must arrive within 60 seconds however
   slowly they trickle in. Keep the port on the LAN: the cap is shared by
   every client.
-- One install at a time per library folder (`409 busy` for the others). A
-  place job nobody polls for two minutes is cancelled.
+- One install or move at a time per game (`409 busy` for another of the
+  same game). Job records in `.wlib-worker/` are private to the worker's user.
 - The worker never opens a library database (`get_connection` raises).
 - Downloads go only into the worker's downloads folder and only from the three
   file hosts and from torrents. The file-host address must belong to the named

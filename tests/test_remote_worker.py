@@ -105,6 +105,11 @@ def _row(game_id):
     return row
 
 
+def _names(folder):
+    """What is in a library folder, without the worker's job records."""
+    return sorted(p.name for p in folder.iterdir() if p.name != worker_jobs.STATE_DIR)
+
+
 def _no_sleep(_seconds):
     time.sleep(0.01)
 
@@ -181,7 +186,7 @@ def test_remote_update_replaces_the_folder_and_removes_the_old_one(
     assert (lib / "Game" / "Game.exe").read_text() == "v2"
     assert (lib / "Game" / "slot1.sav").read_text() == "save"
     assert not (lib / "Game" / "old.dat").exists()
-    assert [p.name for p in lib.iterdir()] == ["Game"]
+    assert _names(lib) == ["Game"]
     assert not (inbox / "Game-2.0.zip").exists()
     assert (database.get_game(first["game_id"]) or {})["version"] == "2.0"
     # Polling reports the stages it sees; short ones can pass unseen.
@@ -212,7 +217,7 @@ def test_cancel_during_extraction_leaves_nothing(
             cancel=cancel,
             sleep=_no_sleep,
         )
-    assert list(lib.iterdir()) == []
+    assert _names(lib) == []
     assert database.get_all_games() == []
 
 
@@ -250,19 +255,28 @@ def test_failed_database_write_undoes_the_update_on_the_worker(
     assert worker.jobs.hello()["served_folders"] == [str(lib)]
 
 
-def test_archive_outside_the_worker_installs_here(tmp_path, lib, worker):
+def test_archive_on_this_device_is_copied_to_the_worker(tmp_path, lib, worker):
     elsewhere = tmp_path / "Downloads"
     elsewhere.mkdir()
+    archive = _zip(elsewhere / "g.zip", ENTRIES)
+    stages = []
     result = install_archive_remote(
         _client(worker),
-        _zip(elsewhere / "g.zip", ENTRIES),
+        archive,
         library_folder=str(lib),
         pattern="{title}",
         title="Game",
+        progress_cb=stages.append,
         sleep=_no_sleep,
     )
     assert result["exe_path"] == str(lib / "Game" / "game.sh")
-    assert worker.jobs._jobs == {}
+    assert stages[0] == "copying to the NAS"
+    # The worker installed it...
+    [job] = worker.jobs._jobs.values()
+    assert job.state == protocol.STATE_DONE and job.upload
+    # ...and its copy is gone; the archive here stays (not asked to delete).
+    assert _wait_gone_all_but(lib, {"Game"})
+    assert os.path.isfile(archive)
 
 
 def test_wrong_token_is_refused(worker, tmp_path, inbox, lib):
@@ -329,7 +343,7 @@ def _wait(jobs, job_id, states):
         if status["state"] in states:
             return status
         time.sleep(0.01)
-    raise AssertionError(f"job stayed {status['state']}")
+    raise AssertionError(f"job stayed {status['state']}: {status}")
 
 
 def _place_body(archive, library_folder, **extra):
@@ -376,7 +390,7 @@ def test_worker_refuses_paths_outside_its_folders(tmp_path, lib, inbox):
     with pytest.raises(JobError) as info:
         _ = jobs.start_place(_place_body(archive, lib, source_kind="folder"))
     assert info.value.code == protocol.CODE_PATH_REFUSED
-    assert sorted(p.name for p in lib.iterdir()) == ["link"]
+    assert _names(lib) == ["link"]
 
 
 def test_worker_runs_without_the_database(lib, inbox, monkeypatch):
@@ -397,7 +411,7 @@ def test_worker_runs_without_the_database(lib, inbox, monkeypatch):
     assert status["state"] == protocol.STATE_DONE, status
 
 
-def test_one_install_at_a_time_per_folder(lib, inbox, monkeypatch):
+def test_installs_of_one_game_wait_for_each_other(lib, inbox, monkeypatch):
     gate = threading.Event()
     real_extract = ai.extract_zip
 
@@ -408,52 +422,97 @@ def test_one_install_at_a_time_per_folder(lib, inbox, monkeypatch):
     monkeypatch.setattr(ai, "extract_zip", held)
     jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
     first = jobs.start_place(_place_body(_zip(inbox / "a.zip", ENTRIES), lib))
+    # The same game (its title in this library folder) waits...
     with pytest.raises(JobError) as info:
         _ = jobs.start_place(
-            _place_body(_zip(inbox / "b.zip", ENTRIES), lib, title="Other")
+            _place_body(_zip(inbox / "b.zip", ENTRIES), lib, title="game ")
+        )
+    assert info.value.code == protocol.CODE_BUSY
+    # ...another game in the same library folder does not.
+    other = jobs.start_place(
+        _place_body(_zip(inbox / "c.zip", ENTRIES), lib, title="Other")
+    )
+    gate.set()
+    assert _wait(jobs, first.id, {protocol.STATE_PLACED})["state"] == "placed"
+    assert _wait(jobs, other.id, {protocol.STATE_PLACED})["state"] == "placed"
+    assert (lib / "Game" / "Game.exe").is_file()
+    assert (lib / "Other" / "Game.exe").is_file()
+    _ = jobs.undo(first.id, {})
+    # An undone new game keeps its files; the claim on the title is gone.
+    ai.cleanup_staging_dir(str(lib / "Game"))
+    again = jobs.start_place(_place_body(_zip(inbox / "b.zip", ENTRIES), lib))
+    assert _wait(jobs, again.id, {protocol.STATE_PLACED})["state"] == "placed"
+
+
+def test_an_update_claims_the_game_folder_across_titles(lib, inbox, monkeypatch):
+    gate = threading.Event()
+    real_extract = ai.extract_zip
+
+    def held(*args, **kwargs):
+        _ = gate.wait(5)
+        return real_extract(*args, **kwargs)
+
+    monkeypatch.setattr(ai, "extract_zip", held)
+    old = lib / "Game"
+    old.mkdir()
+    (old / "game.sh").write_text("old")
+    context = {
+        "library_folders": [str(lib)],
+        "game": {"exe_path": str(old / "game.sh")},
+    }
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    first = jobs.start_place(
+        _place_body(_zip(inbox / "a.zip", ENTRIES), lib, game_id=1, context=context)
+    )
+    # Another device's row for the same game, under another title.
+    with pytest.raises(JobError) as info:
+        _ = jobs.start_place(
+            _place_body(
+                _zip(inbox / "b.zip", ENTRIES),
+                lib,
+                title="Renamed",
+                game_id=7,
+                context=context,
+            )
         )
     assert info.value.code == protocol.CODE_BUSY
     gate.set()
-    _ = _wait(jobs, first.id, {protocol.STATE_PLACED})
-    _ = jobs.undo(first.id, {})
-    second = jobs.start_place(
-        _place_body(_zip(inbox / "b.zip", ENTRIES), lib, title="Other")
-    )
-    assert _wait(jobs, second.id, {protocol.STATE_PLACED})["state"] == "placed"
+    _ = _wait(jobs, first.id, {protocol.STATE_PLACED, protocol.STATE_FAILED})
 
 
-def test_unpolled_place_job_is_cancelled(lib, inbox, monkeypatch):
+def test_unpolled_place_job_keeps_going(lib, inbox):
     now = [1000.0]
-    started = threading.Event()
-    real_extract = ai.extract_zip
-
-    def wait_for_cancel(*args, **kwargs):
-        started.set()
-        deadline = time.monotonic() + 5
-        while not kwargs["cancel"].is_set() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        return real_extract(*args, **kwargs)
-
-    monkeypatch.setattr(ai, "extract_zip", wait_for_cancel)
     jobs = JobManager(
         WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]), clock=lambda: now[0]
     )
     job = jobs.start_place(_place_body(_zip(inbox / "g.zip", ENTRIES), lib))
-    assert started.wait(5)
-    now[0] += worker_jobs.ABANDON_SECONDS + 1
+    # The app that started it sleeps: nobody asks for hours.
+    now[0] += 6 * 3600
     jobs.expire()
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 10
     while job.state == protocol.STATE_PLACING and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert job.state == protocol.STATE_FAILED
-    # Said as what it is: the worker stopped it, not the user.
-    assert job.error and job.error["error_code"] == protocol.CODE_ABANDONED
-    assert list(lib.iterdir()) == []
+    assert job.state == protocol.STATE_PLACED
+    now[0] += 6 * 3600
+    jobs.expire()
+    # Still waiting for its app, files in place.
+    assert jobs.status(job.id)["state"] == protocol.STATE_PLACED
+    assert (lib / "Game" / "Game.exe").is_file()
 
 
 def test_settings_choose_the_worker(monkeypatch):
     assert remote_client.configured_client() is None
-    assert remote_client.installer(install_archive) is install_archive
+    calls = []
+
+    def local(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"success": True}
+
+    # Without a worker, the local install runs and never sees `after`.
+    assert remote_client.installer(local)("a.zip", title="G", after={"x": 1}) == {
+        "success": True
+    }
+    assert calls == [(("a.zip",), {"title": "G"})]
     database.update_settings(
         {
             remote_client.SETTING_ENABLED: "true",
@@ -580,7 +639,7 @@ def test_abandoned_placed_install_is_closed_by_the_worker(lib, inbox, recording)
     assert status["state"] == "placed", status
     if recording:
         _ = jobs.recording(job.id)
-    now[0] += worker_jobs.PLACED_ABANDON_SECONDS + 1
+    now[0] += worker_jobs.PLACED_WAIT_SECONDS + 1
     jobs.expire()
     end = _wait(jobs, job.id, {protocol.STATE_UNDONE, protocol.STATE_DONE})
     if recording:
@@ -749,9 +808,9 @@ def test_trash_is_deleted_here_when_the_worker_is_away(lib, monkeypatch):
 
 def _wait_gone_all(folder, seconds=10):
     deadline = time.monotonic() + seconds
-    while any(folder.iterdir()) and time.monotonic() < deadline:
+    while _names(folder) and time.monotonic() < deadline:
         time.sleep(0.02)
-    return not any(folder.iterdir())
+    return not _names(folder)
 
 
 @pytest.mark.parametrize("path", ["relative/x", " /etc", "/etc ", ""])
@@ -1002,3 +1061,150 @@ def test_trash_is_swept_when_a_library_appears(tmp_path, monkeypatch):
     jobs.expire()
     jobs.expire()
     assert swept == [str(late)]
+
+
+# -- installs that outlive the app and the worker ---------------------------
+
+
+def _record_dir(lib):
+    return lib / worker_jobs.STATE_DIR / worker_jobs.INSTALLS_DIR
+
+
+def _write_record(lib, record):
+    folder = _record_dir(lib)
+    folder.mkdir(parents=True, exist_ok=True)
+    import json
+
+    (folder / f"{record['id']}.json").write_text(json.dumps(record))
+
+
+def test_placed_install_survives_a_worker_restart(lib, inbox):
+    config = WorkerConfig(folders=[str(lib)], inbox=[str(inbox)])
+    jobs = JobManager(config)
+    job, status, old = _update_job(jobs, lib, inbox, None)
+    assert status["state"] == "placed"
+    record = _record_dir(lib) / f"{job.id}.json"
+    assert stat.S_IMODE(record.stat().st_mode) == 0o600
+    assert "password" not in record.read_text()
+
+    restarted = JobManager(config)
+    assert restarted.status(job.id)["state"] == protocol.STATE_PLACED
+    _ = restarted.recording(job.id)
+    recorded = RecordedInstall(
+        game_id=1,
+        exe_path=str(lib / "Game" / "game.sh"),
+        guard={"removable": True},
+        new_default_exe=str(lib / "Game" / "game.sh"),
+    )
+    _ = restarted.start_finish(
+        job.id, {"recorded": recorded.to_json(), "remove_old": True}
+    )
+    end = _wait(restarted, job.id, {protocol.STATE_DONE})
+    assert end["result"]["removed_old"] is True
+    assert (lib / "Game" / "game.sh").read_text() == "new"
+    assert _wait_gone_all_but(lib, {"Game"})
+
+
+def _wait_gone_all_but(folder, keep, seconds=10):
+    deadline = time.monotonic() + seconds
+    while set(_names(folder)) != keep and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return set(_names(folder)) == keep
+
+
+def test_install_starts_again_after_a_restart_while_placing(lib, inbox):
+    body = _place_body(_zip(inbox / "g.zip", ENTRIES), lib, password="")
+    _write_record(
+        lib,
+        {
+            "id": "a" * 32,
+            "folder": os.path.realpath(lib),
+            "state": "placing",
+            "stage": "extracting",
+            "body": body,
+        },
+    )
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    status = _wait(jobs, "a" * 32, {protocol.STATE_PLACED})
+    assert (lib / "Game" / "Game.exe").is_file()
+    assert status["result"]["destination"] == str(lib / "Game")
+
+
+def test_install_stopped_while_moving_into_place_is_reported(lib, inbox):
+    body = _place_body(_zip(inbox / "g.zip", ENTRIES), lib)
+    _write_record(
+        lib,
+        {
+            "id": "b" * 32,
+            "folder": os.path.realpath(lib),
+            "state": "placing",
+            "stage": "moving into place",
+            "body": body,
+        },
+    )
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    status = jobs.status("b" * 32)
+    assert status["state"] == protocol.STATE_FAILED
+    assert status["error_code"] == protocol.CODE_INTERRUPTED
+    # Nothing was started again.
+    assert _names(lib) == []
+
+
+def test_finish_runs_again_after_a_restart(lib, inbox):
+    config = WorkerConfig(folders=[str(lib)], inbox=[str(inbox)])
+    jobs = JobManager(config)
+    job, _status, _old = _update_job(jobs, lib, inbox, None)
+    record_path = _record_dir(lib) / f"{job.id}.json"
+    import json
+
+    record = json.loads(record_path.read_text())
+    recorded = RecordedInstall(
+        game_id=1,
+        guard={"removable": True},
+        new_default_exe=str(lib / "Game" / "game.sh"),
+    )
+    # As saved by start_finish() just before the worker stopped.
+    record.update(
+        state="finishing",
+        action="finish",
+        recorded=recorded.to_json(),
+        finish={"remove_old": True, "delete_archive": False, "notes": []},
+    )
+    del jobs
+    record_path.write_text(json.dumps(record))
+    restarted = JobManager(config)
+    end = _wait(restarted, job.id, {protocol.STATE_DONE})
+    assert end["result"]["removed_old"] is True
+    assert _wait_gone_all_but(lib, {"Game"})
+
+
+def test_ended_jobs_are_kept_then_forgotten(lib, inbox):
+    now = [1000.0]
+    config = WorkerConfig(folders=[str(lib)], inbox=[str(inbox)])
+    jobs = JobManager(config, clock=lambda: now[0])
+    job = jobs.start_place(_place_body(inbox / "missing.zip", lib))
+    status = _wait(jobs, job.id, {protocol.STATE_FAILED})
+    # An app that was away reads the end after a worker restart.
+    restarted = JobManager(config, clock=lambda: now[0])
+    assert restarted.status(job.id)["error"] == status["error"]
+    now[0] += worker_jobs.KEEP_ENDED_SECONDS + 1
+    restarted.expire()
+    with pytest.raises(JobError):
+        _ = restarted.status(job.id)
+    assert not (_record_dir(lib) / f"{job.id}.json").exists()
+
+
+def test_mods_carry_survives_as_json():
+    from core.game_mods import UpdateCarry
+
+    carry = UpdateCarry(
+        root="/lib/Game",
+        game_id=3,
+        enabled=["m1"],
+        replaced={"m1": ["a.txt"]},
+        mod_count=2,
+        previous_restore=["m0"],
+        changed={"m1": ["a.txt"]},
+    )
+    assert worker_jobs.carry_from_json(worker_jobs.carry_to_json(carry)) == carry
+    assert worker_jobs.carry_from_json(None) is None

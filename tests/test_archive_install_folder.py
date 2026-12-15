@@ -2,6 +2,7 @@
 """Installing a game folder downloaded by a torrent."""
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -361,7 +362,7 @@ def test_cleanup_keeps_a_moved_download_whose_folder_is_taken(tmp_path):
     import core.archive_install as ai
 
     lib = tmp_path / "lib"
-    staging = Path(ai.create_staging_dir(str(lib)))
+    staging = _crashed_staging(ai, lib)
     (staging / "Game.exe").write_bytes(b"only copy")
     source = tmp_path / "source"
     source.mkdir()
@@ -435,6 +436,15 @@ def test_move_that_falls_back_to_copy_checks_free_space(tmp_path, env, monkeypat
     assert [p.name for p in lib.iterdir()] == []
 
 
+def _crashed_staging(ai, lib):
+    """A staging folder whose install stopped long ago (its heartbeat is old)."""
+    staging = Path(ai.create_staging_dir(str(lib)))
+    marker = str(staging) + ai.STAGING_ALIVE_SUFFIX
+    old = time.time() - ai.STAGING_LIVE_SECONDS - 60
+    os.utime(marker, (old, old))
+    return staging
+
+
 def test_cleanup_keeps_a_download_whose_torrent_folder_is_gone(tmp_path):
     import core.archive_install as ai
 
@@ -452,7 +462,7 @@ def test_cleanup_drops_an_empty_staging_whose_download_never_moved(tmp_path):
     import core.archive_install as ai
 
     lib = tmp_path / "lib"
-    staging = Path(ai.create_staging_dir(str(lib)))
+    staging = _crashed_staging(ai, lib)
     source = tmp_path / "source"
     source.mkdir()
     (source / "Game.exe").write_bytes(b"x")

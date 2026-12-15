@@ -12,6 +12,8 @@ from typing import cast
 
 from core.api_mixins.base import ApiBase
 from core.remote import client as remote_client
+from core.remote import moves as remote_moves
+from core.remote import storage as remote_storage
 from core.remote.protocol import (
     CODE_CERT_MISMATCH,
     CODE_CERT_UNTRUSTED,
@@ -24,6 +26,10 @@ from core.remote.protocol import (
 # Old versions and uninstalled games are deleted on the worker when it serves
 # their library folder (the rename into trash still happens here, at once).
 remote_client.install_trash_hook()
+# The Storage page measures the worker's folders on the worker.
+remote_storage.install_measure_hook()
+# Games moved between the worker's folders are copied on the worker.
+remote_moves.install_move_hooks()
 
 
 def _clean_url(value: str) -> str:
@@ -137,6 +143,7 @@ class RemoteWorkerMixin(ApiBase):
                 update_settings(values)
         except OSError as exc:
             return {"success": False, "error": str(exc)}
+        remote_storage.reset()
         return self.get_remote_worker()
 
     def test_remote_worker(self, options: object = None) -> dict[str, object]:

@@ -80,6 +80,8 @@ _INTERNAL_DIR_PREFIXES = (
     ".wlib-mods",
     MOVE_PREFIX,
     UNINSTALL_PREFIX,
+    # The install worker's records of its jobs (worker/jobs.py).
+    ".wlib-worker",
 )
 _INTERNAL_DIR_MARKERS = (".wlib-old-", ".wlib-new-")
 _LAUNCHER_EXTENSIONS = (

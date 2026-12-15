@@ -8,6 +8,11 @@
     POST /v1/jobs/<id>/undo       -> {"kept_new"}; undo_placement()
     POST /v1/jobs/<id>/finish     -> status; finish_install() runs
     POST /v1/trash                -> {"accepted"}; deletes one .wlib-trash-<ns>
+    POST /v1/measure              -> {"bytes", "files", "skipped"} of one folder
+    POST /v1/moves                -> status; copies (or checks) a game folder move
+    GET  /v1/moves/<id>           -> status: state, done, total, temp, final, error
+    POST /v1/moves/<id>/<action>  -> status; commit, revert, cancel
+    POST /v1/moves/discard        -> {"accepted"}; removes a move's copy by name
     GET  /v1/installed            -> where the games in the library folders are
     POST /v1/installed            -> {"added"}; an app names games it installed
     GET  /v1/inbox                -> archives in the inbox folders
@@ -33,11 +38,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar, cast, final, override
 
 from core.remote import protocol
-from worker import inbox
+from worker import inbox, storage
 from worker.downloads import Downloads
 from worker.installed import Installed
 from worker.common import JobError
 from worker.jobs import JobManager
+from worker.moves import Moves
 
 _log = logging.getLogger("wlib.worker")
 
@@ -71,6 +77,7 @@ class WorkerServer(ThreadingHTTPServer):
         self.jobs: JobManager = jobs
         self.downloads: Downloads = jobs.downloads
         self.installed: Installed = Installed(jobs.config)
+        self.moves: Moves = Moves(jobs.config, jobs)
         self._stop_expiry: threading.Event = threading.Event()
         self._slots: threading.BoundedSemaphore = threading.BoundedSemaphore(
             MAX_CONNECTIONS
@@ -91,6 +98,7 @@ class WorkerServer(ThreadingHTTPServer):
         while not self._stop_expiry.wait(EXPIRE_EVERY_SECONDS):
             try:
                 self.jobs.expire()
+                self.moves.expire()
                 self.downloads.tick()
             except Exception:
                 _log.exception("Expiring jobs failed")
@@ -268,6 +276,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(200, inbox.list_archives(jobs.config))
             elif parts == ["v1", "downloads"]:
                 self._send(200, self._server.downloads.listing())
+            elif len(parts) == 3 and parts[:2] == ["v1", "moves"]:
+                self._send(200, self._server.moves.status(parts[2]))
             else:
                 self._fail(404, "Not found.", protocol.CODE_NOT_FOUND)
         except JobError as exc:
@@ -275,6 +285,16 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             _log.error("Request %s failed: %s", self.path, type(exc).__name__)
             self._fail(500, "The worker failed; see its log.", protocol.CODE_INTERNAL)
+
+    def _move_action(self, move_id: str, action: str) -> dict[str, object]:
+        moves = self._server.moves
+        if action == "commit":
+            return moves.commit(move_id)
+        if action == "revert":
+            return moves.revert(move_id)
+        if action == "cancel":
+            return moves.cancel(move_id)
+        raise JobError("Not found.", protocol.CODE_NOT_FOUND, 404)
 
     def do_POST(self) -> None:
         if not self._authorized():
@@ -300,6 +320,14 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(200, downloads.act(parts[2], parts[3], body))
             elif parts == ["v1", "trash"]:
                 self._send(202, jobs.delete_trash(body))
+            elif parts == ["v1", "measure"]:
+                self._send(200, storage.measure(jobs.config, body))
+            elif parts == ["v1", "moves"]:
+                self._send(202, self._server.moves.start(body))
+            elif parts == ["v1", "moves", "discard"]:
+                self._send(202, self._server.moves.discard(body))
+            elif len(parts) == 4 and parts[:2] == ["v1", "moves"]:
+                self._send(200, self._move_action(parts[2], parts[3]))
             elif parts == ["v1", "jobs", "place"]:
                 job = jobs.start_place(body)
                 self._send(202, jobs.status(job.id))

@@ -696,6 +696,29 @@ _record_in_flight: set[str] = set()
 _active_records: set[str] = set()
 
 
+# Set by core.remote.moves.install_move_hooks(). remote_move moves a game
+# between folders the install worker serves, on the worker; it returns None
+# to move it here. remote_move_discard hands a recorded move copy to the
+# worker: True when it took it, False to delete it here, None to keep the
+# record for a later start (the worker's folder, but the worker is away).
+remote_move: (
+    Callable[
+        [
+            MoveJob,
+            str,
+            str,
+            threading.Event,
+            Callable[[int], None],
+            Callable[[int], None],
+            FilesContext,
+        ],
+        MoveOutcome | None,
+    ]
+    | None
+) = None
+remote_move_discard: Callable[[str], bool | None] | None = None
+
+
 def _start_recorded_delete(kind: str, path: str) -> None:
     """Delete a recorded folder on a daemon thread, then drop its record."""
     with _record_lock:
@@ -705,6 +728,18 @@ def _start_recorded_delete(kind: str, path: str) -> None:
 
     def _delete() -> None:
         try:
+            hook = remote_move_discard if kind == "move" else None
+            if hook is not None:
+                try:
+                    taken = hook(path)
+                except Exception:
+                    _log.exception("The install worker did not take %s", path)
+                    taken = None
+                if taken is None:
+                    return
+                if taken:
+                    remove_job(kind, path)
+                    return
             errors = remove_tree_collect(path)
             if errors:
                 _log.warning("Could not fully remove %s: %s", path, errors[0])
@@ -1134,6 +1169,15 @@ def run_move_job(
         hooks.moved(job.game_id)
         return MoveOutcome("moved")
 
+    # Between two folders of the install worker the copy runs there.
+    hook = remote_move
+    if hook is not None:
+        outcome = hook(job, root, dest, cancel, on_bytes, set_total, context)
+        if outcome is not None:
+            if outcome.status == "moved":
+                hooks.moved(job.game_id)
+            return outcome
+
     size = tree_bytes(root)
     set_total(size)
     try:
@@ -1175,18 +1219,23 @@ def run_move_job(
         with _record_lock:
             _active_records.discard(temp)
     hooks.moved(job.game_id)
+    return MoveOutcome("moved", warning=trash_moved_root(root, context))
+
+
+def trash_moved_root(root: str, ctx: FilesContext | None = None) -> str:
+    """Delete a moved game's old folder in the background; a warning or ""."""
+    context = ctx or load_context()
     how = trash_root(root, context.library_folders)
-    warning = ""
     if how == "in_place":
-        warning = (
+        return (
             "The old folder could not be moved to the trash, so it is deleted in place."
         )
-    elif how == "kept":
-        warning = (
+    if how == "kept":
+        return (
             f"The old folder {root} could not be moved to the trash, so it was kept. "
             + "A program may still use it: close it, then delete the folder."
         )
-    return MoveOutcome("moved", warning=warning)
+    return ""
 
 
 _SPEED_WINDOW_SECONDS = 3.0

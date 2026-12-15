@@ -62,6 +62,7 @@ from core.api_mixins.types import (
 
 if TYPE_CHECKING:
     from core.downloads.nas import NasWorker
+    from core.remote.pending import PendingInstall
     from webview import Window
 
     from core.game_files import GameHooks, MoveJob, MoveOutcome
@@ -524,6 +525,7 @@ class ApiBase:
             and not self.catalog.installed_sha256()
         )
         self._find_games_on_nas()
+        self._resume_nas_installs()
         if self._catalog_enabled():
             _ = self._start_catalog()
             if not self._sources_resolved_once():
@@ -1201,6 +1203,136 @@ class ApiBase:
                 print(f"[wLib] Could not read the games on the NAS: {exc}")
 
         threading.Thread(target=run, name="wlib-nas-games", daemon=True).start()
+
+    def _after_archive_install(
+        self, result: Mapping[str, object], after: Mapping[str, object]
+    ) -> int | None:
+        """The steps after an install: links, thread state, metadata, refresh.
+
+        Runs after the dialog's install, and after an install on the NAS that
+        finished in the background (core/remote/resume.py). Returns the
+        installed game's id.
+        """
+        import sqlite3
+
+        from core.downloads.torrents import supervisor as torrent_supervisor
+        from core.store_links import coerce_store_links
+
+        raw_game_id = after.get("game_id")
+        game_id = (
+            raw_game_id
+            if isinstance(raw_game_id, int) and not isinstance(raw_game_id, bool)
+            else None
+        )
+        archive_path = str(after.get("archive_path") or "")
+        f95_url = str(after.get("f95_url") or "")
+        lc_url = str(after.get("lc_url") or "")
+        incoming_links = coerce_store_links(after.get("incoming_links"))
+        payload = after
+        if after.get("torrent_source") is True:
+            torrent_supervisor.release(archive_path, installed=True)
+        # An installed download leaves "Ready to install".
+        _ = self._download_queue.installed(archive_path)
+        self._prune_unused_download_roots()
+        installed_id = result.get("game_id")
+        if incoming_links and not f95_url and isinstance(installed_id, int):
+            from core.database import replace_game_links
+
+            replace_game_links(installed_id, "page", incoming_links)
+            self.source_resolver.enqueue([installed_id])
+
+        if game_id is None and lc_url and isinstance(installed_id, int):
+            from core.database import update_game as update_game_row
+
+            completed = payload.get("thread_completed")
+            if isinstance(completed, bool):
+                _ = update_game_row(installed_id, {"thread_completed": completed})
+            from core.database import THREAD_STATES_AT_COLUMN, caller_thread_states
+
+            states = caller_thread_states(
+                payload.get("thread_onhold"),
+                payload.get("thread_abandoned"),
+                payload.get("thread_states_seen_at"),
+                has_f95=bool(f95_url),
+            )
+            if states is not None:
+                _ = update_game_row(
+                    installed_id,
+                    {
+                        "thread_onhold": states[0],
+                        "thread_abandoned": states[1],
+                        THREAD_STATES_AT_COLUMN: states[2],
+                    },
+                )
+            _ = self._fill_thread_details_from_catalog([installed_id])
+            self.source_resolver.enqueue([installed_id])
+
+        # New installs with a thread URL get the same metadata fetch as add_game.
+        if f95_url and isinstance(installed_id, int):
+            from core.database import update_game
+
+            try:
+                _ = update_game(
+                    installed_id, {"f95_url": f95_url}, f95_post_links=incoming_links
+                )
+            except sqlite3.IntegrityError:
+                pass
+            else:
+                if game_id is None:
+                    with self._metadata_lock:
+                        self._metadata_pending.add(installed_id)
+                    threading.Thread(
+                        target=self._fetch_added_game_metadata,
+                        args=(installed_id, f95_url, True),
+                        daemon=True,
+                    ).start()
+
+        self._refresh_synced_library()
+        if isinstance(installed_id, int):
+            from core.remote.installed import share_game
+
+            threading.Thread(
+                target=share_game, args=(installed_id,), daemon=True
+            ).start()
+        if isinstance(installed_id, int):
+            from core.storage_usage import notify_storage_game_changed
+
+            try:
+                notify_storage_game_changed(
+                    self, installed_id, "update" if game_id is not None else "install"
+                )
+            except Exception as exc:
+                print(
+                    f"[wLib] Failed to update storage report after install {installed_id}: {exc}"
+                )
+        return installed_id if isinstance(installed_id, int) else None
+
+    def _resume_nas_installs(self) -> None:
+        """Finish the NAS installs the install dialog stopped waiting for
+        (the app was closed, or the NAS did not answer for a while)."""
+        from core.remote import resume
+
+        resume.on_installed = self._nas_install_finished
+        resume.on_failed = self._nas_install_failed
+        try:
+            resume.start()
+        except Exception as exc:
+            print(f"[wLib] Could not resume the installs on the NAS: {exc}")
+
+    def _nas_install_finished(
+        self, entry: PendingInstall, result: dict[str, object]
+    ) -> None:
+        from core.desktop_notify import send_notification
+
+        _ = self._after_archive_install(result, entry.after)
+        title = entry.title or "A game"
+        send_notification(f"{title} is installed", "The install on the NAS is done.")
+
+    def _nas_install_failed(self, entry: PendingInstall, message: str) -> None:
+        from core.desktop_notify import send_notification
+
+        title = entry.title or "A game"
+        send_notification(f"{title} was not installed", message)
 
     def _on_sync_pull(self) -> None:
         self.source_resolver.enqueue(None)

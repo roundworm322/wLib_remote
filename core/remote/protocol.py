@@ -24,7 +24,7 @@ from core.archive_install import (
     NoLauncherChosenError,
 )
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 # The largest request body either side accepts.
 MAX_BODY_BYTES = 1024 * 1024
 # A new download can carry a .torrent (RPDL's reach 14 MiB), as base64.
@@ -38,6 +38,17 @@ STATE_FINISHING = "finishing"
 STATE_DONE = "done"
 STATE_UNDONE = "undone"
 STATE_FAILED = "failed"
+# Ended states: the job will not change again.
+ENDED_STATES = frozenset({STATE_DONE, STATE_UNDONE, STATE_FAILED})
+
+# Move job states (GET /v1/moves/<id>). A move copies (or, on one
+# filesystem, only checks), then waits for the app to commit it.
+MOVE_COPYING = "copying"
+MOVE_READY = "ready"
+MOVE_COMMITTED = "committed"
+MOVE_REVERTED = "reverted"
+MOVE_FAILED = "failed"
+MOVE_CANCELLED = "cancelled"
 
 # error_code values. The install errors match the codes the app's install
 # dialog already handles.
@@ -55,6 +66,8 @@ CODE_BUSY = "busy"
 CODE_WRONG_STATE = "wrong_state"
 CODE_UNDO_FAILED = "undo_failed"
 CODE_ABANDONED = "abandoned"
+# The worker stopped (a restart) in a step it cannot safely run again.
+CODE_INTERRUPTED = "interrupted"
 CODE_UNREACHABLE = "unreachable"
 CODE_CERT_UNTRUSTED = "certificate_untrusted"
 CODE_CERT_MISMATCH = "certificate_mismatch"

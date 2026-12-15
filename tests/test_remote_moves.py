@@ -1,0 +1,452 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Game moves between the install worker's folders run on the worker."""
+
+import threading
+import time
+
+import pytest
+
+import core.archive_install as ai
+import core.database
+import core.game_files as gf
+from core.database import add_game, get_game, init_db
+from core.remote import client as remote_client
+from core.remote import moves as remote_moves
+from core.remote import protocol
+from core.remote.client import WorkerClient
+from core.remote.protocol import WorkerError
+from worker import moves as worker_moves
+from worker.common import JobError, WorkerConfig
+from worker.jobs import JobManager
+from worker.moves import Moves
+from worker.server import WorkerServer
+
+TOKEN = "t" * 40
+
+
+@pytest.fixture(autouse=True)
+def setup(tmp_path, monkeypatch):
+    init_db()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setattr(gf, "remote_move", remote_moves.move_on_worker)
+    monkeypatch.setattr(gf, "remote_move_discard", remote_moves.discard_on_worker)
+    monkeypatch.setattr(remote_moves, "POLL_SECONDS", 0.01)
+    # App and worker share this process: the app's hook would hand the
+    # worker's own trash back to it, which then takes it as already deleting.
+    monkeypatch.setattr(ai, "remote_trash_delete", None)
+
+
+@pytest.fixture
+def libs(tmp_path):
+    one = tmp_path / "one"
+    two = tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+    return one, two
+
+
+@pytest.fixture
+def jobs(libs):
+    return JobManager(WorkerConfig(folders=[str(p) for p in libs], inbox=[]))
+
+
+@pytest.fixture
+def worker(jobs):
+    server = WorkerServer(("127.0.0.1", 0), token=TOKEN, jobs=jobs)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def _url(server):
+    host, port = server.server_address[:2]
+    return f"http://{host}:{port}"
+
+
+def _configure(url, served):
+    core.database.update_settings(
+        {
+            remote_client.SETTING_ENABLED: "true",
+            remote_client.SETTING_URL: url,
+            remote_client.SETTING_TOKEN: TOKEN,
+        }
+    )
+    remote_client.remember_folders({"served_folders": served, "inbox": []})
+
+
+def _game_folder(root):
+    (root / "data").mkdir(parents=True)
+    (root / "Game.exe").write_bytes(b"MZ")
+    (root / "data" / "a.bin").write_bytes(b"a" * 50000)
+
+
+def _wait_state(moves, move_id, states, seconds=10):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        status = moves.status(move_id)
+        if status["state"] in states:
+            return status
+        time.sleep(0.01)
+    raise AssertionError(f"move stayed {moves.status(move_id)}")
+
+
+def _wait_gone(path, seconds=10):
+    deadline = time.monotonic() + seconds
+    while path.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not path.exists()
+
+
+def _copying(monkeypatch):
+    monkeypatch.setattr(worker_moves, "_same_filesystem", lambda _s, _t: False)
+
+
+# ── The worker ──
+
+
+def test_copy_waits_for_its_commit_then_can_be_undone(libs, jobs, monkeypatch):
+    one, two = libs
+    _game_folder(one / "Game")
+    _copying(monkeypatch)
+    moves = Moves(jobs.config, jobs)
+    status = moves.start({"source": str(one / "Game"), "target": str(two)})
+    assert status["mode"] == "copy"
+    ready = _wait_state(moves, status["id"], {protocol.MOVE_READY})
+    assert ready["done"] == ready["total"] > 0
+    temp = two / str(ready["temp"]).rsplit("/", 1)[-1]
+    assert (temp / "data" / "a.bin").stat().st_size == 50000
+    assert not (two / "Game").exists()
+
+    committed = moves.commit(status["id"])
+    assert committed["state"] == protocol.MOVE_COMMITTED
+    assert (two / "Game" / "Game.exe").is_file()
+    assert not temp.exists()
+    assert (one / "Game").is_dir()
+
+    reverted = moves.revert(status["id"])
+    assert reverted["state"] == protocol.MOVE_REVERTED
+    _wait_gone(two / "Game")
+    assert (one / "Game" / "Game.exe").is_file()
+
+
+def test_same_filesystem_renames_and_reverts(libs, jobs):
+    one, two = libs
+    _game_folder(one / "Game")
+    moves = Moves(jobs.config, jobs)
+    status = moves.start({"source": str(one / "Game"), "target": str(two)})
+    assert status["mode"] == "rename" and status["state"] == protocol.MOVE_READY
+    assert status["temp"] == ""
+    _ = moves.commit(status["id"])
+    assert (two / "Game" / "Game.exe").is_file() and not (one / "Game").exists()
+    _ = moves.revert(status["id"])
+    assert (one / "Game" / "Game.exe").is_file() and not (two / "Game").exists()
+
+
+def test_cancel_drops_the_copy_and_frees_the_game(libs, jobs, monkeypatch):
+    one, two = libs
+    _game_folder(one / "Game")
+    _copying(monkeypatch)
+    moves = Moves(jobs.config, jobs)
+    body = {"source": str(one / "Game"), "target": str(two)}
+    status = moves.start(body)
+    with pytest.raises(JobError) as caught:
+        _ = moves.start(body)
+    assert caught.value.code == protocol.CODE_BUSY
+    _ = _wait_state(moves, status["id"], {protocol.MOVE_READY})
+    cancelled = moves.cancel(status["id"])
+    assert cancelled["state"] == protocol.MOVE_CANCELLED
+    _wait_gone(two / str(status["temp"]).rsplit("/", 1)[-1])
+    again = moves.start(body)
+    assert _wait_state(moves, again["id"], {protocol.MOVE_READY})
+
+
+def test_move_holds_the_game_against_installs(libs, jobs):
+    one, two = libs
+    _game_folder(one / "Game")
+    moves = Moves(jobs.config, jobs)
+    status = moves.start({"source": str(one / "Game"), "target": str(two)})
+    with pytest.raises(JobError) as caught:
+        jobs.claim("install", [str(one / "Game" / "data")], [])
+    assert caught.value.code == protocol.CODE_BUSY
+    _ = moves.commit(status["id"])
+    jobs.claim("install", [str(one / "Game" / "data")], [])
+
+
+def test_worker_refuses_what_it_should_not_move(tmp_path, libs, jobs):
+    one, two = libs
+    _game_folder(one / "Game")
+    _game_folder(two / "Game")
+    (tmp_path / "elsewhere").mkdir()
+    moves = Moves(jobs.config, jobs)
+    refused = [
+        {"source": str(tmp_path / "elsewhere"), "target": str(two)},
+        {"source": str(one / "Game"), "target": str(tmp_path / "elsewhere")},
+        {"source": str(one), "target": str(two)},
+        {"source": str(one / "Game"), "target": str(one / "Game" / "data")},
+        {"source": str(one / ".wlib-worker"), "target": str(two)},
+    ]
+    (one / ".wlib-worker").mkdir()
+    for body in refused:
+        with pytest.raises(JobError) as caught:
+            _ = moves.start(body)
+        assert caught.value.code == protocol.CODE_PATH_REFUSED, body
+    with pytest.raises(JobError) as caught:
+        _ = moves.start({"source": str(one / "Game"), "target": str(two)})
+    assert caught.value.code == protocol.CODE_WRONG_STATE
+
+
+def test_discard_removes_only_move_copies(libs, jobs):
+    one, two = libs
+    temp = two / f"{gf.MOVE_PREFIX}123"
+    _game_folder(temp)
+    _game_folder(two / "Game")
+    moves = Moves(jobs.config, jobs)
+    for path in (two / "Game", two / ".wlib-move-x", two):
+        with pytest.raises(JobError):
+            _ = moves.discard({"temp": str(path)})
+    assert moves.discard({"temp": str(temp)}) == {"accepted": True}
+    _wait_gone(temp)
+    assert (two / "Game").is_dir()
+
+
+def test_uncommitted_copy_is_dropped_after_a_week(libs, jobs, monkeypatch):
+    one, two = libs
+    _game_folder(one / "Game")
+    _copying(monkeypatch)
+    now = [1000.0]
+    moves = Moves(jobs.config, jobs, clock=lambda: now[0])
+    status = moves.start({"source": str(one / "Game"), "target": str(two)})
+    ready = _wait_state(moves, status["id"], {protocol.MOVE_READY})
+    now[0] += worker_moves.READY_WAIT_SECONDS - 1
+    moves.expire()
+    assert moves.status(status["id"])["state"] == protocol.MOVE_READY
+    now[0] += worker_moves.READY_WAIT_SECONDS + 1
+    moves.expire()
+    assert moves.status(status["id"])["state"] == protocol.MOVE_CANCELLED
+    _wait_gone(two / str(ready["temp"]).rsplit("/", 1)[-1])
+    jobs.claim("install", [str(one / "Game")], [])
+
+
+# ── The app ──
+
+
+def _ctx(libs):
+    return gf.FilesContext(
+        library_folders=[str(p) for p in libs],
+        downloads_folder="",
+        pattern="{title}",
+    )
+
+
+def _hooks(moved=None):
+    return gf.MoveHooks(
+        running=lambda gid: False,
+        busy=lambda gid: None,
+        moved=(moved.append if moved is not None else (lambda gid: None)),
+    )
+
+
+def _game(root):
+    _game_folder(root)
+    game_id = add_game(title="Game", exe_path=str(root / "Game.exe"), developer="Dev")
+    assert game_id is not None
+    return game_id
+
+
+def _move(game_id, dest, ctx, moved=None, cancel=None, copied=None):
+    return gf.run_move_job(
+        gf.MoveJob(game_id, str(dest)),
+        cancel or threading.Event(),
+        (copied.append if copied is not None else (lambda _n: None)),
+        lambda _n: None,
+        _hooks(moved),
+        ctx,
+    )
+
+
+@pytest.fixture
+def two_devices(monkeypatch):
+    """To this device the two folders are two filesystems (two NFS mounts)."""
+    monkeypatch.setattr(gf, "_same_device", lambda _a, _b: False)
+
+
+def test_app_move_copies_on_the_worker(libs, worker, two_devices, monkeypatch):
+    one, two = libs
+    _copying(monkeypatch)
+    _configure(_url(worker), [str(one), str(two)])
+    game_id = _game(one / "Game")
+    local_copies = []
+    monkeypatch.setattr(
+        gf, "copy_tree_parallel", lambda *a, **k: local_copies.append(a)
+    )
+    moved, copied = [], []
+    outcome = _move(game_id, two, _ctx(libs), moved=moved, copied=copied)
+    assert outcome.status == "moved", outcome
+    assert local_copies == []
+    assert sum(copied) > 50000
+    assert moved == [game_id]
+    row = get_game(game_id)
+    assert row is not None and row["exe_path"] == str(two / "Game" / "Game.exe")
+    _wait_gone(one / "Game")
+    assert gf.list_jobs("move") == [] and gf.list_renames() == []
+    assert [p.name for p in two.iterdir() if p.name.startswith(".wlib-move")] == []
+
+
+def test_app_move_renames_on_the_worker(libs, worker, two_devices):
+    one, two = libs
+    _configure(_url(worker), [str(one), str(two)])
+    game_id = _game(one / "Game")
+    outcome = _move(game_id, two, _ctx(libs))
+    assert outcome == gf.MoveOutcome("moved")
+    assert not (one / "Game").exists()
+    row = get_game(game_id)
+    assert row is not None and row["exe_path"] == str(two / "Game" / "Game.exe")
+    assert gf.list_renames() == []
+
+
+def test_failed_library_update_undoes_the_move(libs, worker, two_devices, monkeypatch):
+    one, two = libs
+    _copying(monkeypatch)
+    _configure(_url(worker), [str(one), str(two)])
+    game_id = _game(one / "Game")
+
+    def broken(*_args):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(core.database, "repoint_game_paths", broken)
+    outcome = _move(game_id, two, _ctx(libs))
+    assert outcome.status == "failed" and "disk full" in outcome.reason
+    _wait_gone(two / "Game")
+    assert (one / "Game" / "Game.exe").is_file()
+    row = get_game(game_id)
+    assert row is not None and row["exe_path"] == str(one / "Game" / "Game.exe")
+    assert gf.list_jobs("move") == []
+
+
+def test_cancelled_app_move_leaves_nothing(libs, worker, two_devices, monkeypatch):
+    one, two = libs
+    _copying(monkeypatch)
+    _configure(_url(worker), [str(one), str(two)])
+    game_id = _game(one / "Game")
+    cancel = threading.Event()
+    real = WorkerClient.move_status
+
+    def cancel_then_status(self, move_id):
+        cancel.set()
+        return real(self, move_id)
+
+    monkeypatch.setattr(WorkerClient, "move_status", cancel_then_status)
+    outcome = _move(game_id, two, _ctx(libs), cancel=cancel)
+    assert outcome.status == "cancelled"
+    deadline = time.monotonic() + 10
+    while any(p.name.startswith(".wlib-") for p in two.iterdir()):
+        assert time.monotonic() < deadline, list(two.iterdir())
+        time.sleep(0.02)
+    assert (one / "Game" / "Game.exe").is_file()
+    assert gf.list_jobs("move") == []
+
+
+def test_folders_outside_the_worker_move_here(tmp_path, libs, worker, two_devices):
+    one, two = libs
+    _configure(_url(worker), [str(one)])
+    game_id = _game(one / "Game")
+    outcome = _move(game_id, two, _ctx(libs))
+    assert outcome.status == "moved"
+    assert (two / "Game" / "Game.exe").is_file()
+
+
+def test_unreachable_worker_moves_here(libs, two_devices):
+    one, two = libs
+    _configure("http://127.0.0.1:9", [str(one), str(two)])
+    game_id = _game(one / "Game")
+    outcome = _move(game_id, two, _ctx(libs))
+    assert outcome.status == "moved"
+    assert (two / "Game" / "Game.exe").is_file()
+
+
+def test_next_start_has_the_worker_remove_a_crashed_copy(libs, worker):
+    one, two = libs
+    _configure(_url(worker), [str(one), str(two)])
+    temp = two / f"{gf.MOVE_PREFIX}{time.time_ns()}"
+    _game_folder(temp)
+    gf.add_job("move", str(temp))
+    removed_here = []
+    real = gf.remove_tree_collect
+
+    def spy(path):
+        removed_here.append(path)
+        return real(path)
+
+    gf.remove_tree_collect = spy
+    try:
+        _ = gf.sweep_leftovers([str(one), str(two)])
+        _wait_gone(temp)
+    finally:
+        gf.remove_tree_collect = real
+    assert removed_here == []
+    deadline = time.monotonic() + 5
+    while gf.list_jobs("move") and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert gf.list_jobs("move") == []
+
+
+def test_crashed_copy_waits_while_the_worker_is_away(libs):
+    one, two = libs
+    _configure("http://127.0.0.1:9", [str(one), str(two)])
+    temp = two / f"{gf.MOVE_PREFIX}{time.time_ns()}"
+    _game_folder(temp)
+    gf.add_job("move", str(temp))
+    assert remote_moves.discard_on_worker(str(temp)) is None
+    assert temp.is_dir()
+
+
+def test_lost_worker_during_copy_keeps_the_record(
+    libs, worker, two_devices, monkeypatch
+):
+    one, two = libs
+    _copying(monkeypatch)
+    _configure(_url(worker), [str(one), str(two)])
+    game_id = _game(one / "Game")
+    monkeypatch.setattr(remote_moves, "LOST_WORKER_SECONDS", 0.05)
+
+    def lost(self, move_id):
+        raise WorkerError("gone", protocol.CODE_UNREACHABLE)
+
+    monkeypatch.setattr(WorkerClient, "move_status", lost)
+    outcome = _move(game_id, two, _ctx(libs))
+    assert outcome.status == "failed" and "stopped answering" in outcome.reason
+    assert len(gf.list_jobs("move")) == 1
+    row = get_game(game_id)
+    assert row is not None and row["exe_path"] == str(one / "Game" / "Game.exe")
+
+
+def test_worker_restart_during_copy_removes_the_orphan(
+    libs, jobs, worker, two_devices, monkeypatch
+):
+    one, two = libs
+    _copying(monkeypatch)
+    _configure(_url(worker), [str(one), str(two)])
+    game_id = _game(one / "Game")
+    real = WorkerClient.move_status
+
+    def restarted(self, move_id):
+        status = real(self, move_id)
+        if status["state"] == protocol.MOVE_READY:
+            # The worker restarts: it forgets its moves, the copy stays.
+            worker.moves._moves.clear()
+            jobs.release(move_id)
+            raise WorkerError("No such move.", protocol.CODE_NOT_FOUND)
+        return status
+
+    monkeypatch.setattr(WorkerClient, "move_status", restarted)
+    outcome = _move(game_id, two, _ctx(libs))
+    assert outcome.status == "failed" and "lost the move" in outcome.reason
+    deadline = time.monotonic() + 10
+    while any(p.name.startswith(".wlib-") for p in two.iterdir()):
+        assert time.monotonic() < deadline, list(two.iterdir())
+        time.sleep(0.02)
+    assert gf.list_jobs("move") == []
+    assert (one / "Game" / "Game.exe").is_file()

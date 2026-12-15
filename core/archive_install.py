@@ -14,6 +14,7 @@ import ntpath
 import os
 import posixpath
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -93,6 +94,9 @@ STAGING_PREFIX = ".wlib-staging-"
 STAGING_ALIVE_SUFFIX = ".alive"
 STAGING_BEAT_SECONDS = 60.0
 STAGING_LIVE_SECONDS = 15 * 60.0
+# A staging folder that holds an archive copied to the library's share for
+# the install worker (core/remote/upload.py); cleaned up like any staging.
+UPLOAD_PREFIX = STAGING_PREFIX + "upload-"
 TRASH_PREFIX = ".wlib-trash-"
 # Every wLib version names trash `TRASH_PREFIX + str(time.time_ns())`, which
 # is 19 digits until the year 2286. The sweep deletes only names of this form,
@@ -2570,15 +2574,43 @@ def flatten_single_wrapper(staging_dir: str) -> bool:
     return True
 
 
-def create_staging_dir(library_folder: str) -> str:
-    """Create `<library>/.wlib-staging-<random>/` (same filesystem for rename)."""
+def create_staging_dir(library_folder: str, prefix: str = STAGING_PREFIX) -> str:
+    """Create `<library>/.wlib-staging-<random>/` (same filesystem for rename).
+
+    Its `.alive` file is made first, so cleanup_stale_staging() of another
+    install into this folder never sees the new folder without one. Keep it
+    fresh with StagingHeartbeat, which also removes it.
+    """
     base = os.path.abspath(os.path.expanduser(library_folder))
     os.makedirs(base, exist_ok=True)
-    path = tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=base)
+    while True:
+        path = os.path.join(base, prefix + secrets.token_hex(6))
+        marker = path + STAGING_ALIVE_SUFFIX
+        try:
+            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            _remove_quietly(marker)
+            continue
+        except OSError:
+            _remove_quietly(marker)
+            raise
+        break
     if not _is_windows():
-        # mkdtemp is 0o700 and staging is renamed into the game folder.
+        # Staging is renamed into the game folder.
         os.chmod(path, 0o755)
     return path
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def _long_path_safe(path: str) -> str:
@@ -2633,9 +2665,13 @@ class _StagingHeartbeat:
         while not self._stop.wait(STAGING_BEAT_SECONDS):
             self._beat()
 
-    def stop(self) -> None:
+    def stop(self, *, remove: bool = True) -> None:
+        """Stop beating; `remove` False leaves the file for another heartbeat
+        that keeps the same folder alive (the install worker's)."""
         self._stop.set()
         self._thread.join(5)
+        if not remove:
+            return
         self._remove()
         if self._thread.is_alive():
             # A beat stuck on a slow share may write the file once more.
@@ -2654,6 +2690,11 @@ class _StagingHeartbeat:
     def _remove_after_beat(self) -> None:
         self._thread.join()
         self._remove()
+
+
+# For the install worker and core/remote/upload.py, which keep their own
+# staging folders alive.
+StagingHeartbeat = _StagingHeartbeat
 
 
 def _share_now(folder: str) -> float:
@@ -2676,12 +2717,12 @@ def _share_now(folder: str) -> float:
 
 
 def _staging_in_use(candidate: str, now: float) -> bool:
+    # `now` is the share's own clock (see _share_now), so a device whose
+    # clock is off cannot take a live staging for an old one.
     try:
         beat = os.stat(candidate + STAGING_ALIVE_SUFFIX).st_mtime
     except OSError:
         return False
-    # `now` is the share's own clock (see _share_now), so a device whose
-    # clock is off cannot take a live staging for an old one.
     return beat > now - STAGING_LIVE_SECONDS
 
 

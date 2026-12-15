@@ -82,3 +82,41 @@ class WorkerConfig:
 def _at_or_below(folder: str, mount: str) -> bool:
     folder, mount = os.path.normpath(folder), os.path.normpath(mount)
     return folder == mount or folder.startswith(mount.rstrip(os.sep) + os.sep)
+
+
+class Claims:
+    """What running jobs hold, so two never change the same game's files.
+
+    A job claims folders (the previous version's folder, a move's source and
+    target) and names (a new game's title in its library folder). Two
+    claims clash when a folder is the same as, inside or around another,
+    or when a name is the same. Callers hold their own lock around claim()
+    and release(); this class has none.
+    """
+
+    def __init__(self) -> None:
+        self._held: dict[str, tuple[list[str], list[str]]] = {}
+
+    def clash(self, paths: list[str], names: list[str]) -> str:
+        """The id of a job whose claim clashes with this one ("" when none)."""
+        for owner, (held_paths, held_names) in self._held.items():
+            if any(name in held_names for name in names):
+                return owner
+            for path in paths:
+                if any(_nested(path, held) for held in held_paths):
+                    return owner
+        return ""
+
+    def claim(self, owner: str, paths: list[str], names: list[str]) -> None:
+        self._held[owner] = (list(paths), list(names))
+
+    def release(self, owner: str) -> None:
+        _ = self._held.pop(owner, None)
+
+
+def _nested(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    return a.startswith(b.rstrip(os.sep) + os.sep) or b.startswith(
+        a.rstrip(os.sep) + os.sep
+    )

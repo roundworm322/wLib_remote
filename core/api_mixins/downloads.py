@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import os
 import sys
-import threading
 import time
 from collections.abc import Callable, Mapping
 from typing import cast
@@ -1193,6 +1192,8 @@ class DownloadsMixin(ApiBase):
             # The mods go back on if the update stops here.
             "turning mods off",
             "carrying saves",
+            # An archive on this device going to the NAS (core/remote/upload.py).
+            "copying to the NAS",
         }
     )
 
@@ -1266,7 +1267,7 @@ class DownloadsMixin(ApiBase):
             archive_stem,
         )
         from core.archive_install import install_archive as local_install
-        from core.remote.client import installer
+        from core.remote.client import InstallContinues, installer
 
         # A worker next to the library does the file work when one is set up.
         run_install = installer(local_install)
@@ -1462,6 +1463,20 @@ class DownloadsMixin(ApiBase):
                         "total": total,
                     }
 
+        # What happens after the install, also when it finishes in the
+        # background (see _after_archive_install()).
+        after: dict[str, object] = {
+            "game_id": game_id,
+            "archive_path": archive_path,
+            "torrent_source": torrent_source,
+            "f95_url": f95_url,
+            "lc_url": lc_url,
+            "incoming_links": [dict(link) for link in incoming_links],
+            "thread_completed": payload.get("thread_completed"),
+            "thread_onhold": payload.get("thread_onhold"),
+            "thread_abandoned": payload.get("thread_abandoned"),
+            "thread_states_seen_at": payload.get("thread_states_seen_at"),
+        }
         try:
             result = run_install(
                 archive_path,
@@ -1491,7 +1506,20 @@ class DownloadsMixin(ApiBase):
                 source_kind=source_kind,
                 exe_relpath=str(payload.get("exe_relpath") or ""),
                 password=archive_password,
+                after=after,
             )
+        except InstallContinues as exc:
+            # The NAS goes on with it; core/remote/resume.py adds the game
+            # to the library when it is done.
+            self._set_archive_install_status(running=False, stage="on the NAS")
+            from core.remote import resume
+
+            resume.start()
+            return {
+                "success": False,
+                "error": str(exc),
+                "error_code": InstallContinues.error_code,
+            }
         except InstallCancelled as exc:
             self._set_archive_install_status(running=False, stage="cancelled")
             return {
@@ -1529,82 +1557,7 @@ class DownloadsMixin(ApiBase):
             return {"success": False, "error": str(exc)}
 
         self._set_archive_install_status(running=False, stage="done")
-        if torrent_source:
-            torrent_supervisor.release(archive_path, installed=True)
-        # An installed download leaves "Ready to install".
-        _ = self._download_queue.installed(archive_path)
-        self._prune_unused_download_roots()
-        installed_id = result.get("game_id")
-        if incoming_links and not f95_url and isinstance(installed_id, int):
-            from core.database import replace_game_links
-
-            replace_game_links(installed_id, "page", incoming_links)
-            self.source_resolver.enqueue([installed_id])
-
-        if game_id is None and lc_url and isinstance(installed_id, int):
-            from core.database import update_game as update_game_row
-
-            completed = payload.get("thread_completed")
-            if isinstance(completed, bool):
-                _ = update_game_row(installed_id, {"thread_completed": completed})
-            from core.database import THREAD_STATES_AT_COLUMN, caller_thread_states
-
-            states = caller_thread_states(
-                payload.get("thread_onhold"),
-                payload.get("thread_abandoned"),
-                payload.get("thread_states_seen_at"),
-                has_f95=bool(f95_url),
-            )
-            if states is not None:
-                _ = update_game_row(
-                    installed_id,
-                    {
-                        "thread_onhold": states[0],
-                        "thread_abandoned": states[1],
-                        THREAD_STATES_AT_COLUMN: states[2],
-                    },
-                )
-            _ = self._fill_thread_details_from_catalog([installed_id])
-            self.source_resolver.enqueue([installed_id])
-
-        # New installs with a thread URL get the same metadata fetch as add_game.
-        if f95_url and isinstance(installed_id, int):
-            from core.database import update_game
-
-            try:
-                _ = update_game(
-                    installed_id, {"f95_url": f95_url}, f95_post_links=incoming_links
-                )
-            except sqlite3.IntegrityError:
-                pass
-            else:
-                if game_id is None:
-                    with self._metadata_lock:
-                        self._metadata_pending.add(installed_id)
-                    threading.Thread(
-                        target=self._fetch_added_game_metadata,
-                        args=(installed_id, f95_url, True),
-                        daemon=True,
-                    ).start()
-
-        self._refresh_synced_library()
-        if isinstance(installed_id, int):
-            from core.remote.installed import share_game
-
-            threading.Thread(
-                target=share_game, args=(installed_id,), daemon=True
-            ).start()
-        if isinstance(installed_id, int):
-            from core.storage_usage import notify_storage_game_changed
-
-            try:
-                notify_storage_game_changed(
-                    self, installed_id, "update" if game_id is not None else "install"
-                )
-            except Exception as exc:
-                print(
-                    f"[wLib] Failed to update storage report after install {installed_id}: {exc}"
-                )
+        installed_id = self._after_archive_install(result, after)
         response: dict[str, object] = {"success": True, **result}
         if isinstance(installed_id, int):
             # The installed (or new) game; a new game joins the list by id.
