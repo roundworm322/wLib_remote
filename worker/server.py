@@ -16,6 +16,9 @@
     POST /v1/downloads            -> status; takes over a file-host link or a torrent
     POST /v1/downloads/<id>/<action> -> status; pause, resume, remove, and for
                                      torrents seed {"seed": bool}, stop_seeding
+    POST /v1/mods                 -> status; runs one mod operation in a game folder
+    GET  /v1/mods/<id>            -> status: state, done, total, result/error
+    POST /v1/mods/<id>/cancel     -> status
 
 Request bodies are never logged: they carry archive passwords, file-host
 addresses, file-host sessions and torrents with the user's passkey.
@@ -268,6 +271,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(200, inbox.list_archives(jobs.config))
             elif parts == ["v1", "downloads"]:
                 self._send(200, self._server.downloads.listing())
+            elif len(parts) == 3 and parts[:2] == ["v1", "mods"]:
+                self._send(200, jobs.mods.status(parts[2]))
             else:
                 self._fail(404, "Not found.", protocol.CODE_NOT_FOUND)
         except JobError as exc:
@@ -298,6 +303,12 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(202, downloads.submit(body))
             elif len(parts) == 4 and parts[:2] == ["v1", "downloads"]:
                 self._send(200, downloads.act(parts[2], parts[3], body))
+            elif parts == ["v1", "mods"]:
+                self._send(200, jobs.mods.start(body))
+            elif len(parts) == 4 and parts[:2] == ["v1", "mods"]:
+                if parts[3] != "cancel":
+                    raise JobError("Not found.", protocol.CODE_NOT_FOUND, 404)
+                self._send(200, jobs.mods.cancel(parts[2]))
             elif parts == ["v1", "trash"]:
                 self._send(202, jobs.delete_trash(body))
             elif parts == ["v1", "jobs", "place"]:

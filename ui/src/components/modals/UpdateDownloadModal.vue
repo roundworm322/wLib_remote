@@ -55,13 +55,13 @@ const sentMessage = ref('');
 // picked mirror or torrent. Null until the user picks: then Settings decide.
 const nas = ref<NasDownloads | null>(null);
 const nasChoice = ref<boolean | null>(null);
-const nasOffered = computed(() => !modMode.value && nasCanDownload(nas.value, {torrent: !!chosenTorrent.value, host: chosenMirror.value?.host}));
+const nasOffered = computed(() => (!modMode.value || nas.value?.mods === true) && nasCanDownload(nas.value, {torrent: !!chosenTorrent.value, host: chosenMirror.value?.host}));
 const onNas = computed(() => nasOffered.value && (nasChoice.value ?? nas.value?.default === true));
 async function loadNas() {
   const session = pickerSession;
   nas.value = null; nasChoice.value = null;
   try {
-    const answer = await api.getNasDownloads();
+    const answer = await api.getNasDownloads(game.value?.id ?? null);
     if (session === pickerSession && answer.success) nas.value = answer;
   } catch { /* Downloads here still work. */ }
 }
@@ -269,7 +269,7 @@ async function start(inApp = false) {
     const request = chosenTorrent.value
       ? api.startRpdlDownload(current.id,chosenTorrent.value.id,updateVersion.value,replaces,onNas.value)
       : modMode.value
-        ? api.startModDownload(current.id,chosenMirror.value!.link_id,replaces)
+        ? api.startModDownload(current.id,chosenMirror.value!.link_id,replaces,onNas.value)
         : api.startUpdateDownload(current.id,chosenMirror.value!.link_id,replaces,onNas.value);
     await settlePickerStart(request, {
       stillOpen,

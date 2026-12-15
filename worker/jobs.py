@@ -30,11 +30,13 @@ from core.archive_install import (
     undo_placement,
 )
 from core.archive_volumes import volume_set
+from core.game_mods import MODS_BUSY
 from core.remote import protocol
 from core.remote.protocol import within
 from worker import inbox
 from worker.common import JobError, WorkerConfig
 from worker.downloads import Downloads
+from worker.mods import ModJobs
 
 _log = logging.getLogger("wlib.worker")
 
@@ -66,6 +68,8 @@ CANCELLABLE_STAGES = frozenset(
 class Job:
     id: str
     folder: str
+    # Resolved folders of the installed version (its mods are inside).
+    games: list[str] = field(default_factory=list)
     state: str = protocol.STATE_PLACING
     stage: str = ""
     done: int = 0
@@ -151,6 +155,7 @@ class JobManager:
         self._busy: dict[str, str] = {}
         # Library folders whose leftover trash was looked for.
         self._swept: set[str] = set()
+        self.mods: ModJobs = ModJobs(config, installing=self._installing, clock=clock)
 
     # -- requests ---------------------------------------------------------
 
@@ -218,6 +223,19 @@ class JobManager:
             job.created = job.seen = self._clock()
             self._jobs[job.id] = job
             self._busy[folder] = job.id
+            job.games = [
+                protocol.real(os.path.dirname(path))
+                for path in [
+                    str((context.game or {}).get("exe_path") or ""),
+                    *(str(t.get("exe_path") or "") for t in context.targets),
+                ]
+                if path.strip()
+            ]
+        if any(self.mods.busy(game) for game in job.games):
+            with self._lock:
+                del self._jobs[job.id]
+                del self._busy[folder]
+            raise JobError(MODS_BUSY, protocol.CODE_BUSY, 409)
 
         # Held until the install is over, so a torrent that stops seeding
         # meanwhile does not delete the files under it.
@@ -414,7 +432,13 @@ class JobManager:
         self._swept.update(fresh)
         return sum(archive_install.sweep_trash(folder) for folder in fresh)
 
+    def _installing(self, root: str) -> bool:
+        """Whether an install is replacing the game in `root` (resolved)."""
+        with self._lock:
+            return any(root in self._jobs[i].games for i in self._busy.values())
+
     def expire(self) -> None:
+        self.mods.expire()
         with self._lock:
             self._expire_locked()
         _ = self.sweep_trash()

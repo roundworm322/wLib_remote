@@ -285,6 +285,7 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         server.server_close()
+        jobs.mods.shutdown()
         downloads.shutdown()
         log.info("Stopped")
     return 0

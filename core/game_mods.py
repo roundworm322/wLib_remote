@@ -1061,11 +1061,17 @@ def _walk_files(folder: str) -> Iterable[str]:
 
 def recover_pending_changes(
     on_repaired: Callable[[RecoveredChange], None] | None = None,
+    *,
+    skip: Callable[[str], bool] = lambda _root: False,
 ) -> list[RecoveredChange]:
-    """At start: undo each mod change that a crash or power loss stopped."""
+    """At start: undo each mod change that a crash or power loss stopped.
+
+    `skip` leaves out game folders that the install worker looks after."""
     repaired: list[RecoveredChange] = []
     for pending in list_pending_changes():
         root = pending.root
+        if skip(root):
+            continue
         if not os.path.isdir(root):
             # A drive that is not mounted keeps its record for a later start.
             if not os.path.isdir(os.path.dirname(root)):

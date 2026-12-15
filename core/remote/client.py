@@ -20,6 +20,7 @@ Settings (this device only; backups and sync leave them out):
 from __future__ import annotations
 
 import functools
+import hashlib
 import hmac
 import http.client
 import json
@@ -47,6 +48,7 @@ from core.archive_install import (
     record_install,
 )
 from core.remote import protocol
+from core.remote.nfs_cache import refresh_folders
 from core.remote.protocol import WorkerError, within
 
 _log = logging.getLogger("wlib.remote")
@@ -193,6 +195,8 @@ class WorkerClient:
         self.base: str = f"{parsed.scheme}://{parsed.netloc}"
         self.https: bool = parsed.scheme == "https"
         self._token: str = token.strip()
+        # Tells two configured workers apart without holding the token.
+        self.token_key: str = hashlib.sha256(self._token.encode()).hexdigest()
         self._timeout: float = timeout
         self._open: _Opener = open_url or _opener(pin)
 
@@ -328,6 +332,16 @@ class WorkerClient:
         path = f"/v1/downloads/{urllib.parse.quote(job_id)}/{action}"
         return self._call("POST", path, body or {})
 
+    def start_mods(self, body: Mapping[str, object]) -> dict[str, object]:
+        """Run one mod operation; its status, after a short wait for the end."""
+        return self._call("POST", "/v1/mods", body)
+
+    def mods_status(self, op_id: str) -> dict[str, object]:
+        return self._call("GET", f"/v1/mods/{urllib.parse.quote(op_id)}")
+
+    def cancel_mods(self, op_id: str) -> dict[str, object]:
+        return self._call("POST", f"/v1/mods/{urllib.parse.quote(op_id)}/cancel", {})
+
 
 def _json_object(raw: bytes) -> dict[str, object]:
     try:
@@ -380,6 +394,8 @@ def remember_folders(info: Mapping[str, object]) -> None:
         {
             "served": _str_list(info.get("served_folders")),
             "inbox": _str_list(info.get("inbox")),
+            # Configured there but away at the moment (a locked share).
+            "away": _str_list(info.get("unavailable_folders")),
             "downloads": downloads_offered(info),
         },
         sort_keys=True,
@@ -407,7 +423,20 @@ def known_folders() -> tuple[list[str], list[str]] | None:
     return served, [*served, *_str_list(value.get("inbox"))]
 
 
-def _lexically_within(path: str, roots: Sequence[str]) -> bool:
+def library_roots() -> list[str] | None:
+    """The folders whose games the worker looks after, whether or not they were
+    there when it was last reached; None when it never was."""
+    from core.database import get_setting
+
+    known = known_folders()
+    if known is None:
+        return None
+    raw = get_setting(SETTING_FOLDERS) or ""
+    value = _as_object(cast(object, json.loads(raw))) if raw else {}
+    return [*known[0], *_str_list(value.get("away"))]
+
+
+def lexically_within(path: str, roots: Sequence[str]) -> bool:
     """within() without resolving `roots`: with the worker away, its folders
     may be on an NFS mount that hangs when touched. `path` is resolved only
     when it is not plainly inside a root (then it is likely on this device)."""
@@ -439,8 +468,8 @@ def unreachable_but_unneeded(
     if known is None:
         return False
     served_folders, readable_folders = known
-    return not all(_lexically_within(p, readable_folders) for p in readable) or not all(
-        _lexically_within(p, served_folders) for p in served
+    return not all(lexically_within(p, readable_folders) for p in readable) or not all(
+        lexically_within(p, served_folders) for p in served
     )
 
 
@@ -716,6 +745,7 @@ def _run_remote(
         sleep=sleep,
     )
     placed = PlacedInstall.from_json(_as_object(status.get("result")))
+    _see_folders(library_folder, placed.destination)
 
     def undo(updated: bool, exe: str, error: str | None) -> str:
         try:
@@ -772,6 +802,7 @@ def _run_remote(
         removed_old = finished.get("removed_old") is True
         mods_moved = finished.get("mods_moved")
         mods_turned_off = finished.get("mods_turned_off")
+        _see_folders(library_folder, os.path.dirname(recorded.exe_path))
     except (WorkerError, ArchiveInstallError) as exc:
         # The library already points at the new version; only the clean-up
         # after it is missing.
@@ -795,6 +826,16 @@ def _run_remote(
 
 
 InstallFn = Callable[..., dict[str, object]]
+
+
+def _see_folders(library_folder: str, folder: str) -> None:
+    """Let this device see what the worker put at `folder` (and above it)."""
+    paths = [library_folder]
+    current = folder
+    while lexically_within(current, [library_folder]) and current not in paths:
+        paths.append(current)
+        current = os.path.dirname(current)
+    refresh_folders(paths)
 
 
 def installer(local: InstallFn) -> InstallFn:

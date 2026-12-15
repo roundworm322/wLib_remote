@@ -2480,10 +2480,23 @@ class ApiBase:
             return MODS_BUSY
         return None
 
+    def _mods_on_nas(self, game_id: object) -> bool:
+        """Whether the install worker changes this game's mods."""
+        from core.database import get_game
+        from core.remote.mods import on_worker
+
+        wanted = self._coerce_db_id(game_id)
+        row = get_game(wanted) if wanted is not None else None
+        exe_path = str((row or {}).get("exe_path") or "").strip()
+        return bool(exe_path) and on_worker(
+            os.path.dirname(os.path.abspath(os.path.expanduser(exe_path)))
+        )
+
     def _recover_mod_changes(self) -> None:
         """At start: undo each mod change that a crash or power loss stopped."""
         from core.database import get_game
-        from core.game_mods import RecoveredChange, recover_pending_changes
+        from core.game_mods import RecoveredChange
+        from core.remote.mods import recover_pending_changes
 
         def repaired(change: RecoveredChange) -> None:
             row = None
@@ -2498,6 +2511,9 @@ class ApiBase:
                         "complete": change.complete,
                     }
                 )
+            # A repair on the NAS can end after the window asked for notices.
+            with suppress(Exception):
+                self._post_ui_event("wlib-mod-notices", {})
 
         try:
             _ = recover_pending_changes(repaired)

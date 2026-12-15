@@ -10,6 +10,7 @@ their network link, and a download goes on when the laptop sleeps.
 | Installing or updating from an archive on the NAS | always, for library folders the worker serves |
 | Pixeldrain, MEGA and Buzzheavier downloads | when the user picks *The NAS* (per download; the default is a setting) |
 | RPDL torrents, with their seeding | the same |
+| Adding, turning on or off, ordering and removing mods, and install recipes | for games in a library folder the worker serves (a setting turns it off) |
 | Archives any other program puts on the NAS | *From NAS* in the install dialog |
 | Deleting old versions and removed games | always, for library folders the worker serves |
 
@@ -133,6 +134,32 @@ Torrents use the app's own engine, in a process of its own. Each keeps the
 seeding rules (ask, always or never; ratio; hours) of the device that added
 it. They leave from the worker's address. Peers reach it only if the machine
 lets them; without that, torrents still download over outgoing connections.
+
+## Mods
+
+Turning a mod on or off renames each of its files, and each rename checks both
+paths first. Over a network share that is several round trips per file: a mod
+of 350 files took about 15 seconds at 3 ms and over a minute at 25 ms, and 1 to
+2 seconds on the worker.
+
+- The game's folder decides. Mods of a game in a library folder the worker
+  serves are changed there; mods of a game on the device's own drive never
+  are. *Change mods on the NAS* in Settings turns it off.
+- A mod file or folder on the device crosses the network as one file and is
+  unpacked on the worker. One in an inbox folder is read where it is. "Get mod
+  from thread" offers the NAS for these games.
+- `POST /v1/mods` runs one operation of `core/game_mods.py`, with the same mod
+  list, journal and repair. The app makes the operation's id, so asking again
+  after a lost answer never runs it twice.
+- One device at a time changes a game, and none while an install replaces it.
+  Without the worker the mod list still opens, but nothing is changed from the
+  device: it could interleave with a change the worker is running.
+- A stopping worker lets a running change finish. One cut off by a crash is
+  undone when the mods are next opened, or at the next start of the app that
+  asked for it.
+- After a change the app asks the server for the changed folders again
+  (`core/remote/nfs_cache.py`). An NFS mount could otherwise show the old files
+  for as long as its `actimeo`.
 
 ## Inbox folders
 

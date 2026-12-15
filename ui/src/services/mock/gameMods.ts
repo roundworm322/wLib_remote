@@ -298,6 +298,7 @@ export class MockGameMods {
           restore_set: [...entry.restore_set],
           restore_changed: this.restoreChanged(entry),
           status: { ...(this.jobs.get(gameId) ?? idle()) },
+          on_nas: new URLSearchParams(globalThis.location?.search ?? "").has("mock-worker"),
         };
         return response;
       }

@@ -18,14 +18,8 @@ from dataclasses import dataclass, replace
 from core.game_mods import (
     ModError,
     RecipeRef,
-    add_staged_mod,
-    build_preview,
-    change_mods,
-    discard_staged,
     join_rel,
     preview_payload,
-    read_state,
-    remove_mod,
     staging_dir,
     to_os,
 )
@@ -34,6 +28,17 @@ from core.recipes import (
     clean_relative_path,
     find_case_insensitive,
     picked_file_problem,
+)
+from core.remote.mods import (
+    add_staged_mod,
+    build_preview,
+    change_mods,
+    discard_staged,
+    hash_file,
+    read_state,
+    remove_mod,
+    stage_archive,
+    stage_folder,
 )
 
 Progress = Callable[[int, int], None]
@@ -90,8 +95,6 @@ def stage_recipe(
     progress: Progress | None = None,
 ) -> list[StagedPiece]:
     """Stage every piece from the chosen files; on failure nothing stays staged."""
-    from core.game_mods_staging import hash_file, stage_archive, stage_folder
-
     if len(files) != len(recipe.pieces):
         raise ModError("Choose a file for every piece of the recipe.")
     staged: list[StagedPiece] = []
@@ -106,7 +109,7 @@ def stage_recipe(
                 # One read gives the size and hash the mod records and the
                 # check against the recipe's values.
                 source_size, source_sha256 = hash_file(
-                    path, cancel=cancel, bytes_cb=progress
+                    root, path, cancel=cancel, bytes_cb=progress
                 )
                 problem = picked_file_problem(
                     piece, path, size=source_size, sha256=source_sha256
@@ -204,7 +207,6 @@ def apply_staged_recipe(
                 made_for=made_for,
                 source=item.source or piece.file.name,
                 added_at=added_at,
-                enable=False,
                 source_size=item.source_size,
                 source_sha256=item.source_sha256,
                 recipe=RecipeRef(recipe.id, recipe.name),

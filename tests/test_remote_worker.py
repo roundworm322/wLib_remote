@@ -883,7 +883,7 @@ def test_only_an_unreachable_worker_is_worked_around(tmp_path, lib, inbox, worke
 
 def test_remembered_folders_match_as_written(tmp_path, lib):
     def served(path):
-        return remote_client._lexically_within(path, [str(lib)])
+        return remote_client.lexically_within(path, [str(lib)])
 
     link = tmp_path / "games-link"
     link.symlink_to(lib)

@@ -122,19 +122,28 @@ class DownloadsMixin(ApiBase):
         game_id: object,
         link_id: object,
         replaces: object = None,
+        on_nas: object = None,
     ) -> dict[str, object]:
         """Add a mirror of a mod build to the queue (Mods tab, "Get mod from thread").
 
-        Always on this device: mods are added to the game from here."""
+        `on_nas` as for start_update_download(), but a mod only goes to the
+        NAS when the game's mods are changed there: the archive would
+        otherwise have to come back here."""
         from core.downloads.transfer import DownloadError
 
         wanted = self._coerce_db_id(game_id)
         if wanted is None or not isinstance(link_id, str):
             return {"success": False, "error": "Choose a game and a download link"}
         replaced = replaces if isinstance(replaces, str) and replaces else None
+        there = self._mods_on_nas(wanted)
+        if on_nas is True and not there:
+            return {
+                "success": False,
+                "error": "This game's mods are changed on this device. Choose this device.",
+            }
         try:
             job = self._update_downloads.start(
-                wanted, link_id, replaced, mod=True, on_nas=False
+                wanted, link_id, replaced, mod=True, on_nas=on_nas if there else False
             )
         except (DownloadError, QueueError) as exc:
             return {"success": False, "error": str(exc)}
