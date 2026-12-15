@@ -59,8 +59,9 @@ and token in each app's settings.
 5. **Apps.** In each app: Settings → Install worker: the worker's address
    (`https://<address>:7841`, or `http://` without step 4), the token and,
    for a self-signed certificate, its fingerprint; then *Test connection*,
-   which lists the library folders the worker serves. These settings stay
-   on the device: backups and library sync do not include them.
+   which lists the library folders the worker serves (and says so while
+   *Install on the NAS* is still off). These settings stay on the device:
+   backups and library sync do not include them.
 6. **Downloads (optional).** Give the worker an inbox folder (or set
    `WLIB_WORKER_DOWNLOADS`): its downloads go into `wLib downloads` inside
    it. No device needs that folder mounted.
@@ -161,6 +162,10 @@ LewdCorner link goes through its browser extension) or fetches the `.torrent`
 (it has the RPDL sign-in). It then hands the download over with
 `POST /v1/downloads`, and the worker owns it:
 
+- The download dialog offers *Download on: The NAS / This device* when the
+  worker can take the picked mirror or torrent. When the worker is set up but
+  does not answer or runs another build, the dialog says the download runs on
+  this device and why.
 - It finishes with no app running, and continues after a worker restart.
 - It retries network errors itself. A link that expired needs the device
   again: the row says so, and *Retry* resolves a new one.

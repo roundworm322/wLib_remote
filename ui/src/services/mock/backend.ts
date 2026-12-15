@@ -182,6 +182,17 @@ function mockScreenshotUrls(url: string): { thumb: string; full: string } {
   return { thumb: url.replace("attachments.f95zone.to", "preview.f95zone.to"), full: url.replace("preview.f95zone.to", "attachments.f95zone.to") };
 }
 
+
+function readMockWorker(): { enabled: boolean; downloads: boolean; mods: boolean; url: string; token_set: boolean; cert_sha256: string } {
+  const fallback = { enabled: true, downloads: true, mods: true, url: "http://nas.lan:7841", token_set: true, cert_sha256: "" };
+  try {
+    const saved = JSON.parse(localStorage.getItem("wlib-mock-worker") || "null") as Partial<typeof fallback> | null;
+    return { ...fallback, ...(saved ?? {}) };
+  } catch {
+    return fallback;
+  }
+}
+
 export class MockBackend {
   _mockRunningGames = new Set<number>();
   _mockCompanionRuns = new Set<string>();
@@ -2069,13 +2080,41 @@ export class MockBackend {
       case "choose_browser_download_file":
       case "reopen_browser_download":
         return this._mockDownloads.browserCommand(method, args[0], args[1]);
-      // `?mock-worker` in the address: an install worker with two inbox archives.
+      // `?mock-worker` in the address: an install worker with two inbox archives;
+      // `?mock-worker=away`: one that is set up but does not answer. Its
+      // settings live in localStorage["wlib-mock-worker"].
       case "get_remote_worker":
         if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-worker")) return unavailable;
-        return { success: true, enabled: true, downloads: true, mods: true, url: "http://nas.lan:7841", token_set: true, cert_sha256: "" };
-      case "get_nas_downloads":
-        if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-worker")) return { success: true, configured: false, default: false, folder: "", hosts: [], torrents: false };
+        return { success: true, ...readMockWorker() };
+      case "save_remote_worker": {
+        if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-worker")) return unavailable;
+        const input = (args[0] ?? {}) as Record<string, unknown>;
+        const saved = readMockWorker();
+        for (const key of ["enabled", "downloads", "mods"] as const) {
+          if (typeof input[key] === "boolean") saved[key] = input[key];
+        }
+        if (typeof input.url === "string") saved.url = input.url.trim();
+        if (typeof input.cert_sha256 === "string") saved.cert_sha256 = input.cert_sha256.trim();
+        if (typeof input.token === "string" && input.token.trim()) saved.token_set = true;
+        if (input.clear_token === true) saved.token_set = false;
+        localStorage.setItem("wlib-mock-worker", JSON.stringify(saved));
+        return { success: true, ...saved };
+      }
+      case "test_remote_worker":
+        if (new URLSearchParams(globalThis.location?.search ?? "").get("mock-worker") === "away") {
+          return { success: false, error: "The install worker did not answer at http://nas.lan:7841.", error_code: "unreachable" };
+        }
+        return {
+          success: true, version: "1.3.0", commit: "de533fa942c84ba6f0b17ba3", served_folders: ["/srv/games"],
+          library_folders_served: ["/mnt/nas/games"], library_folders_local: ["/home/user/Games"],
+          downloads: { folder: "/srv/downloads/wLib downloads", hosts: ["pixeldrain", "mega", "buzzheavier"], torrents: true },
+        };
+      case "get_nas_downloads": {
+        const worker = new URLSearchParams(globalThis.location?.search ?? "").get("mock-worker");
+        if (worker === null) return { success: true, configured: false, default: false, folder: "", hosts: [], torrents: false };
+        if (worker === "away") return { success: true, configured: true, default: true, folder: "", hosts: [], torrents: false, mods: true, error: "The install worker did not answer at http://nas.lan:7841." };
         return { success: true, configured: true, default: true, folder: "/srv/downloads/wLib downloads", hosts: ["pixeldrain", "mega", "buzzheavier"], torrents: true, mods: true };
+      }
       case "list_nas_archives":
         if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-worker")) return unavailable;
         return {

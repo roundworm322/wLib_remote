@@ -122,30 +122,30 @@ onMounted(() => onWebviewReady(() => { void load(); }));
       label="Install on the NAS" control-id="install-worker-enabled"
       help="Extraction, updates and clean-up of games in a library folder the worker serves run on the NAS, so the game files never cross this device's network. Other installs run here as before. This device only."
       :save-state="enabledState" :save-error="enabledError">
-      <span class="relative inline-flex">
+      <label class="relative inline-flex items-center cursor-pointer shrink-0">
         <input id="install-worker-enabled" type="checkbox" role="switch" :checked="enabled" :disabled="!loaded" class="sr-only peer" aria-label="Install on the NAS" @change="saveEnabled" />
         <span class="ui-toggle"></span>
-      </span>
+      </label>
     </SettingRow>
 
     <SettingRow data-settings-row="install-worker-downloads" data-keywords="install worker nas download pixeldrain mega buzzheavier rpdl torrent" data-settings-bound v-show="settingsRowVisible('install-worker-downloads')"
       label="Download on the NAS by default" control-id="install-worker-downloads"
       help="New Pixeldrain, MEGA, Buzzheavier and RPDL downloads start on the NAS and finish even when wLib is closed here. The download dialog still lets you pick this device each time."
       :save-state="downloadsState" :save-error="downloadsError">
-      <span class="relative inline-flex">
+      <label class="relative inline-flex items-center cursor-pointer shrink-0">
         <input id="install-worker-downloads" type="checkbox" role="switch" :checked="downloads" :disabled="!loaded || !enabled" class="sr-only peer" aria-label="Download on the NAS by default" @change="saveDownloads" />
         <span class="ui-toggle"></span>
-      </span>
+      </label>
     </SettingRow>
 
     <SettingRow data-settings-row="install-worker-mods" data-keywords="install worker nas mods mod remote" data-settings-bound v-show="settingsRowVisible('install-worker-mods')"
       label="Change mods on the NAS" control-id="install-worker-mods"
       help="Adding, turning on or off and removing mods runs on the NAS for games in a library folder the worker serves. Mods of games on this device are always changed here."
       :save-state="modsState" :save-error="modsError">
-      <span class="relative inline-flex">
+      <label class="relative inline-flex items-center cursor-pointer shrink-0">
         <input id="install-worker-mods" type="checkbox" role="switch" :checked="mods" :disabled="!loaded || !enabled" class="sr-only peer" aria-label="Change mods on the NAS" @change="saveMods" />
         <span class="ui-toggle"></span>
-      </span>
+      </label>
     </SettingRow>
 
     <SettingRow data-settings-row="install-worker-address" data-keywords="install worker address url host port" data-settings-bound v-show="settingsRowVisible('install-worker-address')"
@@ -177,6 +177,7 @@ onMounted(() => onWebviewReady(() => { void load(); }));
         <div v-if="testResult" class="text-xs space-y-1" role="status" data-testid="install-worker-result">
           <template v-if="testResult.success">
             <p style="color:var(--text-primary)">Connected to wLib {{ testResult.version }}{{ testResult.commit ? ` (${testResult.commit.slice(0, 12)})` : "" }}.</p>
+            <p v-if="!enabled" style="color:var(--warning-text)" data-testid="install-worker-off">Install on the NAS is off: installs, downloads and mods still run on this device. Turn it on above to use the worker.</p>
             <p v-if="testResult.library_folders_served?.length" style="color:var(--text-muted)">Installs on the NAS: {{ testResult.library_folders_served.join(", ") }}</p>
             <p v-else style="color:var(--warning-text)">The worker serves none of your library folders ({{ (testResult.served_folders || []).join(", ") || "none" }}). Mount the library at the same path on this device.</p>
             <p v-if="testResult.library_folders_local?.length" style="color:var(--text-muted)">Installs here: {{ testResult.library_folders_local.join(", ") }}</p>

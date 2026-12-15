@@ -57,6 +57,9 @@ const nas = ref<NasDownloads | null>(null);
 const nasChoice = ref<boolean | null>(null);
 const nasOffered = computed(() => (!modMode.value || nas.value?.mods === true) && nasCanDownload(nas.value, {torrent: !!chosenTorrent.value, host: chosenMirror.value?.host}));
 const onNas = computed(() => nasOffered.value && (nasChoice.value ?? nas.value?.default === true));
+// The worker is set up but cannot take downloads now (away, another build):
+// the reason replaces the choice, so the download here is not a surprise.
+const nasUnavailable = computed(() => nas.value?.configured === true && (!modMode.value || nas.value.mods === true) ? (nas.value.error || '') : '');
 async function loadNas() {
   const session = pickerSession;
   nas.value = null; nasChoice.value = null;
@@ -646,6 +649,9 @@ async function copyArchivePassword() {
         <span class="text-sm" style="color: var(--text-secondary)">Download on</span>
         <button type="button" class="mirror site-option" :class="{ selected: onNas }" :aria-pressed="onNas" :disabled="busy || exporting" @click="nasChoice = true">The NAS</button>
         <button type="button" class="mirror site-option" :class="{ selected: !onNas }" :aria-pressed="!onNas" :disabled="busy || exporting" @click="nasChoice = false">This device</button>
+      </div>
+      <div v-else-if="nasUnavailable && !loading && primaryAction === 'download'" class="px-6 py-3 text-sm" style="border-top: 1px solid var(--border); color: var(--text-secondary)" role="status" data-testid="download-place-unavailable">
+        Download on this device: the NAS cannot take it now. <span style="color: var(--warning-text)">{{ nasUnavailable }}</span>
       </div>
       <footer class="picker-footer" data-testid="update-download-footer" style="border-top: 1px solid var(--border); background: var(--bg-inset)">
         <button
