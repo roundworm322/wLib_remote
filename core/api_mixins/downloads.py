@@ -1294,6 +1294,57 @@ class DownloadsMixin(ApiBase):
             self._archive_install_background = True
         return {"success": True}
 
+    def get_background_installs(self) -> dict[str, object]:
+        """The installs running while no dialog shows them: one whose dialog
+        was closed, and those the NAS goes on with (core/remote/resume.py).
+
+        Each has `id`, `title`, `game_id`, `on_nas`, `stage`, `done`, `total`
+        and `waiting` (the NAS does not answer now)."""
+        from core.remote import client as remote_client
+        from core.remote import pending, resume
+
+        installs: list[dict[str, object]] = []
+        with self._status_lock:
+            status = dict(self._archive_install_status)
+            dialog_thread = self._archive_install_thread
+            if self._archive_install_background and status.get("running"):
+                installs.append(
+                    {
+                        "id": "device",
+                        "title": self._archive_install_title,
+                        "game_id": self._archive_install_game_id,
+                        "on_nas": remote_client.active(),
+                        "stage": str(status.get("stage") or ""),
+                        "done": status.get("done") or 0,
+                        "total": status.get("total") or 0,
+                        "waiting": False,
+                    }
+                )
+        try:
+            waiting_on_nas = pending.entries()
+        except Exception:
+            waiting_on_nas = []
+        for entry in waiting_on_nas:
+            # The dialog's own install: the dialog, or the entry above, shows it.
+            if dialog_thread is not None and pending.claimed_by(entry.job) == (
+                dialog_thread
+            ):
+                continue
+            known = resume.progress(entry.job)
+            installs.append(
+                {
+                    "id": entry.job,
+                    "title": entry.title,
+                    "game_id": entry.game_id,
+                    "on_nas": True,
+                    "stage": str(known.get("stage") or ""),
+                    "done": known.get("done") or 0,
+                    "total": known.get("total") or 0,
+                    "waiting": known.get("waiting") is True,
+                }
+            )
+        return {"success": True, "installs": installs}
+
     @staticmethod
     def _report_background_install(title: str, response: Mapping[str, object]) -> None:
         from core.desktop_notify import send_notification
@@ -1503,6 +1554,7 @@ class DownloadsMixin(ApiBase):
             self._archive_install_game_id = game_id
             self._archive_install_thread = threading.get_ident()
             self._archive_install_background = False
+            self._archive_install_title: str = title
             self._archive_install_cancel.clear()
             self._archive_install_status = {
                 "running": True,

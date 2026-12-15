@@ -2195,6 +2195,14 @@ export class MockBackend {
           remove_reason: game ? "" : "No previous install.",
         };
       }
+      case "get_background_installs":
+        if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-installs")) return { success: true, mock: true, installs: [] };
+        return {
+          success: true, mock: true, installs: [
+            { id: "device", title: "Demo", game_id: 1, on_nas: false, stage: "extracting", done: 420, total: 1000, waiting: false },
+            { id: "0123456789abcdef0123456789abcdef", title: "Saga", game_id: 2, on_nas: true, stage: "", done: 0, total: 0, waiting: true },
+          ],
+        };
       case "background_archive_install":
         if (!this._mockArchiveStatus.running) return { success: false, mock: true, error: "No install is running.", error_code: "not_running" };
         return { success: true, mock: true };

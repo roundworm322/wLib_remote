@@ -407,6 +407,8 @@ class ApiBase:
         # closed to let it go on in the background.
         self._archive_install_thread: int | None = None
         self._archive_install_background: bool = False
+        # The running install's game title, for the background list.
+        self._archive_install_title: str = ""
         self._saves_busy_lock: threading.Lock = threading.Lock()
         self._deps_install_status: ProgressStatus = {
             "running": False,
@@ -1339,12 +1341,19 @@ class ApiBase:
         self._refresh_synced_library()
         title = entry.title or "A game"
         send_notification(f"{title} is installed", "The install on the NAS is done.")
+        self._post_ui_event(
+            "wlib-background-install",
+            {"title": title, "ok": True, "message": "The install on the NAS is done."},
+        )
 
     def _nas_install_failed(self, entry: PendingInstall, message: str) -> None:
         from core.desktop_notify import send_notification
 
         title = entry.title or "A game"
         send_notification(f"{title} was not installed", message)
+        self._post_ui_event(
+            "wlib-background-install", {"title": title, "ok": False, "message": message}
+        )
 
     def _on_sync_pull(self) -> None:
         self.source_resolver.enqueue(None)

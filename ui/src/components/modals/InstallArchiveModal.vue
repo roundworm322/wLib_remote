@@ -13,6 +13,7 @@ import {
 import { notify, notifyError } from "../../utils/toast";
 import { turnedOffText, updateModLines } from "../../utils/gameMods";
 import { useOpenGameMods } from "../../composables/useOpenGameMods";
+import { useBackgroundInstalls } from "../../composables/useBackgroundInstalls";
 import { useModalKeyboard } from "../../utils/modalKeyboard";
 import { choicesAfterInspect, createInstallPreview, formatInstallError, knownInstallVersion, mergeArchiveFields, nasArchiveFacts, openInstallArchive, preselectLibraryFolder, formatLibraryFreeSpace, type InstallArchiveSeed } from "../../utils/installArchive";
 import { defaultTargetLabel, isWishlisted } from "../../utils/libraryGames";
@@ -29,6 +30,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ installed: [archivePath: string] }>();
 const openGameMods = useOpenGameMods();
+const backgroundInstalls = useBackgroundInstalls();
 
 type Phase = "pick" | "inspecting" | "ready" | "installing" | "done";
 
@@ -118,8 +120,8 @@ const continueInBackground = async () => {
   stopPolling();
   notify(
     installOnWorker.value
-      ? "The NAS goes on with it, also if wLib is closed. wLib tells you when it is done."
-      : "It goes on while you use wLib; keep wLib open until it is done.",
+      ? "The NAS goes on with it, also if wLib is closed. Downloads shows how far it is, and wLib tells you when it is done."
+      : "It goes on while you use wLib; keep wLib open until it is done. Downloads shows how far it is.",
     "info",
     `Installing ${title.value.trim() || "the game"}`,
   );
@@ -134,8 +136,10 @@ const continueInBackground = async () => {
   } catch {
     // The toast still reports how it ends.
   }
+  backgroundInstalls.refresh();
 };
 const reportDetached = (res: ArchiveInstallResponse | null, name: string, archivePath: string) => {
+  backgroundInstalls.refresh();
   if (res?.success) {
     emit("installed", archivePath);
     notify("The install is done.", "success", `${name} is installed`);

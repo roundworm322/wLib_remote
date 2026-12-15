@@ -260,6 +260,7 @@
     "easyrpg_mode"
   ],
   "get_available_runners": [],
+  "get_background_installs": [],
   "get_catalog_status": [],
   "get_collections": [],
   "get_controller_presence": [],

@@ -107,7 +107,8 @@ def _object(value: object) -> dict[str, object] | None:
 _lock = threading.Lock()
 # Jobs a thread of this process is working on: the dialog's own install, or
 # one the background resume took.
-_claimed: set[str] = set()
+# Each claimed job and the thread that has it.
+_claimed: dict[str, int] = {}
 
 
 def _path() -> str:
@@ -187,10 +188,16 @@ def claim(job: str) -> bool:
     with _lock:
         if job in _claimed:
             return False
-        _claimed.add(job)
+        _claimed[job] = threading.get_ident()
         return True
 
 
 def release(job: str) -> None:
     with _lock:
-        _claimed.discard(job)
+        _ = _claimed.pop(job, None)
+
+
+def claimed_by(job: str) -> int | None:
+    """The thread that has the job (threading.get_ident()), if any."""
+    with _lock:
+        return _claimed.get(job)

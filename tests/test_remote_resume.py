@@ -287,6 +287,8 @@ def test_an_unreachable_nas_keeps_the_install_for_later(worker):
     pending.save(pending.PendingInstall(job="e" * 32, title="Game"))
     assert resume.step(flaky, pending.entries()[0]) is False
     assert [e.job for e in pending.entries()] == ["e" * 32]
+    # The app lists it as waiting for the NAS.
+    assert resume.progress("e" * 32)["waiting"] is True
 
 
 def test_journal_is_private_and_survives_bad_data(tmp_path):

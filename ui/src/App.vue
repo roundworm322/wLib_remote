@@ -69,7 +69,11 @@ import OnboardingOverlay from "./components/onboarding/OnboardingOverlay.vue";
 import UpdateDownloadModal from "./components/modals/UpdateDownloadModal.vue";
 import { useOnboarding } from "./composables/useOnboarding";
 import {useUpdateDownloads} from "./composables/useUpdateDownloads";
+import {useBackgroundInstalls} from "./composables/useBackgroundInstalls";
+import {backgroundInstallsLabel} from "./utils/backgroundInstalls";
+import type {BackgroundInstallEnded} from "./services/api";
 const updateDownloads = useUpdateDownloads();
+const backgroundInstalls = useBackgroundInstalls();
 const onboarding = useOnboarding();
 
 import { extensionAddQuery, extensionOpenQuery, type ExtensionGameDetail } from "./utils/storeLinks";
@@ -193,6 +197,8 @@ const downloadsNavTitle = computed(() => {
   const parts = ['Downloads'];
   if (count) parts.push(`${count} unfinished`);
   if (warning) parts.push('a download needs you');
+  const installing = backgroundInstalls.installs.value.length;
+  if (installing) parts.push(backgroundInstallsLabel(installing));
   return parts.join(', ');
 });
 const syncNavTitle = computed(() => {
@@ -645,6 +651,7 @@ onMounted(() => {
     startupGateOpen = true;
     void api.reportFirstLibraryLoad().catch(() => {});
     updateDownloads.startPolling();
+    backgroundInstalls.start();
     void scanDownloadOffers();
     syncPoller = startPoller(pollSyncStatus, () => 15000);
     syncPoller.runNow();
@@ -691,11 +698,20 @@ useEventListener(window, "wlib-extension-add", handleExtensionAdd);
 useEventListener(window, "wlib-extension-open", handleExtensionOpen);
 useEventListener(window, EXTENSION_PAIRING_EVENT, handleExtensionPairing);
 useEventListener(window, "wlib-refresh-library", refreshUpdateCount);
+// An install the NAS went on with ended (core/remote/resume.py).
+useEventListener(window, "wlib-background-install", (event) => {
+  const ended = (event as CustomEvent<BackgroundInstallEnded | undefined>).detail;
+  backgroundInstalls.refresh();
+  if (!ended) return;
+  if (ended.ok) notify(ended.message || "The install is done.", "success", `${ended.title} is installed`);
+  else notify(ended.message || "The install failed.", "error", `${ended.title} was not installed`);
+});
 useEventListener(window, INSTALL_ARCHIVE_EVENT, handleInstallArchiveRequest);
 
 onUnmounted(() => {
   unmounted = true;
   updateDownloads.stopPolling();
+  backgroundInstalls.stop();
   window.removeEventListener("focus", handleWindowFocus);
   window.removeEventListener("blur", reportWindowFocus);
   document.removeEventListener("visibilitychange", reportWindowFocus);
@@ -846,9 +862,17 @@ onUnmounted(() => {
               >{{ updateDownloads.badge.value.count }}</span
             >
             <span
+              v-if="backgroundInstalls.installs.value.length"
+              class="rounded-full w-2 h-2 animate-pulse"
+              :class="navCollapsed ? 'absolute bottom-1 right-1' : updateDownloads.badge.value.count ? '' : 'ml-auto'"
+              style="background: var(--brand)"
+              aria-hidden="true"
+              data-testid="installs-running"
+            ></span>
+            <span
               v-if="updateDownloads.badge.value.warning"
               class="rounded-full w-2 h-2"
-              :class="navCollapsed ? 'absolute top-1 left-1' : updateDownloads.badge.value.count ? '' : 'ml-auto'"
+              :class="navCollapsed ? 'absolute top-1 left-1' : updateDownloads.badge.value.count || backgroundInstalls.installs.value.length ? '' : 'ml-auto'"
               style="background: #ef4444"
               aria-hidden="true"
               data-testid="downloads-warning"

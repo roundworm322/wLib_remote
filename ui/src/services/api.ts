@@ -1174,6 +1174,30 @@ export interface RemoteWorkerTestResult extends ApiBasicResponse {
   archive_gaps?: string[];
 }
 
+export interface BackgroundInstall {
+  /** "device" for the install whose dialog was closed, else the NAS job id. */
+  id: string;
+  title: string;
+  game_id: number | null;
+  on_nas: boolean;
+  stage: string;
+  done: number;
+  total: number;
+  /** The NAS does not answer now; wLib asks again every minute. */
+  waiting: boolean;
+}
+
+export interface BackgroundInstallsResponse extends ApiBasicResponse {
+  installs?: BackgroundInstall[];
+}
+
+/** Detail of the `wlib-background-install` window event: an install the NAS went on with ended. */
+export interface BackgroundInstallEnded {
+  title: string;
+  ok: boolean;
+  message: string;
+}
+
 export interface NasArchive {
   path: string;
   /** Path below its inbox folder. */
@@ -4091,6 +4115,11 @@ class ApiService {
   /** The install dialog closes while the install runs; a desktop notification says how it ends. */
   async backgroundArchiveInstall(): Promise<ApiBasicResponse> {
     return this.invoke<ApiBasicResponse>("background_archive_install");
+  }
+
+  /** Installs running while no dialog shows them (closed dialog, or the NAS going on with one). */
+  async getBackgroundInstalls(): Promise<BackgroundInstallsResponse> {
+    return this.invoke<BackgroundInstallsResponse>("get_background_installs");
   }
 
   async findDownloadOffers(): Promise<DownloadOffersResponse> {

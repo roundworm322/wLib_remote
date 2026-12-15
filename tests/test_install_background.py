@@ -12,6 +12,7 @@ import core.archive_install as ai
 import core.desktop_notify as desktop_notify
 from core import database
 from core.api import Api
+from core.remote import pending, resume
 
 
 @pytest.fixture
@@ -82,3 +83,71 @@ def test_a_cancelled_background_install_is_quiet(api, tmp_path, monkeypatch):
 
 def test_nothing_to_send_to_the_background(api):
     assert api.background_archive_install()["error_code"] == "not_running"
+
+
+def test_a_background_install_is_listed_while_it_runs(api, tmp_path, monkeypatch):
+    seen: list[dict[str, object]] = []
+
+    def install(*_args, **kwargs):
+        assert api.get_background_installs() == {"success": True, "installs": []}
+        assert api.background_archive_install() == {"success": True}
+        kwargs["bytes_cb"](40, 100)
+        seen.append(api.get_background_installs())
+        return {"success": True}
+
+    monkeypatch.setattr(ai, "install_archive", install)
+    _ = api.install_archive({"archive_path": _archive(tmp_path), "title": "Demo"})
+    listed = seen[0]["installs"]
+    assert isinstance(listed, list) and len(listed) == 1
+    assert listed[0]["id"] == "device"
+    assert listed[0]["title"] == "Demo"
+    assert listed[0]["on_nas"] is False
+    assert (listed[0]["done"], listed[0]["total"]) == (40, 100)
+    assert api.get_background_installs()["installs"] == []
+
+
+def test_nas_installs_are_listed_with_what_is_known(api):
+    pending.save(pending.PendingInstall(job="a" * 32, title="Saga", game_id=7))
+    resume._note("a" * 32, {"stage": "extracting", "done": 3, "total": 9})
+    try:
+        installs = api.get_background_installs()["installs"]
+    finally:
+        pending.remove("a" * 32)
+    assert installs == [
+        {
+            "id": "a" * 32,
+            "title": "Saga",
+            "game_id": 7,
+            "on_nas": True,
+            "stage": "extracting",
+            "done": 3,
+            "total": 9,
+            "waiting": False,
+        }
+    ]
+
+
+def test_the_dialogs_own_nas_install_is_not_listed_twice(api):
+    pending.save(pending.PendingInstall(job="b" * 32, title="Saga"))
+    assert pending.claim("b" * 32)
+    api._archive_install_thread = threading.get_ident()
+    try:
+        assert api.get_background_installs()["installs"] == []
+    finally:
+        api._archive_install_thread = None
+        pending.release("b" * 32)
+        pending.remove("b" * 32)
+
+
+def test_a_nas_install_that_ends_tells_the_window(api, monkeypatch):
+    events: list[tuple[str, object]] = []
+    monkeypatch.setattr(api, "_post_ui_event", lambda n, d=None: events.append((n, d)))
+    monkeypatch.setattr(api, "_after_archive_install", lambda *_a: None)
+    entry = pending.PendingInstall(job="c" * 32, title="Saga")
+    api._nas_install_finished(entry, {})
+    api._nas_install_failed(entry, "The disk is full.")
+    ended = [detail for name, detail in events if name == "wlib-background-install"]
+    assert ended == [
+        {"title": "Saga", "ok": True, "message": "The install on the NAS is done."},
+        {"title": "Saga", "ok": False, "message": "The disk is full."},
+    ]

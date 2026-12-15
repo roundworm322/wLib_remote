@@ -38,6 +38,20 @@ on_failed: FailedHook | None = None
 _lock = threading.Lock()
 _thread: threading.Thread | None = None
 _wake = threading.Event()
+# The last status of each install followed here, for the app's list of
+# installs running in the background: {stage, done, total, waiting}.
+_progress: dict[str, dict[str, object]] = {}
+
+
+def progress(job: str) -> dict[str, object]:
+    """What is known of a followed install; {} before its first status."""
+    with _lock:
+        return dict(_progress.get(job, {}))
+
+
+def _note(job: str, values: dict[str, object]) -> None:
+    with _lock:
+        _progress[job] = values
 
 
 def start() -> None:
@@ -57,6 +71,9 @@ def _loop() -> None:
     while True:
         _wake.clear()
         entries = pending.entries()
+        with _lock:
+            for job in set(_progress) - {entry.job for entry in entries}:
+                del _progress[job]
         if not entries:
             return
         client = remote_client.configured_client()
@@ -82,6 +99,8 @@ def step(client: remote_client.WorkerClient, entry: pending.PendingInstall) -> b
     try:
         status = client.status(entry.job)
     except WorkerError as exc:
+        if exc.code != protocol.CODE_NOT_FOUND:
+            _note(entry.job, {**progress(entry.job), "waiting": True})
         if exc.code == protocol.CODE_NOT_FOUND:
             pending.remove(entry.job)
             if not entry.sent:
@@ -98,6 +117,15 @@ def step(client: remote_client.WorkerClient, entry: pending.PendingInstall) -> b
                 )
         return False
     state = str(status.get("state") or "")
+    _note(
+        entry.job,
+        {
+            "stage": str(status.get("stage") or ""),
+            "done": status.get("done") or 0,
+            "total": status.get("total") or 0,
+            "waiting": False,
+        },
+    )
     if state in (protocol.STATE_PLACING, protocol.STATE_FINISHING):
         return True
     if state in (protocol.STATE_FAILED, protocol.STATE_UNDONE):
