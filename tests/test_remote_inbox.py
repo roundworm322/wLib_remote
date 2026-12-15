@@ -246,6 +246,28 @@ def test_move_keeps_a_multi_part_set_together(config, inbox_dir):
     assert not list(inbox_dir.glob("Gamma*"))
 
 
+def test_a_part_that_cannot_move_brings_the_set_back(config, inbox_dir, monkeypatch):
+    from core.archive_install import PlacedInstall
+
+    parts = [inbox_dir / f"Delta.part{n}.rar" for n in (1, 2, 3)]
+    for part in parts:
+        part.write_bytes(b"Rar!")
+    real_rename = os.rename
+
+    def refuse_part_two(src, dst):
+        if os.path.basename(src) == "Delta.part2.rar" and "wlib-installed" in dst:
+            raise OSError(16, "Device or resource busy")
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(worker_inbox.os, "rename", refuse_part_two)
+    placed = PlacedInstall(
+        archive_path=str(parts[0]), archive_parts=[str(p) for p in parts]
+    )
+    assert worker_inbox.move_installed(config, placed) == ""
+    assert all(part.is_file() for part in parts)
+    assert list((inbox_dir / "wlib-installed").iterdir()) == []
+
+
 def test_move_leaves_library_and_read_only_inboxes_alone(
     config, inbox_dir, lib, monkeypatch
 ):

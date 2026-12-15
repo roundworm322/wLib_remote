@@ -102,8 +102,6 @@ _LATE_STAGES = frozenset({"moving into place", "updating library"})
 class Job:
     id: str
     folder: str
-    # Resolved folders of the installed version (its mods are inside).
-    games: list[str] = field(default_factory=list)
     state: str = protocol.STATE_PLACING
     stage: str = ""
     done: int = 0

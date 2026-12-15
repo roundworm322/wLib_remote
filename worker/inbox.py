@@ -187,6 +187,7 @@ def move_installed(config: WorkerConfig, placed: PlacedInstall) -> str:
         if os.path.lexists(target):
             return ""
     moved = ""
+    done: list[tuple[str, str]] = []
     try:
         os.makedirs(target, exist_ok=True)
         # Inbox folders are written by other programs: the folder must still
@@ -200,9 +201,20 @@ def move_installed(config: WorkerConfig, placed: PlacedInstall) -> str:
         for part in parts:
             destination = os.path.join(target, os.path.basename(part))
             os.rename(part, destination)
+            done.append((part, destination))
             if part == archive:
                 moved = destination
     except OSError as exc:
         _log.warning("Could not move an installed archive aside: %s", exc.strerror)
+        # The parts stay together: the ones already moved go back.
+        for part, destination in reversed(done):
+            try:
+                os.rename(destination, part)
+            except OSError as back:
+                _log.error(
+                    "Could not put %s back after a failed move: %s",
+                    part,
+                    back.strerror,
+                )
         return ""
     return moved

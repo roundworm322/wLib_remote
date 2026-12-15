@@ -112,11 +112,9 @@ const canBackground = computed(
 );
 const continueInBackground = async () => {
   if (!canBackground.value) return;
-  const run = currentRun;
-  const res = await api.backgroundArchiveInstall();
-  // The install ended meanwhile: the dialog shows how.
-  if (res?.success === false || run !== currentRun || phase.value !== "installing") return;
-  detachedRuns.add(run);
+  // Detached before the backend is told: an install that ends meanwhile is
+  // reported once, as a toast, and never also in the dialog.
+  detachedRuns.add(currentRun);
   stopPolling();
   notify(
     installOnWorker.value
@@ -129,6 +127,13 @@ const continueInBackground = async () => {
   installStage.value = "";
   installCancellable.value = false;
   isOpen.value = false;
+  try {
+    // The backend adds a desktop notification when the install ends; an
+    // install that already ended is reported by the toast alone.
+    await api.backgroundArchiveInstall();
+  } catch {
+    // The toast still reports how it ends.
+  }
 };
 const reportDetached = (res: ArchiveInstallResponse | null, name: string, archivePath: string) => {
   if (res?.success) {
