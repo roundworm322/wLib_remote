@@ -1170,6 +1170,8 @@ export interface RemoteWorkerTestResult extends ApiBasicResponse {
   library_folders_served?: string[];
   library_folders_local?: string[];
   tools?: Record<string, string>;
+  /** Archives the worker cannot extract, one sentence each (a tool missing from its image). */
+  archive_gaps?: string[];
 }
 
 export interface NasArchive {

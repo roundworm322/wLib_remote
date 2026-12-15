@@ -46,6 +46,7 @@ from core.archive_install import (
     PlacedInstall,
     RecordedInstall,
     StagingHeartbeat,
+    archive_support_gaps,
     cleanup_staging_dir,
     finish_install,
     is_trash_name,
@@ -261,6 +262,8 @@ class JobManager:
     def hello(self) -> dict[str, object]:
         tools = {name: shutil.which(name) or "" for name in ("7zz", "7z", "unrar")}
         return {
+            # Archives the worker cannot extract (a tool missing from its image).
+            "archive_gaps": archive_support_gaps(),
             **protocol.identity(),
             "served_folders": list(self.config.served()),
             "inbox": list(self.config.inboxes()),

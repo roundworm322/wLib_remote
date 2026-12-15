@@ -510,8 +510,10 @@ def detect_archive_tool(
 
     `.zip` and tar archives need no tool → (None, None). Flatpak prefers its bundled 7zz
     when the archive and destination are accessible in the sandbox. Otherwise search
-    `7zz`/`7z`/`7za`, then `bsdtar`, then `unrar` (rar only), plus the
-    Windows `Program Files\\7-Zip` paths. Uses `host_which` and
+    `7zz`/`7z`/`7za`, then `bsdtar`, plus the Windows `Program Files\\7-Zip` paths.
+    For `.rar` a 7-Zip counts only when it has the RAR codec (`seven_zip_reads_rar`);
+    `unrar` comes next, and a 7-Zip without the codec is the last resort, as it
+    still reads archives stored without compression. Uses `host_which` and
     `os.path.isfile` so tests can monkeypatch them.
     """
     fmt = archive_format(archive_path)
@@ -528,8 +530,16 @@ def detect_archive_tool(
     ):
         return BUNDLED_7ZZ, None
 
-    for candidate in ("7zz", "7z", "7za"):
-        found = host_which(candidate)
+    seven_zips = [
+        found for found in (host_which(name) for name in ("7zz", "7z", "7za")) if found
+    ]
+    if fmt == "7z" and seven_zips:
+        return seven_zips[0], None
+    if fmt == "rar":
+        for found in seven_zips:
+            if seven_zip_reads_rar(found):
+                return found, None
+        found = host_which("unrar")
         if found:
             return found, None
     # bsdtar opens one file; it cannot follow the parts of a multi-part set
@@ -538,14 +548,20 @@ def detect_archive_tool(
     bsdtar = None if multi_part else host_which("bsdtar")
     if bsdtar and not password:
         return bsdtar, None
-    if fmt == "rar":
-        found = host_which("unrar")
-        if found:
-            return found, None
     if _is_windows(platform):
         found = _windows_7zip()
         if found:
             return found, None
+    if seven_zips:
+        _log.warning(
+            (
+                "%s has no RAR codec and unrar is not installed: only RAR "
+                "archives stored without compression extract"
+            ),
+            seven_zips[0],
+        )
+        return seven_zips[0], None
+    if _is_windows(platform):
         return None, "Install 7-Zip to extract .7z/.rar archives."
     if password and bsdtar:
         return (
@@ -555,8 +571,86 @@ def detect_archive_tool(
     if multi_part:
         return None, "Install 7-Zip (7z) to extract archives split into several parts."
     if fmt == "rar":
-        return None, "Install 7-Zip (7z), bsdtar, or unrar to extract .rar archives."
+        return (
+            None,
+            "Install unrar, 7-Zip with RAR support, or bsdtar to extract .rar archives.",
+        )
     return None, "Install 7-Zip (7z) or bsdtar to extract .7z archives."
+
+
+# 7-Zip builds without the RAR codec (Debian's 7zip without 7zip-rar, p7zip
+# without p7zip-rar, standalone 7zz builds of some distros) list RAR in their
+# formats but fail every compressed member with "Unsupported Method".
+_RAR_CODEC_CACHE: dict[str, bool] = {}
+_RAR_CODEC_LOCK = threading.Lock()
+
+
+def _codecs_list_rar5(info: str) -> bool:
+    """True when the "Codecs:" section of `7z i` output names Rar5."""
+    in_codecs = False
+    for line in info.splitlines():
+        stripped = line.strip()
+        if stripped == "Codecs:":
+            in_codecs = True
+            continue
+        if in_codecs:
+            if not stripped or stripped.endswith(":"):
+                return False
+            if stripped.split()[-1] == "Rar5":
+                return True
+    return False
+
+
+def seven_zip_reads_rar(tool: str) -> bool:
+    """True when this 7-Zip can decompress RAR: `7z i` lists the Rar5 codec.
+
+    The bundled 7zz and the official Windows 7-Zip always have it. The answer
+    is kept for each tool path.
+    """
+    if tool == BUNDLED_7ZZ:
+        return True
+    with _RAR_CODEC_LOCK:
+        known = _RAR_CODEC_CACHE.get(tool)
+    if known is not None:
+        return known
+    try:
+        completed = _run_tool(tool, ["i"], None)
+        reads = completed.returncode == 0 and _codecs_list_rar5(completed.stdout or "")
+    except OSError:
+        reads = False
+    if not reads:
+        _log.info("%s has no RAR codec; RAR archives use unrar when it is there", tool)
+    with _RAR_CODEC_LOCK:
+        _RAR_CODEC_CACHE[tool] = reads
+    return reads
+
+
+def archive_support_gaps() -> list[str]:
+    """The archives this machine cannot extract, one sentence each.
+
+    The install worker logs these when it starts and reports them to apps, so
+    a missing tool shows before an install fails on it.
+    """
+    gaps: list[str] = []
+    seven_zips = [
+        found for found in (host_which(name) for name in ("7zz", "7z", "7za")) if found
+    ]
+    if not seven_zips:
+        seven_zip_gap = (
+            ".7z archives, zips split into parts and zips with uncommon "
+            "compression: install 7-Zip."
+        )
+        gaps.append(seven_zip_gap)
+    if not host_which("unrar") and not any(
+        seven_zip_reads_rar(tool) for tool in seven_zips
+    ):
+        gaps.append(".rar archives: install unrar, or the RAR codec for 7-Zip.")
+    for module in sorted(set(TAR_COMPRESSION_MODULES.values())):
+        try:
+            _ = importlib.import_module(module)
+        except ImportError:
+            gaps.append(f"tar archives compressed with {module}: Python lacks it.")
+    return gaps
 
 
 def _windows_7zip() -> str | None:
@@ -1878,8 +1972,66 @@ def _tool_failure(
     )
     if _PASSWORD_ERROR_RE.search(raw_detail):
         return _password_failure(password)
-    detail = _sanitize_error_detail(raw_detail, password)
+    unsupported = _unsupported_method_count(raw_detail)
+    if unsupported and _RAR_TYPE_RE.search(completed.stdout or ""):
+        files = "1 file" if unsupported == 1 else f"{unsupported} files"
+        message = (
+            f"{what}: this 7-Zip has no RAR codec, so it could not unpack "
+            f"{files}. Install unrar, or the RAR codec for 7-Zip "
+            "(Debian and Ubuntu: 7zip-rar)."
+        )
+        return ArchiveInstallError(message)
+    detail = _sanitize_error_detail(_short_tool_detail(raw_detail), password)
     return ArchiveInstallError(f"{what} ({detail})")
+
+
+# 7-Zip prints one "ERROR: <reason> : <member>" line for each failed member.
+_MEMBER_ERROR_RE = re.compile(r"^ERROR:\s*(?P<reason>[^:]+?)\s+:\s+(?P<member>.+)$")
+_RAR_TYPE_RE = re.compile(r"^Type = Rar5?$", re.M)
+_TOOL_DETAIL_LINES = 4
+
+
+def _unsupported_method_count(detail: str) -> int:
+    return sum(
+        1
+        for line in detail.splitlines()
+        if (match := _MEMBER_ERROR_RE.match(line.strip()))
+        and match["reason"].casefold() == "unsupported method"
+    )
+
+
+def _short_tool_detail(detail: str) -> str:
+    """A tool's error output on one short line: per-member errors become one
+    entry for each reason, with the first member and a count."""
+    entries: list[tuple[str, list[str] | None]] = []
+    reasons: dict[str, list[str]] = {}
+    for line in detail.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        match = _MEMBER_ERROR_RE.match(stripped)
+        if match is None:
+            entries.append((stripped, None))
+            continue
+        members = reasons.get(match["reason"])
+        if members is None:
+            members = reasons[match["reason"]] = []
+            entries.append((match["reason"], members))
+        members.append(match["member"])
+    short: list[str] = []
+    for text, members in entries:
+        if members is None:
+            short.append(text)
+        elif len(members) == 1:
+            short.append(f"{text}: {members[0]}")
+        else:
+            more = len(members) - 1
+            files = "file" if more == 1 else "files"
+            short.append(f"{text}: {members[0]} and {more} more {files}")
+    if len(short) > _TOOL_DETAIL_LINES:
+        rest = len(short) - _TOOL_DETAIL_LINES
+        short = [*short[:_TOOL_DETAIL_LINES], f"{rest} more lines"]
+    return "; ".join(short)
 
 
 def _tool_basename(tool: str) -> str:

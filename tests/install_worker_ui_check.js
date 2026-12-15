@@ -3,7 +3,8 @@
 // Settings, Install worker: each switch turns when its visible track is
 // clicked (not only its row title), and Test connection says when "Install on
 // the NAS" is off. The download picker names the reason when the worker is set
-// up but cannot take a download (`?mock-worker=away`).
+// up but cannot take a download (`?mock-worker=away`), and Test connection
+// names archives the worker's image cannot extract (`?mock-worker=no-rar`).
 async page => {
   const check = (value, message) => { if (!value) throw new Error(message); };
   const previousUrl = page.url();
@@ -59,6 +60,15 @@ async page => {
       await waitSaved(key, true);
     }
     check((await saved()).enabled === true, 'the settings end as they began');
+    check(await page.getByTestId('install-worker-archive-gap').count() === 0, 'a worker with every tool shows no gap');
+
+    // A worker image without unrar or the RAR codec says so in the test.
+    await page.goto(new URL('/?mock-worker=no-rar#/settings#install-worker', previousUrl).toString());
+    await page.reload();
+    await page.getByTestId('install-worker-test').click();
+    await page.getByTestId('install-worker-result').waitFor();
+    const gap = await page.getByTestId('install-worker-archive-gap').innerText();
+    check(gap.includes('cannot extract .rar archives') && gap.includes('unrar'), `the test names the missing tool (${gap})`);
 
     // The download picker with a worker that does not answer.
     await page.evaluate(() => {

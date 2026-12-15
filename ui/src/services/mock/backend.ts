@@ -2108,6 +2108,9 @@ export class MockBackend {
           success: true, version: "1.3.0", commit: "de533fa942c84ba6f0b17ba3", served_folders: ["/srv/games"],
           library_folders_served: ["/mnt/nas/games"], library_folders_local: ["/home/user/Games"],
           downloads: { folder: "/srv/downloads/wLib downloads", hosts: ["pixeldrain", "mega", "buzzheavier"], torrents: true },
+          archive_gaps: new URLSearchParams(globalThis.location?.search ?? "").get("mock-worker") === "no-rar"
+            ? [".rar archives: install unrar, or the RAR codec for 7-Zip."]
+            : [],
         };
       case "get_nas_downloads": {
         const worker = new URLSearchParams(globalThis.location?.search ?? "").get("mock-worker");
@@ -2169,7 +2172,7 @@ export class MockBackend {
         const toolError = archiveFormat === "7z"
           ? "Install 7-Zip (7z) or bsdtar to extract .7z archives."
           : archiveFormat === "rar"
-            ? "Install 7-Zip (7z), bsdtar, or unrar to extract .rar archives."
+            ? "Install unrar, 7-Zip with RAR support, or bsdtar to extract .rar archives."
             : "";
         return {
           success: true,

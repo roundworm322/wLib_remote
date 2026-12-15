@@ -231,6 +231,7 @@ class RemoteWorkerMixin(ApiBase):
             if item
         ]
         tools = info.get("tools")
+        gaps = info.get("archive_gaps")
         return {
             "success": True,
             "https": url.lower().startswith("https://"),
@@ -250,5 +251,8 @@ class RemoteWorkerMixin(ApiBase):
                 if not within(f, served) and not within(f, unavailable)
             ],
             "tools": tools if isinstance(tools, dict) else {},
+            "archive_gaps": [str(gap) for gap in cast(list[object], gaps) if gap]
+            if isinstance(gaps, list)
+            else [],
             "downloads": remote_client.downloads_offered(info),
         }

@@ -154,6 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     if not (os.environ.get("WLIB_DATA_DIR") or "").strip():
         os.environ["WLIB_DATA_DIR"] = tempfile.mkdtemp(prefix="wlib-worker-")
 
+    from core.archive_install import archive_support_gaps
     from worker.common import WorkerConfig
     from worker.downloads import DEFAULT_ACTIVE, Downloads
     from worker.jobs import JobManager, configured_folders
@@ -266,6 +267,8 @@ def main(argv: list[str] | None = None) -> int:
         # A locked dataset or a share not mounted yet: those folders are
         # served from the first request after they appear.
         log.warning("Not available yet (served once they are): %s", ", ".join(missing))
+    for gap in archive_support_gaps():
+        log.warning("Cannot extract %s", gap)
     swept = jobs.sweep_trash()
     if swept:
         log.info("Deleting %s trash folders left from before", swept)

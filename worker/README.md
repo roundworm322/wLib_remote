@@ -294,6 +294,14 @@ also finishes trash left over from before it last stopped.
   as that uid. Either every device already uses the same uid (and gid) and
   the export does not squash it, or the export squashes every device to one
   (`all_squash,anonuid=<uid>,anongid=<gid>`).
+- The worker extracts every archive the apps do: zip and tar with Python,
+  7z and split zips with 7-Zip, rar with 7-Zip's RAR codec or unrar. The
+  image (Debian 13) installs `7zip`, `7zip-rar` and `unrar`, and its build
+  stops if one is missing. Debian's `7zip` alone has no RAR codec: `7z x`
+  then fails every compressed RAR member with "Unsupported Method". wLib
+  uses a 7-Zip for rar only when `7z i` lists the `Rar5` codec, and unrar
+  otherwise. A worker without a tool logs "Cannot extract ..." at start, and
+  *Test connection* shows it.
 - An inbox folder written by another program (a download manager running
   as its own user) needs read access for the worker, and write access to
   move installed archives: give the worker that folder's group as a
@@ -357,6 +365,7 @@ maps them.
 `python -m worker` from a checkout of the same commit as the apps (Python
 3.12 or later; besides the standard library it needs `cryptography` for MEGA
 and `libtorrent` 2.x for RPDL, which without it stays on the devices; plus
-`7zz`/`7z` and `unrar` for 7z and rar archives), with the variables above.
+`7z` for 7z archives and split zips, and `unrar` or 7-Zip's RAR codec, such
+as Debian's `7zip-rar`, for rar archives), with the variables above.
 Run it as the library's uid, never as root. `wlib-worker.service.example`
 is a systemd unit with restrictions close to the container's.
