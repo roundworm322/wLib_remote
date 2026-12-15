@@ -65,7 +65,7 @@ def measure_on_worker(path: str) -> Measure | None:
     from core.storage_usage import Measure
 
     known = remote_client.known_folders()
-    if known is None or not remote_client._lexically_within(path, known[1]):  # pyright: ignore[reportPrivateUsage]
+    if known is None or not remote_client.lexically_within(path, known[1]):
         return None
     if not _reachable(time.monotonic()):
         return None

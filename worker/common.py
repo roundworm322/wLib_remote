@@ -103,7 +103,7 @@ class Claims:
             if any(name in held_names for name in names):
                 return owner
             for path in paths:
-                if any(_nested(path, held) for held in held_paths):
+                if any(nested(path, held) for held in held_paths):
                     return owner
         return ""
 
@@ -114,7 +114,9 @@ class Claims:
         _ = self._held.pop(owner, None)
 
 
-def _nested(a: str, b: str) -> bool:
+def nested(a: str, b: str) -> bool:
+    """Whether one of two resolved paths is the other or inside it."""
+
     if a == b:
         return True
     return a.startswith(b.rstrip(os.sep) + os.sep) or b.startswith(

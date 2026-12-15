@@ -92,6 +92,7 @@ const showModRepairNotices = async () => {
     });
   }
 };
+useEventListener(window, "wlib-mod-notices", () => void showModRepairNotices());
 let controllerInput: ReturnType<typeof startControllerInput> | undefined;
 let stopPointer: (() => void) | undefined;
 const openControllerKeyboard = () => { if (gamingMode.value) void api.openSteamKeyboard(); };

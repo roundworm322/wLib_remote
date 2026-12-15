@@ -12,6 +12,7 @@ from typing import cast
 
 from core.api_mixins.base import ApiBase
 from core.remote import client as remote_client
+from core.remote import mods as remote_mods
 from core.remote import moves as remote_moves
 from core.remote import storage as remote_storage
 from core.remote.protocol import (
@@ -41,9 +42,16 @@ class RemoteWorkerMixin(ApiBase):
         """Archives waiting in the install worker's inbox folders."""
         return remote_client.nas_archives()
 
-    def get_nas_downloads(self) -> dict[str, object]:
-        """Whether the download picker can offer the NAS, and the default."""
-        return {"success": True, **remote_client.download_choice()}
+    def get_nas_downloads(self, game_id: object = None) -> dict[str, object]:
+        """Whether the download picker can offer the NAS, and the default.
+
+        `mods`: whether it can for a mod of `game_id` too, which needs the
+        game's mods to be changed there (core/remote/mods.py)."""
+        return {
+            "success": True,
+            **remote_client.download_choice(),
+            "mods": self._mods_on_nas(game_id),
+        }
 
     def get_remote_worker(self) -> dict[str, object]:
         from core.database import get_setting
@@ -54,20 +62,22 @@ class RemoteWorkerMixin(ApiBase):
             token = get_setting(remote_client.SETTING_TOKEN) or ""
             cert = get_setting(remote_client.SETTING_CERT) or ""
             downloads = get_setting(remote_client.SETTING_DOWNLOADS) or "true"
+            mods = get_setting(remote_mods.SETTING_MODS) or "true"
         except OSError as exc:
             return {"success": False, "error": str(exc)}
         return {
             "success": True,
             "enabled": enabled,
             "downloads": downloads == "true",
+            "mods": mods == "true",
             "url": url,
             "token_set": bool(token),
             "cert_sha256": cert,
         }
 
     def save_remote_worker(self, options: object = None) -> dict[str, object]:
-        """Save {"enabled"?, "downloads"?, "url"?, "token"?, "clear_token"?,
-        "cert_sha256"?};
+        """Save {"enabled"?, "downloads"?, "mods"?, "url"?, "token"?,
+        "clear_token"?, "cert_sha256"?};
         others stay as they are."""
         from core.database import get_setting, update_settings
 
@@ -120,6 +130,10 @@ class RemoteWorkerMixin(ApiBase):
         if "downloads" in payload:
             values[remote_client.SETTING_DOWNLOADS] = (
                 "true" if payload.get("downloads") is True else "false"
+            )
+        if "mods" in payload:
+            values[remote_mods.SETTING_MODS] = (
+                "true" if payload.get("mods") is True else "false"
             )
         if "enabled" in payload:
             enabled = payload.get("enabled") is True
@@ -182,9 +196,10 @@ class RemoteWorkerMixin(ApiBase):
                 "error": "Enter the worker address and token first.",
             }
         try:
-            info = remote_client.WorkerClient(
+            client = remote_client.WorkerClient(
                 url, token, timeout=10, cert_sha256=cert
-            ).hello()
+            )
+            info = remote_client.seen_from_here(client, client.hello())
         except WorkerError as exc:
             result: dict[str, object] = {
                 "success": False,
@@ -224,6 +239,11 @@ class RemoteWorkerMixin(ApiBase):
             "served_folders": served,
             "unavailable_folders": unavailable,
             "library_folders_served": [f for f in folders if within(f, served)],
+            "library_folders_renamed": [
+                {"here": here, "there": there}
+                for here, there in cast(list[list[str]], info["shares"])
+                if here != there
+            ],
             "library_folders_local": [
                 f
                 for f in folders

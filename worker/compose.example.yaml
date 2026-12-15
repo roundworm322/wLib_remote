@@ -20,8 +20,8 @@ services:
     ports: ["${WLIB_WORKER_ADDRESS:?set WLIB_WORKER_ADDRESS in .env}:${WLIB_WORKER_PORT:-7841}:7841"]
     environment:
       WLIB_WORKER_TOKEN_FILE: /run/secrets/wlib_worker_token
-      # The path every device mounts the library at (paths are not translated).
-      WLIB_WORKER_FOLDERS: ${WLIB_LIBRARY_PATH:?set WLIB_LIBRARY_PATH in .env}
+      # Any path inside the container: the apps find out which of their folders it is.
+      WLIB_WORKER_FOLDERS: ${WLIB_LIBRARY_PATH:-/library}
       # Optional: folders to install from with "From NAS" (a download
       # manager's output folder). Empty: no inbox.
       WLIB_WORKER_INBOX: ${WLIB_INBOX_PATH:-}
@@ -42,7 +42,7 @@ services:
     volumes:
       - type: bind
         source: ${WLIB_LIBRARY_HOST_PATH:?set WLIB_LIBRARY_HOST_PATH in .env}
-        target: ${WLIB_LIBRARY_PATH}
+        target: ${WLIB_LIBRARY_PATH:-/library}
         bind: { create_host_path: false }
       # Optional inbox: uncomment and set WLIB_INBOX_HOST_PATH and
       # WLIB_INBOX_PATH in .env. Add `read_only: true` to keep installed

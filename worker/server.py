@@ -8,6 +8,7 @@
     POST /v1/jobs/<id>/undo       -> {"kept_new"}; undo_placement()
     POST /v1/jobs/<id>/finish     -> status; finish_install() runs
     POST /v1/trash                -> {"accepted"}; deletes one .wlib-trash-<ns>
+    POST /v1/locate               -> {"folder"}: the library folder holding a marker
     POST /v1/measure              -> {"bytes", "files", "skipped"} of one folder
     POST /v1/moves                -> status; copies (or checks) a game folder move
     GET  /v1/moves/<id>           -> status: state, done, total, temp, final, error
@@ -21,6 +22,9 @@
     POST /v1/downloads            -> status; takes over a file-host link or a torrent
     POST /v1/downloads/<id>/<action> -> status; pause, resume, remove, and for
                                      torrents seed {"seed": bool}, stop_seeding
+    POST /v1/mods                 -> status; runs one mod operation in a game folder
+    GET  /v1/mods/<id>            -> status: state, done, total, result/error
+    POST /v1/mods/<id>/cancel     -> status
 
 Request bodies are never logged: they carry archive passwords, file-host
 addresses, file-host sessions and torrents with the user's passkey.
@@ -276,6 +280,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(200, inbox.list_archives(jobs.config))
             elif parts == ["v1", "downloads"]:
                 self._send(200, self._server.downloads.listing())
+            elif len(parts) == 3 and parts[:2] == ["v1", "mods"]:
+                self._send(200, jobs.mods.status(parts[2]))
             elif len(parts) == 3 and parts[:2] == ["v1", "moves"]:
                 self._send(200, self._server.moves.status(parts[2]))
             else:
@@ -312,12 +318,20 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             if parts == ["v1", "inbox", "inspect"]:
                 self._send(200, inbox.inspect(jobs.config, downloads, body))
+            elif parts == ["v1", "locate"]:
+                self._send(200, jobs.locate(body))
             elif parts == ["v1", "installed"]:
                 self._send(200, self._server.installed.add(body))
             elif parts == ["v1", "downloads"]:
                 self._send(202, downloads.submit(body))
             elif len(parts) == 4 and parts[:2] == ["v1", "downloads"]:
                 self._send(200, downloads.act(parts[2], parts[3], body))
+            elif parts == ["v1", "mods"]:
+                self._send(200, jobs.mods.start(body))
+            elif len(parts) == 4 and parts[:2] == ["v1", "mods"]:
+                if parts[3] != "cancel":
+                    raise JobError("Not found.", protocol.CODE_NOT_FOUND, 404)
+                self._send(200, jobs.mods.cancel(parts[2]))
             elif parts == ["v1", "trash"]:
                 self._send(202, jobs.delete_trash(body))
             elif parts == ["v1", "measure"]:

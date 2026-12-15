@@ -14,6 +14,7 @@ const settingsRowVisible = useSettingsRowVisibility();
 const loaded = ref(false);
 const enabled = ref(false);
 const downloads = ref(true);
+const mods = ref(true);
 const url = ref("");
 const tokenSet = ref(false);
 const tokenText = ref("");
@@ -24,6 +25,8 @@ const testResult = ref<RemoteWorkerTestResult | null>(null);
 const enabledSave = useSaveStatus();
 const downloadsSave = useSaveStatus();
 const { state: downloadsState, error: downloadsError } = downloadsSave;
+const modsSave = useSaveStatus();
+const { state: modsState, error: modsError } = modsSave;
 const urlSave = useSaveStatus();
 const tokenSave = useSaveStatus();
 const certSave = useSaveStatus();
@@ -38,6 +41,7 @@ const load = async () => {
     if (!data.success) return;
     enabled.value = Boolean(data.enabled);
     downloads.value = data.downloads !== false;
+    mods.value = data.mods !== false;
     url.value = data.url || "";
     tokenSet.value = Boolean(data.token_set);
     cert.value = data.cert_sha256 || "";
@@ -52,6 +56,7 @@ const save = (rowStatus: ReturnType<typeof useSaveStatus>, payload: RemoteWorker
   if (!result.success) throw new Error(result.error || "Unknown error");
   enabled.value = Boolean(result.enabled);
   downloads.value = result.downloads !== false;
+  mods.value = result.mods !== false;
   url.value = result.url || "";
   tokenSet.value = Boolean(result.token_set);
   cert.value = result.cert_sha256 || "";
@@ -65,6 +70,11 @@ const saveEnabled = async (event: Event) => {
 const saveDownloads = async (event: Event) => {
   const input = event.target as HTMLInputElement;
   if (!(await save(downloadsSave, { downloads: input.checked }))) input.checked = downloads.value;
+};
+
+const saveMods = async (event: Event) => {
+  const input = event.target as HTMLInputElement;
+  if (!(await save(modsSave, { mods: input.checked }))) input.checked = mods.value;
 };
 
 const onUrlInput = (event: Event) => { url.value = (event.target as HTMLInputElement).value; };
@@ -128,6 +138,16 @@ onMounted(() => onWebviewReady(() => { void load(); }));
       </span>
     </SettingRow>
 
+    <SettingRow data-settings-row="install-worker-mods" data-keywords="install worker nas mods mod remote" data-settings-bound v-show="settingsRowVisible('install-worker-mods')"
+      label="Change mods on the NAS" control-id="install-worker-mods"
+      help="Adding, turning on or off and removing mods runs on the NAS for games in a library folder the worker serves. Mods of games on this device are always changed here."
+      :save-state="modsState" :save-error="modsError">
+      <span class="relative inline-flex">
+        <input id="install-worker-mods" type="checkbox" role="switch" :checked="mods" :disabled="!loaded || !enabled" class="sr-only peer" aria-label="Change mods on the NAS" @change="saveMods" />
+        <span class="ui-toggle"></span>
+      </span>
+    </SettingRow>
+
     <SettingRow data-settings-row="install-worker-address" data-keywords="install worker address url host port" data-settings-bound v-show="settingsRowVisible('install-worker-address')"
       layout="stacked" label="Worker address" control-id="install-worker-url" help="The worker's address on your network, with its port (7841 unless you changed it)."
       :save-state="urlState" :save-error="urlError">
@@ -160,6 +180,7 @@ onMounted(() => onWebviewReady(() => { void load(); }));
             <p v-if="testResult.library_folders_served?.length" style="color:var(--text-muted)">Installs on the NAS: {{ testResult.library_folders_served.join(", ") }}</p>
             <p v-else style="color:var(--warning-text)">The worker serves none of your library folders ({{ (testResult.served_folders || []).join(", ") || "none" }}). Mount the library at the same path on this device.</p>
             <p v-if="testResult.library_folders_local?.length" style="color:var(--text-muted)">Installs here: {{ testResult.library_folders_local.join(", ") }}</p>
+            <p v-for="folder in testResult.library_folders_renamed ?? []" :key="folder.here" style="color:var(--text-muted)" data-testid="install-worker-renamed">{{ folder.here }} is {{ folder.there }} on the NAS.</p>
             <p v-if="testResult.downloads" style="color:var(--text-muted)" data-testid="install-worker-downloads-offer">{{ testResult.downloads.folder ? `Downloads on the NAS go into ${testResult.downloads.folder}${testResult.downloads.torrents ? "" : " (no torrents)"}` : "The worker has no downloads folder, so downloads run on this device." }}</p>
             <p v-if="testResult.unavailable_folders?.length" style="color:var(--warning-text)" data-testid="install-worker-unavailable">Not available on the NAS right now: {{ testResult.unavailable_folders.join(", ") }}</p>
           </template>

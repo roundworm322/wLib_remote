@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Game moves between the install worker's folders run on the worker."""
 
+import os
 import threading
 import time
 
@@ -450,3 +451,21 @@ def test_worker_restart_during_copy_removes_the_orphan(
         time.sleep(0.02)
     assert gf.list_jobs("move") == []
     assert (one / "Game" / "Game.exe").is_file()
+
+
+def test_moves_and_mod_changes_exclude_each_other(libs, jobs):
+    one, two = libs
+    _game_folder(one / "Game")
+    moves = Moves(jobs.config, jobs)
+    root = os.path.realpath(one / "Game")
+    jobs.mods._busy[root] = "x"
+    with pytest.raises(JobError) as caught:
+        _ = moves.start({"source": str(one / "Game"), "target": str(two)})
+    assert caught.value.code == protocol.CODE_BUSY
+    assert jobs.claims.clash([root], []) == ""
+    del jobs.mods._busy[root]
+    status = moves.start({"source": str(one / "Game"), "target": str(two)})
+    # A mod change of the game waits for the move.
+    assert jobs._installing(os.path.join(root, "game"))
+    _ = moves.cancel(status["id"])
+    assert not jobs._installing(root)

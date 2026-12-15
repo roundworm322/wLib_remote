@@ -8,7 +8,7 @@ line):
 
     WLIB_WORKER_TOKEN_FILE  file holding the bearer token (required)
     WLIB_WORKER_FOLDERS     library folders to serve, os.pathsep-separated,
-                            at the same paths the apps use (required)
+                            as this machine names them (required)
     WLIB_WORKER_INBOX       further folders to read archives from (optional)
     WLIB_WORKER_DOWNLOADS   the folder downloads on the worker go into
                             (default: the first inbox folder; "off" for none)
@@ -285,6 +285,7 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         server.server_close()
+        jobs.mods.shutdown()
         downloads.shutdown()
         log.info("Stopped")
     return 0

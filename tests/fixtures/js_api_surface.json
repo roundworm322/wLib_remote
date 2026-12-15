@@ -342,7 +342,9 @@
     "choice"
   ],
   "get_move_status": [],
-  "get_nas_downloads": [],
+  "get_nas_downloads": [
+    "game_id"
+  ],
   "get_onboarding_state": [],
   "get_performance_tools": [
     "refresh"
@@ -837,7 +839,8 @@
   "start_mod_download": [
     "game_id",
     "link_id",
-    "replaces"
+    "replaces",
+    "on_nas"
   ],
   "start_rpdl_download": [
     "game_id",

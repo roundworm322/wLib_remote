@@ -24,7 +24,10 @@ from core.archive_install import (
     NoLauncherChosenError,
 )
 
-PROTOCOL_VERSION = 3
+# 5: durable installs, archive copies, moves and measures on the worker.
+PROTOCOL_VERSION = 5
+# An empty file an app puts in a library folder to ask the worker where it is.
+MARKER_PREFIX = ".wlib-marker-"
 # The largest request body either side accepts.
 MAX_BODY_BYTES = 1024 * 1024
 # A new download can carry a .torrent (RPDL's reach 14 MiB), as base64.

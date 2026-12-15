@@ -29,6 +29,7 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -52,14 +53,17 @@ from core.archive_install import (
     undo_placement,
 )
 from core.archive_volumes import volume_set
-from core.game_mods import UpdateCarry
+from core.game_mods import MODS_BUSY, UpdateCarry
 from core.remote import protocol
 from core.remote.protocol import within
 from worker import inbox
 from worker.common import Claims, JobError, WorkerConfig
 from worker.downloads import Downloads
+from worker.mods import ModJobs
 
 _log = logging.getLogger("wlib.worker")
+
+_MARKER_RE = re.compile(re.escape(protocol.MARKER_PREFIX) + r"[0-9a-f]{32}")
 
 # Where each library folder keeps the worker's records of its installs.
 STATE_DIR = ".wlib-worker"
@@ -97,6 +101,8 @@ _LATE_STAGES = frozenset({"moving into place", "updating library"})
 class Job:
     id: str
     folder: str
+    # Resolved folders of the installed version (its mods are inside).
+    games: list[str] = field(default_factory=list)
     state: str = protocol.STATE_PLACING
     stage: str = ""
     done: int = 0
@@ -245,6 +251,7 @@ class JobManager:
         self.claims: Claims = Claims()
         # Library folders whose leftover trash was looked for.
         self._swept: set[str] = set()
+        self.mods: ModJobs = ModJobs(config, installing=self._installing, clock=clock)
         # Library folders whose saved jobs were read.
         self._loaded: set[str] = set()
         self._staging_swept: float | None = None
@@ -264,6 +271,29 @@ class JobManager:
             "downloads": self.downloads.offer(),
         }
 
+    def locate(self, body: Mapping[str, object]) -> dict[str, object]:
+        """Where an app put its marker file: a served folder or one directly
+        in it. Looks twice, since a share can show a new file a moment late."""
+        name = _text(body, "name")
+        if not _MARKER_RE.fullmatch(name):
+            raise JobError("Not a marker file.", protocol.CODE_BAD_REQUEST)
+        for wait in (0.0, 0.5):
+            time.sleep(wait)
+            for folder in self.config.served():
+                if os.path.lexists(os.path.join(folder, name)):
+                    return {"folder": folder}
+                try:
+                    with os.scandir(folder) as scan:
+                        inner = [
+                            e.path for e in scan if e.is_dir(follow_symlinks=False)
+                        ]
+                except OSError:
+                    continue
+                for path in inner:
+                    if os.path.lexists(os.path.join(path, name)):
+                        return {"folder": path}
+        return {"folder": ""}
+
     def start_place(self, body: Mapping[str, object]) -> Job:
         request = self._parse_place(body)
         folder = protocol.real(request.library_folder)
@@ -274,6 +304,14 @@ class JobManager:
             self._claim_locked(job.id, request.paths, request.names)
             job.created = job.seen = self._clock()
             self._jobs[job.id] = job
+        # Taken first, then checked, as a mod change does it the other way
+        # round: of two that start together at least one sees the other.
+        if self.mods.holds(request.paths):
+            with self._lock:
+                del self._jobs[job.id]
+                self.claims.release(job.id)
+            raise JobError(MODS_BUSY, protocol.CODE_BUSY, 409)
+        with self._lock:
             self._save_locked(job)
         self._launch_place(job, request)
         return job
@@ -416,6 +454,7 @@ class JobManager:
         return sum(archive_install.sweep_trash(folder) for folder in fresh)
 
     def expire(self) -> None:
+        self.mods.expire()
         with self._lock:
             self._expire_locked()
         _ = self.sweep_trash()
@@ -578,6 +617,12 @@ class JobManager:
             self._end(job, protocol.STATE_DONE, result=result)
 
         threading.Thread(target=run, name=f"finish-{job.id[:8]}", daemon=True).start()
+
+    def _installing(self, root: str) -> bool:
+        """Whether an install or a move holds the game in `root` (resolved);
+        the mod changes of worker/mods.py wait for it."""
+        with self._lock:
+            return bool(self.claims.clash([root], []))
 
     # -- checks -----------------------------------------------------------
 

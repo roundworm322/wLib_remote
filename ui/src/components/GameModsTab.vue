@@ -62,6 +62,7 @@ const mods = ref<GameMod[]>([]);
 const badge = ref(false);
 const restoreSet = ref<string[]>([]);
 const restoreChanged = ref<string[]>([]);
+const onNas = ref(false);
 const loading = ref(false);
 const loadError = ref("");
 const status = ref<GameModStatus | null>(null);
@@ -107,6 +108,7 @@ const load = async (gameId: number, keepVisible = false) => {
     }
     mods.value = result.mods ?? [];
     badge.value = Boolean(result.badge);
+    onNas.value = Boolean(result.on_nas);
     restoreSet.value = result.restore_set ?? [];
     restoreChanged.value = result.restore_changed ?? [];
     emit("summary", mods.value.length, badge.value);
@@ -235,6 +237,7 @@ watch(
       stopPolling();
       context = null;
       mods.value = [];
+      onNas.value = false;
       status.value = null;
       rowErrors.value = {};
       listError.value = "";
@@ -381,7 +384,10 @@ const cancelJob = () => {
 <template>
   <div class="mods-tab space-y-4" :aria-busy="running || loading">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <h3 class="detail-group-heading !mb-0">Mods</h3>
+      <div class="flex items-center gap-2">
+        <h3 class="detail-group-heading !mb-0">Mods</h3>
+        <span v-if="onNas" class="text-xs px-2 py-0.5 rounded-full" style="background: var(--surface-muted, var(--bg-tertiary)); color: var(--text-secondary)" data-testid="mods-on-nas" title="The install worker on the NAS changes this game's mods">on NAS</span>
+      </div>
       <div class="flex flex-wrap gap-2">
         <button
           type="button"

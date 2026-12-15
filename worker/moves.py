@@ -31,7 +31,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
-from core import archive_install
+from core import archive_install, game_mods
 from core.archive_install import (
     ArchiveInstallError,
     InstallCancelled,
@@ -160,6 +160,9 @@ class Moves:
         )
         move.seen = self._clock()
         self._jobs.claim(move.id, [source, final], [])
+        if self._jobs.mods.holds([source]):
+            self._jobs.release(move.id)
+            raise JobError(game_mods.MODS_BUSY, protocol.CODE_BUSY, 409)
         with self._lock:
             self._moves[move.id] = move
         if same:

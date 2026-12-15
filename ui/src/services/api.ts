@@ -522,6 +522,8 @@ export interface GameModsResponse extends ApiBasicResponse {
   restore_changed?: string[];
   status?: GameModStatus;
   path?: string;
+  /** The install worker changes this game's mods on the NAS. */
+  on_nas?: boolean;
 }
 
 export interface GameModRestoreResponse extends ApiBasicResponse {
@@ -1125,9 +1127,13 @@ export interface NasDownloads extends ApiBasicResponse {
   folder?: string;
   hosts?: string[];
   torrents?: boolean;
+  /** Also for mods of the asked game, whose mods are changed on the NAS. */
+  mods?: boolean;
 }
 export interface RemoteWorkerSettings extends ApiBasicResponse {
   downloads?: boolean;
+  /** Mods of games on the NAS are changed there. */
+  mods?: boolean;
   enabled?: boolean;
   url?: string;
   token_set?: boolean;
@@ -1137,6 +1143,8 @@ export interface RemoteWorkerSettings extends ApiBasicResponse {
 
 export interface RemoteWorkerSettingsInput {
   downloads?: boolean;
+  /** Mods of games on the NAS are changed there. */
+  mods?: boolean;
   enabled?: boolean;
   url?: string;
   token?: string;
@@ -1145,6 +1153,8 @@ export interface RemoteWorkerSettingsInput {
 }
 
 export interface RemoteWorkerTestResult extends ApiBasicResponse {
+  /** Library folders that have another path on the worker. */
+  library_folders_renamed?: { here: string; there: string }[];
   downloads?: { folder: string; hosts: string[]; torrents: boolean };
   error_code?: string;
   /** On a certificate error: the fingerprint the address presented, to compare with the worker's log. */
@@ -3970,8 +3980,8 @@ class ApiService {
     return this.invoke<ApiBasicResponse & {job_id?: string}>("start_update_download", gameId, linkId, replaces, onNas);
   }
   /** A mirror of a mod build ("Get mod from thread"); it may run beside the game's own download. */
-  async startModDownload(gameId: number, linkId: string, replaces: string | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
-    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_mod_download", gameId, linkId, replaces);
+  async startModDownload(gameId: number, linkId: string, replaces: string | null = null, onNas: boolean | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
+    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_mod_download", gameId, linkId, replaces, onNas);
   }
   /** Opens a mod mirror in the browser and adds a mod browser row, also for an installed game. */
   async openModDownloadInBrowser(gameId: number, linkId: string, replaces: string | null = null): Promise<ApiBasicResponse & { job_id?: string }> {
@@ -4050,8 +4060,8 @@ class ApiService {
     return this.invoke<ArchiveInstallStatus>("get_archive_install_status");
   }
 
-  async getNasDownloads(): Promise<NasDownloads> {
-    return this.invoke<NasDownloads>("get_nas_downloads");
+  async getNasDownloads(gameId: number | null = null): Promise<NasDownloads> {
+    return this.invoke<NasDownloads>("get_nas_downloads", gameId);
   }
 
   async getRemoteWorker(): Promise<RemoteWorkerSettings> {

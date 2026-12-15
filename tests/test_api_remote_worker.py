@@ -31,6 +31,7 @@ def test_settings_start_off_and_never_return_the_token(bridge):
         "success": True,
         "enabled": False,
         "downloads": True,
+        "mods": True,
         "url": "",
         "token_set": False,
         "cert_sha256": "",
@@ -42,6 +43,7 @@ def test_settings_start_off_and_never_return_the_token(bridge):
         "success": True,
         "enabled": False,
         "downloads": True,
+        "mods": True,
         "url": "http://192.168.1.10:7841",
         "token_set": True,
         "cert_sha256": "",
@@ -109,6 +111,8 @@ def test_saved_token_goes_only_to_the_saved_address(bridge, monkeypatch):
     sent: list[tuple[str, str]] = []
 
     class Recorder:
+        shares = ()
+
         def __init__(
             self, url: str, token: str, timeout: float = 0, cert_sha256: str = ""
         ) -> None:

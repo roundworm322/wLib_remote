@@ -20,6 +20,7 @@ Settings (this device only; backups and sync leave them out):
 from __future__ import annotations
 
 import functools
+import hashlib
 import hmac
 import http.client
 import json
@@ -48,7 +49,8 @@ from core.archive_install import (
     install_archive,
     record_install,
 )
-from core.remote import pending, protocol, upload
+from core.remote import pending, protocol, shares, upload
+from core.remote.nfs_cache import refresh_folders
 from core.remote.protocol import WorkerError, within
 
 _log = logging.getLogger("wlib.remote")
@@ -195,10 +197,22 @@ class WorkerClient:
         self.base: str = f"{parsed.scheme}://{parsed.netloc}"
         self.https: bool = parsed.scheme == "https"
         self._token: str = token.strip()
+        # Tells two configured workers apart without holding the token.
+        self.token_key: str = hashlib.sha256(self._token.encode()).hexdigest()
         self._timeout: float = timeout
         self._open: _Opener = open_url or _opener(pin)
+        # This device's library folders as the worker names them (shares.py).
+        self.shares: shares.Pairs = ()
 
     def _call(
+        self, method: str, path: str, body: Mapping[str, object] | None = None
+    ) -> dict[str, object]:
+        """One request, in this device's paths on this side."""
+        sent = shares.to_worker(body, self.shares) if body is not None else None
+        answer = self._send(method, path, cast(Mapping[str, object] | None, sent))
+        return cast(dict[str, object], shares.from_worker(answer, self.shares))
+
+    def _send(
         self, method: str, path: str, body: Mapping[str, object] | None = None
     ) -> dict[str, object]:
         data = json.dumps(dict(body)).encode("utf-8") if body is not None else None
@@ -245,9 +259,17 @@ class WorkerClient:
             ) from exc
         return _json_object(raw)
 
+    def locate(self, marker: str) -> str:
+        """The worker's library folder (or a folder in it) that holds the file
+        `marker`, in its own paths; "" for none."""
+        found = self._send("POST", "/v1/locate", {"name": marker}).get("folder")
+        return found if isinstance(found, str) else ""
+
     def hello(self) -> dict[str, object]:
-        """The worker's identity; WorkerError when it runs another build."""
-        info = self._call("GET", "/v1/hello")
+        """The worker's identity; WorkerError when it runs another build.
+
+        Its folders are in its own paths: hello() below gives this device's."""
+        info = self._send("GET", "/v1/hello")
         mismatch = protocol.version_mismatch(info)
         if mismatch:
             raise WorkerError(
@@ -349,6 +371,16 @@ class WorkerClient:
         path = f"/v1/downloads/{urllib.parse.quote(job_id)}/{action}"
         return self._call("POST", path, body or {})
 
+    def start_mods(self, body: Mapping[str, object]) -> dict[str, object]:
+        """Run one mod operation; its status, after a short wait for the end."""
+        return self._call("POST", "/v1/mods", body)
+
+    def mods_status(self, op_id: str) -> dict[str, object]:
+        return self._call("GET", f"/v1/mods/{urllib.parse.quote(op_id)}")
+
+    def cancel_mods(self, op_id: str) -> dict[str, object]:
+        return self._call("POST", f"/v1/mods/{urllib.parse.quote(op_id)}/cancel", {})
+
 
 def _json_object(raw: bytes) -> dict[str, object]:
     try:
@@ -381,17 +413,70 @@ def configured_client(
     if not url or not token:
         return None
     try:
-        return WorkerClient(url, token, timeout=timeout, cert_sha256=cert)
+        client = WorkerClient(url, token, timeout=timeout, cert_sha256=cert)
     except WorkerError as exc:
         _log.error("%s", exc)
         return None
+    client.shares = _known_shares()
+    return client
+
+
+def _known_shares() -> shares.Pairs:
+    pairs = _remembered().get("shares")
+    if not isinstance(pairs, list):
+        return ()
+    return tuple(
+        (here, there)
+        for pair in cast(list[object], pairs)
+        if len(found := _str_list(pair)) == 2
+        for here, there in [(found[0], found[1])]
+    )
+
+
+def _remembered() -> dict[str, object]:
+    """What the worker said when last reached; {} when it never was."""
+    from core.database import get_setting
+
+    try:
+        raw = get_setting(SETTING_FOLDERS) or ""
+        return _as_object(cast(object, json.loads(raw))) if raw else {}
+    except (OSError, sqlite3.Error, ValueError):
+        return {}
 
 
 def hello(client: WorkerClient) -> dict[str, object]:
-    """client.hello(), remembering the folders the worker serves."""
-    info = client.hello()
+    """client.hello() in this device's paths, remembering the worker's folders."""
+    info = seen_from_here(client, client.hello())
     remember_folders(info)
     return info
+
+
+def seen_from_here(
+    client: WorkerClient, info: Mapping[str, object]
+) -> dict[str, object]:
+    """`info` with the worker's library folders as this device has them, and
+    `client` translating to and from them."""
+    from core.database import get_library_folders
+
+    try:
+        library, _default = get_library_folders()
+    except (OSError, sqlite3.Error):
+        library = []
+    view = shares.look(
+        client,
+        served=_str_list(info.get("served_folders")),
+        away=_str_list(info.get("unavailable_folders")),
+        library=library,
+        before=client.shares,
+    )
+    client.shares = view.pairs
+    return {
+        **info,
+        "served_folders": view.served,
+        "unavailable_folders": view.away,
+        "other_folders": view.other,
+        "shares": [list(pair) for pair in view.pairs],
+    }
 
 
 def remember_folders(info: Mapping[str, object]) -> None:
@@ -401,6 +486,11 @@ def remember_folders(info: Mapping[str, object]) -> None:
         {
             "served": _str_list(info.get("served_folders")),
             "inbox": _str_list(info.get("inbox")),
+            # Configured there but away at the moment (a locked share).
+            "away": _str_list(info.get("unavailable_folders")),
+            # Here at the same path, but not the worker's when last compared.
+            "other": _str_list(info.get("other_folders")),
+            "shares": info.get("shares") or [],
             "downloads": downloads_offered(info),
         },
         sort_keys=True,
@@ -415,20 +505,28 @@ def remember_folders(info: Mapping[str, object]) -> None:
 def known_folders() -> tuple[list[str], list[str]] | None:
     """(served, served + inbox) from the last time the worker was reached,
     or None when it never was."""
-    from core.database import get_setting
-
-    try:
-        raw = get_setting(SETTING_FOLDERS) or ""
-        value = _as_object(cast(object, json.loads(raw))) if raw else {}
-    except (OSError, sqlite3.Error, ValueError):
-        return None
+    value = _remembered()
     if not value:
         return None
     served = _str_list(value.get("served"))
     return served, [*served, *_str_list(value.get("inbox"))]
 
 
-def _lexically_within(path: str, roots: Sequence[str]) -> bool:
+def library_roots() -> list[str] | None:
+    """The folders whose games the worker looks after, whether or not they were
+    there when it was last reached; None when it never was."""
+    value = _remembered()
+    if not value:
+        return None
+    return [*_str_list(value.get("served")), *_str_list(value.get("away"))]
+
+
+def folders_to_compare() -> list[str]:
+    """Folders here that were not the worker's, but may be after a mount."""
+    return _str_list(_remembered().get("other"))
+
+
+def lexically_within(path: str, roots: Sequence[str]) -> bool:
     """within() without resolving `roots`: with the worker away, its folders
     may be on an NFS mount that hangs when touched. `path` is resolved only
     when it is not plainly inside a root (then it is likely on this device)."""
@@ -460,8 +558,8 @@ def unreachable_but_unneeded(
     if known is None:
         return False
     served_folders, readable_folders = known
-    return not all(_lexically_within(p, readable_folders) for p in readable) or not all(
-        _lexically_within(p, served_folders) for p in served
+    return not all(lexically_within(p, readable_folders) for p in readable) or not all(
+        lexically_within(p, served_folders) for p in served
     )
 
 
@@ -879,6 +977,7 @@ def complete_install(
                 "The NAS closed this install while wLib was away. Install it again."
             )
         placed = PlacedInstall.from_json(_as_object(status.get("result")))
+        _see_folders(placed.library_folder, placed.destination)
         entry.placed = placed.to_json()
         recorded = (
             _already_recorded(placed)
@@ -932,6 +1031,7 @@ def complete_install(
         finished = _as_object(status.get("result"))
         kept_reason = str(finished.get("kept_old_folder_reason") or "")
         pending.remove(job_id)
+        _see_folders(placed.library_folder, os.path.dirname(recorded.exe_path))
     except (WorkerError, ArchiveInstallError) as exc:
         # The library already points at the new version; only the clean-up
         # after it is missing.
@@ -1023,6 +1123,16 @@ def _delete_originals(parts: Sequence[str]) -> None:
 
 
 InstallFn = Callable[..., dict[str, object]]
+
+
+def _see_folders(library_folder: str, folder: str) -> None:
+    """Let this device see what the worker put at `folder` (and above it)."""
+    paths = [library_folder]
+    current = folder
+    while lexically_within(current, [library_folder]) and current not in paths:
+        paths.append(current)
+        current = os.path.dirname(current)
+    refresh_folders(paths)
 
 
 def installer(local: InstallFn) -> InstallFn:
@@ -1135,14 +1245,7 @@ def runs_on_worker(wanted: object, host: str, *, torrent: bool = False) -> bool:
 
 
 def _remembered_downloads() -> dict[str, object]:
-    from core.database import get_setting
-
-    try:
-        raw = get_setting(SETTING_FOLDERS) or ""
-        value = _as_object(cast(object, json.loads(raw))) if raw else {}
-    except (OSError, sqlite3.Error, ValueError):
-        return {}
-    return _as_object(value.get("downloads"))
+    return _as_object(_remembered().get("downloads"))
 
 
 # --- inbox -----------------------------------------------------------------

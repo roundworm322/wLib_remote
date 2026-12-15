@@ -21,6 +21,7 @@ The order keeps the library always naming a complete folder:
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -29,6 +30,7 @@ from core import game_files
 from core.game_files import FilesContext, MoveJob, MoveOutcome
 from core.remote import client as remote_client
 from core.remote import protocol
+from core.remote.nfs_cache import refresh_folders
 from core.remote.protocol import WorkerError
 
 _log = logging.getLogger(__name__)
@@ -47,7 +49,7 @@ _LOST = (
 
 def _ours(path: str) -> bool:
     known = remote_client.known_folders()
-    return known is not None and remote_client._lexically_within(path, known[0])  # pyright: ignore[reportPrivateUsage]
+    return known is not None and remote_client.lexically_within(path, known[0])
 
 
 def move_on_worker(
@@ -137,6 +139,8 @@ def _run(
             if exc.code == protocol.CODE_WRONG_STATE:
                 return MoveOutcome("skipped", game_files.TARGET_EXISTS)
             return MoveOutcome("failed", f"The NAS could not move the game: {exc}")
+        # This device's NFS cache may not show the worker's change yet.
+        refresh_folders([os.path.dirname(final), final, os.path.dirname(root)])
         try:
             _ = repoint_game_paths(job.game_id, root, final)
         except Exception as exc:
