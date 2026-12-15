@@ -34,6 +34,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol, cast, override
 
@@ -318,9 +319,17 @@ class WorkerClient:
     def start_finish(self, job_id: str, body: Mapping[str, object]) -> None:
         _ = self._call("POST", f"/v1/jobs/{urllib.parse.quote(job_id)}/finish", body)
 
-    def measure(self, path: str) -> dict[str, object]:
-        """{"bytes", "files", "skipped"}: the disk use of a folder it serves."""
-        return self._call("POST", "/v1/measure", {"path": path})
+    def measure(self, path: str, measure_id: str, scan: str) -> dict[str, object]:
+        """{"bytes", "files", "skipped"}: the disk use of a folder it serves.
+
+        `measure_id` lets cancel_measure() stop it; measures with one `scan`
+        count a file with several hard links once."""
+        return self._call(
+            "POST", "/v1/measure", {"path": path, "id": measure_id, "scan": scan}
+        )
+
+    def cancel_measure(self, measure_id: str) -> None:
+        _ = self._call("POST", "/v1/measure/cancel", {"id": measure_id})
 
     def start_move(self, source: str, target: str) -> dict[str, object]:
         """Move the game folder `source` into `target`; the move's status."""
@@ -857,9 +866,34 @@ def _run_remote(
     after: Mapping[str, object] | None,
     sleep: Callable[[float], None],
 ) -> dict[str, object]:
+    job_id = uuid.uuid4().hex
+    entry = pending.PendingInstall(
+        job=job_id,
+        title=title,
+        game_id=game_id,
+        record=record,
+        finish={
+            "remove_old": remove_old,
+            # A torrent's files go with the torrent, never here; a copied
+            # archive goes with its folder on the worker.
+            "delete_archive": delete_archive
+            and copied is None
+            and not in_torrent_area(archive_path),
+        },
+        after=dict(after or {}),
+        originals=list(copied.originals) if copied is not None else [],
+        delete_originals=delete_archive and copied is not None,
+        sent=False,
+    )
+    # Remembered before it is asked for, so a crash right after the worker
+    # took it leaves a job this device still follows; taken first, so the
+    # background resume leaves it to this thread.
+    _ = pending.claim(job_id)
+    pending.save(entry)
     try:
-        job_id = client.start_place(
+        _ = client.start_place(
             {
+                "id": job_id,
                 "archive_path": archive_path,
                 "library_folder": library_folder,
                 "pattern": pattern,
@@ -877,31 +911,25 @@ def _run_remote(
             }
         )
     except WorkerError as exc:
+        pending.release(job_id)
+        if exc.code == protocol.CODE_UNREACHABLE:
+            # The worker may have taken it before the answer was lost:
+            # resume.py follows the entry, or reports it was never started.
+            if copied is not None:
+                copied.hand_over()  # an unused copy is swept as a leftover
+            raise InstallContinues(title) from exc
+        pending.remove(job_id)
         if copied is not None:
             copied.discard()
         raise ArchiveInstallError(str(exc)) from exc
+    except BaseException:
+        pending.release(job_id)
+        raise
     if copied is not None:
         # The worker keeps the copy alive now and removes it when the job ends.
         copied.hand_over()
-    entry = pending.PendingInstall(
-        job=job_id,
-        title=title,
-        game_id=game_id,
-        record=record,
-        finish={
-            "remove_old": remove_old,
-            # A torrent's files go with the torrent, never here; a copied
-            # archive goes with its folder on the worker.
-            "delete_archive": delete_archive
-            and copied is None
-            and not in_torrent_area(archive_path),
-        },
-        after=dict(after or {}),
-        originals=list(copied.originals) if copied is not None else [],
-        delete_originals=delete_archive and copied is not None,
-    )
+    entry.sent = True
     pending.save(entry)
-    _ = pending.claim(job_id)
     try:
         try:
             status = _poll(

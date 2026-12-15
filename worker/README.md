@@ -110,15 +110,18 @@ ends however it ends (a failed or cancelled copy is removed by the device).
 
 The worker writes each install job to
 `<library folder>/.wlib-worker/installs/<id>.json` (readable by the worker's
-user only; the archive password is not kept once the files are placed), and
-the device keeps its own list (`nas-installs.json` in its data folder). So an
-install goes on when the laptop sleeps, the app is closed or crashes, or the
-worker restarts:
+user only; never the archive password), and the device keeps its own list
+(`nas-installs.json` in its data folder). The device names the job (`"id"`
+in the place request) and writes its list before it asks, so a crash or a
+lost answer never leaves a job it does not know. So an install goes on when
+the laptop sleeps, the app is closed or crashes, or the worker restarts:
 
 - The worker never stops a job because nobody polls it. A job whose files are
-  placed waits for its app for 7 days, then is closed: the new version stays,
-  the old one is kept.
-- After a worker restart, a job that was extracting starts over; one that was
+  placed waits for its app for 7 days (counted from the app's last request,
+  also across worker restarts), then is closed: the new version stays, the
+  old one is kept.
+- After a worker restart, a job that was extracting starts over (one with an
+  archive password is reported instead, as the password was not saved); one that was
   moving files into place is reported as interrupted (the library folder is
   left as it was found); one waiting for its app waits again; one finishing
   finishes.
@@ -235,16 +238,25 @@ folder) gets its final name, the library points at it, and the old folder
 goes to the trash. If the library cannot take the new place, `revert` puts
 everything back. The device records the copy's name first; a copy left by a
 crash is removed with `POST /v1/moves/discard` on the next start (kept for a
-later start while the worker is away). A copy never committed is dropped
-after 7 days. When the worker cannot be reached, the move runs on the device
-as before, and its result warns that it was slower.
+later start while the worker is away). The device records the move itself
+before the commit too: when the commit's answer is lost it asks the worker
+how the move stands, and if the worker stays away, its next start keeps the
+folder the library names and deletes the other. A move whose device stopped
+asking about it for 10 minutes is dropped (a running copy is cancelled), so
+it holds neither the game nor disk space. When the worker cannot be reached,
+the move runs on the device as before, and its result warns that it was
+slower.
 
 ## Storage page
 
 The Storage page measures a folder in a served or inbox folder on the worker
-(`POST /v1/measure {"path"}`: bytes, files, skipped), one stat per file on its
-own disk instead of one network round trip each. A worker that does not
-answer is left alone for five minutes, and the device measures meanwhile.
+(`POST /v1/measure {"path", "id", "scan"}`: bytes, files, skipped), one stat
+per file on its own disk instead of one network round trip each. A cancelled
+scan stops the walk (`POST /v1/measure/cancel {"id"}`), and a walk stops by
+itself after 9 minutes (the device then measures that folder). The measures
+of one scan share the files they saw, so a file with several hard links
+counts once. A worker that does not answer is left alone for five minutes,
+and the device measures meanwhile.
 
 ## Deletes
 

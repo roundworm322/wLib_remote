@@ -213,7 +213,7 @@ def test_discard_removes_only_move_copies(libs, jobs):
     assert (two / "Game").is_dir()
 
 
-def test_uncommitted_copy_is_dropped_after_a_week(libs, jobs, monkeypatch):
+def test_uncommitted_copy_is_dropped_when_its_app_is_gone(libs, jobs, monkeypatch):
     one, two = libs
     _game_folder(one / "Game")
     _copying(monkeypatch)
@@ -221,13 +221,38 @@ def test_uncommitted_copy_is_dropped_after_a_week(libs, jobs, monkeypatch):
     moves = Moves(jobs.config, jobs, clock=lambda: now[0])
     status = moves.start({"source": str(one / "Game"), "target": str(two)})
     ready = _wait_state(moves, status["id"], {protocol.MOVE_READY})
-    now[0] += worker_moves.READY_WAIT_SECONDS - 1
+    now[0] += worker_moves.ABANDON_SECONDS - 1
     moves.expire()
     assert moves.status(status["id"])["state"] == protocol.MOVE_READY
-    now[0] += worker_moves.READY_WAIT_SECONDS + 1
+    # The status call above was the app asking: the wait starts again.
+    now[0] += worker_moves.ABANDON_SECONDS + 1
     moves.expire()
     assert moves.status(status["id"])["state"] == protocol.MOVE_CANCELLED
     _wait_gone(two / str(ready["temp"]).rsplit("/", 1)[-1])
+    jobs.claim("install", [str(one / "Game")], [])
+
+
+def test_copy_whose_app_is_gone_is_cancelled(libs, jobs, monkeypatch):
+    one, two = libs
+    _game_folder(one / "Game")
+    _copying(monkeypatch)
+    release = threading.Event()
+    real_copy = worker_moves.copy_tree_parallel
+
+    def held(*args, **kwargs):
+        _ = release.wait(10)
+        return real_copy(*args, **kwargs)
+
+    monkeypatch.setattr(worker_moves, "copy_tree_parallel", held)
+    now = [1000.0]
+    moves = Moves(jobs.config, jobs, clock=lambda: now[0])
+    status = moves.start({"source": str(one / "Game"), "target": str(two)})
+    now[0] += worker_moves.ABANDON_SECONDS + 1
+    moves.expire()
+    release.set()
+    dropped = _wait_state(moves, status["id"], {protocol.MOVE_CANCELLED})
+    assert dropped["error"] == worker_moves.ABANDONED_ERROR
+    assert [p.name for p in two.iterdir()] == []
     jobs.claim("install", [str(one / "Game")], [])
 
 
@@ -483,3 +508,91 @@ def test_move_warnings_reach_the_summary():
         assert time.monotonic() < deadline
         time.sleep(0.01)
     assert status["summary"]["first_warning"] == "slow 1"
+
+
+def _commit_answer_lost(monkeypatch, *, worker_answers):
+    """The worker commits, but its answer never arrives; then it answers the
+    status asks, or stops answering."""
+    real = WorkerClient.move_action
+
+    def lost_answer(self, move_id, action):
+        result = real(self, move_id, action)
+        if action == "commit":
+            raise WorkerError("timed out", protocol.CODE_UNREACHABLE)
+        return result
+
+    monkeypatch.setattr(WorkerClient, "move_action", lost_answer)
+    if worker_answers:
+        return
+    real_status = WorkerClient.move_status
+
+    def status(self, move_id):
+        current = real_status(self, move_id)
+        if current["state"] == protocol.MOVE_COMMITTED:
+            raise WorkerError("gone", protocol.CODE_UNREACHABLE)
+        return current
+
+    monkeypatch.setattr(WorkerClient, "move_status", status)
+
+
+def test_lost_commit_answer_is_settled_with_the_worker(
+    libs, worker, two_devices, monkeypatch
+):
+    one, two = libs
+    _copying(monkeypatch)
+    _configure(_url(worker), [str(one), str(two)])
+    game_id = _game(one / "Game")
+    _commit_answer_lost(monkeypatch, worker_answers=True)
+    outcome = _move(game_id, two, _ctx(libs))
+    assert outcome.status == "moved", outcome
+    row = get_game(game_id)
+    assert row is not None and row["exe_path"] == str(two / "Game" / "Game.exe")
+    _wait_gone(one / "Game")
+    assert gf.list_jobs("move") == [] and gf.list_renames() == []
+
+
+def test_next_start_removes_the_copy_of_a_lost_commit(
+    libs, worker, two_devices, monkeypatch
+):
+    one, two = libs
+    _copying(monkeypatch)
+    _configure(_url(worker), [str(one), str(two)])
+    game_id = _game(one / "Game")
+    monkeypatch.setattr(remote_moves, "LOST_WORKER_SECONDS", 0.05)
+    _commit_answer_lost(monkeypatch, worker_answers=False)
+    outcome = _move(game_id, two, _ctx(libs))
+    assert outcome.status == "failed" and "stopped answering" in outcome.reason
+    # The commit happened: both folders are there, the library names the old.
+    assert (two / "Game" / "Game.exe").is_file()
+    assert [r.copy for r in gf.list_renames()] == [True]
+
+    _ = gf.finish_interrupted_renames()
+    _wait_gone(two / "Game")
+    assert (one / "Game" / "Game.exe").is_file()
+    row = get_game(game_id)
+    assert row is not None and row["exe_path"] == str(one / "Game" / "Game.exe")
+    assert gf.list_renames() == []
+
+
+def test_next_start_finishes_a_copy_the_library_took(libs, two_devices):
+    one, two = libs
+    game_id = _game(one / "Game")
+    _game_folder(two / "Game")
+    _ = gf.add_rename(game_id, str(one / "Game"), str(two / "Game"), copy=True)
+    _ = core.database.repoint_game_paths(game_id, str(one / "Game"), str(two / "Game"))
+    _ = gf.finish_interrupted_renames()
+    _wait_gone(one / "Game")
+    assert (two / "Game" / "Game.exe").is_file()
+    assert gf.list_renames() == []
+
+
+def test_next_start_keeps_folders_that_differ(libs, two_devices):
+    one, two = libs
+    game_id = _game(one / "Game")
+    (two / "Game").mkdir()
+    (two / "Game" / "other.txt").write_text("not a copy")
+    _ = gf.add_rename(game_id, str(one / "Game"), str(two / "Game"), copy=True)
+    _ = gf.finish_interrupted_renames()
+    assert (two / "Game" / "other.txt").is_file()
+    assert (one / "Game" / "Game.exe").is_file()
+    assert gf.list_renames() == []

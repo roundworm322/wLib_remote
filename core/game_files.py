@@ -79,12 +79,17 @@ def _jobs_path() -> str:
 
 @dataclass(frozen=True)
 class RenameRecord:
-    """A same-device move: the game's folder goes from `src` to `dst`."""
+    """A same-device move: the game's folder goes from `src` to `dst`.
+
+    `copy`: a copy made on the install worker goes to `dst` and `src` stays
+    until the library names `dst` (core/remote/moves.py).
+    """
 
     game_id: int
     src: str
     dst: str
     device: int | None = None
+    copy: bool = False
 
 
 @dataclass
@@ -159,6 +164,7 @@ def _read_jobs() -> _Jobs:
                         device
                         if isinstance(device, int) and not isinstance(device, bool)
                         else None,
+                        record.get("copy") is True,
                     )
                 )
     return result
@@ -176,7 +182,13 @@ def _write_jobs(data: _Jobs) -> None:
         payload["devices"] = devices
     if data.renames:
         payload["renames"] = [
-            {"game_id": r.game_id, "src": r.src, "dst": r.dst, "device": r.device}
+            {
+                "game_id": r.game_id,
+                "src": r.src,
+                "dst": r.dst,
+                "device": r.device,
+                **({"copy": True} if r.copy else {}),
+            }
             for r in data.renames
         ]
     temporary = f"{path}.{os.getpid()}.tmp"
@@ -239,9 +251,9 @@ def _job_device(path: str) -> int | None:
         return _read_jobs().devices.get(path)
 
 
-def add_rename(game_id: int, src: str, dst: str) -> RenameRecord:
+def add_rename(game_id: int, src: str, dst: str, *, copy: bool = False) -> RenameRecord:
     """Record a same-device move before its rename, for a crash before the library update."""
-    record = RenameRecord(game_id, src, dst, _parent_device(dst))
+    record = RenameRecord(game_id, src, dst, _parent_device(dst), copy)
     with _jobs_lock:
         data = _read_jobs()
         data.renames = [r for r in data.renames if r.dst != dst]
@@ -930,6 +942,9 @@ def finish_interrupted_renames() -> int:
             remove_rename(record)
         elif src_there and not dst_there:
             remove_rename(record)
+        elif src_there and dst_there and record.copy:
+            _settle_copy(record)
+            remove_rename(record)
         elif src_there and dst_there:
             _log.warning(
                 "Both %s and %s exist after a move of game %s; the library is not changed",
@@ -941,6 +956,48 @@ def finish_interrupted_renames() -> int:
         elif _parent_online(record.dst, record.device):
             remove_rename(record)
     return repointed
+
+
+def _settle_copy(record: RenameRecord) -> None:
+    """Both folders of a worker's copy move are there: the library update was
+    not seen. Keep the one the library names and delete the other."""
+    from core.database import get_game
+
+    try:
+        game = get_game(record.game_id)
+    except Exception:
+        _log.exception("Could not read game %s", record.game_id)
+        return
+    exe = absolute_game_path((game or {}).get("exe_path"))
+    real_exe = real_path(exe) if exe else ""
+    if real_exe and is_within_real(real_exe, real_path(record.dst)):
+        extra = record.src  # moved; only the old folder's delete was missed
+    elif (
+        real_exe
+        and is_within_real(real_exe, real_path(record.src))
+        and _same_entries(record.src, record.dst)
+    ):
+        extra = record.dst  # the copy the library never took
+    else:
+        _log.warning(
+            "Both %s and %s exist after a move of game %s; the library is not changed",
+            record.src,
+            record.dst,
+            record.game_id,
+        )
+        return
+    _log.info("Removing %s, left by the move of game %s", extra, record.game_id)
+    warning = trash_moved_root(extra)
+    if warning:
+        _log.warning("%s", warning)
+
+
+def _same_entries(a: str, b: str) -> bool:
+    """Whether two folders hold the same names (a copy and its source)."""
+    try:
+        return sorted(os.listdir(a)) == sorted(os.listdir(b))
+    except OSError:
+        return False
 
 
 # ── Uninstall ──

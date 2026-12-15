@@ -11,8 +11,11 @@ The order keeps the library always naming a complete folder:
 1. the worker copies the game into `<target>/.wlib-move-<ns>`; this device
    records that name first, so a crash leaves nothing behind (the next start
    has the worker remove it, see discard());
-2. commit: the worker renames the copy (or the game folder) into place; for
-   a rename this device records it first, as a local rename does;
+2. commit: the worker renames the copy (or the game folder) into place;
+   this device records the move first, as a local rename does, so the next
+   start settles a commit whose answer was lost (game_files
+   finish_interrupted_renames(): for a copy, it keeps the folder the
+   library names and deletes the other);
 3. the library points at the new folder; when it cannot, the worker undoes
    the commit (revert);
 4. the old folder goes to the trash, which the worker deletes too.
@@ -129,21 +132,26 @@ def _run(
                 outcome.reason == _GONE and temp != "" and not _discard(client, temp)
             )
             return outcome
-        record = game_files.add_rename(job.game_id, root, final) if rename else None
-        try:
-            _ = client.move_action(move_id, "commit")
-        except WorkerError as exc:
-            if exc.code == protocol.CODE_UNREACHABLE:
-                # The rename may have happened: its record lets the next
-                # start point the game at wherever the folder is then.
+        # Recorded first: the next start finishes (or undoes) a move whose
+        # library update this device did not get to.
+        record = game_files.add_rename(job.game_id, root, final, copy=not rename)
+        with game_files._record_lock:  # pyright: ignore[reportPrivateUsage]
+            game_files._active_records.add(final)  # pyright: ignore[reportPrivateUsage]
+        error = _commit(client, move_id, root, temp, final, sleep, clock)
+        if error is not None:
+            if error.code == protocol.CODE_UNREACHABLE:
+                # The commit may have happened: the records let the next
+                # start settle it from the folders that are there then.
                 keep_record = True
                 return MoveOutcome("failed", _LOST)
-            if record is not None:
-                game_files.remove_rename(record)
+            game_files.remove_rename(record)
+            if error.code == protocol.CODE_NOT_FOUND:
+                keep_record = temp != "" and not _discard(client, temp)
+                return MoveOutcome("failed", _GONE)
             _cancel(client, move_id)
-            if exc.code == protocol.CODE_WRONG_STATE:
+            if error.code == protocol.CODE_WRONG_STATE:
                 return MoveOutcome("skipped", game_files.TARGET_EXISTS)
-            return MoveOutcome("failed", f"The NAS could not move the game: {exc}")
+            return MoveOutcome("failed", f"The NAS could not move the game: {error}")
         # This device's NFS cache may not show the worker's change yet.
         refresh_folders([os.path.dirname(final), final, os.path.dirname(root)])
         try:
@@ -152,21 +160,19 @@ def _run(
             try:
                 _ = client.move_action(move_id, "revert")
             except WorkerError as back_exc:
-                # A rename's record stays: the next start points the game at
-                # the folder where it is now.
+                # The record stays: the next start points the game at the
+                # folder where it is now, or removes the copy it never took.
                 _log.error("Could not undo the move of %s: %s", root, back_exc)
             else:
-                if record is not None:
-                    game_files.remove_rename(record)
+                game_files.remove_rename(record)
             return MoveOutcome("failed", f"Could not update the game's paths: {exc}")
-        if record is not None:
-            game_files.remove_rename(record)
+        game_files.remove_rename(record)
     finally:
-        if temp:
-            if not keep_record:
-                game_files.remove_job("move", temp)
-            with game_files._record_lock:  # pyright: ignore[reportPrivateUsage]
-                game_files._active_records.discard(temp)  # pyright: ignore[reportPrivateUsage]
+        if temp and not keep_record:
+            game_files.remove_job("move", temp)
+        with game_files._record_lock:  # pyright: ignore[reportPrivateUsage]
+            game_files._active_records.discard(temp)  # pyright: ignore[reportPrivateUsage]
+            game_files._active_records.discard(final)  # pyright: ignore[reportPrivateUsage]
     return MoveOutcome("moved")
 
 
@@ -216,12 +222,62 @@ def _wait_ready(
                 return MoveOutcome("cancelled")
             return None
         if state == protocol.MOVE_CANCELLED:
+            if status.get("error"):
+                # Not this device's cancel: the worker dropped the move.
+                return MoveOutcome("failed", str(status.get("error")))
             return MoveOutcome("cancelled")
         if state == protocol.MOVE_FAILED:
             return MoveOutcome("failed", str(status.get("error") or "The move failed."))
         if state != protocol.MOVE_COPYING:
             return MoveOutcome("failed", f"The NAS reported the move as {state}.")
         sleep(POLL_SECONDS)
+
+
+def _commit(
+    client: remote_client.WorkerClient,
+    move_id: str,
+    root: str,
+    temp: str,
+    final: str,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> WorkerError | None:
+    """Commit the move; None once it is committed.
+
+    When the answer is lost, asks the worker how the move stands until
+    LOST_WORKER_SECONDS pass, and commits again if it was not. A worker that
+    restarted no longer knows the move: the folders tell whether it was
+    committed.
+    """
+    try:
+        _ = client.move_action(move_id, "commit")
+        return None
+    except WorkerError as exc:
+        if exc.code != protocol.CODE_UNREACHABLE:
+            return exc
+        lost = exc
+    since = clock()
+    while clock() - since <= LOST_WORKER_SECONDS:
+        sleep(POLL_SECONDS)
+        try:
+            state = client.move_status(move_id).get("state")
+            if state == protocol.MOVE_READY:
+                _ = client.move_action(move_id, "commit")
+                return None
+        except WorkerError as exc:
+            if exc.code == protocol.CODE_UNREACHABLE:
+                continue
+            if exc.code != protocol.CODE_NOT_FOUND:
+                return exc
+            refresh_folders([os.path.dirname(final), os.path.dirname(root)])
+            source = temp or root
+            if os.path.lexists(final) and not os.path.lexists(source):
+                return None
+            return exc
+        if state == protocol.MOVE_COMMITTED:
+            return None
+        return WorkerError(f"The NAS reported the move as {state}.")
+    return lost
 
 
 def _cancel(client: remote_client.WorkerClient, move_id: str) -> None:

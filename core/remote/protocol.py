@@ -25,7 +25,7 @@ from core.archive_install import (
 )
 
 # 5: durable installs, archive copies, moves and measures on the worker.
-PROTOCOL_VERSION = 5
+PROTOCOL_VERSION = 6
 # An empty file an app puts in a library folder to ask the worker where it is.
 MARKER_PREFIX = ".wlib-marker-"
 # The largest request body either side accepts.

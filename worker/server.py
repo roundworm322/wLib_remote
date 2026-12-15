@@ -10,6 +10,7 @@
     POST /v1/trash                -> {"accepted"}; deletes one .wlib-trash-<ns>
     POST /v1/locate               -> {"folder"}: the library folder holding a marker
     POST /v1/measure              -> {"bytes", "files", "skipped"} of one folder
+    POST /v1/measure/cancel       -> {"cancelled"}; stops a measure by its "id"
     POST /v1/moves                -> status; copies (or checks) a game folder move
     GET  /v1/moves/<id>           -> status: state, done, total, temp, final, error
     POST /v1/moves/<id>/<action>  -> status; commit, revert, cancel
@@ -82,6 +83,7 @@ class WorkerServer(ThreadingHTTPServer):
         self.downloads: Downloads = jobs.downloads
         self.installed: Installed = Installed(jobs.config)
         self.moves: Moves = Moves(jobs.config, jobs)
+        self.measures: storage.Measures = storage.Measures(jobs.config)
         self._stop_expiry: threading.Event = threading.Event()
         self._slots: threading.BoundedSemaphore = threading.BoundedSemaphore(
             MAX_CONNECTIONS
@@ -335,7 +337,9 @@ class _Handler(BaseHTTPRequestHandler):
             elif parts == ["v1", "trash"]:
                 self._send(202, jobs.delete_trash(body))
             elif parts == ["v1", "measure"]:
-                self._send(200, storage.measure(jobs.config, body))
+                self._send(200, self._server.measures.measure(body))
+            elif parts == ["v1", "measure", "cancel"]:
+                self._send(200, self._server.measures.cancel(body))
             elif parts == ["v1", "moves"]:
                 self._send(202, self._server.moves.start(body))
             elif parts == ["v1", "moves", "discard"]:

@@ -102,6 +102,9 @@ class MeasureBudget:
     cancel: threading.Event | None = None
     seen_inodes: set[tuple[int, int]] = field(default_factory=set)
     on_progress: Callable[[int, int], None] | None = None
+    # The install worker's name for this scan: its measures share the files
+    # they saw there (core/remote/storage.py).
+    remote_scan: str = ""
 
     def check_cancelled(self) -> None:
         if self.cancel is not None and self.cancel.is_set():
@@ -575,14 +578,15 @@ def measure(
 
 # Set by core.remote.storage.install_measure_hook(): measures a folder on the
 # install worker, next to its disks, or returns None to measure it here.
-remote_measure: Callable[[str], Measure | None] | None = None
+# Raises ScanCancelled when the budget's cancel is set.
+remote_measure: Callable[[str, MeasureBudget], Measure | None] | None = None
 
 
 def _measure_unit(path: str, budget: MeasureBudget) -> Measure:
     """measure(), on the install worker when it serves `path`."""
     hook = remote_measure
     if hook is not None:
-        result = hook(path)
+        result = hook(path, budget)
         if result is not None:
             budget.check_cancelled()
             if budget.on_progress is not None:

@@ -447,3 +447,151 @@ def test_worker_refuses_a_copy_folder_that_is_not_one(tmp_path, lib, inbox):
     assert info.value.code == protocol.CODE_PATH_REFUSED
     # The folder it named is not touched.
     assert os.path.isfile(archive)
+
+
+# -- what the worker keeps on disk -------------------------------------------
+
+
+def _record_of(lib, job_id):
+    path = lib / worker_jobs.STATE_DIR / worker_jobs.INSTALLS_DIR / f"{job_id}.json"
+    return path.read_text(encoding="utf-8")
+
+
+def test_the_password_is_never_written_to_the_nas(lib, inbox, monkeypatch):
+    release = threading.Event()
+    real_place = worker_jobs.place_files
+
+    def held(*args, **kwargs):
+        _ = release.wait(10)
+        return real_place(*args, **kwargs)
+
+    monkeypatch.setattr(worker_jobs, "place_files", held)
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    job = jobs.start_place(
+        {
+            "archive_path": _zip(inbox / "g.zip"),
+            "library_folder": str(lib),
+            "pattern": "{title}",
+            "title": "Game",
+            "password": "hunter2-secret",
+            "context": {"library_folders": [str(lib)]},
+        }
+    )
+    try:
+        saved = _record_of(lib, job.id)
+        assert "hunter2-secret" not in saved
+        assert '"protected": true' in saved
+        # A restart in the middle cannot go on without it: the app is told.
+        again = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+        status = again.status(job.id)
+        assert status["state"] == protocol.STATE_FAILED
+        assert "password" in str(status["error"])
+    finally:
+        release.set()
+        _ = _wait_state(jobs, job.id, {protocol.STATE_PLACED})
+    assert "hunter2-secret" not in _record_of(lib, job.id)
+
+
+def test_a_restart_keeps_the_time_the_app_was_last_seen(lib, inbox):
+    now = [1000.0]
+    jobs = JobManager(
+        WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]), clock=lambda: now[0]
+    )
+    job = jobs.start_place(
+        {
+            "archive_path": _zip(inbox / "g.zip"),
+            "library_folder": str(lib),
+            "pattern": "{title}",
+            "title": "Game",
+            "context": {"library_folders": [str(lib)]},
+        }
+    )
+    _ = _wait_state(jobs, job.id, {protocol.STATE_PLACED})
+    now[0] += worker_jobs.PLACED_WAIT_SECONDS - 10
+    again = JobManager(
+        WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]), clock=lambda: now[0]
+    )
+    now[0] += 20
+    again.expire()
+    deadline = time.monotonic() + 10
+    while again.status(job.id)["state"] not in protocol.ENDED_STATES:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    assert again.status(job.id)["error_code"] == protocol.CODE_ABANDONED
+
+
+def test_the_app_names_the_job_and_journals_it_first(lib, inbox, worker, monkeypatch):
+    client = _client(worker)
+    seen_entries = []
+    real_start = WorkerClient.start_place
+
+    def start(self, request):
+        # The journal already holds the install when the worker is asked.
+        seen_entries.append([(e.job, e.sent) for e in pending.entries()])
+        return real_start(self, request)
+
+    monkeypatch.setattr(WorkerClient, "start_place", start)
+    result = install_archive_remote(
+        client,
+        _zip(inbox / "g.zip"),
+        library_folder=str(lib),
+        pattern="{title}",
+        title="Game",
+        sleep=_no_sleep,
+    )
+    assert result["success"] is True
+    assert len(seen_entries) == 1 and len(seen_entries[0]) == 1
+    job_id, sent = seen_entries[0][0]
+    assert sent is False
+    assert worker.jobs.status(job_id)["state"] == protocol.STATE_DONE
+    assert pending.entries() == []
+
+
+def test_a_lost_start_answer_is_followed_later(lib, inbox, worker, monkeypatch):
+    client = _client(worker)
+    real_start = WorkerClient.start_place
+
+    def lost(self, request):
+        _ = real_start(self, request)
+        raise WorkerError("timed out", protocol.CODE_UNREACHABLE)
+
+    monkeypatch.setattr(WorkerClient, "start_place", lost)
+    with pytest.raises(InstallContinues):
+        install_archive_remote(
+            client,
+            _zip(inbox / "g.zip"),
+            library_folder=str(lib),
+            pattern="{title}",
+            title="Game",
+            sleep=_no_sleep,
+        )
+    installed = []
+    monkeypatch.setattr(resume, "on_installed", lambda e, r: installed.append(r))
+    _step_until_done(client)
+    assert installed and installed[0]["success"] is True
+    assert _games_at(lib / "Game" / "game.sh")
+
+
+def test_an_install_the_nas_never_got_is_reported(worker, monkeypatch):
+    pending.save(pending.PendingInstall(job="d" * 32, title="Game", sent=False))
+    failed = []
+    monkeypatch.setattr(resume, "on_failed", lambda e, m: failed.append(m))
+    _step_until_done(_client(worker))
+    assert failed and "did not get" in failed[0]
+
+
+def test_the_worker_refuses_a_bad_or_reused_job_id(lib, inbox):
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    body = {
+        "archive_path": _zip(inbox / "g.zip"),
+        "library_folder": str(lib),
+        "pattern": "{title}",
+        "title": "Game",
+        "context": {"library_folders": [str(lib)]},
+    }
+    with pytest.raises(worker_jobs.JobError):
+        _ = jobs.start_place({**body, "id": "../x"})
+    job = jobs.start_place({**body, "id": "a" * 32})
+    assert job.id == "a" * 32
+    with pytest.raises(worker_jobs.JobError):
+        _ = jobs.start_place({**body, "id": "a" * 32, "title": "Other"})

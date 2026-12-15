@@ -64,6 +64,7 @@ from worker.mods import ModJobs
 _log = logging.getLogger("wlib.worker")
 
 _MARKER_RE = re.compile(re.escape(protocol.MARKER_PREFIX) + r"[0-9a-f]{32}")
+_JOB_ID_RE = re.compile(r"[0-9a-f]{32}")
 
 # Where each library folder keeps the worker's records of its installs.
 STATE_DIR = ".wlib-worker"
@@ -119,7 +120,7 @@ class Job:
     seen: float = field(default_factory=time.time)
     ended: float = 0.0
     # The place request, to start again after a worker restart. Its
-    # password is dropped once the files are placed.
+    # password is never saved, and dropped once the files are placed.
     body: dict[str, object] = field(default_factory=dict)
     # A folder the app copied the archive into (core/remote/upload.py),
     # removed when the job ends, however it ends.
@@ -297,9 +298,17 @@ class JobManager:
     def start_place(self, body: Mapping[str, object]) -> Job:
         request = self._parse_place(body)
         folder = protocol.real(request.library_folder)
-        job = Job(id=uuid.uuid4().hex, folder=folder, body=dict(body))
+        # The app names the job, so it can remember it before asking.
+        job_id = _text(body, "id") or uuid.uuid4().hex
+        if not _JOB_ID_RE.fullmatch(job_id):
+            raise JobError("The install id is not valid.", protocol.CODE_BAD_REQUEST)
+        job = Job(id=job_id, folder=folder, body=dict(body))
         job.upload = request.upload
         with self._lock:
+            if job_id in self._jobs:
+                raise JobError(
+                    "This install was already started.", protocol.CODE_WRONG_STATE, 409
+                )
             self._expire_locked()
             self._claim_locked(job.id, request.paths, request.names)
             job.created = job.seen = self._clock()
@@ -817,11 +826,14 @@ class JobManager:
             "result": job.result,
             "error": job.error,
             "created": job.created,
+            "seen": job.seen,
             "ended": job.ended,
             "upload": job.upload,
         }
         if job.state not in protocol.ENDED_STATES:
-            record["body"] = job.body
+            # Never the password: the record is in the library folder.
+            record["body"] = {k: v for k, v in job.body.items() if k != "password"}
+            record["protected"] = bool(job.body.get("password"))
             record["action"] = job.action
             record["recorded"] = job.recorded
             record["finish"] = job.finish
@@ -880,7 +892,8 @@ class JobManager:
         job.error = _object(record.get("error"))
         job.created = _number(record.get("created"), self._clock())
         job.ended = _number(record.get("ended"), 0.0)
-        job.seen = self._clock()
+        # Restarts do not make an abandoned install look fresh.
+        job.seen = _number(record.get("seen"), self._clock())
         job.upload = str(record.get("upload") or "")
         job.body = _object(record.get("body")) or {}
         job.action = str(record.get("action") or "")
@@ -896,6 +909,18 @@ class JobManager:
             self._drop_upload(job)
             return
         if job.state == protocol.STATE_PLACING:
+            if record.get("protected") is True:
+                # Its password was not saved: the app asks again.
+                self._end(
+                    job,
+                    protocol.STATE_FAILED,
+                    error={
+                        "error": "The install worker restarted during the install "
+                        + "of a password-protected archive. Install it again.",
+                        "error_code": protocol.CODE_INTERRUPTED,
+                    },
+                )
+                return
             self._resume_placing(job)
         elif job.state == protocol.STATE_PLACED:
             self._resume_placed(job, record)

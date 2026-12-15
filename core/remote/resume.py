@@ -84,7 +84,13 @@ def step(client: remote_client.WorkerClient, entry: pending.PendingInstall) -> b
     except WorkerError as exc:
         if exc.code == protocol.CODE_NOT_FOUND:
             pending.remove(entry.job)
-            if not entry.reported:
+            if not entry.sent:
+                _failed(
+                    entry,
+                    "The NAS did not get this install (wLib or the network "
+                    + "stopped as it was sent). Install it again.",
+                )
+            elif not entry.reported:
                 _failed(
                     entry,
                     "The NAS no longer has this install (it was restarted"

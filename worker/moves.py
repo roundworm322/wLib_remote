@@ -48,8 +48,14 @@ from worker.jobs import JobManager
 
 _log = logging.getLogger("wlib.worker")
 
-# A copy that waits this long for its commit is dropped.
-READY_WAIT_SECONDS = 7 * 24 * 3600.0
+# The app asks for a move's status while it waits and commits at once; a
+# move it stopped asking about this long ago is dropped (a copy that runs is
+# cancelled), so its game and disk space are not held for nothing.
+ABANDON_SECONDS = 600.0
+ABANDONED_ERROR = (
+    "The NAS dropped the move: wLib stopped asking about it for a while (the "
+    + "device slept?). The game stays where it was."
+)
 # Ended moves are forgotten after this long.
 KEEP_ENDED_SECONDS = 24 * 3600.0
 # Files copied at the same time on the worker's own disks.
@@ -81,6 +87,8 @@ class Move:
     thread: threading.Thread | None = None
     seen: float = field(default_factory=time.time)
     ended: float = 0.0
+    # Dropped because its app stopped asking about it, not cancelled by it.
+    abandoned: bool = False
 
     def status(self) -> dict[str, object]:
         status: dict[str, object] = {
@@ -94,6 +102,8 @@ class Move:
         }
         if self.error:
             status["error"] = self.error
+        elif self.abandoned:
+            status["error"] = ABANDONED_ERROR
         return status
 
 
@@ -275,10 +285,15 @@ class Moves:
         drops: list[tuple[str, str]] = []
         with self._lock:
             for move in list(self._moves.values()):
-                if move.state == protocol.MOVE_READY and (
-                    now - move.seen > READY_WAIT_SECONDS
-                ):
+                lost = now - move.seen > ABANDON_SECONDS
+                if move.state == protocol.MOVE_COPYING and lost:
+                    if not move.cancel.is_set():
+                        _log.warning("Move %s: its app is gone; cancelling", move.id)
+                        move.abandoned = True
+                        move.cancel.set()  # the copy removes itself
+                elif move.state == protocol.MOVE_READY and lost:
                     _log.warning("Move %s was not committed; dropping it", move.id)
+                    move.abandoned = True
                     self._end_locked(move, protocol.MOVE_CANCELLED)
                     if move.temp:
                         drops.append((move.temp, self._trash_root(move.target)))

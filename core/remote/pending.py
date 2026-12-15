@@ -61,6 +61,9 @@ class PendingInstall:
     originals: list[str] = field(default_factory=list)
     delete_originals: bool = False
     reported: bool = False
+    # False until the worker answered the request: an entry is saved before
+    # it, so a crash never leaves a job this device does not know.
+    sent: bool = True
     created: float = field(default_factory=time.time)
 
     @classmethod
@@ -88,6 +91,7 @@ class PendingInstall:
             else [],
             delete_originals=data.get("delete_originals") is True,
             reported=data.get("reported") is True,
+            sent=data.get("sent") is not False,
             created=float(created)
             if isinstance(created, int | float) and not isinstance(created, bool)
             else time.time(),
