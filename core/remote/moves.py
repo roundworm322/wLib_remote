@@ -41,6 +41,10 @@ POLL_SECONDS = 0.5
 LOST_WORKER_SECONDS = 120.0
 # The worker no longer knows the move (it restarted): its copy is an orphan.
 _GONE = "The NAS lost the move (it restarted?). The game stays where it was."
+SLOW_MOVE = (
+    "The NAS could not be reached, so the game was copied through this device "
+    + "(slower)."
+)
 _LOST = (
     "The NAS stopped answering during the move. The game stays where it was; "
     + "the copy on the NAS is removed when it answers again."
@@ -79,8 +83,9 @@ def move_on_worker(
         if exc.code == protocol.CODE_BUSY:
             return MoveOutcome("skipped", str(exc))
         if exc.code == protocol.CODE_UNREACHABLE:
-            _log.info("Moving %s here: %s", root, exc)
-            return None
+            # The slow way through this device, with a warning.
+            _log.warning("Moving %s here: %s", root, exc)
+            return MoveOutcome("here", warning=SLOW_MOVE)
         if exc.code in (protocol.CODE_PATH_REFUSED, protocol.CODE_NOT_FOUND):
             # A worker that does not serve these folders after all.
             _log.info("Moving %s here: %s", root, exc)

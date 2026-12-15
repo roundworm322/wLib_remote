@@ -126,6 +126,9 @@ worker restarts:
   install goes on on the NAS. When the app runs again (and while it runs) it
   writes the library entry, finishes the job and shows a notification;
   ended jobs are forgotten after 7 days.
+- *Continue in background* in the install dialog closes it while the install
+  runs (on the NAS or on the device): the library can be used meanwhile, the
+  game being updated stays locked, and a notification says how it ended.
 
 One install or move per game at a time: the previous version's folders and
 the title in its library folder are held, so a second install of the same
@@ -234,7 +237,7 @@ everything back. The device records the copy's name first; a copy left by a
 crash is removed with `POST /v1/moves/discard` on the next start (kept for a
 later start while the worker is away). A copy never committed is dropped
 after 7 days. When the worker cannot be reached, the move runs on the device
-as before.
+as before, and its result warns that it was slower.
 
 ## Storage page
 

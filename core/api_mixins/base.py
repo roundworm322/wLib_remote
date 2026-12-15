@@ -398,6 +398,10 @@ class ApiBase:
         self._rtp_install_prefix: str = ""
         # Library game an archive install is updating, if any.
         self._archive_install_game_id: int | None = None
+        # The thread running install_archive(), and whether its dialog was
+        # closed to let it go on in the background.
+        self._archive_install_thread: int | None = None
+        self._archive_install_background: bool = False
         self._saves_busy_lock: threading.Lock = threading.Lock()
         self._deps_install_status: ProgressStatus = {
             "running": False,
@@ -1325,6 +1329,7 @@ class ApiBase:
         from core.desktop_notify import send_notification
 
         _ = self._after_archive_install(result, entry.after)
+        self._refresh_synced_library()
         title = entry.title or "A game"
         send_notification(f"{title} is installed", "The install on the NAS is done.")
 
@@ -2685,7 +2690,22 @@ class ApiBase:
             and self._archive_install_game_id == game_id
         ):
             return "This game is being updated. Wait for the install to finish."
+        if self._nas_install_running(game_id):
+            return (
+                "This game is being updated on the NAS. Wait for the install to finish."
+            )
         return None
+
+    @staticmethod
+    def _nas_install_running(game_id: int) -> bool:
+        """Whether an install the NAS goes on with (core/remote/resume.py)
+        replaces this game's files."""
+        from core.remote import pending
+
+        try:
+            return any(entry.game_id == game_id for entry in pending.entries())
+        except Exception:
+            return False
 
     def _effective_saves_folder(self, game_id: int) -> str:
         state = self._saves_game_state(game_id)

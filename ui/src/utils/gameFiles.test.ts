@@ -76,6 +76,10 @@ test("summary toast text", () => {
   });
   assert.deepEqual(moveSummaryText({ moved: 1, skipped: 0, cancelled: 0, failed: 0, first_reason: "" }), { text: "1 game moved.", type: "success" });
   assert.equal(moveSummaryText({ moved: 0, skipped: 0, cancelled: 2, failed: 1, first_reason: "Disk error" }).text, "2 cancelled, 1 failed. Disk error");
+  assert.deepEqual(
+    moveSummaryText({ moved: 1, skipped: 0, cancelled: 0, failed: 0, first_reason: "", first_warning: "The NAS could not be reached." }),
+    { text: "1 game moved. The NAS could not be reached.", type: "info" },
+  );
   assert.equal(moveSummaryText({ moved: 0, skipped: 0, cancelled: 2, failed: 1, first_reason: "Disk error" }).type, "error");
 });
 

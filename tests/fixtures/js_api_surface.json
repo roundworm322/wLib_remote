@@ -61,6 +61,7 @@
     "recipe_id",
     "choices"
   ],
+  "background_archive_install": [],
   "backup_game_saves": [
     "game_id"
   ],

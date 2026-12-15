@@ -359,12 +359,13 @@ def test_folders_outside_the_worker_move_here(tmp_path, libs, worker, two_device
     assert (two / "Game" / "Game.exe").is_file()
 
 
-def test_unreachable_worker_moves_here(libs, two_devices):
+def test_unreachable_worker_moves_here_with_a_warning(libs, two_devices):
     one, two = libs
     _configure("http://127.0.0.1:9", [str(one), str(two)])
     game_id = _game(one / "Game")
     outcome = _move(game_id, two, _ctx(libs))
     assert outcome.status == "moved"
+    assert outcome.warning.startswith(remote_moves.SLOW_MOVE)
     assert (two / "Game" / "Game.exe").is_file()
 
 
@@ -469,3 +470,16 @@ def test_moves_and_mod_changes_exclude_each_other(libs, jobs):
     assert jobs._installing(os.path.join(root, "game"))
     _ = moves.cancel(status["id"])
     assert not jobs._installing(root)
+
+
+def test_move_warnings_reach_the_summary():
+    def runner(job, _cancel, _bytes, _total):
+        return gf.MoveOutcome("moved", warning=f"slow {job.game_id}")
+
+    queue = gf.MoveQueue(runner)
+    _ = queue.enqueue([gf.MoveJob(1, "/x"), gf.MoveJob(2, "/x")])
+    deadline = time.monotonic() + 5
+    while "summary" not in (status := queue.status()):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert status["summary"]["first_warning"] == "slow 1"

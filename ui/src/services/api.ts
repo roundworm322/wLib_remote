@@ -841,6 +841,8 @@ export interface MoveSummary {
   cancelled: number;
   failed: number;
   first_reason: string;
+  /** The first warning of a game that moved (absent from older backends). */
+  first_warning?: string;
 }
 export interface MoveCurrent {
   game_id: number;
@@ -4082,6 +4084,11 @@ class ApiService {
 
   async cancelArchiveInstall(): Promise<ApiBasicResponse> {
     return this.invoke<ApiBasicResponse>("cancel_archive_install");
+  }
+
+  /** The install dialog closes while the install runs; a desktop notification says how it ends. */
+  async backgroundArchiveInstall(): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("background_archive_install");
   }
 
   async findDownloadOffers(): Promise<DownloadOffersResponse> {

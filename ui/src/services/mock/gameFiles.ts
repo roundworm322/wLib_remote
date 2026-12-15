@@ -103,7 +103,7 @@ export class MockGameFiles {
   }
 
   private finish(status: keyof MoveSummary, reason = ""): void {
-    if (status === "first_reason") return;
+    if (status === "first_reason" || status === "first_warning") return;
     this.totals[status] += 1;
     this.totals.done += 1;
     if (reason && !this.totals.first_reason) this.totals.first_reason = reason;

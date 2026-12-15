@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
 from typing import cast
@@ -1262,7 +1263,56 @@ class DownloadsMixin(ApiBase):
     def install_archive(
         self, options: Mapping[str, object] | None = None
     ) -> dict[str, object]:
-        """Blocking install from an archive; the dialog polls status meanwhile."""
+        """Blocking install from an archive; the dialog polls status meanwhile.
+
+        The dialog can be closed while it runs (background_archive_install());
+        then a desktop notification says how it ended."""
+        response = self._install_archive(options)
+        with self._status_lock:
+            mine = self._archive_install_thread == threading.get_ident()
+            background = mine and self._archive_install_background
+            if mine:
+                self._archive_install_thread: int | None = None
+                self._archive_install_background: bool = False
+        if background:
+            title = ""
+            if isinstance(options, Mapping):
+                title = str(options.get("title") or "")
+            self._report_background_install(title.strip() or "A game", response)
+        return response
+
+    def background_archive_install(self) -> dict[str, object]:
+        """The install dialog was closed while the install runs: say how it
+        ends with a desktop notification."""
+        with self._status_lock:
+            if not self._archive_install_status.get("running"):
+                return {
+                    "success": False,
+                    "error": "No install is running.",
+                    "error_code": "not_running",
+                }
+            self._archive_install_background = True
+        return {"success": True}
+
+    @staticmethod
+    def _report_background_install(title: str, response: Mapping[str, object]) -> None:
+        from core.desktop_notify import send_notification
+
+        if response.get("success"):
+            send_notification(f"{title} is installed", "The install is done.")
+            return
+        code = response.get("error_code")
+        if code in ("install_continues_on_worker", "install_cancelled"):
+            # The NAS reports it when it is done; a cancel needs no message.
+            return
+        send_notification(
+            f"{title} was not installed",
+            str(response.get("error") or "The install failed."),
+        )
+
+    def _install_archive(
+        self, options: Mapping[str, object] | None = None
+    ) -> dict[str, object]:
         import sqlite3
 
         from core import lewdcorner
@@ -1451,6 +1501,8 @@ class DownloadsMixin(ApiBase):
                 if busy:
                     return {"success": False, "error": busy, "error_code": "game_busy"}
             self._archive_install_game_id = game_id
+            self._archive_install_thread = threading.get_ident()
+            self._archive_install_background = False
             self._archive_install_cancel.clear()
             self._archive_install_status = {
                 "running": True,

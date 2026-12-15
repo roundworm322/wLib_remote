@@ -101,6 +101,56 @@ const installPercent = computed(() =>
     ? Math.min(99, Math.floor((installDone.value / installTotal.value) * 100))
     : null,
 );
+// Installs whose dialog was closed with "Continue in background": they end
+// in a toast (and a desktop notification from the backend), not in the form,
+// which may hold another archive by then.
+let installRun = 0;
+let currentRun = 0;
+const detachedRuns = new Set<number>();
+const canBackground = computed(
+  () => phase.value === "installing" && !cancelRequested.value && installStage.value !== "cancelling",
+);
+const continueInBackground = async () => {
+  if (!canBackground.value) return;
+  const run = currentRun;
+  const res = await api.backgroundArchiveInstall();
+  // The install ended meanwhile: the dialog shows how.
+  if (res?.success === false || run !== currentRun || phase.value !== "installing") return;
+  detachedRuns.add(run);
+  stopPolling();
+  notify(
+    installOnWorker.value
+      ? "The NAS goes on with it, also if wLib is closed. wLib tells you when it is done."
+      : "It goes on while you use wLib; keep wLib open until it is done.",
+    "info",
+    `Installing ${title.value.trim() || "the game"}`,
+  );
+  phase.value = "ready";
+  installStage.value = "";
+  installCancellable.value = false;
+  isOpen.value = false;
+};
+const reportDetached = (res: ArchiveInstallResponse | null, name: string, archivePath: string) => {
+  if (res?.success) {
+    emit("installed", archivePath);
+    notify("The install is done.", "success", `${name} is installed`);
+    const turnedOff = res.mods_turned_off ?? 0;
+    if (turnedOff && typeof res.game_id === "number") {
+      const modsGameId = res.game_id;
+      notify(`${turnedOffText(turnedOff)} after the update.`, "info", name, {
+        label: "Review mods",
+        run: () => void openGameMods(modsGameId),
+      });
+    }
+    return;
+  }
+  if (res?.error_code === "install_cancelled") return;
+  if (res?.error_code === "install_continues_on_worker") {
+    notify(res.error || "The install goes on on the NAS.", "info", name);
+    return;
+  }
+  notifyError(res ? formatInstallError(res) : "The install failed.", `${name} was not installed`);
+};
 const cancelInstall = async () => {
   if (!installCancellable.value || cancelRequested.value) return;
   cancelRequested.value = true;
@@ -607,6 +657,9 @@ const install = async (exeRelpath = "") => {
   installCancellable.value = true;
   cancelRequested.value = false;
   duplicateGameId.value = null;
+  const run = (currentRun = ++installRun);
+  const name = title.value.trim() || "A game";
+  const archivePath = archive.value.trim();
   pollStatus();
   try {
     const res = await api.installArchive({
@@ -636,6 +689,10 @@ const install = async (exeRelpath = "") => {
       exe_relpath: exeRelpath || undefined,
       archive_password: sourceKind.value === "archive" && archivePassword.value ? archivePassword.value : undefined,
     });
+    if (detachedRuns.has(run)) {
+      reportDetached(res, name, archivePath);
+      return;
+    }
     if (!res?.success && res?.error_code === "install_continues_on_worker") {
       // The NAS goes on with the install; wLib adds the game when it is done.
       notify(res.error || "The install goes on on the NAS.", "info", title.value.trim());
@@ -665,14 +722,23 @@ const install = async (exeRelpath = "") => {
       });
     }
   } catch (e) {
-    installError.value = e instanceof Error ? e.message : String(e);
+    const message = e instanceof Error ? e.message : String(e);
+    if (detachedRuns.has(run)) {
+      notifyError(message, `${name} was not installed`);
+      return;
+    }
+    installError.value = message;
     phase.value = "ready";
   } finally {
-    stopPolling();
-    installStage.value = "";
-    installCancellable.value = false;
-    cancelRequested.value = false;
+    if (!detachedRuns.delete(run)) finishInstallState();
   }
+};
+
+const finishInstallState = () => {
+  stopPolling();
+  installStage.value = "";
+  installCancellable.value = false;
+  cancelRequested.value = false;
 };
 
 // Runs the update again with the launch file the user chose from the list.
@@ -989,6 +1055,14 @@ watch(phase, (next, prev) => {
               @click="cancelInstall"
             >
               {{ cancelRequested ? "Cancelling…" : "Cancel install" }}
+            </button>
+          </div>
+          <div v-if="canBackground" class="flex items-center gap-2">
+            <span class="flex-1 text-xs" style="color: var(--text-muted)">
+              You can play and manage your library meanwhile{{ target ? "; this game can't be launched until the update is done" : "" }}.
+            </span>
+            <button type="button" class="modal-btn" data-testid="install-background" @click="continueInBackground">
+              Continue in background
             </button>
           </div>
           <div

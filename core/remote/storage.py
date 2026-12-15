@@ -51,7 +51,7 @@ def _reachable(clock: float) -> bool:
     try:
         _ = remote_client.hello(client)
     except WorkerError as exc:
-        _log.info("Measuring folders here: %s", exc)
+        _log.warning("Measuring folders here, which is slower: %s", exc)
         with _lock:
             _away_until = clock + AWAY_SECONDS
         return False
@@ -75,7 +75,7 @@ def measure_on_worker(path: str) -> Measure | None:
     try:
         result = client.measure(path)
     except WorkerError as exc:
-        _log.info("Measuring %s here: %s", path, exc)
+        _log.warning("Measuring %s here, which is slower: %s", path, exc)
         return None
     try:
         return Measure(

@@ -2153,6 +2153,9 @@ export class MockBackend {
           remove_reason: game ? "" : "No previous install.",
         };
       }
+      case "background_archive_install":
+        if (!this._mockArchiveStatus.running) return { success: false, mock: true, error: "No install is running.", error_code: "not_running" };
+        return { success: true, mock: true };
       case "cancel_archive_install":
         if (!this._mockArchiveStatus.running) return { success: false, mock: true, error: "No install is running.", error_code: "not_running" };
         this._mockArchiveStatus = { ...this._mockArchiveStatus, stage: "cancelling", cancellable: false };

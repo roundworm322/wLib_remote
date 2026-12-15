@@ -1080,7 +1080,9 @@ class MoveJob:
 
 @dataclass
 class MoveOutcome:
-    status: str  # moved | skipped | cancelled | failed
+    # moved | skipped | cancelled | failed; "here" only from remote_move: the
+    # worker is away, the move runs on this device with `warning`.
+    status: str
     reason: str = ""
     warning: str = ""
 
@@ -1170,13 +1172,17 @@ def run_move_job(
         return MoveOutcome("moved")
 
     # Between two folders of the install worker the copy runs there.
+    slow = ""
     hook = remote_move
     if hook is not None:
         outcome = hook(job, root, dest, cancel, on_bytes, set_total, context)
-        if outcome is not None:
+        if outcome is not None and outcome.status != "here":
             if outcome.status == "moved":
                 hooks.moved(job.game_id)
             return outcome
+        # "here": the worker is away; the move runs here, with its warning.
+        if outcome is not None:
+            slow = outcome.warning
 
     size = tree_bytes(root)
     set_total(size)
@@ -1219,7 +1225,8 @@ def run_move_job(
         with _record_lock:
             _active_records.discard(temp)
     hooks.moved(job.game_id)
-    return MoveOutcome("moved", warning=trash_moved_root(root, context))
+    warning = trash_moved_root(root, context)
+    return MoveOutcome("moved", warning=" ".join(w for w in (slow, warning) if w))
 
 
 def trash_moved_root(root: str, ctx: FilesContext | None = None) -> str:
@@ -1253,6 +1260,9 @@ class _Totals:
     cancelled: int = 0
     failed: int = 0
     first_reason: str = ""
+    # The first warning of a game that moved (an old folder kept, a move
+    # through this device while the NAS was away).
+    first_warning: str = ""
     done: int = 0
 
     def add(self, outcome: MoveOutcome) -> None:
@@ -1267,6 +1277,8 @@ class _Totals:
             self.failed += 1
         if outcome.status in ("skipped", "failed") and not self.first_reason:
             self.first_reason = outcome.reason
+        if outcome.status == "moved" and outcome.warning and not self.first_warning:
+            self.first_warning = outcome.warning
 
 
 @dataclass
@@ -1377,6 +1389,8 @@ class MoveQueue:
                 "failed": totals.failed,
                 "first_reason": totals.first_reason,
             }
+            if totals.first_warning:
+                summary["first_warning"] = totals.first_warning
             unread = self._summary
             if unread is not None:
                 # An earlier batch's summary was not read yet: keep its counts
@@ -1388,6 +1402,9 @@ class MoveQueue:
                 summary["first_reason"] = (
                     str(unread.get("first_reason") or "") or totals.first_reason
                 )
+                warning = str(unread.get("first_warning") or "")
+                if warning:
+                    summary["first_warning"] = warning
             self._summary = summary
         self._totals = _Totals()
 
