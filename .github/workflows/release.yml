@@ -629,6 +629,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Docker Hub now and then refuses an anonymous pull from a runner
+      # (401), so fetch the base image with retries before the build.
+      - name: Pull the base image
+        run: |
+          set -euo pipefail
+          BASE="$(awk '/^FROM / { print $2; exit }' worker/Dockerfile)"
+          for attempt in 1 2 3 4 5; do
+            if docker pull "$BASE"; then exit 0; fi
+            echo "::warning::Pulling $BASE failed (attempt $attempt); retrying." >&2
+            sleep $((attempt * 20))
+          done
+          exit 1
+
       - name: Build
         run: |
           set -euo pipefail
