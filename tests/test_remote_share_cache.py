@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Seeing the worker's changes through a network share."""
 
+import sys
+
+import pytest
+
 from core.remote.share_cache import slow_close_mounts, wait_until_seen
 
 
@@ -40,6 +44,9 @@ MOUNTINFO = """\
 """
 
 
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="reads the Linux mount table"
+)
 def test_finds_smb_mounts_that_keep_closed_files_open(tmp_path):
     info = tmp_path / "mountinfo"
     info.write_text(MOUNTINFO)

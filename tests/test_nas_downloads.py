@@ -411,7 +411,8 @@ def test_records_are_private_and_logs_hold_no_link_or_account(nas, caplog):
     caplog.set_level(logging.DEBUG)
     _ = nas.client().submit_download(_body(pixeldrain_api_key="very-secret"))
     record = nas.folder / RECORDS / "job-1.json"
-    assert stat.S_IMODE(record.stat().st_mode) == 0o600
+    if os.name != "nt":  # Windows has no POSIX file modes
+        assert stat.S_IMODE(record.stat().st_mode) == 0o600
     assert "very-secret" not in record.read_text()
     for _ in range(100):
         if nas.all()[0]["state"] == "done":
@@ -663,7 +664,8 @@ def test_torrent_files_are_private_and_the_passkey_stays_out_of_logs(
         job = _add_torrent(device, swarm)
         device.until(lambda: job.state == READY, 40)
         meta = next((nas.folder / "torrents").glob("*/meta.torrent"))
-        assert stat.S_IMODE(meta.stat().st_mode) == 0o600
+        if os.name != "nt":  # Windows has no POSIX file modes
+            assert stat.S_IMODE(meta.stat().st_mode) == 0o600
         assert b"passkey-123" in meta.read_bytes()
         assert "passkey-123" not in caplog.text
         assert "passkey-123" not in json.dumps(nas.all())

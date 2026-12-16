@@ -79,7 +79,8 @@ def test_the_worker_makes_its_token_and_certificate_once(tmp_path):
     token = pairing.read_token(first.token_path)
     assert len(token) >= pairing.MIN_TOKEN_LENGTH
     for name in (pairing.TOKEN_NAME, pairing.TLS_NAME):
-        assert _mode(state / name) == 0o600
+        if os.name != "nt":  # Windows has no POSIX file modes
+            assert _mode(state / name) == 0o600
     _context, fingerprint = tls_context(first.cert, first.key)
     assert pairing.pin(first.cert) == fingerprint
 

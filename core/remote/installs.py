@@ -12,6 +12,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import sys
 import threading
 import time
 import uuid
@@ -274,6 +275,8 @@ def install_archive_remote(
             "source_kind": source_kind,
             "exe_relpath": args.get("exe_relpath", ""),
             "password": args.get("password", ""),
+            # The launch file is picked for this device's system.
+            "platform": sys.platform,
             "context": context.to_json(),
         }
         # record_install()'s arguments besides the placed install.

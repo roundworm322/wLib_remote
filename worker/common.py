@@ -170,7 +170,11 @@ class WorkerConfig:
 
 def identity() -> str:
     """The uid and gid the worker runs as, for messages."""
-    return f"uid {os.getuid()}, gid {os.getgid()}"
+    getuid = getattr(os, "getuid", None)
+    getgid = getattr(os, "getgid", None)
+    if getuid is None or getgid is None:
+        return "this system's user"  # Windows has no uids
+    return f"uid {getuid()}, gid {getgid()}"
 
 
 def write_problem(folder: str) -> str:

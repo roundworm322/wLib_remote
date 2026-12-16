@@ -27,7 +27,7 @@ def test_a_folder_the_worker_cannot_write_names_both_uids(tmp_path, monkeypatch)
     monkeypatch.setattr(common.os, "open", refuse)
     problem = write_problem(str(tmp_path))
     assert problem.startswith("Permission denied (owned by uid ")
-    assert f"the worker runs as uid {os.getuid()}, gid {os.getgid()}" in problem
+    assert f"the worker runs as {common.identity()}" in problem
 
 
 def test_unwritable_lists_library_and_downloads_folders(tmp_path, monkeypatch):
@@ -53,6 +53,6 @@ def test_a_permission_error_says_what_to_change():
     except ArchiveInstallError as wrapped:
         hint = permission_hint(wrapped)
     assert "WLIB_WORKER_UID" in hint
-    assert f"uid {os.getuid()}" in hint
+    assert f"runs as {common.identity()}" in hint
     assert permission_hint(ArchiveInstallError("[Errno 13] Permission denied: '/x'"))
     assert permission_hint(ValueError("bad archive")) == ""

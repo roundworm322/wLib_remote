@@ -75,7 +75,7 @@ Every piece of work asks the same question: does the worker serve every folder t
 ## An install, step by step
 
 1. The app reads `gather_install_context()` and calls `hello`.
-2. It writes the job to its own list (`pending.save()`, phase `placing`) before it asks, so a crash or a lost answer never leaves a job it does not know, then posts `POST /v1/jobs/place` with a job id it made.
+2. It writes the job to its own list (`pending.save()`, phase `placing`) before it asks, so a crash or a lost answer never leaves a job it does not know, then posts `POST /v1/jobs/place` with a job id it made, and its own `sys.platform`: the worker picks the launch file for the device's system (a Ren'Py game's `.exe` for a Windows device, its `.sh` for a Linux one), not for its own.
 3. The worker claims the game's folders (`worker.common.Claims`: a second install or move of the same game gets `409 busy`), saves the job in `<library folder>/.wlib-worker/installs/<id>.json`, and runs `place_files()`. The app polls `GET /v1/jobs/<id>` into the dialog's progress; cancel is `POST /v1/jobs/<id>/cancel`.
 4. When the job is `placed`, the app posts `/recording` (phase `recording`), runs `record_install()`, and on failure has the worker undo the placement (`/undo`).
 5. Phase `recorded`: the app posts `/finish`. The worker runs `finish_install()`: mods into the new version, the old version removed, the archive deleted when asked.

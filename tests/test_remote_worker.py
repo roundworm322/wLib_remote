@@ -4,6 +4,7 @@
 import hashlib
 import os
 import stat
+import sys
 import threading
 import time
 import zipfile
@@ -123,6 +124,9 @@ ENTRIES = {
     "Game/readme.txt": "hello",
 }
 MODES = {"Game/game.sh": 0o755, "Game/readme.txt": 0o644}
+# The launch file picked from ENTRIES: the native script on Linux, the .exe
+# elsewhere. The app and the worker run on one machine in these tests.
+LAUNCHER = "Game.exe" if sys.platform == "win32" else "game.sh"
 
 
 def test_remote_install_matches_a_local_install(tmp_path, lib, inbox, worker):
@@ -152,11 +156,11 @@ def test_remote_install_matches_a_local_install(tmp_path, lib, inbox, worker):
     remote_row = _row(remote["game_id"])
     assert local_row.pop("title") == "Local"
     assert remote_row.pop("title") == "Remote"
-    assert local_row.pop("exe_path") == str(local_lib / "Local" / "game.sh")
-    assert remote_row.pop("exe_path") == str(lib / "Remote" / "game.sh")
+    assert local_row.pop("exe_path") == str(local_lib / "Local" / LAUNCHER)
+    assert remote_row.pop("exe_path") == str(lib / "Remote" / LAUNCHER)
     assert local_row == remote_row
     assert set(local) == set(remote)
-    assert remote["exe_path"] == str(lib / "Remote" / "game.sh")
+    assert remote["exe_path"] == str(lib / "Remote" / LAUNCHER)
 
 
 def test_remote_update_replaces_the_folder_and_removes_the_old_one(
@@ -271,7 +275,7 @@ def test_archive_on_this_device_is_copied_to_the_worker(tmp_path, lib, worker):
         progress_cb=stages.append,
         sleep=_no_sleep,
     )
-    assert result["exe_path"] == str(lib / "Game" / "game.sh")
+    assert result["exe_path"] == str(lib / "Game" / LAUNCHER)
     assert stages[0] == "copying to the NAS"
     # The worker installed it...
     [job] = worker.jobs._jobs.values()
@@ -401,6 +405,41 @@ def test_worker_refuses_paths_outside_its_folders(tmp_path, lib, inbox):
     assert _names(lib) == ["link"]
 
 
+@pytest.mark.parametrize(
+    ("platform", "launcher"), [("win32", "Game.exe"), ("linux", "game.sh")]
+)
+def test_the_launch_file_is_picked_for_the_device(lib, inbox, platform, launcher):
+    # A Windows device installing through a Linux worker needs the .exe, not
+    # the script the worker would pick for itself.
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    archive = _zip(inbox / "g.zip", ENTRIES, MODES)
+    job = jobs.start_place(_place_body(archive, lib, platform=platform))
+    status = _wait(jobs, job.id, {protocol.STATE_PLACED, protocol.STATE_FAILED})
+    assert status["state"] == protocol.STATE_PLACED, status
+    assert status["result"]["exe_path"] == str(lib / "Game" / launcher)
+
+
+def test_the_app_sends_its_platform(lib, inbox, worker, monkeypatch):
+    sent: list[dict[str, object]] = []
+    real_send = WorkerClient._send
+
+    def spy(self, method, path, body=None):
+        if path == "/v1/jobs/place" and isinstance(body, dict):
+            sent.append(body)
+        return real_send(self, method, path, body)
+
+    monkeypatch.setattr(WorkerClient, "_send", spy)
+    _ = install_archive_remote(
+        _client(worker),
+        _zip(inbox / "g.zip", ENTRIES, MODES),
+        library_folder=str(lib),
+        pattern="{title}",
+        title="Game",
+        sleep=_no_sleep,
+    )
+    assert [body.get("platform") for body in sent] == [sys.platform]
+
+
 def test_worker_runs_without_the_database(lib, inbox, monkeypatch):
     def refuse(*_args, **_kwargs):
         raise AssertionError("the worker opened the library database")
@@ -411,7 +450,7 @@ def test_worker_runs_without_the_database(lib, inbox, monkeypatch):
     status = _wait(jobs, job.id, {protocol.STATE_PLACED, protocol.STATE_FAILED})
     assert status["state"] == protocol.STATE_PLACED, status
     result = status["result"]
-    assert result["exe_path"] == str(lib / "Game" / "game.sh")
+    assert result["exe_path"] == str(lib / "Game" / LAUNCHER)
 
     recorded = RecordedInstall(game_id=5, exe_path=result["exe_path"])
     _ = jobs.start_finish(job.id, {"recorded": recorded.to_json()})
@@ -583,7 +622,7 @@ def test_app_install_goes_through_the_worker(lib, inbox, worker, monkeypatch):
     assert len(placed_by_worker) == 1
     assert api.get_archive_install_status()["stage"] == "done"
     game = database.get_game(result["game_id"]) or {}
-    assert game["exe_path"] == str(lib / "Game" / "game.sh")
+    assert game["exe_path"] == str(lib / "Game" / LAUNCHER)
 
     # An update whose launch file cannot be picked keeps the dialog's choice flow.
     result = api.install_archive(
@@ -729,6 +768,10 @@ def worker_process(tmp_path, lib, inbox):
         "WLIB_DATA_DIR": str(tmp_path / "worker-data"),
         "PYTHONPATH": root,
     }
+    # Windows sockets need SYSTEMROOT, and temporary files TEMP.
+    for name in ("SYSTEMROOT", "TEMP", "TMP"):
+        if name in os.environ:
+            env[name] = os.environ[name]
     proc = subprocess.Popen(
         [sys.executable, "-m", "worker"],
         cwd=root,
@@ -858,6 +901,7 @@ def test_unauthorized_request_closes_the_connection(worker):
     assert b"401" in data.split(b"\r\n", 1)[0]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the worker runs on Linux only")
 def test_connections_beyond_the_cap_are_closed(lib, inbox, monkeypatch):
     import socket
 
@@ -910,7 +954,7 @@ def test_worker_away_blocks_only_its_own_folders(tmp_path, lib, inbox):
         title="Game",
         sleep=_no_sleep,
     )
-    assert result["exe_path"] == str(laptop_lib / "Game" / "game.sh")
+    assert result["exe_path"] == str(laptop_lib / "Game" / LAUNCHER)
     # Its own library, from its own inbox, still needs it.
     nas_archive = _zip(inbox / "g.zip", ENTRIES)
     with pytest.raises(ArchiveInstallError):
@@ -964,7 +1008,7 @@ def test_a_refusing_worker_is_needed_only_for_its_folders(
         title="Game",
         sleep=_no_sleep,
     )
-    assert result["exe_path"] == str(laptop_lib / "Game" / "game.sh")
+    assert result["exe_path"] == str(laptop_lib / "Game" / LAUNCHER)
 
 
 def test_remembered_folders_match_as_written(tmp_path, lib):
@@ -1111,7 +1155,8 @@ def test_placed_install_survives_a_worker_restart(lib, inbox):
     job, status, old = _update_job(jobs, lib, inbox, None)
     assert status["state"] == "placed"
     record = _record_dir(lib) / f"{job.id}.json"
-    assert stat.S_IMODE(record.stat().st_mode) == 0o600
+    if os.name != "nt":  # Windows has no POSIX file modes
+        assert stat.S_IMODE(record.stat().st_mode) == 0o600
     assert "password" not in record.read_text()
 
     restarted = JobManager(config)

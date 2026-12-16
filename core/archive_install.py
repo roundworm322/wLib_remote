@@ -3831,6 +3831,7 @@ def _pick_exe(
     old_exe: str = "",
     old_root: str = "",
     preferred_title: str = "",
+    platform: str | None = None,
 ) -> str:
     from core.game_scan import find_launcher
 
@@ -3841,7 +3842,9 @@ def _pick_exe(
             if os.path.isfile(candidate):
                 return candidate
     # Archives often nest the game a few single folders deep (Game/Game v1/...).
-    return find_launcher(destination, depth=4, preferred_title=preferred_title)
+    return find_launcher(
+        destination, depth=4, preferred_title=preferred_title, platform=platform
+    )
 
 
 _MAX_LAUNCH_CANDIDATES = 50
@@ -4589,6 +4592,7 @@ def place_files(
     source_kind: str = "archive",
     exe_relpath: str = "",
     password: str = "",
+    platform: str | None = None,
 ) -> PlacedInstall:
     """The file half of install_archive(): extract and move into place.
 
@@ -4603,6 +4607,10 @@ def place_files(
     version is in place: record_install() writes the database, then
     finish_install() moves the mods and removes the old version, or
     undo_placement() puts the previous version back.
+
+    `platform` is the system the game will run on (`sys.platform` form) when
+    that is not this one: a remote worker picks the launch file for the
+    device that asked.
     """
     _progress = _quiet_progress(progress_cb)
 
@@ -4952,7 +4960,7 @@ def place_files(
                 )
             picked_exe = chosen_path
         elif old_root or ("{engine}" in pattern and not engine.strip()):
-            picked_exe = _pick_exe(staging, old_exe, old_root, title)
+            picked_exe = _pick_exe(staging, old_exe, old_root, title, platform)
         if old_root and not picked_exe:
             # An update never changes the library or the old folder without a
             # launch file: list what the archive holds so the user can choose.
@@ -5224,7 +5232,7 @@ def place_files(
             if os.path.isfile(candidate):
                 exe_path = candidate
         if not exe_path:
-            exe_path = _pick_exe(destination, old_exe, old_root, title)
+            exe_path = _pick_exe(destination, old_exe, old_root, title, platform)
         # A new game is still added with the details the user entered; the
         # dialog then asks for the executable inside the extracted folder.
         # The same goes for a wishlisted game, which has no executable to keep.

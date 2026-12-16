@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Settings bridge for the remote worker."""
 
+import json
 import threading
 
 import pytest
@@ -83,7 +84,10 @@ def test_connection_test_reports_served_library_folders(bridge, tmp_path):
     served.mkdir()
     local.mkdir()
     database.update_settings(
-        {"library_folders": f'["{served}", "{local}"]', "library_folder": str(served)}
+        {
+            "library_folders": json.dumps([str(served), str(local)]),
+            "library_folder": str(served),
+        }
     )
     jobs = JobManager(WorkerConfig(folders=[str(served)]))
     server = WorkerServer(("127.0.0.1", 0), token=TOKEN, jobs=jobs)
@@ -112,7 +116,7 @@ def test_connection_test_names_folders_the_worker_cannot_write(
     served = tmp_path / "lib"
     served.mkdir()
     database.update_settings(
-        {"library_folders": f'["{served}"]', "library_folder": str(served)}
+        {"library_folders": json.dumps([str(served)]), "library_folder": str(served)}
     )
     from worker import common
 

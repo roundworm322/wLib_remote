@@ -120,13 +120,14 @@ def test_paths_are_translated_both_ways():
             "deep": {"exe_path": "/home/me/nas/Old/G/g.sh"},
         },
         pairs,
+        "/",
     )
     assert sent == {
         "root": "/volume1/Game",
         "list": ["/volume1", "/home/me/nas2/x", "game/a.rpy", 3, None],
         "deep": {"exe_path": "/volume2/old/G/g.sh"},
     }
-    back = shares.from_worker(sent, pairs)
+    back = shares.from_worker(sent, pairs, "/")
     assert back["deep"] == {"exe_path": "/home/me/nas/Old/G/g.sh"}
     assert back["root"] == "/home/me/nas/Game"
     windows = (("Z:\\Games", "/volume1/games"),)

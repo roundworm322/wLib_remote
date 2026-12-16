@@ -295,7 +295,8 @@ def test_an_unreachable_nas_keeps_the_install_for_later(worker):
 def test_journal_is_private_and_survives_bad_data(tmp_path):
     pending.save(pending.PendingInstall(job="j1", record={"cover_image": "x"}))
     path = os.path.join(os.environ["WLIB_DATA_DIR"], pending.FILE)
-    assert oct(os.stat(path).st_mode & 0o777) == oct(0o600)
+    if os.name != "nt":  # Windows has no POSIX file modes
+        assert oct(os.stat(path).st_mode & 0o777) == oct(0o600)
     assert [e.job for e in pending.entries()] == ["j1"]
     pending.remove("j1")
     assert not os.path.exists(path)

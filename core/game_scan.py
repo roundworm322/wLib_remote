@@ -300,13 +300,20 @@ def _pick_subfolder_launcher(found: list[tuple[str, str]], title: str) -> str | 
     return None
 
 
-def find_launcher(game_dir: str, depth: int = 2, preferred_title: str = "") -> str:
+def find_launcher(
+    game_dir: str,
+    depth: int = 2,
+    preferred_title: str = "",
+    platform: str | None = None,
+) -> str:
     """Best launch file in game_dir, looking in its subfolders when it holds none.
 
     `preferred_title` is passed to the name heuristic; callers that rename the
     folder (archive installs) keep the guessed-title preference that way.
+    `platform` is the system the game will run on (`sys.platform` form),
+    when that is not this one: a remote worker picks for the device.
     """
-    budget = _ScanBudget(_MAX_SCANNED_DIRS)
+    budget = _ScanBudget(_MAX_SCANNED_DIRS, platform)
     updater_title = (
         preferred_title
         or guess_title_and_version(os.path.basename(os.path.normpath(game_dir)))[0]
@@ -317,9 +324,11 @@ def find_launcher(game_dir: str, depth: int = 2, preferred_title: str = "") -> s
 class _ScanBudget:
     """Directories left to read, and whether one was left unread."""
 
-    def __init__(self, remaining: int) -> None:
+    def __init__(self, remaining: int, platform: str | None = None) -> None:
         self.remaining: int = remaining
         self.skipped: bool = False
+        # The system the launcher is picked for; None is this one.
+        self.platform: str | None = platform
 
 
 def _find_launcher(
@@ -365,7 +374,8 @@ def _find_launcher(
         if name.lower().endswith((".sh", ".x86", ".x86_64"))
         or is_elf(os.path.join(game_dir, name))
     ]
-    if is_linux() and native:
+    linux = is_linux() if budget.platform is None else is_linux(budget.platform)
+    if linux and native:
         scripts = [name for name in native if name.lower().endswith(".sh")]
         return (
             os.path.join(

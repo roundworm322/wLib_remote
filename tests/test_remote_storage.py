@@ -2,6 +2,7 @@
 """The Storage page measures the worker's folders on the worker."""
 
 import os
+import sys
 import threading
 import time
 
@@ -151,6 +152,7 @@ def test_cancelled_scan_stops_after_a_worker_measure(monkeypatch):
         storage_usage._measure_unit("/x", MeasureBudget(cancel=cancel))
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the worker runs on Linux only")
 def test_hard_links_count_once_per_scan_on_the_worker(lib, worker, monkeypatch):
     other = lib / "Other"
     other.mkdir()
