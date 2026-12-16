@@ -269,6 +269,18 @@ if [ -n "${WLIB_GDRIVE_CLIENT_SECRET:-}" ]; then
     printf 'CLIENT_SECRET = "%s"\n' "$WLIB_GDRIVE_CLIENT_SECRET" > "$GDRIVE_SECRET_MODULE"
 fi
 
+# ── The repository this build updates from (a fork's own releases) ──
+RELEASE_REPO_MODULE="$PROJECT_DIR/core/_release_repo.py"
+rm -f "$RELEASE_REPO_MODULE"
+if [ -n "${WLIB_RELEASE_REPO:-}" ] && [ "$WLIB_RELEASE_REPO" != "kirin-3/wLib" ]; then
+    if [[ ! "$WLIB_RELEASE_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+        echo "WLIB_RELEASE_REPO must be owner/name." >&2
+        exit 1
+    fi
+    printf 'REPO = "%s"\n' "$WLIB_RELEASE_REPO" > "$RELEASE_REPO_MODULE"
+    trap 'rm -f "$RELEASE_REPO_MODULE"; [ -z "${WLIB_GDRIVE_CLIENT_SECRET:-}" ] || rm -f "$GDRIVE_SECRET_MODULE"' EXIT
+fi
+
 # ── Build Python Backend with PyInstaller ──
 echo "🐍 Building Python binary with PyInstaller..."
 export QT_API="${QT_API:-pyqt6}"
@@ -293,6 +305,7 @@ pyinstaller --noconfirm --onedir \
     --exclude-module "webview.platforms.gtkwebkit2" \
     main.py
 [ -z "${WLIB_GDRIVE_CLIENT_SECRET:-}" ] || rm -f "$GDRIVE_SECRET_MODULE"
+rm -f "$RELEASE_REPO_MODULE"
 
 # Clean up system libraries bundled by PyInstaller that break host graphics drivers (e.g. Vulkan/OpenGL)
 # These MUST use the host's native versions to work with the host's GPU drivers.

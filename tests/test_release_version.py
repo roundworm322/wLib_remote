@@ -60,6 +60,11 @@ def test_release_version_check(tmp_path):
     _ = _repo(root, "1.0.1", "2.0.1")
     assert check.problems("v1.0.1", root) == []
 
+    # A fork ships wLib's signed extension: only the tag is checked.
+    _ = _repo(root, "1.0.1", "2.0.0")
+    assert check.problems("v1.0.1", root, fork=True) == []
+    assert len(check.problems("v1.0.2", root, fork=True)) == 1
+
 
 def _name(text: str) -> str:
     return text.strip().lower().replace("_", "-").replace(".", "-")

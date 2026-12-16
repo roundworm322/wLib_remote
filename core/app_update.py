@@ -30,7 +30,29 @@ from dataclasses import asdict, dataclass
 from typing import Literal, Protocol, cast
 from urllib.parse import quote, urlsplit
 
-REPO = "kirin-3/wLib"
+UPSTREAM_REPO = "kirin-3/wLib"
+
+
+def _release_repo() -> str:
+    """The GitHub repository whose releases update this build: wLib's own,
+    or the one a fork's build names in core/_release_repo.py (written by the
+    build scripts from WLIB_RELEASE_REPO), so a fork's build does not update
+    itself to wLib's releases."""
+    try:
+        # A plain import statement: PyInstaller only bundles modules it finds
+        # that way.
+        from core import _release_repo  # pyright: ignore[reportMissingModuleSource]
+    except ImportError:
+        return UPSTREAM_REPO
+    repo = str(getattr(_release_repo, "REPO", ""))
+    return (
+        repo
+        if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+        else UPSTREAM_REPO
+    )
+
+
+REPO = _release_repo()
 SUMS_ASSET = "SHA256SUMS.txt"
 TEST_SERVER_ENV = "WLIB_UPDATE_TEST_SERVER"
 INSTALL_KIND_FILE = "install-kind"

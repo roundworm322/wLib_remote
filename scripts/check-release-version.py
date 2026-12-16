@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Fail a release whose tag or extension version is wrong.
 
-Usage: check-release-version.py <tag>
+Usage: check-release-version.py [--fork] <tag>
 
 - The tag must be `v` + APP_VERSION from core/app_version.py, so the app reports the
   version it was released as.
@@ -52,7 +52,7 @@ def previous_tag(tag: str, root: Path = ROOT) -> str | None:
     return older[0] if older else None
 
 
-def problems(tag: str, root: Path = ROOT) -> list[str]:
+def problems(tag: str, root: Path = ROOT, *, fork: bool = False) -> list[str]:
     found: list[str] = []
     version = app_version(root)
     if tag != f"v{version}":
@@ -63,7 +63,7 @@ def problems(tag: str, root: Path = ROOT) -> list[str]:
     current = manifest_version(
         (root / "extension" / "manifest.json").read_text(encoding="utf-8")
     )
-    previous = previous_tag(tag, root)
+    previous = None if fork else previous_tag(tag, root)
     if previous is not None:
         shown = subprocess.run(
             ["git", "show", f"{previous}:extension/manifest.json"],
@@ -81,10 +81,14 @@ def problems(tag: str, root: Path = ROOT) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
+    # --fork: a fork ships wLib's signed extension and signs nothing itself,
+    # so only the tag is checked.
+    fork = "--fork" in argv
+    argv = [arg for arg in argv if arg != "--fork"]
     if len(argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
-    found = problems(argv[1])
+    found = problems(argv[1], fork=fork)
     for problem in found:
         print(f"::error::{problem}", file=sys.stderr)
     return 1 if found else 0

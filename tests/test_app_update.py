@@ -816,3 +816,16 @@ def test_read_installed_version(tmp_path):
     assert au.read_installed_version(str(tmp_path)) == ""
     (tmp_path / "VERSION").write_text("v1.2.0\n")
     assert au.read_installed_version(str(tmp_path)) == "1.2.0"
+
+
+def test_a_fork_build_updates_from_its_own_releases(monkeypatch):
+    import sys
+    import types
+
+    assert au.REPO == au.UPSTREAM_REPO
+    module = types.ModuleType("core._release_repo")
+    module.REPO = "someone/wLib_fork"  # pyright: ignore[reportAttributeAccessIssue]
+    monkeypatch.setitem(sys.modules, "core._release_repo", module)
+    assert au._release_repo() == "someone/wLib_fork"  # pyright: ignore[reportPrivateUsage]
+    module.REPO = "not a repo"  # pyright: ignore[reportAttributeAccessIssue]
+    assert au._release_repo() == au.UPSTREAM_REPO  # pyright: ignore[reportPrivateUsage]

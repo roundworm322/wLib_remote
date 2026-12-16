@@ -36,6 +36,7 @@ venv/
 
 # Google Drive OAuth client secret, written by the build scripts
 core/_gdrive_secret.py
+core/_release_repo.py
 
 # Editor directories and files
 .idea/

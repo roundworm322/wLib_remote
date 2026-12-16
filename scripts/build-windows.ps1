@@ -192,7 +192,16 @@ $FrozenParent = Join-Path $BuildRoot "frozen"
 $PyInstallerWork = Join-Path $BuildRoot "pyinstaller"
 # Embed the Google Drive client secret for the freeze only (gitignored module).
 $GDriveSecretModule = Join-Path $RepositoryRoot "core\_gdrive_secret.py"
+# The repository this build updates from: a fork's own releases.
+$ReleaseRepoModule = Join-Path $RepositoryRoot "core\_release_repo.py"
 try {
+    Remove-Item -LiteralPath $ReleaseRepoModule -Force -ErrorAction SilentlyContinue
+    if ($env:WLIB_RELEASE_REPO -and $env:WLIB_RELEASE_REPO -ne "kirin-3/wLib") {
+        if ($env:WLIB_RELEASE_REPO -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+            throw "WLIB_RELEASE_REPO must be owner/name."
+        }
+        Set-Content -LiteralPath $ReleaseRepoModule -Value "REPO = `"$env:WLIB_RELEASE_REPO`"" -Encoding ascii
+    }
     if ($env:WLIB_GDRIVE_CLIENT_SECRET) {
         if ($env:WLIB_GDRIVE_CLIENT_SECRET -notmatch '^[A-Za-z0-9_-]+$') {
             throw "WLIB_GDRIVE_CLIENT_SECRET contains unexpected characters."
@@ -209,6 +218,7 @@ try {
     if ($env:WLIB_GDRIVE_CLIENT_SECRET) {
         Remove-Item -LiteralPath $GDriveSecretModule -Force -ErrorAction SilentlyContinue
     }
+    Remove-Item -LiteralPath $ReleaseRepoModule -Force -ErrorAction SilentlyContinue
 }
 $CanonicalDirectory = Join-Path $FrozenParent "wLib"
 $Executable = Join-Path $CanonicalDirectory "wLib.exe"

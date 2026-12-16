@@ -19,6 +19,10 @@ permissions:
 env:
   # Build with the setup-python interpreter; never download another Python.
   UV_PYTHON_DOWNLOADS: never
+  # wLib's own repository. A fork builds the same formats, but ships wLib's
+  # signed extension, updates from its own releases and publishes nothing to
+  # the AUR (see "Releases of a fork" in docs/build.md).
+  UPSTREAM_REPO: kirin-3/wLib
 
 jobs:
   checks:
@@ -38,7 +42,12 @@ jobs:
       # has not signed yet. Manual dry runs build whatever version they name.
       - name: Check tag and extension versions
         if: startsWith(github.ref, 'refs/tags/')
-        run: python3 scripts/check-release-version.py "${GITHUB_REF#refs/tags/}"
+        run: |
+          if [ "$GITHUB_REPOSITORY" = "$UPSTREAM_REPO" ]; then
+            python3 scripts/check-release-version.py "${GITHUB_REF#refs/tags/}"
+          else
+            python3 scripts/check-release-version.py --fork "${GITHUB_REF#refs/tags/}"
+          fi
 
       # A major or minor release (vX.Y.0) needs release-notes/X.Y.0.md; other
       # tags only need an existing notes file to be valid. Manual runs check
@@ -76,7 +85,7 @@ jobs:
             --filename=wlib-unsigned.xpi
 
       - name: Sign Firefox extension
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') && github.repository == 'kirin-3/wLib'
         env:
           WEB_EXT_API_KEY: ${{ secrets.JWT_USER }}
           WEB_EXT_API_SECRET: ${{ secrets.JWT_SECRET }}
@@ -89,6 +98,52 @@ jobs:
             --channel=unlisted \
             --no-input
           test -n "$(find "$RUNNER_TEMP/wlib-extension" -maxdepth 1 -name '*.xpi' -print -quit)"
+
+      # A fork cannot sign wLib's extension (AMO signs it for wLib's add-on
+      # id), so it ships the XPI wLib released for this extension version,
+      # checked against wLib's checksums and against the fork's own files.
+      # When wLib has not released this version yet (the fork follows wLib's
+      # master), it ships wLib's newest signed XPI instead: the add-on then
+      # updates itself from wLib's updates.json once wLib releases the new
+      # one, and Chromium browsers get the fork's own files from the app.
+      - name: Take wLib's signed Firefox extension (fork)
+        if: startsWith(github.ref, 'refs/tags/') && github.repository != 'kirin-3/wLib'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          EXTVER="$(jq -r .version extension/manifest.json)"
+          NAME="wlib-firefox-${EXTVER}.xpi"
+          OUT="$RUNNER_TEMP/wlib-extension"
+          mkdir -p "$OUT"
+          gh api "repos/$UPSTREAM_REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | .tag_name as $t | .assets[].name | select(test("^wlib-firefox-[0-9.]+\\.xpi$")) | "\($t) \(.)"' \
+            > "$RUNNER_TEMP/upstream-xpis.txt"
+          TAG="$(awk -v n="$NAME" '$2 == n { print $1; exit }' "$RUNNER_TEMP/upstream-xpis.txt")"
+          SAME=1
+          if [ -z "$TAG" ]; then
+            # wLib's newest signed XPI, by its version.
+            read -r TAG NAME < <(sed -E 's/^(.*) (wlib-firefox-(.*)\.xpi)$/\3 \1 \2/' "$RUNNER_TEMP/upstream-xpis.txt" | sort -V -r | head -n 1 | cut -d' ' -f2-) || true
+            if [ -z "$TAG" ]; then
+              echo "::error::No wLib release has a signed Firefox extension." >&2
+              exit 1
+            fi
+            SAME=0
+            echo "::warning::wLib has not released extension ${EXTVER} yet; shipping its signed $NAME." >&2
+          fi
+          BASE="https://github.com/$UPSTREAM_REPO/releases/download/$TAG"
+          curl -fsSL -o "$OUT/$NAME" "$BASE/$NAME"
+          curl -fsSL -o "$RUNNER_TEMP/upstream-sums.txt" "$BASE/SHA256SUMS.txt"
+          (cd "$OUT" && grep "  $NAME\$" "$RUNNER_TEMP/upstream-sums.txt" | sha256sum -c -)
+          if [ "$SAME" = 0 ]; then exit 0; fi
+          # The signed files must be this checkout's extension files. AMO
+          # reformats manifest.json when it signs, so that one is compared
+          # as JSON.
+          mkdir -p "$RUNNER_TEMP/xpi"
+          unzip -q "$OUT/$NAME" -d "$RUNNER_TEMP/xpi"
+          rm -rf "$RUNNER_TEMP/xpi/META-INF"
+          diff -r -x manifest.json "$RUNNER_TEMP/xpi" extension
+          diff <(jq -S . "$RUNNER_TEMP/xpi/manifest.json") <(jq -S . extension/manifest.json)
 
       - name: Upload validated extension
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -157,7 +212,7 @@ jobs:
       - name: Validate release package metadata
         if: startsWith(github.ref, 'refs/tags/')
         env:
-          WLIB_MAINTAINER: ${{ vars.WLIB_MAINTAINER }}
+          WLIB_MAINTAINER: ${{ vars.WLIB_MAINTAINER || (github.repository != 'kirin-3/wLib' && format('{0} <{0}@users.noreply.github.com>', github.repository_owner)) || '' }}
         run: |
           if [ -z "${WLIB_MAINTAINER:-}" ]; then
             echo "Set repository variable WLIB_MAINTAINER before publishing native packages." >&2
@@ -186,11 +241,13 @@ jobs:
       - name: Build packages
         env:
           WLIB_BUILD_NATIVE_PACKAGES: '1'
-          WLIB_BUILD_AUR: '1'
+          WLIB_BUILD_AUR: ${{ github.repository == 'kirin-3/wLib' && '1' || '0' }}
           WLIB_BUILD_FLATPAK: '1'
           WLIB_REQUIRE_PACKAGE_METADATA: ${{ startsWith(github.ref, 'refs/tags/') && '1' || '0' }}
-          WLIB_MAINTAINER: ${{ vars.WLIB_MAINTAINER }}
+          WLIB_MAINTAINER: ${{ vars.WLIB_MAINTAINER || (github.repository != 'kirin-3/wLib' && format('{0} <{0}@users.noreply.github.com>', github.repository_owner)) || '' }}
           WLIB_GDRIVE_CLIENT_SECRET: ${{ secrets.WLIB_GDRIVE_CLIENT_SECRET }}
+          # The releases this build updates itself from.
+          WLIB_RELEASE_REPO: ${{ github.repository }}
         run: |
           export WLIB_SIGNED_FIREFOX_XPI="$(find "$RUNNER_TEMP/wlib-extension" -maxdepth 1 -name '*.xpi' -print -quit)"
           chmod +x scripts/build.sh
@@ -303,6 +360,7 @@ jobs:
         shell: pwsh
         env:
           WLIB_GDRIVE_CLIENT_SECRET: ${{ secrets.WLIB_GDRIVE_CLIENT_SECRET }}
+          WLIB_RELEASE_REPO: ${{ github.repository }}
         run: |
           $xpi = Get-ChildItem "$env:RUNNER_TEMP\wlib-extension\*.xpi" | Select-Object -First 1
           .\scripts\build-windows.ps1 `
@@ -360,6 +418,12 @@ jobs:
           XPI_SRC="$(find validated-extension -maxdepth 1 -name '*.xpi' -print -quit)"
           test -n "$XPI_SRC"
           mkdir -p release-artifacts
+          # The add-on updates from wLib's own updates.json, also in a fork,
+          # whose XPI keeps the name (and version) wLib released it under.
+          if [ "$GITHUB_REPOSITORY" != "$UPSTREAM_REPO" ]; then
+            cp "$XPI_SRC" release-artifacts/
+            exit 0
+          fi
           cp "$XPI_SRC" "release-artifacts/wlib-firefox-${EXTVER}.xpi"
           XPI_SHA="$(sha256sum "release-artifacts/wlib-firefox-${EXTVER}.xpi" | cut -d' ' -f1)"
           jq -n \
@@ -377,9 +441,18 @@ jobs:
           VERSION="${{ github.ref_name }}"
           REPO_URL="https://github.com/${{ github.repository }}"
           PREV_TAG="$(git describe --tags --abbrev=0 "${VERSION}^" 2>/dev/null || true)"
+          FORK_BASE=""
+          if [ -z "$PREV_TAG" ] && [ "$GITHUB_REPOSITORY" != "$UPSTREAM_REPO" ]; then
+            # A fork's first release on a wLib commit lists what the fork adds.
+            git fetch --quiet --no-tags "https://github.com/${UPSTREAM_REPO}.git" master
+            FORK_BASE="$(git merge-base FETCH_HEAD "$VERSION" || true)"
+          fi
           if [ -n "$PREV_TAG" ]; then
             RANGE="${PREV_TAG}..${VERSION}"
             COMPARE="[Full Changelog](${REPO_URL}/compare/${PREV_TAG}...${VERSION})"
+          elif [ -n "$FORK_BASE" ]; then
+            RANGE="${FORK_BASE}..${VERSION}"
+            COMPARE="Based on [wLib at ${FORK_BASE:0:7}](https://github.com/${UPSTREAM_REPO}/tree/${FORK_BASE}); the commits list what this fork adds."
           else
             RANGE="$VERSION"
             COMPARE="Full changelog unavailable (first tagged release)."
@@ -439,23 +512,47 @@ jobs:
             echo "checksums=$(link 'SHA256SUMS.txt')"
           } >> "$GITHUB_OUTPUT"
 
+      # A fork's release says what it adds and where its worker image is.
+      - name: Fork notes
+        id: fork
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REPOSITORY" = "$UPSTREAM_REPO" ]; then
+            { echo "name=wLib ${GITHUB_REF_NAME}"; echo "intro="; echo "image="; echo "firefox_note="; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          EXTVER="$(jq -r .version extension/manifest.json)"
+          if [ -f "release-artifacts/wlib-firefox-${EXTVER}.xpi" ]; then
+            echo "firefox_note=" >> "$GITHUB_OUTPUT"
+          else
+            echo "firefox_note= (wLib's newest signed add-on; it updates itself to ${EXTVER} when wLib releases that, and Chromium browsers get ${EXTVER} from the app now)" >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo "name=wLib ${GITHUB_REF_NAME} with the remote worker"
+            echo "intro=wLib ${GITHUB_REF_NAME} from [${GITHUB_REPOSITORY}](https://github.com/${GITHUB_REPOSITORY}), a fork of [${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO}) with the optional remote worker for a library on a NAS. Without a worker set up it works as wLib. This build updates itself from this repository's releases. The notes below are wLib's for ${GITHUB_REF_NAME}; the commits list what the fork adds."
+            echo "image=- Remote worker (Docker, x86_64): \`ghcr.io/${OWNER}/wlib-worker:${GITHUB_REF_NAME#v}\`; set it up with the [worker guide](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/worker/README.md)"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Create Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          name: wLib ${{ github.ref_name }}
+          name: ${{ steps.fork.outputs.name }}
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: false
           files: release-artifacts/**
           body: |
+            ${{ steps.fork.outputs.intro }}
+
             ${{ steps.changelog.outputs.changes }}
 
             ## Downloads
 
             - Windows x64 (per-user): ${{ steps.downloads.outputs.windows }}
             - Linux x86_64: ${{ steps.downloads.outputs.linux }}
-            - Arch Linux (AUR): `paru -S wlib-bin` or `yay -S wlib-bin`
-            - Firefox add-on (signed): ${{ steps.downloads.outputs.firefox }}. Install the XPI once through Add-ons and themes → Install Add-on From File and Firefox updates it automatically afterwards
+            ${{ github.repository == 'kirin-3/wLib' && '- Arch Linux (AUR): `paru -S wlib-bin` or `yay -S wlib-bin`' || steps.fork.outputs.image }}
+            - Firefox add-on (signed): ${{ steps.downloads.outputs.firefox }}${{ steps.fork.outputs.firefox_note }}. Install the XPI once through Add-ons and themes → Install Add-on From File and Firefox updates it automatically afterwards
             - SHA-256 checksums of all files: ${{ steps.downloads.outputs.checksums }}
 
             Windows launches `.exe`, `.bat`, `.cmd`, and `.jar` games natively.
@@ -472,7 +569,7 @@ jobs:
   aur:
     name: Publish AUR Package
     # Stable tags only; pre-release tags such as v1.2.3-rc1 stay off the AUR.
-    if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
+    if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') && github.repository == 'kirin-3/wLib'
     needs: publish
     runs-on: ubuntu-22.04
 
@@ -518,3 +615,44 @@ jobs:
           fi
           git commit -m "Update wlib-bin to ${PKGVER}"
           git push origin HEAD:master
+
+  worker-image:
+    name: Build and Publish the Remote Worker Image
+    # Tagged releases push it; manual runs only build it.
+    needs: [checks, version]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          docker build -f worker/Dockerfile \
+            --build-arg WLIB_BUILD_COMMIT="$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.description=wLib remote worker" \
+            --label "org.opencontainers.image.licenses=GPL-3.0-or-later" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t wlib-worker:build .
+
+      # x.y.z and x.y for every tag; latest for stable tags (no suffix).
+      - name: Push to ghcr.io
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/wlib-worker"
+          VERSION="${GITHUB_REF_NAME#v}"
+          TAGS=("$VERSION")
+          if [[ "$VERSION" != *-* ]]; then TAGS+=("${VERSION%.*}" latest); fi
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in "${TAGS[@]}"; do
+            docker tag wlib-worker:build "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done

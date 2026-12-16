@@ -56,6 +56,20 @@ Publishing waits for both platform builds and attaches their artifacts to one Gi
 
 A separate `aur` job pushes the generated `wlib-bin` `PKGBUILD` and `.SRCINFO` to the AUR for stable `vX.Y.Z` tags when the `AUR_SSH_PRIVATE_KEY` secret is configured. Tags with suffixes such as `v1.2.3-rc1` cannot complete the Windows build, so they do not reach the AUR. Set the `WLIB_MAINTAINER` repository variable before a release; native package metadata and the AUR commit use it.
 
+### Releases of a fork
+
+`release.yml` also runs in a fork, and builds the same formats with the same tools. Only what belongs to wLib's own project changes when `github.repository` is not `kirin-3/wLib`:
+
+- **Extension.** A fork cannot sign wLib's add-on (AMO signs it for wLib's id), so the `extension` job downloads the XPI wLib released for the version in `extension/manifest.json`, checks it against that release's `SHA256SUMS.txt`, and checks that its files are this checkout's `extension/` (`manifest.json` as JSON: AMO reformats it). When wLib has not released that extension version yet (a fork on wLib's master after an extension change), the job ships wLib's newest signed XPI under its own name and version, checked against its release's checksums only, and the release notes say so: the add-on updates itself from wLib once wLib releases the new version, and Chromium browsers load the fork's own `extension/` from the app at once. The tag check skips the extension rule (`check-release-version.py --fork`), and the publish job writes no `updates.json`: the add-on keeps updating from wLib.
+- **In-app updates.** Both build scripts write the gitignored `core/_release_repo.py` from `WLIB_RELEASE_REPO` (the workflow passes `github.repository`), so a fork's build updates itself from the fork's releases (`core/app_update.py`, `REPO`). Without it, or with `kirin-3/wLib`, builds update from wLib.
+- **AUR and maintainer.** No AUR package is generated or pushed. Without the `WLIB_MAINTAINER` variable, native packages name the fork's owner with their GitHub no-reply address.
+- **Release text.** The release is named "wLib vX.Y.Z with the remote worker", starts with a line on what the fork adds, and lists the worker image in place of the AUR line. The notes that follow are wLib's for that version.
+- **Google Drive sync** needs `WLIB_GDRIVE_CLIENT_SECRET`, which only wLib has; a fork's build reports that Google Drive is not available, and Folder and Dropbox sync work.
+
+Versions follow the wLib release a fork is based on (`APP_VERSION`), with the same three-part tags. The fork's MSI has wLib's product codes: it replaces a wLib install of a lower version; uninstall wLib first to install the same version.
+
+The `worker-image` job builds `worker/Dockerfile` (x86_64, as the lock file covers) and, for tags, pushes `ghcr.io/<owner>/wlib-worker` as `X.Y.Z`, `X.Y` and, for tags without a suffix, `latest`. A new package on ghcr.io is private: set it to public once in the package's settings on GitHub, or nobody can pull it.
+
 ### In-app update inputs
 
 wLib updates itself from the newest stable release (`core/app_update.py`). The builds give it these inputs:
