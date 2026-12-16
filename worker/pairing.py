@@ -1,0 +1,301 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The worker's token and certificate, and the connection code that carries
+them to the apps.
+
+With WLIB_WORKER_STATE set, the worker makes both itself on first start and
+keeps them there:
+
+    token     the bearer token (0600)
+    tls.pem   a self-signed certificate and its private key (0600)
+
+The connection code (core.remote.protocol.connection_code) holds the address
+devices reach the worker at, the token and the certificate's fingerprint, so
+a user pastes one string into each app. The worker logs it when it makes the
+token, unless WLIB_WORKER_LOG_CODE is false. `python -m worker code` prints
+it again; `python -m worker code --new` replaces the token, and with it the
+code: the running worker picks the new token up at the next request.
+
+WLIB_WORKER_TOKEN_FILE and WLIB_WORKER_TLS_CERT / WLIB_WORKER_TLS_KEY still
+bring a token or a certificate of one's own. Without a state folder and a
+certificate the worker serves plain http, as before.
+"""
+
+from __future__ import annotations
+
+import datetime
+import logging
+import os
+import re
+import secrets
+import tempfile
+import threading
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from core.remote import protocol
+
+TOKEN_NAME = "token"
+TLS_NAME = "tls.pem"
+MIN_TOKEN_LENGTH = 32
+
+_log = logging.getLogger("wlib.worker")
+
+
+class SetupError(Exception):
+    """The environment does not say where the token or certificate is."""
+
+
+@dataclass(frozen=True)
+class Secrets:
+    token_path: str
+    # Both "" for plain http.
+    cert: str
+    key: str
+    # The token was made just now (first start, or `code --new`).
+    created: bool = False
+    # The token is the worker's own, in its state folder: `code --new` may
+    # replace it.
+    own_token: bool = False
+
+
+def _write_private(path: str, data: bytes) -> None:
+    """Write `path` (mode 0600) in one step: readers see the old or the new file."""
+    folder = os.path.dirname(path)
+    fd, temp = tempfile.mkstemp(dir=folder, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            _ = handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def new_token(state: str) -> str:
+    """Make a new token in `state` and return it."""
+    token = secrets.token_urlsafe(32)
+    _write_private(os.path.join(state, TOKEN_NAME), (token + "\n").encode())
+    return token
+
+
+def _self_signed() -> bytes:
+    """A new self-signed certificate and its key, in one PEM."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "wlib-worker")])
+    now = datetime.datetime.now(datetime.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        # The apps pin the fingerprint and do not check the dates.
+        .not_valid_after(now + datetime.timedelta(days=100 * 365))
+        .sign(key, hashes.SHA256())
+    )
+    key_pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    return key_pem + cert.public_bytes(serialization.Encoding.PEM)
+
+
+def from_environment(environ: Mapping[str, str]) -> Secrets:
+    """Where this worker's token and certificate are, making the ones it
+    keeps in WLIB_WORKER_STATE when they are missing. Raises SetupError or
+    OSError."""
+    state = (environ.get("WLIB_WORKER_STATE") or "").strip()
+    token_file = (environ.get("WLIB_WORKER_TOKEN_FILE") or "").strip()
+    cert = (environ.get("WLIB_WORKER_TLS_CERT") or "").strip()
+    key = (environ.get("WLIB_WORKER_TLS_KEY") or "").strip()
+    if bool(cert) != bool(key):
+        raise SetupError(
+            "Set both WLIB_WORKER_TLS_CERT and WLIB_WORKER_TLS_KEY, or neither."
+        )
+    if not state and not token_file:
+        raise SetupError(
+            "Set WLIB_WORKER_STATE to a folder the worker can write"
+            + " (it keeps its token and certificate there)."
+        )
+    if state:
+        os.makedirs(state, mode=0o700, exist_ok=True)
+    created = False
+    if token_file:
+        token_path = token_file
+    else:
+        token_path = os.path.join(state, TOKEN_NAME)
+        if not os.path.exists(token_path):
+            _ = new_token(state)
+            created = True
+    if not cert and state:
+        cert = key = os.path.join(state, TLS_NAME)
+        if not os.path.exists(cert):
+            _write_private(cert, _self_signed())
+    return Secrets(
+        token_path=token_path,
+        cert=cert,
+        key=key,
+        created=created,
+        own_token=not token_file,
+    )
+
+
+def read_token(path: str) -> str:
+    """The token in `path`; OSError or ValueError when there is no usable one."""
+    with open(path, encoding="utf-8") as handle:
+        token = handle.read().strip()
+    if len(token) < MIN_TOKEN_LENGTH:
+        raise ValueError(f"The token must be at least {MIN_TOKEN_LENGTH} characters.")
+    return token
+
+
+class TokenFile:
+    """The token in a file, read again when the file changes, so a new token
+    (`python -m worker code --new`) works without a restart. While the file
+    cannot be read every request is refused."""
+
+    def __init__(self, path: str) -> None:
+        self.path: str = path
+        self._lock: threading.Lock = threading.Lock()
+        self._stamp: tuple[int, int, int] | None = None
+        self._token: str = ""
+
+    def __call__(self) -> str:
+        try:
+            info = os.stat(self.path)
+        except OSError:
+            return ""
+        stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+        with self._lock:
+            if stamp != self._stamp:
+                try:
+                    token = read_token(self.path)
+                except (OSError, ValueError) as exc:
+                    _log.error("Refusing every request: %s", exc)
+                    token = ""
+                if self._stamp is not None and token:
+                    _log.info(
+                        "The token changed; the old connection code no longer works."
+                    )
+                self._stamp, self._token = stamp, token
+            return self._token
+
+
+def address(environ: Mapping[str, str], https: bool) -> str:
+    """The address devices reach the worker at, for the connection code:
+    WLIB_WORKER_ADDRESS, else the address it listens on when that is one
+    LAN address; "" when unknown."""
+    host = (environ.get("WLIB_WORKER_ADDRESS") or "").strip().rstrip("/")
+    host = host.split("://", 1)[-1]
+    if not host:
+        bind = (environ.get("WLIB_WORKER_BIND") or "").strip()
+        if bind in ("", "0.0.0.0", "::", "127.0.0.1", "::1", "localhost"):
+            return ""
+        host = f"[{bind}]" if ":" in bind else bind
+    if not re.search(r":\d+$", host):
+        host += ":" + ((environ.get("WLIB_WORKER_PORT") or "").strip() or "7841")
+    return ("https://" if https else "http://") + host
+
+
+def first_certificate(path: str) -> str:
+    """The first certificate (the server's) in a PEM file, after any text or
+    key before it; ValueError when there is none."""
+    with open(path, encoding="ascii") as handle:
+        pem = handle.read()
+    begin, end = "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"
+    start = pem.find(begin)
+    if start < 0 or end not in pem[start:]:
+        raise ValueError("no certificate in the file")
+    return pem[start : pem.index(end, start) + len(end)]
+
+
+def pin(cert_path: str) -> str:
+    """The fingerprint the apps pin: a self-signed certificate's; "" for one a
+    CA signed, which the device's CAs check (and which renews)."""
+    if not cert_path:
+        return ""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    cert = x509.load_pem_x509_certificate(first_certificate(cert_path).encode())
+    if cert.issuer != cert.subject:
+        return ""
+    return protocol.fingerprint(cert.public_bytes(serialization.Encoding.DER))
+
+
+def code(environ: Mapping[str, str], found: Secrets) -> str:
+    """The connection code for this worker."""
+    return protocol.connection_code(
+        address(environ, https=bool(found.cert)),
+        read_token(found.token_path),
+        pin(found.cert),
+    )
+
+
+def log_code(environ: Mapping[str, str], found: Secrets) -> None:
+    """At startup: the code when the token is new (unless hidden), and how to
+    get it otherwise."""
+    shown = (environ.get("WLIB_WORKER_LOG_CODE") or "true").strip().lower()
+    if found.created and shown not in ("false", "0", "no", "off"):
+        _log.info(
+            "Connection code: paste it in wLib, Settings > Remote worker. Anyone"
+            + " with it can use this worker. Logged on first start only; make a"
+            + " new one with `python -m worker code --new`."
+        )
+        _log.info("%s", code(environ, found))
+    else:
+        _log.info(
+            "Connection code: `python -m worker code` prints it (with Docker:"
+            + " `docker compose exec wlib-worker python -m worker code`)."
+        )
+    if not address(environ, https=bool(found.cert)):
+        _log.warning(
+            "WLIB_WORKER_ADDRESS is not set, so the connection code has no"
+            + " address: enter it in the apps as well."
+        )
+
+
+def code_command(args: list[str], environ: Mapping[str, str]) -> int:
+    """`python -m worker code [--new]`: print the connection code."""
+    if args not in ([], ["--new"]):
+        print("Usage: python -m worker code [--new]")
+        return 2
+    try:
+        found = from_environment(environ)
+        if args == ["--new"]:
+            if not found.own_token:
+                print(
+                    "The token comes from WLIB_WORKER_TOKEN_FILE: put a new one"
+                    + " in that file instead."
+                )
+                return 2
+            _ = new_token(os.path.dirname(found.token_path))
+        text = code(environ, found)
+    except (SetupError, OSError, ValueError) as exc:
+        print(f"Could not make the connection code: {exc}")
+        return 2
+    if args == ["--new"]:
+        print("New connection code. The old one no longer works; paste this one")
+        print("into every device (wLib, Settings > Remote worker):")
+    else:
+        print("Connection code (wLib, Settings > Remote worker). Keep it secret:")
+    print()
+    print(text)
+    print()
+    if not address(environ, https=bool(found.cert)):
+        print(
+            "WLIB_WORKER_ADDRESS is not set: enter the worker's address in the apps too."
+        )
+    return 0

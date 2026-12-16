@@ -2,7 +2,8 @@
   "include": [
     "main.py",
     "core",
-    "catalog_server"
+    "catalog_server",
+    "worker"
   ],
   "exclude": [
     "tests",
@@ -36,6 +37,7 @@
     "core/game_match.py",
     "core/launcher.py",
     "core/page_server.py",
+    "core/remote",
     "core/render_mode.py",
     "core/ui_events.py",
     "core/scraper.py",
@@ -43,7 +45,8 @@
     "core/unity_decensor_scan.py",
     "core/webview_threads.py",
     "core/webview_permissions.py",
-    "main.py"
+    "main.py",
+    "worker"
   ],
   "reportMissingTypeStubs": false
 }

@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Archives waiting in the worker's inbox folders.
+
+An inbox folder is any folder the worker is told about (WLIB_WORKER_INBOX),
+typically where a download manager puts finished archives. The apps need not
+mount it: the worker lists it, reads what the install dialog needs from an
+archive, and after an install moves the archive (every part of it) into the
+configured folder inside its inbox folder (`wlib-installed/` by default), so
+the list shows only what is still to install. The move needs write access to
+the inbox folder only; when it is mounted read-only, the archive stays.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from collections.abc import Mapping, Sequence
+
+from core.archive_formats import archive_suffix
+from core.archive_install import (
+    UNSUPPORTED_FORMAT_MESSAGE,
+    ArchiveInstallError,
+    PlacedInstall,
+    archive_format,
+    check_volume_set,
+    detect_archive_tool,
+)
+from core.archive_volumes import volume_set
+from core.downloads.roots import SUBFOLDER
+from core.remote import protocol
+from core.remote.protocol import real, within
+from worker.common import JobError, WorkerConfig
+from worker.downloads import Downloads
+
+_log = logging.getLogger("wlib.worker")
+
+LIST_LIMIT = 1000
+
+
+def list_archives(config: WorkerConfig) -> dict[str, object]:
+    """Archives in the inbox folders, one entry per archive (first part only)."""
+    archives: list[dict[str, object]] = []
+    for folder in config.inboxes():
+        for path in _archive_files(folder, config):
+            volumes = volume_set(path)
+            # Listed once: under its first part, or its lowest part present
+            # when the first is missing.
+            lead = volumes and (volumes.first or (volumes.parts or ("",))[0])
+            if volumes is not None and real(lead or "") != real(path):
+                continue
+            parts = list(volumes.parts) if volumes is not None else [path]
+            try:
+                size = sum(os.path.getsize(part) for part in parts)
+                mtime = max(os.path.getmtime(part) for part in parts)
+            except OSError:
+                continue
+            archives.append(
+                {
+                    "path": path,
+                    "name": os.path.relpath(path, folder),
+                    "folder": folder,
+                    "size": size,
+                    "modified": mtime,
+                    "parts": len(parts),
+                    "complete": volumes is None or volumes.complete,
+                }
+            )
+            if len(archives) >= LIST_LIMIT:
+                break
+    archives.sort(key=lambda entry: float(str(entry["modified"])), reverse=True)
+    return {"folders": list(config.inboxes()), "archives": archives}
+
+
+def _archive_files(folder: str, config: WorkerConfig) -> list[str]:
+    found: list[str] = []
+    base_depth = folder.rstrip(os.sep).count(os.sep)
+    for current, dirs, files in os.walk(folder):
+        depth = current.rstrip(os.sep).count(os.sep) - base_depth
+        dirs[:] = [
+            d
+            for d in sorted(dirs)
+            if depth < config.inbox_depth - 1
+            and not d.startswith(".")
+            and not (depth == 0 and d == config.installed_folder)
+            and not (d == "torrents" and os.path.basename(current) == SUBFOLDER)
+            and not os.path.islink(os.path.join(current, d))
+        ]
+        for name in sorted(files):
+            path = os.path.join(current, name)
+            if name.startswith(".") or os.path.islink(path):
+                continue
+            if archive_suffix(name) or volume_set(path) is not None:
+                found.append(path)
+    return found
+
+
+def inspect(
+    config: WorkerConfig, downloads: Downloads, body: Mapping[str, object]
+) -> dict[str, object]:
+    """What the install dialog reads from the archive file itself."""
+    path = body.get("path")
+    library_folder = body.get("library_folder") or ""
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise JobError("path must be an absolute path.", protocol.CODE_BAD_REQUEST)
+    if not isinstance(library_folder, str):
+        raise JobError("library_folder must be a string.", protocol.CODE_BAD_REQUEST)
+    if not within(path, config.archive_roots()):
+        raise JobError(
+            f"{path} is not in a folder this worker serves.",
+            protocol.CODE_PATH_REFUSED,
+            403,
+        )
+    torrent = {
+        "torrent_source": downloads.in_torrents(path),
+        "torrent_seeding": downloads.seeding(path),
+    }
+    if torrent["torrent_source"] and os.path.isdir(path):
+        return {
+            "success": True,
+            "source_kind": "folder",
+            "entry_path": path,
+            "tool_error": "",
+            **torrent,
+        }
+    if not os.path.isfile(path):
+        return {"success": False, "error": "Archive file was not found."}
+    entry_path = path
+    volumes = volume_set(path)
+    if volumes is not None and not _parts_served(volumes.parts, config):
+        raise JobError(
+            "A part of this archive is not in a folder this worker serves.",
+            protocol.CODE_PATH_REFUSED,
+            403,
+        )
+    if volumes is not None:
+        try:
+            check_volume_set(volumes)
+        except ArchiveInstallError as exc:
+            return {"success": False, "error": str(exc), "error_code": "parts_missing"}
+        entry_path = volumes.first
+    if archive_format(entry_path) not in ("zip", "7z", "rar", "tar"):
+        return {"success": False, "error": UNSUPPORTED_FORMAT_MESSAGE}
+    served_library = library_folder if within(library_folder, config.served()) else ""
+    _tool, tool_error = detect_archive_tool(entry_path, library_folder=served_library)
+    return {
+        "success": True,
+        "source_kind": "archive",
+        "entry_path": entry_path,
+        "tool_error": tool_error or "",
+        **torrent,
+    }
+
+
+def _parts_served(parts: Sequence[str], config: WorkerConfig) -> bool:
+    return all(
+        not os.path.islink(part) and within(part, config.archive_roots())
+        for part in parts
+    )
+
+
+def move_installed(config: WorkerConfig, placed: PlacedInstall) -> str:
+    """Move an installed inbox archive aside; its new path, or "" if it stayed."""
+    archive = placed.archive_path
+    if not config.installed_folder:
+        return ""  # Configured to leave installed archives in place.
+    if not archive or not os.path.isfile(archive):
+        return ""  # Deleted by the install, or never a file.
+    folder = next((f for f in config.inboxes() if within(archive, [f])), "")
+    if not folder or within(archive, config.served()):
+        return ""
+    parts = [p for p in (placed.archive_parts or [archive]) if os.path.isfile(p)]
+    if not all(within(p, [folder]) for p in parts):
+        return ""
+    if any(os.path.islink(p) for p in parts):
+        return ""
+    target = os.path.join(folder, config.installed_folder)
+    if os.path.islink(target) or (
+        os.path.lexists(target) and not os.path.isdir(target)
+    ):
+        _log.warning("%s is not a plain folder; installed archives stay put", target)
+        return ""
+    if any(os.path.lexists(os.path.join(target, os.path.basename(p))) for p in parts):
+        # Names taken by an earlier install: keep this set together, renamed
+        # parts would no longer form a set.
+        target = os.path.join(target, time.strftime("%Y%m%d-%H%M%S"))
+        if os.path.lexists(target):
+            return ""
+    moved = ""
+    done: list[tuple[str, str]] = []
+    try:
+        os.makedirs(target, exist_ok=True)
+        # Inbox folders are written by other programs: the folder must still
+        # be the plain one inside the inbox folder, not a link elsewhere.
+        expected = os.path.join(real(folder), os.path.relpath(target, folder))
+        if os.path.islink(target) or real(target) != expected:
+            _log.warning(
+                "%s is not a plain folder; installed archives stay put", target
+            )
+            return ""
+        for part in parts:
+            destination = os.path.join(target, os.path.basename(part))
+            os.rename(part, destination)
+            done.append((part, destination))
+            if part == archive:
+                moved = destination
+    except OSError as exc:
+        _log.warning("Could not move an installed archive aside: %s", exc.strerror)
+        # The parts stay together: the ones already moved go back.
+        for part, destination in reversed(done):
+            try:
+                os.rename(destination, part)
+            except OSError as back:
+                _log.error(
+                    "Could not put %s back after a failed move: %s",
+                    part,
+                    back.strerror,
+                )
+        return ""
+    return moved

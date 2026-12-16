@@ -1,0 +1,51 @@
+# wLib remote worker as a systemd service (instead of Docker). Copy to
+# /etc/systemd/system/wlib-worker.service, fill in the <...> values, then
+#   systemctl daemon-reload && systemctl enable --now wlib-worker
+# Close to the container's limits: own uid, no privileges, read-only
+# system folders; elsewhere the uid's own permissions apply.
+[Unit]
+Description=wLib remote worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# The uid:gid that owns the library files (see Requirements in the README).
+User=<user>
+Group=<group>
+# The group of an inbox folder another program writes, if any.
+#SupplementaryGroups=<group>
+# A checkout of wLib (best the apps' version).
+WorkingDirectory=<checkout>
+ExecStart=/usr/bin/python3 -m worker
+# Its token and certificate, made on first start. The connection code for
+# the apps is in `journalctl -u wlib-worker` then; print it again, or make a
+# new one (--new), from the checkout as <user>:
+#   WLIB_WORKER_STATE=/var/lib/wlib-worker WLIB_WORKER_BIND=<LAN address> python3 -m worker code
+StateDirectory=wlib-worker
+StateDirectoryMode=0700
+Environment=WLIB_WORKER_STATE=/var/lib/wlib-worker
+#Environment=WLIB_WORKER_LOG_CODE=false
+Environment=WLIB_WORKER_FOLDERS=<library folder>[:<another>]
+#Environment=WLIB_WORKER_INBOX=<inbox folder>
+#Environment=WLIB_WORKER_MOUNTS=<mount point>[:<another>]
+Environment=WLIB_WORKER_BIND=<LAN address>
+Environment=WLIB_WORKER_PORT=7841
+Restart=on-failure
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

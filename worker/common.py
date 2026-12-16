@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""What the worker's job modules share."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import cast
+
+from core.downloads.roots import SUBFOLDER
+from core.remote import protocol
+
+
+class JobError(Exception):
+    """A request the worker refuses; `code` is a protocol error code."""
+
+    def __init__(self, message: str, code: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.code: str = code
+        self.status: int = status
+
+
+# --- reading request bodies ---------------------------------------------------
+# A value of the wrong type is refused with 400 bad_request.
+
+
+def bad_request(message: str) -> JobError:
+    return JobError(message, protocol.CODE_BAD_REQUEST)
+
+
+def text(body: Mapping[str, object], key: str) -> str:
+    """A required string."""
+    value = body.get(key)
+    if not isinstance(value, str):
+        raise bad_request(f"{key} must be a string.")
+    return value
+
+
+def optional_text(body: Mapping[str, object], key: str) -> str:
+    """A string field; a missing one is ""."""
+    return "" if body.get(key) is None else text(body, key)
+
+
+def texts(body: Mapping[str, object], key: str) -> list[str]:
+    """A required list of strings."""
+    value = body.get(key)
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) for item in cast(list[object], value)
+    ):
+        raise bad_request(f"{key} must be a list of strings.")
+    return cast(list[str], value)
+
+
+def integer(body: Mapping[str, object], key: str) -> int:
+    """A required whole number (not a bool)."""
+    value = optional_integer(body, key)
+    if value is None:
+        raise bad_request(f"{key} must be a number.")
+    return value
+
+
+def optional_integer(body: Mapping[str, object], key: str) -> int | None:
+    value = body.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise bad_request(f"{key} must be a number.")
+    return value
+
+
+def flag(body: Mapping[str, object], key: str) -> bool:
+    """A required true or false."""
+    value = body.get(key)
+    if not isinstance(value, bool):
+        raise bad_request(f"{key} must be true or false.")
+    return value
+
+
+def mapping(body: Mapping[str, object], key: str) -> Mapping[str, object]:
+    """An object field; a missing one is {}."""
+    value = body.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise bad_request(f"{key} must be an object.")
+    return cast(Mapping[str, object], value)
+
+
+@dataclass
+class WorkerConfig:
+    # Library folders the worker installs into (as the app names them).
+    folders: list[str]
+    # Further folders it may read archives from (a download manager's
+    # output folder).
+    inbox: list[str] = field(default_factory=list)
+    # Folder levels of an inbox folder that "From NAS" lists (1: only its
+    # own files).
+    inbox_depth: int = 2
+    # Folder inside each inbox folder that installed archives move into;
+    # "" leaves them where they are.
+    installed_folder: str = "wlib-installed"
+    # Mount points that must be mounted before folders at or below them are
+    # used (a share not mounted yet, an encrypted dataset still locked):
+    # writing to the bare mount point would fill the wrong disk.
+    mounts: list[str] = field(default_factory=list)
+    # The folder the worker's own downloads go into (always one of `inbox`);
+    # "" turns downloads on the worker off.
+    downloads: str = ""
+
+    def available(self, folder: str) -> bool:
+        """Whether a configured folder can be used now."""
+        try:
+            for mount in self.mounts:
+                if _at_or_below(folder, mount):
+                    # Walking into it first: a mount that appears inside a
+                    # container's bind mount (or an automount) is only made
+                    # when something enters it, not by a plain stat.
+                    with os.scandir(mount):
+                        pass
+                    if not os.path.ismount(mount):
+                        return False
+            return os.path.isdir(folder)
+        except OSError:
+            return False
+
+    def served(self) -> list[str]:
+        """The library folders that are there now (checked on each call)."""
+        return [f for f in self.folders if self.available(f)]
+
+    def inboxes(self) -> list[str]:
+        """The inbox folders that are there now."""
+        return [f for f in self.inbox if self.available(f)]
+
+    def unavailable(self) -> list[str]:
+        """Configured folders that are not there now."""
+        return [f for f in [*self.folders, *self.inbox] if not self.available(f)]
+
+    def archive_roots(self) -> list[str]:
+        return [*self.served(), *self.inboxes()]
+
+    def downloads_root(self) -> Path | None:
+        """wLib's own subfolder of the downloads folder, or None when the
+        downloads folder is not set or not there. Creates nothing."""
+        if not self.downloads or not self.available(self.downloads):
+            return None
+        return Path(self.downloads) / SUBFOLDER
+
+
+def _at_or_below(folder: str, mount: str) -> bool:
+    folder, mount = os.path.normpath(folder), os.path.normpath(mount)
+    return folder == mount or folder.startswith(mount.rstrip(os.sep) + os.sep)
+
+
+class Claims:
+    """What running jobs hold, so two never change the same game's files.
+
+    A job claims folders (the previous version's folder, a move's source and
+    target) and names (a new game's title in its library folder). Two
+    claims clash when a folder is the same as, inside or around another,
+    or when a name is the same. Callers hold their own lock around claim()
+    and release(); this class has none.
+    """
+
+    def __init__(self) -> None:
+        self._held: dict[str, tuple[list[str], list[str]]] = {}
+
+    def clash(self, paths: list[str], names: list[str]) -> str:
+        """The id of a job whose claim clashes with this one ("" when none)."""
+        for owner, (held_paths, held_names) in self._held.items():
+            if any(name in held_names for name in names):
+                return owner
+            for path in paths:
+                if any(nested(path, held) for held in held_paths):
+                    return owner
+        return ""
+
+    def claim(self, owner: str, paths: list[str], names: list[str]) -> None:
+        self._held[owner] = (list(paths), list(names))
+
+    def release(self, owner: str) -> None:
+        _ = self._held.pop(owner, None)
+
+
+def nested(a: str, b: str) -> bool:
+    """Whether one of two resolved paths is the other or inside it."""
+
+    if a == b:
+        return True
+    return a.startswith(b.rstrip(os.sep) + os.sep) or b.startswith(
+        a.rstrip(os.sep) + os.sep
+    )
