@@ -1084,8 +1084,26 @@ _trash_lock = threading.Lock()
 _trash_in_flight: set[str] = set()
 
 
-def _start_trash_delete(trash: str) -> None:
-    """Delete a trash folder on a daemon thread, at most once at a time."""
+# Set by core/remote/hooks.py: offers a trash folder to the
+# remote worker, which deletes it next to the storage. True when it took it.
+remote_trash_delete: Callable[[str], bool] | None = None
+
+
+def is_trash_name(name: str) -> bool:
+    """Whether `name` is a trash folder name that wLib makes."""
+    return _TRASH_NAME_RE.fullmatch(name) is not None
+
+
+def delete_trash_here(trash: str) -> None:
+    """Delete a trash folder on a background thread in this process."""
+    _start_trash_delete(trash, offer_worker=False)
+
+
+def _start_trash_delete(trash: str, *, offer_worker: bool = True) -> None:
+    """Delete a trash folder on a daemon thread, at most once at a time.
+
+    `offer_worker` False deletes it here even when a remote worker is set up.
+    """
     with _trash_lock:
         if trash in _trash_in_flight:
             return
@@ -1093,6 +1111,13 @@ def _start_trash_delete(trash: str) -> None:
 
     def _delete() -> None:
         try:
+            hook = remote_trash_delete if offer_worker else None
+            if hook is not None:
+                try:
+                    if hook(trash):
+                        return
+                except Exception as exc:
+                    _log.warning("The remote worker did not take %s: %s", trash, exc)
             errors = remove_tree_collect(trash)
             if errors:
                 _log.warning(

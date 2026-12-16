@@ -63,6 +63,7 @@
     "recipe_id",
     "choices"
   ],
+  "background_archive_install": [],
   "backup_game_saves": [
     "game_id"
   ],
@@ -261,6 +262,7 @@
     "easyrpg_mode"
   ],
   "get_available_runners": [],
+  "get_background_installs": [],
   "get_catalog_status": [],
   "get_collections": [],
   "get_controller_presence": [],
@@ -344,6 +346,9 @@
     "choice"
   ],
   "get_move_status": [],
+  "get_nas_downloads": [
+    "game_id"
+  ],
   "get_onboarding_state": [],
   "get_performance_tools": [
     "refresh"
@@ -353,6 +358,7 @@
   "get_recipe_apply_status": [
     "game_id"
   ],
+  "get_remote_worker": [],
   "get_rpdl_magnet": [
     "torrent_id"
   ],
@@ -493,6 +499,7 @@
     "game_id"
   ],
   "list_library_folders": [],
+  "list_nas_archives": [],
   "list_recipes": [],
   "list_rpgm_saves": [
     "game_id"
@@ -693,6 +700,9 @@
   "save_library_filter_presets": [
     "presets"
   ],
+  "save_remote_worker": [
+    "options"
+  ],
   "save_rpdl_torrent": [
     "torrent_id",
     "folder"
@@ -834,19 +844,22 @@
   "start_mod_download": [
     "game_id",
     "link_id",
-    "replaces"
+    "replaces",
+    "on_nas"
   ],
   "start_rpdl_download": [
     "game_id",
     "torrent_id",
     "version",
-    "replaces"
+    "replaces",
+    "on_nas"
   ],
   "start_storage_scan": [],
   "start_update_download": [
     "game_id",
     "link_id",
-    "replaces"
+    "replaces",
+    "on_nas"
   ],
   "start_web_media_conversion": [
     "game_id"
@@ -862,6 +875,9 @@
   "sync_steam_shortcuts": [],
   "take_abandoned_notices": [],
   "take_mod_notices": [],
+  "test_remote_worker": [
+    "options"
+  ],
   "undo_game_match": [
     "game_id",
     "added",

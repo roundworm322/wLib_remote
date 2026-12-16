@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Finish the NAS installs the install dialog stopped waiting for.
+
+The worker goes on with an install when the app sleeps, closes or crashes,
+or when it stops answering for a while. core/remote/pending.py remembers
+each one; start() follows them on a background thread: at app start, after
+the dialog gave one up, and every RETRY_SECONDS while any is left. For each
+it writes the library database and has the worker finish, as the dialog
+would, then calls on_installed (the app's own after-install steps, the
+library refresh and a notice) or on_failed.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable
+
+from core.archive_install import ArchiveInstallError
+from core.remote import connection as remote_connection
+from core.remote import installs as remote_installs
+from core.remote import settings as remote_settings
+from core.remote import pending, protocol
+from core.remote.protocol import WorkerError
+
+_log = logging.getLogger("wlib.remote")
+
+# While an install is running on the worker.
+ACTIVE_SECONDS = 5.0
+# While the worker does not answer.
+RETRY_SECONDS = 60.0
+
+InstalledHook = Callable[[pending.PendingInstall, dict[str, object]], None]
+FailedHook = Callable[[pending.PendingInstall, str], None]
+
+# Set by the app (core/api_mixins/downloads.py).
+on_installed: InstalledHook | None = None
+on_failed: FailedHook | None = None
+
+_lock = threading.Lock()
+_thread: threading.Thread | None = None
+_wake = threading.Event()
+# The last status of each install followed here, for the app's list of
+# installs running in the background: {stage, done, total, waiting}.
+_progress: dict[str, dict[str, object]] = {}
+
+
+def progress(job: str) -> dict[str, object]:
+    """What is known of a followed install; {} before its first status."""
+    with _lock:
+        return dict(_progress.get(job, {}))
+
+
+def _note(job: str, values: dict[str, object]) -> None:
+    with _lock:
+        _progress[job] = values
+
+
+def start() -> None:
+    """Follow the waiting installs, unless already doing so."""
+    global _thread
+    if not pending.entries():
+        return
+    with _lock:
+        if _thread is not None and _thread.is_alive():
+            _wake.set()
+            return
+        _thread = threading.Thread(target=_loop, name="wlib-nas-installs", daemon=True)
+        _thread.start()
+
+
+def _loop() -> None:
+    while True:
+        _wake.clear()
+        entries = pending.entries()
+        with _lock:
+            for job in set(_progress) - {entry.job for entry in entries}:
+                del _progress[job]
+        if not entries:
+            return
+        client = remote_settings.configured_client()
+        if client is None:
+            # Turned off: the installs wait until the worker is set up again.
+            return
+        busy = False
+        for entry in entries:
+            if not pending.claim(entry.job):
+                busy = True  # the dialog follows it
+                continue
+            try:
+                busy = step(client, entry) or busy
+            except Exception:
+                _log.exception("Could not resume the NAS install %s", entry.job)
+            finally:
+                pending.release(entry.job)
+        _ = _wake.wait(ACTIVE_SECONDS if busy else RETRY_SECONDS)
+
+
+def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) -> bool:
+    """Move one install on as far as it goes now; True while it is running."""
+    try:
+        status = client.status(entry.job)
+    except WorkerError as exc:
+        if exc.code != protocol.CODE_NOT_FOUND:
+            _note(entry.job, {**progress(entry.job), "waiting": True})
+        if exc.code == protocol.CODE_NOT_FOUND:
+            pending.remove(entry.job)
+            if not entry.sent:
+                _failed(
+                    entry,
+                    "The NAS did not get this install (wLib or the network "
+                    + "stopped as it was sent). Install it again.",
+                )
+            elif not entry.reported:
+                _failed(
+                    entry,
+                    "The NAS no longer has this install (it was restarted"
+                    + " without its records, or the install ended long ago).",
+                )
+        return False
+    state = str(status.get("state") or "")
+    _note(
+        entry.job,
+        {
+            "stage": str(status.get("stage") or ""),
+            "done": status.get("done") or 0,
+            "total": status.get("total") or 0,
+            "waiting": False,
+        },
+    )
+    if state in (protocol.STATE_PLACING, protocol.STATE_FINISHING):
+        return True
+    if state in (protocol.STATE_FAILED, protocol.STATE_UNDONE):
+        pending.remove(entry.job)
+        if entry.phase == pending.PHASE_RECORDED or entry.reported:
+            _log.warning(
+                "The NAS could not clean up after %s: %s",
+                entry.title,
+                status.get("error"),
+            )
+        else:
+            _failed(entry, str(status.get("error") or "The install did not finish."))
+        return False
+    if entry.reported:
+        if state == protocol.STATE_DONE:
+            pending.remove(entry.job)
+            return False
+    try:
+        result = remote_installs.complete_install(
+            client, entry, status, background=True
+        )
+    except remote_installs.RetryLater:
+        return False
+    except ArchiveInstallError as exc:
+        _failed(entry, str(exc))
+        return False
+    except Exception as exc:
+        # The database write failed; record_install() undid the files.
+        _failed(entry, str(exc) or type(exc).__name__)
+        return False
+    if on_installed is not None and not entry.reported:
+        try:
+            on_installed(entry, result)
+        except Exception:
+            _log.exception("After-install steps for %s failed", entry.title)
+    return False
+
+
+def _failed(entry: pending.PendingInstall, message: str) -> None:
+    _log.error("The NAS install of %s did not finish: %s", entry.title, message)
+    if on_failed is not None:
+        try:
+            on_failed(entry, message)
+        except Exception:
+            _log.exception("Could not report the failed install of %s", entry.title)

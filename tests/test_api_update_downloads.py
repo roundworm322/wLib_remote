@@ -1250,6 +1250,8 @@ def test_queue_persists_relinks_and_deletes_archive_password(monkeypatch):
 
     class _StubWorker:
         kind = "host"
+        in_download_root = True
+        runs_elsewhere = False
 
         def __init__(self):
             self.phase = PHASE_PREPARED
@@ -1387,6 +1389,8 @@ def test_start_mod_download_saves_the_purpose(monkeypatch, browser_download_api)
 
     class HostWorker:
         kind = "host"
+        in_download_root = True
+        runs_elsewhere = False
 
         def __getattr__(self, _name):
             return lambda *_args, **_kwargs: None

@@ -57,6 +57,8 @@ REASON_BATTERY = "battery"
 REASON_BROWSER_CHECK = "browser_check"
 REASON_BROWSER_DOWNLOAD = "browser_download"
 BROWSER_KIND = "browser"
+# A download the remote worker owns (core/downloads/nas.py).
+NAS_KIND = "nas"
 # A job the user paused while it was still preparing.
 REASON_PREPARING = "preparing"
 
@@ -222,6 +224,14 @@ class Worker(Protocol):
     """What the queue needs from a transfer engine (design D1)."""
 
     kind: str
+    # Whether the job's files are in one of this device's download roots
+    # (False for a browser download and for one on the remote worker).
+    in_download_root: bool
+    # Whether another machine does the work (the remote worker). Such a job
+    # moves no data through this device, so it uses no slot, speed share or
+    # hold here; its row follows what the worker reports, and start and pause
+    # go straight to the worker.
+    runs_elsewhere: bool
 
     def prepare(self, job: QueueJob, context: object) -> None:
         """Begin the work that needs no slot (resolve a link, fetch a .torrent)."""
@@ -320,6 +330,12 @@ class DownloadQueue:
     def _worker(self, job: QueueJob) -> Worker:
         return self._workers[job.kind]
 
+    def _elsewhere(self, job: QueueJob) -> bool:
+        return self._workers[job.kind].runs_elsewhere
+
+    def _in_roots(self, kind: str) -> bool:
+        return self._workers[kind].in_download_root
+
     def _save(self, job: QueueJob, *fields: str) -> None:
         job.updated_at = self._clock()
         row = job.row()
@@ -358,7 +374,11 @@ class DownloadQueue:
         self._store.reorder([job.id for job in reordered])
 
     def _running(self) -> list[QueueJob]:
-        return [job for job in self._jobs.values() if job.state == RUNNING]
+        return [
+            job
+            for job in self._jobs.values()
+            if job.state == RUNNING and not self._elsewhere(job)
+        ]
 
     @staticmethod
     def _transient_attention(job: QueueJob) -> bool:
@@ -433,6 +453,9 @@ class DownloadQueue:
 
     def _sync_workers(self, now: float) -> None:
         for job in self._ordered():
+            if self._elsewhere(job):
+                self._sync_nas(job, now)
+                continue
             if job.state in (READY, RETRY_WAIT) or (
                 job.state == ATTENTION and not self._transient_attention(job)
             ):
@@ -493,6 +516,64 @@ class DownloadQueue:
             elif phase == PHASE_STOPPED and job.state == RUNNING:
                 # The worker stopped by itself without a result; wait again.
                 self._set_state(job, QUEUED)
+
+    # --- downloads the remote worker owns --------------------------------
+
+    def _sync_nas(self, job: QueueJob, now: float) -> None:
+        """Make the row say what the worker says. Call with the lock held."""
+        state, source_changed = self._snapshot(job)
+        if state.details.get("gone"):
+            # Installed or removed from another device, or cleaned on the NAS.
+            _ = self._jobs.pop(job.id, None)
+            self._store.delete(job.id)
+            self._renumber()
+            return
+        self._take_progress(job, state, now, source_changed=source_changed)
+        if state.phase == PHASE_DONE:
+            if job.state != READY:
+                self._finish(job, now)
+            return
+        if state.phase == PHASE_FAILED:
+            if job.state != ATTENTION or job.error_text != state.error:
+                # The worker did its own retries: this one needs the user.
+                job.error_text = state.error
+                job.error_code = failures.classify(state.error)
+                self._set_state(job, ATTENTION)
+                self._save(job, "error_code", "error_text")
+            return
+        wanted, reason = {
+            PHASE_NEEDS_USER: (ATTENTION, REASON_BROWSER_CHECK),
+            PHASE_PREPARING: (PREPARING, ""),
+            PHASE_RUNNING: (RUNNING, ""),
+            PHASE_STOPPED: (PAUSED, ""),
+        }.get(state.phase, (QUEUED, ""))
+        if (job.state, job.reason) != (wanted, reason) or job.error_code:
+            job.error_code = job.error_text = ""
+            self._set_state(job, wanted, reason)
+            self._save(job, "error_code", "error_text")
+
+    def _start_nas(self, job: QueueJob) -> None:
+        """Ask the worker to go on with `job`. Call with the lock held."""
+        job.previous_error = job.error_code
+        job.error_code = job.error_text = ""
+        self._set_state(job, QUEUED)
+        self._save(job, "error_code", "error_text")
+        try:
+            self._worker(job).start(job)
+        except Exception as exc:
+            self._fail(job, str(exc) or type(exc).__name__, self._clock())
+        job.previous_error = ""
+
+    def _adopt_nas(self, now: float) -> None:
+        """Add rows for downloads that other devices gave the worker."""
+        for worker in self._workers.values():
+            if not worker.runs_elsewhere:
+                continue
+            for job in worker.unclaimed(set(self._jobs)):
+                job.position = len(self._jobs)
+                job.updated_at = now
+                self._store.insert(job.row())
+                self._jobs[job.id] = job
 
     @staticmethod
     def _stopped(job: QueueJob) -> bool:
@@ -654,11 +735,7 @@ class DownloadQueue:
         with self._lock:
             if not self._hold_active():
                 return []
-            return [
-                job.id
-                for job in self._ordered()
-                if job.state == RUNNING and not job.can_continue
-            ]
+            return [job.id for job in self._running() if not job.can_continue]
 
     # --- slots ------------------------------------------------------------
 
@@ -669,7 +746,7 @@ class DownloadQueue:
         for job in self._ordered():
             if running >= self._max_active:
                 break
-            if job.kind == BROWSER_KIND or job.state != QUEUED:
+            if not self._in_roots(job.kind) or job.state != QUEUED:
                 continue
             self._start(job, now)
             running += 1
@@ -703,7 +780,7 @@ class DownloadQueue:
             sides[job.kind] = sides.get(job.kind, 0.0) + job.speed
         self._history.append(total)
         for kind in self._workers:
-            if kind == BROWSER_KIND:
+            if not self._in_roots(kind):
                 continue
             self._side_speed.setdefault(kind, deque(maxlen=2)).append(
                 sides.get(kind, 0.0)
@@ -726,7 +803,7 @@ class DownloadQueue:
         shares = {"host": host_share, "torrent": torrent_share}
         limited = self._limit_kib > 0
         for kind, worker in self._workers.items():
-            if kind == BROWSER_KIND:
+            if not self._in_roots(kind):
                 continue
             share = shares.get(kind, 0)
             if self._shares.get(kind) == share and kind in self._shares:
@@ -805,7 +882,7 @@ class DownloadQueue:
                     if roots.is_available(old_root):
                         carry_part = replaced_part
                         target_root = old_root
-            if target_root is None and kind != BROWSER_KIND:
+            if target_root is None and self._in_roots(kind):
                 raw_root = source.get("staging_root")
                 target_root = (
                     Path(raw_root.strip())
@@ -821,7 +898,8 @@ class DownloadQueue:
                 roots.remember(target_root)
             else:
                 _ = job_source.pop("staging_root", None)
-                job_source["opened_at"] = now
+                if kind == BROWSER_KIND:
+                    job_source["opened_at"] = now
             job = QueueJob(
                 id=uuid.uuid4().hex,
                 kind=kind,
@@ -912,6 +990,9 @@ class DownloadQueue:
         ):
             raise QueueError("The download cannot start now")
         job.user_action = True
+        if self._elsewhere(job):
+            self._start_nas(job)
+            return "started"
         if job.state == PAUSED and job.reason == REASON_PREPARING:
             self._set_state(job, PREPARING)
             self._move_to_top_of_waiting([job])
@@ -959,6 +1040,12 @@ class DownloadQueue:
     def _pause(self, job: QueueJob) -> bool:
         if job.kind == BROWSER_KIND:
             return False
+        if self._elsewhere(job):
+            if job.state not in (RUNNING, QUEUED):
+                return False
+            self._worker(job).stop(job)
+            self._set_state(job, PAUSED)
+            return True
         if job.state == RUNNING:
             self._stop_running(job)
             self._set_state(job, PAUSED)
@@ -979,9 +1066,12 @@ class DownloadQueue:
             if job is None or job.kind == BROWSER_KIND or job.state != PAUSED:
                 return False
             job.user_action = True
-            self._set_state(
-                job, PREPARING if job.reason == REASON_PREPARING else QUEUED
-            )
+            if self._elsewhere(job):
+                self._start_nas(job)
+            else:
+                self._set_state(
+                    job, PREPARING if job.reason == REASON_PREPARING else QUEUED
+                )
             self._evaluate_holds()
             self._fill_slots(self._clock())
         self.poke()
@@ -1001,6 +1091,9 @@ class DownloadQueue:
                 if job.kind != BROWSER_KIND and job.state == PAUSED
             ]
             for job in paused:
+                if self._elsewhere(job):
+                    self._start_nas(job)
+                    continue
                 self._set_state(
                     job, PREPARING if job.reason == REASON_PREPARING else QUEUED
                 )
@@ -1022,6 +1115,10 @@ class DownloadQueue:
             job.user_action = True
             job.retries = 0
             job.retry_at = None
+            if self._elsewhere(job):
+                self._start_nas(job)
+                self.poke()
+                return True
             # "Continue in browser" gets the new link now, like a new download,
             # so the F95 window opens at the click and not when a slot frees.
             relink_now = job.error_code == failures.NEEDS_BROWSER
@@ -1083,7 +1180,7 @@ class DownloadQueue:
             jobs = [
                 job
                 for job in self._jobs.values()
-                if job.kind != BROWSER_KIND
+                if self._in_roots(job.kind)
                 and roots.root_identity(roots.job_root(job.source)) == target
             ]
             for job in jobs:
@@ -1108,7 +1205,7 @@ class DownloadQueue:
             return {
                 roots.job_root(job.source)
                 for job in self._jobs.values()
-                if job.kind != BROWSER_KIND
+                if self._in_roots(job.kind)
             }
 
     def queued_job_count_for_root(self, root: Path) -> int:
@@ -1117,7 +1214,7 @@ class DownloadQueue:
             return sum(
                 1
                 for job in self._jobs.values()
-                if job.kind != BROWSER_KIND
+                if self._in_roots(job.kind)
                 and roots.root_identity(roots.job_root(job.source)) == target
             )
 
@@ -1195,8 +1292,11 @@ class DownloadQueue:
         """Read the workers once (without starting anything), for a fresh status."""
         with self._lock:
             now = self._clock()
+            self._adopt_nas(now)
             for job in self._ordered():
-                if self._stopped(job):
+                if self._elsewhere(job):
+                    self._sync_nas(job, now)
+                elif self._stopped(job):
                     # Only paused jobs left means no tick thread to see a late finish.
                     self._finish_if_done(job, now)
                 elif job.state in (
@@ -1305,9 +1405,7 @@ class DownloadQueue:
                 "hold_reason": self._hold,
                 "hold_override": self._hold_override,
                 "hold_keeps_running": [
-                    job.id
-                    for job in self._ordered()
-                    if job.state == RUNNING and not job.can_continue
+                    job.id for job in self._running() if not job.can_continue
                 ]
                 if self._hold_active()
                 else [],
@@ -1331,7 +1429,12 @@ class DownloadQueue:
         )
         return {
             "job_id": job.id,
-            "kind": job.kind,
+            # The page shows a NAS download like the same one here, and says
+            # where it runs.
+            "kind": str(job.source.get("engine") or "host")
+            if self._elsewhere(job)
+            else job.kind,
+            "on_nas": self._elsewhere(job),
             "game_id": job.game_id,
             "title": job.title,
             "version": job.version,
@@ -1359,7 +1462,7 @@ class DownloadQueue:
         unknown = 0
         needed_by_root: dict[str, tuple[Path, int]] = {}
         for job in self._jobs.values():
-            if job.state == READY or job.kind == BROWSER_KIND:
+            if job.state == READY or not self._in_roots(job.kind):
                 continue
             if job.bytes_total is None or job.bytes_total <= 0:
                 unknown += 1
@@ -1485,6 +1588,11 @@ class DownloadQueue:
             restarted: list[QueueJob] = []
             for job in saved:
                 worker = self._workers[job.kind]
+                if self._elsewhere(job):
+                    # The worker kept going meanwhile; the next read says how far.
+                    _ = worker.restore(job)
+                    self._jobs[job.id] = job
+                    continue
                 if job.kind != BROWSER_KIND and not roots.is_available(
                     roots.job_root(job.source)
                 ):

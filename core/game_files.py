@@ -79,12 +79,17 @@ def _jobs_path() -> str:
 
 @dataclass(frozen=True)
 class RenameRecord:
-    """A same-device move: the game's folder goes from `src` to `dst`."""
+    """A same-device move: the game's folder goes from `src` to `dst`.
+
+    `copy`: a copy made on the remote worker goes to `dst` and `src` stays
+    until the library names `dst` (core/remote/moves.py).
+    """
 
     game_id: int
     src: str
     dst: str
     device: int | None = None
+    copy: bool = False
 
 
 @dataclass
@@ -159,6 +164,7 @@ def _read_jobs() -> _Jobs:
                         device
                         if isinstance(device, int) and not isinstance(device, bool)
                         else None,
+                        record.get("copy") is True,
                     )
                 )
     return result
@@ -176,7 +182,13 @@ def _write_jobs(data: _Jobs) -> None:
         payload["devices"] = devices
     if data.renames:
         payload["renames"] = [
-            {"game_id": r.game_id, "src": r.src, "dst": r.dst, "device": r.device}
+            {
+                "game_id": r.game_id,
+                "src": r.src,
+                "dst": r.dst,
+                "device": r.device,
+                **({"copy": True} if r.copy else {}),
+            }
             for r in data.renames
         ]
     temporary = f"{path}.{os.getpid()}.tmp"
@@ -239,9 +251,9 @@ def _job_device(path: str) -> int | None:
         return _read_jobs().devices.get(path)
 
 
-def add_rename(game_id: int, src: str, dst: str) -> RenameRecord:
+def add_rename(game_id: int, src: str, dst: str, *, copy: bool = False) -> RenameRecord:
     """Record a same-device move before its rename, for a crash before the library update."""
-    record = RenameRecord(game_id, src, dst, _parent_device(dst))
+    record = RenameRecord(game_id, src, dst, _parent_device(dst), copy)
     with _jobs_lock:
         data = _read_jobs()
         data.renames = [r for r in data.renames if r.dst != dst]
@@ -696,6 +708,29 @@ _record_in_flight: set[str] = set()
 _active_records: set[str] = set()
 
 
+# Set by core/remote/hooks.py. remote_move moves a game
+# between folders the remote worker serves, on the worker; it returns None
+# to move it here. remote_move_discard hands a recorded move copy to the
+# worker: True when it took it, False to delete it here, None to keep the
+# record for a later start (the worker's folder, but the worker is away).
+remote_move: (
+    Callable[
+        [
+            MoveJob,
+            str,
+            str,
+            threading.Event,
+            Callable[[int], None],
+            Callable[[int], None],
+            FilesContext,
+        ],
+        MoveOutcome | None,
+    ]
+    | None
+) = None
+remote_move_discard: Callable[[str], bool | None] | None = None
+
+
 def _start_recorded_delete(kind: str, path: str) -> None:
     """Delete a recorded folder on a daemon thread, then drop its record."""
     with _record_lock:
@@ -705,6 +740,18 @@ def _start_recorded_delete(kind: str, path: str) -> None:
 
     def _delete() -> None:
         try:
+            hook = remote_move_discard if kind == "move" else None
+            if hook is not None:
+                try:
+                    taken = hook(path)
+                except Exception:
+                    _log.exception("The remote worker did not take %s", path)
+                    taken = None
+                if taken is None:
+                    return
+                if taken:
+                    remove_job(kind, path)
+                    return
             errors = remove_tree_collect(path)
             if errors:
                 _log.warning("Could not fully remove %s: %s", path, errors[0])
@@ -895,6 +942,9 @@ def finish_interrupted_renames() -> int:
             remove_rename(record)
         elif src_there and not dst_there:
             remove_rename(record)
+        elif src_there and dst_there and record.copy:
+            _settle_copy(record)
+            remove_rename(record)
         elif src_there and dst_there:
             _log.warning(
                 "Both %s and %s exist after a move of game %s; the library is not changed",
@@ -906,6 +956,48 @@ def finish_interrupted_renames() -> int:
         elif _parent_online(record.dst, record.device):
             remove_rename(record)
     return repointed
+
+
+def _settle_copy(record: RenameRecord) -> None:
+    """Both folders of a worker's copy move are there: the library update was
+    not seen. Keep the one the library names and delete the other."""
+    from core.database import get_game
+
+    try:
+        game = get_game(record.game_id)
+    except Exception:
+        _log.exception("Could not read game %s", record.game_id)
+        return
+    exe = absolute_game_path((game or {}).get("exe_path"))
+    real_exe = real_path(exe) if exe else ""
+    if real_exe and is_within_real(real_exe, real_path(record.dst)):
+        extra = record.src  # moved; only the old folder's delete was missed
+    elif (
+        real_exe
+        and is_within_real(real_exe, real_path(record.src))
+        and _same_entries(record.src, record.dst)
+    ):
+        extra = record.dst  # the copy the library never took
+    else:
+        _log.warning(
+            "Both %s and %s exist after a move of game %s; the library is not changed",
+            record.src,
+            record.dst,
+            record.game_id,
+        )
+        return
+    _log.info("Removing %s, left by the move of game %s", extra, record.game_id)
+    warning = trash_moved_root(extra)
+    if warning:
+        _log.warning("%s", warning)
+
+
+def _same_entries(a: str, b: str) -> bool:
+    """Whether two folders hold the same names (a copy and its source)."""
+    try:
+        return sorted(os.listdir(a)) == sorted(os.listdir(b))
+    except OSError:
+        return False
 
 
 # ── Uninstall ──
@@ -1045,7 +1137,9 @@ class MoveJob:
 
 @dataclass
 class MoveOutcome:
-    status: str  # moved | skipped | cancelled | failed
+    # moved | skipped | cancelled | failed; "here" only from remote_move: the
+    # worker is away, the move runs on this device with `warning`.
+    status: str
     reason: str = ""
     warning: str = ""
 
@@ -1134,6 +1228,19 @@ def run_move_job(
         hooks.moved(job.game_id)
         return MoveOutcome("moved")
 
+    # Between two folders of the remote worker the copy runs there.
+    slow = ""
+    hook = remote_move
+    if hook is not None:
+        outcome = hook(job, root, dest, cancel, on_bytes, set_total, context)
+        if outcome is not None and outcome.status != "here":
+            if outcome.status == "moved":
+                hooks.moved(job.game_id)
+            return outcome
+        # "here": the worker is away; the move runs here, with its warning.
+        if outcome is not None:
+            slow = outcome.warning
+
     size = tree_bytes(root)
     set_total(size)
     try:
@@ -1175,18 +1282,24 @@ def run_move_job(
         with _record_lock:
             _active_records.discard(temp)
     hooks.moved(job.game_id)
+    warning = trash_moved_root(root, context)
+    return MoveOutcome("moved", warning=" ".join(w for w in (slow, warning) if w))
+
+
+def trash_moved_root(root: str, ctx: FilesContext | None = None) -> str:
+    """Delete a moved game's old folder in the background; a warning or ""."""
+    context = ctx or load_context()
     how = trash_root(root, context.library_folders)
-    warning = ""
     if how == "in_place":
-        warning = (
+        return (
             "The old folder could not be moved to the trash, so it is deleted in place."
         )
-    elif how == "kept":
-        warning = (
+    if how == "kept":
+        return (
             f"The old folder {root} could not be moved to the trash, so it was kept. "
             + "A program may still use it: close it, then delete the folder."
         )
-    return MoveOutcome("moved", warning=warning)
+    return ""
 
 
 _SPEED_WINDOW_SECONDS = 3.0
@@ -1204,6 +1317,9 @@ class _Totals:
     cancelled: int = 0
     failed: int = 0
     first_reason: str = ""
+    # The first warning of a game that moved (an old folder kept, a move
+    # through this device while the NAS was away).
+    first_warning: str = ""
     done: int = 0
 
     def add(self, outcome: MoveOutcome) -> None:
@@ -1218,6 +1334,8 @@ class _Totals:
             self.failed += 1
         if outcome.status in ("skipped", "failed") and not self.first_reason:
             self.first_reason = outcome.reason
+        if outcome.status == "moved" and outcome.warning and not self.first_warning:
+            self.first_warning = outcome.warning
 
 
 @dataclass
@@ -1328,6 +1446,8 @@ class MoveQueue:
                 "failed": totals.failed,
                 "first_reason": totals.first_reason,
             }
+            if totals.first_warning:
+                summary["first_warning"] = totals.first_warning
             unread = self._summary
             if unread is not None:
                 # An earlier batch's summary was not read yet: keep its counts
@@ -1339,6 +1459,9 @@ class MoveQueue:
                 summary["first_reason"] = (
                     str(unread.get("first_reason") or "") or totals.first_reason
                 )
+                warning = str(unread.get("first_warning") or "")
+                if warning:
+                    summary["first_warning"] = warning
             self._summary = summary
         self._totals = _Totals()
 

@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, cast, final
 
@@ -150,8 +151,28 @@ def find_payload(data_dir: Path) -> tuple[str, str]:
     return "folder", str(data_dir)
 
 
+@dataclass(frozen=True)
+class SeedPolicy:
+    """When a torrent shares its files; None on a job reads this device's settings."""
+
+    mode: str
+    ratio: float | None
+    hours: float | None
+
+
+def _device_policy() -> SeedPolicy:
+    return SeedPolicy(
+        torrent_settings.seed_mode(),
+        torrent_settings.seed_ratio(),
+        torrent_settings.seed_hours(),
+    )
+
+
 @final
 class _Job:
+    # Set for a torrent on the remote worker, where each comes with its own.
+    policy: SeedPolicy | None = None
+
     def __init__(self, game_id: int, title: str, version: str, rpdl_id: int) -> None:
         self.id = uuid.uuid4().hex
         self.game_id = game_id
@@ -262,7 +283,7 @@ class _Job:
             "payload_kind": payload_kind,
             "installed": self.installed,
             "queue_removed": self.queue_removed,
-            "ratio_target": torrent_settings.seed_ratio() or 0,
+            "ratio_target": (self.policy or _device_policy()).ratio or 0,
             "hint": self.hint(now),
             "eta": self.eta(),
             "auto_paused": self.auto_paused,
@@ -314,6 +335,8 @@ class TorrentSupervisor:
         self._restarts: list[float] = []
         self._open: set[Path] = set()
         self._last_disk_check = 0.0
+        # Seeding rules given for downloads that start next (`set_policy`).
+        self._policies: dict[str, SeedPolicy] = {}
         # The download queue's share of the shared limit (KiB/s, 0 = unlimited).
         self._download_kib = 0
 
@@ -569,7 +592,7 @@ class TorrentSupervisor:
         job.speed = 0
         job.error = ""
         job.last_status_at = None
-        decision = seeding.decide_after_finish(torrent_settings.seed_mode())
+        decision = seeding.decide_after_finish((job.policy or _device_policy()).mode)
         if decision == seeding.ASK:
             job.seed_state, job.phase = "awaiting_answer", "awaiting_seed_answer"
             # An unanswered question must not seed in the meantime.
@@ -603,12 +626,13 @@ class TorrentSupervisor:
                 min(max(now - job.last_status_at, 0.0), 5.0) + 0.5
             )
         job.last_status_at = now
+        policy = job.policy or _device_policy()
         if job.seed_state == "seeding" and seeding.limit_reached(
             job.uploaded,
             job.total,
             job.seeding_seconds,
-            torrent_settings.seed_ratio(),
-            torrent_settings.seed_hours(),
+            policy.ratio,
+            policy.hours,
         ):
             self._end_seeding(job)
         elif now - job.saved_at >= STATE_SAVE_SECONDS:
@@ -672,7 +696,7 @@ class TorrentSupervisor:
         if job.folder is None or not job.folder.is_dir():
             return
         job.saved_at = self._clock()
-        state = {
+        state: dict[str, object] = {
             "job_id": job.id,
             "game_id": job.game_id,
             "rpdl_id": job.rpdl_id,
@@ -692,6 +716,8 @@ class TorrentSupervisor:
             "created": job.created,
             "updated": time.time(),
         }
+        if job.policy is not None:
+            state["policy"] = [job.policy.mode, job.policy.ratio, job.policy.hours]
         tmp = job.folder / "state.json.tmp"
         try:
             _ = tmp.write_text(json.dumps(state), encoding="utf-8")
@@ -735,6 +761,11 @@ class TorrentSupervisor:
 
     # --- public API -------------------------------------------------------
 
+    def set_policy(self, job_id: str, policy: SeedPolicy) -> None:
+        """The seeding rules of the job `start(job_id=...)` adds next."""
+        with self._lock:
+            self._policies[job_id] = policy
+
     def start(
         self,
         game_id: int,
@@ -769,6 +800,7 @@ class TorrentSupervisor:
                 job.id = job_id
             job.area = roots.torrent_area(target_root)
             job.paused = paused
+            job.policy = self._policies.pop(job.id, None)
             self._jobs[job.id] = job
         threading.Thread(target=self._run, args=(job, fetch), daemon=True).start()
         return job.id
@@ -1229,6 +1261,7 @@ class TorrentSupervisor:
                 job.paused = bool(state.get("paused"))
                 job.installed = bool(state.get("installed"))
                 job.queue_removed = bool(state.get("queue_removed"))
+                job.policy = _saved_policy(state.get("policy"))
                 phase = str(state.get("phase") or "")
                 job.phase = phase
                 if phase in ("downloading", "paused"):
@@ -1327,6 +1360,17 @@ def _float(value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0.0
     return float(value)
+
+
+def _saved_policy(value: object) -> SeedPolicy | None:
+    if not isinstance(value, list) or len(cast(list[object], value)) != 3:
+        return None
+    mode, ratio, hours = cast(list[object], value)
+    return SeedPolicy(
+        str(mode),
+        _float(ratio) if ratio is not None else None,
+        _float(hours) if hours is not None else None,
+    )
 
 
 def _expired(state: dict[str, object], now: float) -> bool:

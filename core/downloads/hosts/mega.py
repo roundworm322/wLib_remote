@@ -367,9 +367,15 @@ def logout(sid: str) -> None:
         pass
 
 
-def probe(url: str, cancel: Event | None = None, user_agent: str = "") -> FileInfo:
+def probe(
+    url: str,
+    cancel: Event | None = None,
+    user_agent: str = "",
+    sid: str | None = None,
+) -> FileInfo:
+    """`sid` is the signed-in session; None reads this device's setting."""
     file_id, raw_key = parse_link(url)
-    result = _api(file_id, cancel, user_agent=user_agent)
+    result = _api(file_id, cancel, sid=sid, user_agent=user_agent)
     encrypted = result.get("at")
     file_url = result.get("g")
     size = result.get("s")

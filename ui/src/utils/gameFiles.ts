@@ -87,7 +87,12 @@ export const moveSummaryText = (summary: MoveSummary): { text: string; type: "su
   let text = parts.length ? `${parts.join(", ")}.` : "No game moved.";
   text = text.charAt(0).toUpperCase() + text.slice(1);
   if (summary.first_reason && (summary.skipped || summary.failed)) text += ` ${summary.first_reason}`;
-  const type = summary.failed ? "error" : summary.moved && !summary.skipped ? "success" : "info";
+  if (summary.first_warning && summary.moved) text += ` ${summary.first_warning}`;
+  const type = summary.failed
+    ? "error"
+    : summary.moved && !summary.skipped && !summary.first_warning
+      ? "success"
+      : "info";
   return { text, type };
 };
 

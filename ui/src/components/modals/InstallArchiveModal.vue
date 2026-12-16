@@ -1,19 +1,21 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useTemplateRef, watch } from "vue";
-import { IconAlertTriangle, IconCheck, IconFolderOpen, IconLoader2, IconX } from "@tabler/icons-vue";
+import { IconAlertTriangle, IconCheck, IconFolderOpen, IconLoader2, IconServer, IconX } from "@tabler/icons-vue";
 import {
   api,
   type ArchiveInstallResponse,
   type GameRecord,
   type LibraryFolder,
   type InstallDestinationOptions,
+  type NasArchive,
 } from "../../services/api";
 import { notify, notifyError } from "../../utils/toast";
 import { turnedOffText, updateModLines } from "../../utils/gameMods";
 import { useOpenGameMods } from "../../composables/useOpenGameMods";
+import { useBackgroundInstalls } from "../../composables/useBackgroundInstalls";
 import { useModalKeyboard } from "../../utils/modalKeyboard";
-import { choicesAfterInspect, createInstallPreview, formatInstallError, knownInstallVersion, mergeArchiveFields, openInstallArchive, preselectLibraryFolder, formatLibraryFreeSpace, type InstallArchiveSeed } from "../../utils/installArchive";
+import { choicesAfterInspect, createInstallPreview, formatInstallError, knownInstallVersion, mergeArchiveFields, nasArchiveFacts, openInstallArchive, preselectLibraryFolder, formatLibraryFreeSpace, type InstallArchiveSeed } from "../../utils/installArchive";
 import { defaultTargetLabel, isWishlisted } from "../../utils/libraryGames";
 import PathStatus from "../PathStatus.vue";
 
@@ -28,6 +30,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ installed: [archivePath: string] }>();
 const openGameMods = useOpenGameMods();
+const backgroundInstalls = useBackgroundInstalls();
 
 type Phase = "pick" | "inspecting" | "ready" | "installing" | "done";
 
@@ -86,16 +89,84 @@ const installError = ref("");
 // Launch files in the archive, listed when an update could not pick one.
 const launchCandidates = ref<string[]>([]);
 const installStage = ref("");
+const installOnWorker = ref(false);
 const installDone = ref(0);
 const installTotal = ref(0);
 const installCancellable = ref(false);
 const cancelRequested = ref(false);
-// Whole percent of the archive extracted, or null while the size is unknown.
+// Stages that report bytes: extracting, and copying an archive on this
+// device to the NAS before the remote worker extracts it there.
+const BYTE_STAGES = new Set(["extracting", "copying to the NAS"]);
+// Whole percent of the stage's bytes, or null while the size is unknown.
 const installPercent = computed(() =>
-  installStage.value === "extracting" && installTotal.value > 0
+  BYTE_STAGES.has(installStage.value) && installTotal.value > 0
     ? Math.min(99, Math.floor((installDone.value / installTotal.value) * 100))
     : null,
 );
+// Installs whose dialog was closed with "Continue in background": they end
+// in a toast (and a desktop notification from the backend), not in the form,
+// which may hold another archive by then.
+let installRun = 0;
+let currentRun = 0;
+const detachedRuns = new Set<number>();
+// An install on the NAS goes on without wLib, so it can always continue in
+// the background; one on this device only when the user turned that on.
+const backgroundLocal = ref(false);
+const canBackground = computed(
+  () =>
+    phase.value === "installing" &&
+    !cancelRequested.value &&
+    installStage.value !== "cancelling" &&
+    (installOnWorker.value || backgroundLocal.value),
+);
+const continueInBackground = async () => {
+  if (!canBackground.value) return;
+  // Detached before the backend is told: an install that ends meanwhile is
+  // reported once, as a toast, and never also in the dialog.
+  detachedRuns.add(currentRun);
+  stopPolling();
+  notify(
+    installOnWorker.value
+      ? "The NAS goes on with it, also if wLib is closed. Downloads shows how far it is, and wLib tells you when it is done."
+      : "It goes on while you use wLib; keep wLib open until it is done. Downloads shows how far it is.",
+    "info",
+    `Installing ${title.value.trim() || "the game"}`,
+  );
+  phase.value = "ready";
+  installStage.value = "";
+  installCancellable.value = false;
+  isOpen.value = false;
+  try {
+    // The backend adds a desktop notification when the install ends; an
+    // install that already ended is reported by the toast alone.
+    await api.backgroundArchiveInstall();
+  } catch {
+    // The toast still reports how it ends.
+  }
+  backgroundInstalls.refresh();
+};
+const reportDetached = (res: ArchiveInstallResponse | null, name: string, archivePath: string) => {
+  backgroundInstalls.refresh();
+  if (res?.success) {
+    emit("installed", archivePath);
+    notify("The install is done.", "success", `${name} is installed`);
+    const turnedOff = res.mods_turned_off ?? 0;
+    if (turnedOff && typeof res.game_id === "number") {
+      const modsGameId = res.game_id;
+      notify(`${turnedOffText(turnedOff)} after the update.`, "info", name, {
+        label: "Review mods",
+        run: () => void openGameMods(modsGameId),
+      });
+    }
+    return;
+  }
+  if (res?.error_code === "install_cancelled") return;
+  if (res?.error_code === "install_continues_on_worker") {
+    notify(res.error || "The install goes on on the NAS.", "info", name);
+    return;
+  }
+  notifyError(res ? formatInstallError(res) : "The install failed.", `${name} was not installed`);
+};
 const cancelInstall = async () => {
   if (!installCancellable.value || cancelRequested.value) return;
   cancelRequested.value = true;
@@ -419,6 +490,63 @@ const installIntoDuplicate = () => {
   });
 };
 
+// "From NAS": archives waiting in the remote worker's inbox folders, which
+// this device need not mount.
+const workerEnabled = ref(false);
+const nasOpen = ref(false);
+const nasLoading = ref(false);
+const nasError = ref("");
+const nasArchives = ref<NasArchive[]>([]);
+const fromNas = computed(() => nasArchives.value.some((item) => item.path === archive.value.trim()));
+
+const checkWorker = async () => {
+  try {
+    const settings = await api.getRemoteWorker();
+    workerEnabled.value = Boolean(settings?.success && settings.enabled);
+  } catch {
+    workerEnabled.value = false;
+  }
+};
+
+watch(
+  isOpen,
+  (open) => {
+    if (open) {
+      void checkWorker();
+      return;
+    }
+    nasOpen.value = false;
+    nasError.value = "";
+    nasArchives.value = [];
+  },
+  { immediate: true },
+);
+
+const toggleNas = async () => {
+  if (nasOpen.value) {
+    nasOpen.value = false;
+    return;
+  }
+  nasOpen.value = true;
+  nasLoading.value = true;
+  nasError.value = "";
+  try {
+    const listing = await api.listNasArchives();
+    if (listing?.success) nasArchives.value = listing.archives ?? [];
+    else nasError.value = listing?.error || "Could not list the archives on the NAS.";
+  } catch (e) {
+    nasError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    nasLoading.value = false;
+  }
+};
+
+const pickNas = async (item: NasArchive) => {
+  nasOpen.value = false;
+  archive.value = item.path;
+  await inspect();
+};
+
 const browseArchive = async () => {
   try {
     const path = await api.browseArchiveFile(archive.value);
@@ -511,6 +639,7 @@ const pollStatus = () => {
       installDone.value = status?.done ?? 0;
       installTotal.value = status?.total ?? 0;
       installCancellable.value = Boolean(status?.cancellable);
+      installOnWorker.value = Boolean(status?.on_worker);
     } catch (e) {
       console.error("Failed to poll install status", e);
     }
@@ -539,10 +668,18 @@ const install = async (exeRelpath = "") => {
   installError.value = "";
   launchCandidates.value = [];
   installStage.value = "starting";
+  installOnWorker.value = false;
+  void api.getRemoteWorker().then(
+    (settings) => { backgroundLocal.value = settings?.background_local === true; },
+    () => { backgroundLocal.value = false; },
+  );
   installDone.value = installTotal.value = 0;
   installCancellable.value = true;
   cancelRequested.value = false;
   duplicateGameId.value = null;
+  const run = (currentRun = ++installRun);
+  const name = title.value.trim() || "A game";
+  const archivePath = archive.value.trim();
   pollStatus();
   try {
     const res = await api.installArchive({
@@ -572,6 +709,18 @@ const install = async (exeRelpath = "") => {
       exe_relpath: exeRelpath || undefined,
       archive_password: sourceKind.value === "archive" && archivePassword.value ? archivePassword.value : undefined,
     });
+    if (detachedRuns.has(run)) {
+      reportDetached(res, name, archivePath);
+      return;
+    }
+    if (!res?.success && res?.error_code === "install_continues_on_worker") {
+      // The NAS goes on with the install; wLib adds the game when it is done.
+      notify(res.error || "The install goes on on the NAS.", "info", title.value.trim());
+      emit("installed", archive.value.trim());
+      phase.value = "ready";
+      isOpen.value = false;
+      return;
+    }
     if (!res?.success) {
       installError.value = formatInstallError(res);
       launchCandidates.value = Array.isArray(res?.launch_candidates) ? res.launch_candidates : [];
@@ -593,14 +742,23 @@ const install = async (exeRelpath = "") => {
       });
     }
   } catch (e) {
-    installError.value = e instanceof Error ? e.message : String(e);
+    const message = e instanceof Error ? e.message : String(e);
+    if (detachedRuns.has(run)) {
+      notifyError(message, `${name} was not installed`);
+      return;
+    }
+    installError.value = message;
     phase.value = "ready";
   } finally {
-    stopPolling();
-    installStage.value = "";
-    installCancellable.value = false;
-    cancelRequested.value = false;
+    if (!detachedRuns.delete(run)) finishInstallState();
   }
+};
+
+const finishInstallState = () => {
+  stopPolling();
+  installStage.value = "";
+  installCancellable.value = false;
+  cancelRequested.value = false;
 };
 
 // Runs the update again with the launch file the user chose from the list.
@@ -791,8 +949,41 @@ watch(phase, (next, prev) => {
             <IconFolderOpen class="w-4 h-4 mr-1" />
             Browse
           </button>
+          <button
+            v-if="workerEnabled"
+            type="button"
+            @click="toggleNas"
+            :disabled="phase === 'installing'"
+            :aria-expanded="nasOpen"
+            class="modal-btn"
+            data-testid="install-from-nas"
+            title="Archives waiting in the remote worker's inbox folders"
+          >
+            <IconServer class="w-4 h-4 mr-1" />
+            From NAS
+          </button>
         </div>
-        <PathStatus :path="archive" kind="file" />
+        <div v-if="nasOpen" class="mt-2 rounded-lg border max-h-56 overflow-y-auto" style="border-color: var(--border)" data-testid="nas-archives">
+          <p v-if="nasLoading" class="text-sm px-3 py-2" style="color: var(--text-secondary)">Reading the NAS…</p>
+          <p v-else-if="nasError" class="text-sm px-3 py-2" style="color: var(--error-text)">{{ nasError }}</p>
+          <p v-else-if="!nasArchives.length" class="text-sm px-3 py-2" style="color: var(--text-secondary)">No archives are waiting on the NAS.</p>
+          <template v-else>
+            <button
+              v-for="item in nasArchives"
+              :key="item.path"
+              type="button"
+              class="nas-archive w-full text-left px-3 py-1.5 text-sm flex items-center justify-between gap-3"
+              :disabled="!item.complete"
+              :title="item.path"
+              @click="pickNas(item)"
+            >
+              <span class="font-mono truncate">{{ item.name }}</span>
+              <span class="shrink-0 text-xs" style="color: var(--text-secondary)">{{ nasArchiveFacts(item) }}</span>
+            </button>
+          </template>
+        </div>
+        <p v-if="fromNas" class="text-xs mt-1" style="color: var(--text-secondary)" data-testid="archive-on-nas">On the NAS: the remote worker reads it.</p>
+        <PathStatus v-else :path="archive" kind="file" />
         </div>
 
         <p v-if="inspectError" class="text-sm" style="color: var(--error-text)">{{ inspectError }}</p>
@@ -875,6 +1066,7 @@ watch(phase, (next, prev) => {
             <span class="flex-1">
               {{ installStage || "Working…" }}{{ installPercent !== null ? ` ${installPercent}%` : "" }}
             </span>
+            <span v-if="installOnWorker" class="text-xs px-2 py-0.5 rounded-full" style="background: var(--surface-muted, var(--bg-tertiary)); color: var(--text-secondary)" data-testid="install-on-worker" title="The remote worker on the NAS does the file work">on NAS</span>
             <button
               v-if="installCancellable || cancelRequested"
               type="button"
@@ -883,6 +1075,14 @@ watch(phase, (next, prev) => {
               @click="cancelInstall"
             >
               {{ cancelRequested ? "Cancelling…" : "Cancel install" }}
+            </button>
+          </div>
+          <div v-if="canBackground" class="flex items-center gap-2">
+            <span class="flex-1 text-xs" style="color: var(--text-muted)">
+              You can play and manage your library meanwhile{{ target ? "; this game can't be launched until the update is done" : "" }}.
+            </span>
+            <button type="button" class="modal-btn" data-testid="install-background" @click="continueInBackground">
+              Continue in background
             </button>
           </div>
           <div
@@ -995,6 +1195,8 @@ watch(phase, (next, prev) => {
 </template>
 
 <style scoped>
+.nas-archive:hover:not(:disabled) { background: var(--surface-hover); }
+.nas-archive:disabled { opacity: 0.6; cursor: not-allowed; }
 .install-progress { height: 0.375rem; border-radius: 9999px; background: var(--bg-inset); overflow: hidden; }
 .install-progress-bar { height: 100%; background: var(--brand); transition: width 0.3s ease; }
 .modal-content {

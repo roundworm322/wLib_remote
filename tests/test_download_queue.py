@@ -33,6 +33,8 @@ from core.downloads.workers import BrowserWorker
 class FakeWorker:
     def __init__(self, kind="host"):
         self.kind = kind
+        self.in_download_root = kind != "browser"
+        self.runs_elsewhere = False
         self.states: dict[str, WorkerState] = {}
         self.prepared: list[str] = []
         self.started: list[str] = []

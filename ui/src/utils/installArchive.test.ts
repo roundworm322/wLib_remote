@@ -11,6 +11,7 @@ import {
   mergeArchiveFields,
   preselectLibraryFolder,
   formatLibraryFreeSpace,
+  nasArchiveFacts,
   createInstallPreview,
   knownInstallVersion,
   type InstallArchiveRequest,
@@ -125,6 +126,11 @@ test("folder preselection follows inspection until the user chooses a disk", () 
   assert.equal(preselectLibraryFolder("/default", undefined, false), "/default");
   assert.equal(formatLibraryFreeSpace(null), "Unavailable");
   assert.equal(formatLibraryFreeSpace(1024 ** 3), "1.0 GiB free");
+});
+
+test("NAS archives show size, parts and missing parts", () => {
+  assert.equal(nasArchiveFacts({ size: 3 * 1024 ** 3, parts: 1, complete: true }), "3.0 GiB");
+  assert.equal(nasArchiveFacts({ size: 2048, parts: 3, complete: false }), "2.0 KiB · 3 parts · parts missing");
 });
 
 test("only staged archives default to deletion", () => {

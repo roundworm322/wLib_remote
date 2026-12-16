@@ -182,6 +182,17 @@ function mockScreenshotUrls(url: string): { thumb: string; full: string } {
   return { thumb: url.replace("attachments.f95zone.to", "preview.f95zone.to"), full: url.replace("preview.f95zone.to", "attachments.f95zone.to") };
 }
 
+
+function readMockWorker(): { enabled: boolean; downloads: boolean; mods: boolean; background_local: boolean; url: string; token_set: boolean; cert_sha256: string } {
+  const fallback = { enabled: true, downloads: true, mods: true, background_local: false, url: "http://nas.lan:7841", token_set: true, cert_sha256: "" };
+  try {
+    const saved = JSON.parse(localStorage.getItem("wlib-mock-worker") || "null") as Partial<typeof fallback> | null;
+    return { ...fallback, ...(saved ?? {}) };
+  } catch {
+    return fallback;
+  }
+}
+
 export class MockBackend {
   _mockRunningGames = new Set<number>();
   _mockCompanionRuns = new Set<string>();
@@ -2070,6 +2081,64 @@ export class MockBackend {
       case "choose_browser_download_file":
       case "reopen_browser_download":
         return this._mockDownloads.browserCommand(method, args[0], args[1]);
+      // `?mock-worker` in the address: a remote worker with two inbox archives;
+      // `?mock-worker=away`: one that is set up but does not answer. Its
+      // settings live in localStorage["wlib-mock-worker"].
+      case "get_remote_worker":
+        if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-worker")) return unavailable;
+        return { success: true, ...readMockWorker() };
+      case "save_remote_worker": {
+        if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-worker")) return unavailable;
+        const input = (args[0] ?? {}) as Record<string, unknown>;
+        const saved = readMockWorker();
+        if (typeof input.code === "string") {
+          // "wlib-worker:" and base64url JSON {v, url, token, cert}, as core/remote/protocol.py makes it.
+          const encoded = input.code.trim().replace(/^wlib-worker:/, "");
+          let fields: { url?: unknown; token?: unknown; cert?: unknown } | null = null;
+          try { fields = input.code.trim().startsWith("wlib-worker:") ? JSON.parse(atob(encoded.replace(/-/g, "+").replace(/_/g, "/"))) : null; } catch { fields = null; }
+          if (!fields || typeof fields.token !== "string") return { success: false, error: "This is not a worker connection code. Copy all of it, from wlib-worker: to the end." };
+          if (typeof fields.url === "string" && fields.url) saved.url = fields.url;
+          saved.cert_sha256 = typeof fields.cert === "string" ? (fields.cert.match(/../g) ?? []).join(":") : "";
+          saved.token_set = true;
+        }
+        for (const key of ["enabled", "downloads", "mods", "background_local"] as const) {
+          if (typeof input[key] === "boolean") saved[key] = input[key];
+        }
+        if (typeof input.url === "string") saved.url = input.url.trim();
+        if (typeof input.cert_sha256 === "string") saved.cert_sha256 = input.cert_sha256.trim();
+        if (typeof input.token === "string" && input.token.trim()) saved.token_set = true;
+        if (input.clear_token === true) saved.token_set = false;
+        localStorage.setItem("wlib-mock-worker", JSON.stringify(saved));
+        return { success: true, ...saved };
+      }
+      case "test_remote_worker":
+        if (new URLSearchParams(globalThis.location?.search ?? "").get("mock-worker") === "away") {
+          return { success: false, error: "The remote worker did not answer at http://nas.lan:7841.", error_code: "unreachable" };
+        }
+        return {
+          success: true, version: "1.3.0", commit: "de533fa942c84ba6f0b17ba3", served_folders: ["/srv/games"],
+          library_folders_served: ["/mnt/nas/games"], library_folders_local: ["/home/user/Games"],
+          downloads: { folder: "/srv/downloads/wLib downloads", hosts: ["pixeldrain", "mega", "buzzheavier"], torrents: true },
+          archive_gaps: new URLSearchParams(globalThis.location?.search ?? "").get("mock-worker") === "no-rar"
+            ? [".rar archives: install unrar, or the RAR codec for 7-Zip."]
+            : [],
+        };
+      case "get_nas_downloads": {
+        const worker = new URLSearchParams(globalThis.location?.search ?? "").get("mock-worker");
+        if (worker === null) return { success: true, configured: false, default: false, folder: "", hosts: [], torrents: false };
+        if (worker === "away") return { success: true, configured: true, default: true, folder: "", hosts: [], torrents: false, mods: true, error: "The remote worker did not answer at http://nas.lan:7841." };
+        return { success: true, configured: true, default: true, folder: "/srv/downloads/wLib downloads", hosts: ["pixeldrain", "mega", "buzzheavier"], torrents: true, mods: true };
+      }
+      case "list_nas_archives":
+        if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-worker")) return unavailable;
+        return {
+          success: true,
+          folders: ["/srv/downloads/done"],
+          archives: [
+            { path: "/srv/downloads/done/Demo-0.7.zip", name: "Demo-0.7.zip", folder: "/srv/downloads/done", size: 1.4 * 1024 ** 3, modified: Date.now() / 1000, parts: 1, complete: true },
+            { path: "/srv/downloads/done/pkg/Saga-2.1.part1.rar", name: "pkg/Saga-2.1.part1.rar", folder: "/srv/downloads/done", size: 3.9 * 1024 ** 3, modified: Date.now() / 1000 - 600, parts: 3, complete: false },
+          ],
+        };
       case "inspect_archive": {
         const fileName = String(args[0]).split(/[/\\]/).pop() || "";
         const stem = fileName.replace(/\.(zip|7z|rar|tar|tar\.gz|tgz|tar\.bz2|tbz2?|tar\.xz|txz)$/i, "");
@@ -2114,7 +2183,7 @@ export class MockBackend {
         const toolError = archiveFormat === "7z"
           ? "Install 7-Zip (7z) or bsdtar to extract .7z archives."
           : archiveFormat === "rar"
-            ? "Install 7-Zip (7z), bsdtar, or unrar to extract .rar archives."
+            ? "Install unrar, 7-Zip with RAR support, or bsdtar to extract .rar archives."
             : "";
         return {
           success: true,
@@ -2137,6 +2206,17 @@ export class MockBackend {
           remove_reason: game ? "" : "No previous install.",
         };
       }
+      case "get_background_installs":
+        if (!new URLSearchParams(globalThis.location?.search ?? "").has("mock-installs")) return { success: true, mock: true, installs: [] };
+        return {
+          success: true, mock: true, installs: [
+            { id: "device", title: "Demo", game_id: 1, on_nas: false, stage: "extracting", done: 420, total: 1000, waiting: false },
+            { id: "0123456789abcdef0123456789abcdef", title: "Saga", game_id: 2, on_nas: true, stage: "", done: 0, total: 0, waiting: true },
+          ],
+        };
+      case "background_archive_install":
+        if (!this._mockArchiveStatus.running) return { success: false, mock: true, error: "No install is running.", error_code: "not_running" };
+        return { success: true, mock: true };
       case "cancel_archive_install":
         if (!this._mockArchiveStatus.running) return { success: false, mock: true, error: "No install is running.", error_code: "not_running" };
         this._mockArchiveStatus = { ...this._mockArchiveStatus, stage: "cancelling", cancellable: false };

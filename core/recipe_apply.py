@@ -18,17 +18,12 @@ from dataclasses import dataclass, replace
 from core.game_mods import (
     ModError,
     RecipeRef,
-    add_staged_mod,
-    build_preview,
-    change_mods,
-    discard_staged,
     join_rel,
     preview_payload,
-    read_state,
-    remove_mod,
     staging_dir,
     to_os,
 )
+from core.mod_operations import mod_operations
 from core.recipes import (
     Recipe,
     clean_relative_path,
@@ -78,7 +73,7 @@ def resolve_piece_root(staging: str, root: str) -> str | None:
 
 def discard_pieces(root: str, staged: Sequence[StagedPiece]) -> None:
     for piece in staged:
-        discard_staged(root, piece.staged_id)
+        mod_operations().discard_staged(root, piece.staged_id)
 
 
 def stage_recipe(
@@ -90,8 +85,6 @@ def stage_recipe(
     progress: Progress | None = None,
 ) -> list[StagedPiece]:
     """Stage every piece from the chosen files; on failure nothing stays staged."""
-    from core.game_mods_staging import hash_file, stage_archive, stage_folder
-
     if len(files) != len(recipe.pieces):
         raise ModError("Choose a file for every piece of the recipe.")
     staged: list[StagedPiece] = []
@@ -101,19 +94,21 @@ def stage_recipe(
             source_size = 0
             source_sha256 = ""
             if os.path.isdir(path):
-                staged_id = stage_folder(root, path, cancel=cancel, bytes_cb=progress)
+                staged_id = mod_operations().stage_folder(
+                    root, path, cancel=cancel, bytes_cb=progress
+                )
             else:
                 # One read gives the size and hash the mod records and the
                 # check against the recipe's values.
-                source_size, source_sha256 = hash_file(
-                    path, cancel=cancel, bytes_cb=progress
+                source_size, source_sha256 = mod_operations().hash_file(
+                    root, path, cancel=cancel, bytes_cb=progress
                 )
                 problem = picked_file_problem(
                     piece, path, size=source_size, sha256=source_sha256
                 )
                 if problem:
                     raise ModError(f"{piece.name}: {problem}")
-                staged_id = stage_archive(
+                staged_id = mod_operations().stage_archive(
                     root,
                     path,
                     password=piece.password,
@@ -122,7 +117,7 @@ def stage_recipe(
                 )
             mod_root = resolve_piece_root(staging_dir(root, staged_id), piece.root)
             if mod_root is None:
-                discard_staged(root, staged_id)
+                mod_operations().discard_staged(root, staged_id)
                 raise ModError(
                     f'{piece.name}: the folder "{piece.root}" is not in {os.path.basename(path)}.'
                 )
@@ -147,11 +142,13 @@ def recipe_preview(
     root: str, recipe: Recipe, staged: Sequence[StagedPiece]
 ) -> dict[str, object]:
     """One preview row per piece and the recipe's launch options."""
-    state = read_state(root)
+    state = mod_operations().read_state(root)
     rows: list[dict[str, object]] = []
     for item in staged:
         piece = recipe.pieces[item.index]
-        preview = build_preview(root, item.staged_id, item.mod_root, item.target, state)
+        preview = mod_operations().build_preview(
+            root, item.staged_id, item.mod_root, item.target, state
+        )
         rows.append(
             {
                 "name": piece.name,
@@ -194,7 +191,7 @@ def apply_staged_recipe(
     try:
         for item in staged:
             piece = recipe.pieces[item.index]
-            mod = add_staged_mod(
+            mod = mod_operations().add_staged_mod(
                 root,
                 game_id,
                 item.staged_id,
@@ -204,22 +201,21 @@ def apply_staged_recipe(
                 made_for=made_for,
                 source=item.source or piece.file.name,
                 added_at=added_at,
-                enable=False,
                 source_size=item.source_size,
                 source_sha256=item.source_sha256,
                 recipe=RecipeRef(recipe.id, recipe.name),
             )
             added.append(mod.id)
-        state = read_state(root)
+        state = mod_operations().read_state(root)
         mods = [
             replace(mod, enabled=True) if mod.id in added else replace(mod)
             for mod in state.mods
         ]
-        _ = change_mods(root, game_id, mods)
+        _ = mod_operations().change_mods(root, game_id, mods)
     except BaseException:
         for mod_id in reversed(added):
             try:
-                _ = remove_mod(root, game_id, mod_id)
+                _ = mod_operations().remove_mod(root, game_id, mod_id)
             except (ModError, OSError):
                 pass
         discard_pieces(root, [item for item in staged if item.staged_id not in added])
@@ -259,7 +255,7 @@ def make_recipe(
         new_recipe_id,
     )
 
-    state = read_state(root)
+    state = mod_operations().read_state(root)
     wanted = set(mod_ids)
     chosen = [mod for mod in state.mods if mod.id in wanted]
     if not chosen:

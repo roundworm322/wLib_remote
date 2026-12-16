@@ -27,6 +27,7 @@ from core.downloads.manager import DownloadManager, Resolve
 from core.downloads.queue import (
     BROWSER_KIND,
     MOD_PURPOSE,
+    NAS_KIND,
     READY,
     DownloadQueue,
     QueueJob,
@@ -505,13 +506,20 @@ class UpdateDownloads:
         replaces: str | None = None,
         *,
         mod: bool = False,
+        on_nas: object = None,
     ) -> QueueJob:
         """Add the chosen mirror to the download queue; it resolves at once.
+
+        `on_nas` True hands the download to the remote worker, False keeps
+        it on this device, None follows the setting.
 
         `mod` makes a mod download (core/game_mods.py): it may run beside the
         game's own download and is added as a mod when it is ready.
         """
+        from core.downloads.nas import NasContext
         from core.downloads.workers import HostContext
+        from core.remote.settings import runs_on_worker
+        from core.remote.protocol import WorkerError
 
         if self.queue is None:
             raise DownloadError("Downloads are not ready yet")
@@ -534,13 +542,19 @@ class UpdateDownloads:
             source["purpose"] = MOD_PURPOSE
         if masked_download_site(url) == "f95":
             source["f95_handoff"] = True
+        try:
+            nas = runs_on_worker(on_nas, host)
+        except WorkerError as exc:
+            raise DownloadError(str(exc)) from exc
+        if nas:
+            source["engine"] = "host"
         return self.queue.add(
-            "host",
+            NAS_KIND if nas else "host",
             game_id,
             str(game.get("title") or ""),
             link.version,
             source,
-            HostContext(resolve),
+            NasContext(resolve=resolve) if nas else HostContext(resolve),
             replaces=replaces,
         )
 

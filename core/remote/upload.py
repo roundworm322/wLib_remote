@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Send an archive on this device to the remote worker through the share.
+
+Without this, an archive this device downloaded (DLsite, a browser download,
+a download kept on this device) installs here, and every file it unpacks
+crosses the network on its own: thousands of small writes over NFS. Instead
+the archive crosses once, as one stream, into a staging folder of the
+library folder (`.wlib-staging-upload-<random>`), and the worker installs
+it from there like an archive of its own.
+
+No copy outlives its install:
+
+- while this device copies, the folder is marked live (StagingHeartbeat);
+  a failed or cancelled copy is removed at once;
+- the worker takes the folder over with the job (POST /v1/jobs/place
+  "upload"), keeps it live and removes it when the job ends, however it
+  ends; a refused job's copy is removed here;
+- a copy whose device or worker stopped is an ordinary leftover staging
+  folder: the next install into that library folder (on any device or the
+  worker), and the worker's hourly sweep, remove it once it is no longer
+  live.
+
+The archive on this device stays unless the user ticked "Delete the
+archive": then it is deleted after a successful install.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+
+from core.archive_install import (
+    UPLOAD_PREFIX,
+    ArchiveInstallError,
+    InstallCancelled,
+    InstallContext,
+    StagingHeartbeat,
+    cleanup_staging_dir,
+    create_staging_dir,
+    ensure_free_space,
+)
+from core.archive_volumes import volume_set
+from core.remote.protocol import str_list, within
+
+COPY_STAGE = "copying to the NAS"
+_CHUNK = 4 * 1024 * 1024
+
+
+@dataclass
+class CopiedArchive:
+    # The copy folder in the library folder, and the archive inside it.
+    folder: str
+    archive: str
+    # The archive's parts on this device.
+    originals: list[str] = field(default_factory=list)
+    heartbeat: StagingHeartbeat | None = None
+
+    def hand_over(self) -> None:
+        """The worker took the folder: it keeps it live from now on."""
+        if self.heartbeat is not None:
+            self.heartbeat.stop(remove=False)
+            self.heartbeat = None
+
+    def discard(self) -> None:
+        """Remove the copy (the worker did not take it)."""
+        if self.heartbeat is not None:
+            self.heartbeat.stop()
+            self.heartbeat = None
+        cleanup_staging_dir(self.folder)
+
+
+def parts_to_copy(
+    info: Mapping[str, object],
+    *,
+    archive_path: str,
+    library_folder: str,
+    context: InstallContext,
+    source_kind: str,
+) -> list[str]:
+    """The archive's parts to copy for a worker install; [] to install here.
+
+    Copies when the worker serves the library folder (and the previous
+    version) but cannot read the archive, which is a file on this device.
+    """
+    if source_kind != "archive":
+        return []  # A torrent folder here installs here.
+    served = str_list(info.get("served_folders"))
+    if not within(library_folder, served):
+        return []
+    game = context.game or {}
+    paths = [str(game.get("exe_path") or "")]
+    paths.extend(str(t.get("exe_path") or "") for t in context.targets)
+    if not all(not p.strip() or within(p, served, strictly=True) for p in paths):
+        return []
+    if not os.path.isfile(archive_path):
+        return []
+    volumes = volume_set(archive_path)
+    parts = list(volumes.parts) if volumes is not None else [archive_path]
+    if not all(os.path.isfile(part) for part in parts):
+        return []  # A missing part: the install reports it as it would here.
+    # The chosen part first: its name is the archive the worker installs.
+    return [archive_path, *[p for p in parts if p != archive_path]]
+
+
+def copy_archive(
+    parts: Sequence[str],
+    library_folder: str,
+    *,
+    progress_cb: Callable[[str], None] | None = None,
+    bytes_cb: Callable[[int, int], None] | None = None,
+    cancel: threading.Event | None = None,
+) -> CopiedArchive:
+    """Copy `parts` (the archive first) into a new copy folder in the library
+    folder. Raises InstallCancelled or ArchiveInstallError with nothing left."""
+    try:
+        total = sum(os.path.getsize(part) for part in parts)
+    except OSError as exc:
+        raise ArchiveInstallError(f"Could not read the archive: {exc}") from exc
+    ensure_free_space(library_folder, total)
+    if progress_cb is not None:
+        try:
+            progress_cb(COPY_STAGE)
+        except Exception:
+            pass
+    try:
+        folder = create_staging_dir(library_folder, prefix=UPLOAD_PREFIX)
+    except OSError as exc:
+        raise ArchiveInstallError(
+            f"Could not copy the archive to the NAS: {exc}"
+        ) from exc
+    copied = CopiedArchive(
+        folder=folder,
+        archive=os.path.join(folder, os.path.basename(parts[0])),
+        originals=list(parts),
+        heartbeat=StagingHeartbeat(folder),
+    )
+    done = 0
+    try:
+        for part in parts:
+            target = os.path.join(folder, os.path.basename(part))
+            with open(part, "rb") as source, open(target, "xb") as sink:
+                while chunk := source.read(_CHUNK):
+                    if cancel is not None and cancel.is_set():
+                        raise InstallCancelled()
+                    _ = sink.write(chunk)
+                    done += len(chunk)
+                    if bytes_cb is not None:
+                        try:
+                            bytes_cb(done, total)
+                        except Exception:
+                            pass
+    except InstallCancelled:
+        copied.discard()
+        raise
+    except OSError as exc:
+        copied.discard()
+        raise ArchiveInstallError(
+            f"Could not copy the archive to the NAS: {exc}"
+        ) from exc
+    except BaseException:
+        copied.discard()
+        raise
+    return copied

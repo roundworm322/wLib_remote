@@ -9,6 +9,8 @@ import {
 } from '@tabler/icons-vue';
 import {api, type DownloadOffer, type DownloadQueueJob, type DownloadRootStatus, type UpdateDownloadJob} from '../services/api';
 import {useUpdateDownloads} from '../composables/useUpdateDownloads';
+import {useBackgroundInstalls} from '../composables/useBackgroundInstalls';
+import {backgroundInstallPercent, backgroundInstallText} from '../utils/backgroundInstalls';
 import {gamesStore} from '../composables/useGamesStore';
 import DownloadRow from '../components/downloads/DownloadRow.vue';
 import DownloadSpeedSummary from '../components/downloads/DownloadSpeedSummary.vue';
@@ -27,6 +29,7 @@ import {SITE_SETTINGS_ROUTE} from '../utils/extensionSiteSettings';
 const router = useRouter();
 const downloads = useUpdateDownloads();
 const {jobs, queue, seeding, runningGames, loaded} = downloads;
+const {installs: backgroundInstalls} = useBackgroundInstalls();
 
 const offers = ref<DownloadOffer[]>([]);
 const downloadRoots = ref<DownloadRootStatus[]>([]);
@@ -53,7 +56,7 @@ const forecast = computed(() => queue.value && hasUnfinished.value ? forecastTex
 const hold = computed(() => queue.value && hasUnfinished.value ? holdText(queue.value.hold) : '');
 const freeBytes = computed(() => queue.value?.forecast.free ?? null);
 const missingRoots = computed(() => downloadRoots.value.filter((root) => !root.available));
-const empty = computed(() => loaded.value && !sections.value.length && !missingRoots.value.length);
+const empty = computed(() => loaded.value && !sections.value.length && !missingRoots.value.length && !backgroundInstalls.value.length);
 
 async function loadRoots() {
   try {
@@ -247,7 +250,7 @@ onBeforeUnmount(() => {
           <span>Downloads</span>
         </h2>
         <p class="text-sm pl-3" style="color: var(--text-secondary); border-left: 2px solid var(--brand)">
-          Game downloads and archives ready to install.
+          Game downloads, archives ready to install, and installs running in the background.
         </p>
       </div>
       <div class="flex flex-wrap gap-2">
@@ -326,6 +329,30 @@ onBeforeUnmount(() => {
           <IconAlertTriangle v-if="forecast.warning" class="w-4 h-4 shrink-0 mt-0.5" />{{ forecast.text }}
         </p>
       </template>
+
+      <section v-if="backgroundInstalls.length" aria-labelledby="section-installing" data-testid="section-installing">
+        <h3 id="section-installing" class="text-sm font-semibold mb-2 uppercase tracking-wide" style="color: var(--text-secondary)">Installing</h3>
+        <ul class="space-y-2">
+          <li v-for="install in backgroundInstalls" :key="install.id" class="plain-row" data-testid="background-install">
+            <p class="font-semibold truncate" style="color: var(--text-primary)">{{ install.title || 'A game' }}</p>
+            <p class="text-xs mt-0.5" :style="{ color: install.waiting ? 'var(--warning-text)' : 'var(--text-muted)' }" data-testid="background-install-state">{{ backgroundInstallText(install) }}</p>
+            <div
+              class="install-track mt-2"
+              role="progressbar"
+              :aria-label="`Installing ${install.title || 'a game'}`"
+              :aria-valuenow="backgroundInstallPercent(install) ?? undefined"
+              aria-valuemin="0"
+              aria-valuemax="100"
+            >
+              <span
+                class="install-fill"
+                :class="{ 'install-fill--busy animate-pulse': backgroundInstallPercent(install) === null }"
+                :style="{ width: `${backgroundInstallPercent(install) ?? 100}%` }"
+              ></span>
+            </div>
+          </li>
+        </ul>
+      </section>
 
       <div v-if="empty" class="empty" data-testid="downloads-empty">
         <IconDownload class="w-10 h-10 mx-auto mb-3" style="color: var(--text-muted)" />
@@ -422,6 +449,21 @@ onBeforeUnmount(() => {
   border-radius: 0.75rem;
   border: 1px dashed var(--border-hover);
 }
+.install-track {
+  display: block;
+  height: 0.375rem;
+  border-radius: 9999px;
+  overflow: hidden;
+  background: var(--bg-overlay);
+}
+.install-fill {
+  display: block;
+  height: 100%;
+  border-radius: 9999px;
+  background: var(--brand);
+  transition: width 0.4s ease;
+}
+.install-fill--busy { opacity: 0.45; }
 .plain-row {
   list-style: none;
   padding: 0.85rem 1rem;

@@ -522,6 +522,8 @@ export interface GameModsResponse extends ApiBasicResponse {
   restore_changed?: string[];
   status?: GameModStatus;
   path?: string;
+  /** The remote worker changes this game's mods on the NAS. */
+  on_nas?: boolean;
 }
 
 export interface GameModRestoreResponse extends ApiBasicResponse {
@@ -839,6 +841,8 @@ export interface MoveSummary {
   cancelled: number;
   failed: number;
   first_reason: string;
+  /** The first warning of a game that moved (absent from older backends). */
+  first_warning?: string;
 }
 export interface MoveCurrent {
   game_id: number;
@@ -965,6 +969,8 @@ export interface DownloadJobDetails {
   /** "", "awaiting_answer", "seeding" or "ended". */
   seed_state?: string;
   archive_path?: string;
+  /** The device that handed a NAS download over. */
+  device?: string;
   folder_path?: string;
   payload_kind?: "archive" | "folder" | "";
   installed?: boolean;
@@ -977,6 +983,8 @@ export interface DownloadJobSource { site?: DownloadSite; label?: string; sectio
 export interface DownloadQueueJob {
   job_id: string;
   kind: "host" | "torrent" | "browser";
+  /** The remote worker owns this download: it runs on the NAS, not here. */
+  on_nas?: boolean;
   game_id: number;
   game_wishlisted?: boolean;
   title: string;
@@ -1107,6 +1115,114 @@ export interface ArchiveInstallStatus {
   total: number;
   /** True until the new version starts moving into place. */
   cancellable?: boolean;
+  /** True while the remote worker on the NAS does the file work. */
+  on_worker?: boolean;
+}
+
+/** What the remote worker can download, asked when the picker opens. */
+export interface NasDownloads extends ApiBasicResponse {
+  configured?: boolean;
+  /** New downloads start on the NAS unless the user picks this device. */
+  default?: boolean;
+  /** "" when the worker has no downloads folder or did not answer. */
+  folder?: string;
+  hosts?: string[];
+  torrents?: boolean;
+  /** Also for mods of the asked game, whose mods are changed on the NAS. */
+  mods?: boolean;
+}
+/** Remote worker settings (this device only); the token itself never comes back. */
+export interface RemoteWorkerSettings extends ApiBasicResponse {
+  downloads?: boolean;
+  /** Mods of games on the NAS are changed there. */
+  mods?: boolean;
+  /** The install dialog offers Continue in background for installs on this device too. */
+  background_local?: boolean;
+  enabled?: boolean;
+  url?: string;
+  token_set?: boolean;
+  /** SHA-256 fingerprint of the worker's https certificate ("" = trust the system's CAs). */
+  cert_sha256?: string;
+}
+
+export interface RemoteWorkerSettingsInput {
+  downloads?: boolean;
+  /** Mods of games on the NAS are changed there. */
+  mods?: boolean;
+  /** The install dialog offers Continue in background for installs on this device too. */
+  background_local?: boolean;
+  enabled?: boolean;
+  url?: string;
+  token?: string;
+  clear_token?: boolean;
+  cert_sha256?: string;
+  /** A connection code from the worker: sets the token, the fingerprint and, when it has one, the address. */
+  code?: string;
+}
+
+export interface RemoteWorkerTestResult extends ApiBasicResponse {
+  /** Library folders that have another path on the worker. */
+  library_folders_renamed?: { here: string; there: string }[];
+  downloads?: { folder: string; hosts: string[]; torrents: boolean };
+  error_code?: string;
+  /** On a certificate error: the fingerprint the address presented, to compare with the worker's log. */
+  fingerprint?: string;
+  https?: boolean;
+  version?: string;
+  /** The worker runs another wLib version or build (it still works): "wLib 1.3.0, this app is 1.3.1". */
+  build_note?: string;
+  commit?: string;
+  served_folders?: string[];
+  /** Configured on the worker but not there now (a locked or unmounted share). */
+  unavailable_folders?: string[];
+  library_folders_served?: string[];
+  /** Library folders on a Linux SMB mount without closetimeo=0. */
+  slow_close_folders?: string[];
+  library_folders_local?: string[];
+  tools?: Record<string, string>;
+  /** Archives the worker cannot extract, one sentence each (a tool missing from its image). */
+  archive_gaps?: string[];
+}
+
+export interface BackgroundInstall {
+  /** "device" for the install whose dialog was closed, else the NAS job id. */
+  id: string;
+  title: string;
+  game_id: number | null;
+  on_nas: boolean;
+  stage: string;
+  done: number;
+  total: number;
+  /** The NAS does not answer now; wLib asks again every minute. */
+  waiting: boolean;
+}
+
+export interface BackgroundInstallsResponse extends ApiBasicResponse {
+  installs?: BackgroundInstall[];
+}
+
+/** Detail of the `wlib-background-install` window event: an install the NAS went on with ended. */
+export interface BackgroundInstallEnded {
+  title: string;
+  ok: boolean;
+  message: string;
+}
+
+export interface NasArchive {
+  path: string;
+  /** Path below its inbox folder. */
+  name: string;
+  folder: string;
+  size: number;
+  /** Unix seconds. */
+  modified: number;
+  parts: number;
+  complete: boolean;
+}
+
+export interface NasArchiveList extends ApiBasicResponse {
+  folders?: string[];
+  archives?: NasArchive[];
 }
 
 export interface DownloadOffer {
@@ -3953,13 +4069,16 @@ class ApiService {
   async closeUpdateDownloadLinks(gameId: number): Promise<ApiBasicResponse> {
     return this.invoke<ApiBasicResponse>("close_update_download_links", gameId);
   }
-  /** Adds the mirror to the download queue; `replaces` is a failed download's id. */
-  async startUpdateDownload(gameId: number, linkId: string, replaces: string | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
-    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_update_download", gameId, linkId, replaces);
+  /**
+   * Adds the mirror to the download queue; `replaces` is a failed download's id.
+   * `onNas`: true on the NAS, false on this device, null as set in Settings.
+   */
+  async startUpdateDownload(gameId: number, linkId: string, replaces: string | null = null, onNas: boolean | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
+    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_update_download", gameId, linkId, replaces, onNas);
   }
   /** A mirror of a mod build ("Get mod from thread"); it may run beside the game's own download. */
-  async startModDownload(gameId: number, linkId: string, replaces: string | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
-    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_mod_download", gameId, linkId, replaces);
+  async startModDownload(gameId: number, linkId: string, replaces: string | null = null, onNas: boolean | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
+    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_mod_download", gameId, linkId, replaces, onNas);
   }
   /** Opens a mod mirror in the browser and adds a mod browser row, also for an installed game. */
   async openModDownloadInBrowser(gameId: number, linkId: string, replaces: string | null = null): Promise<ApiBasicResponse & { job_id?: string }> {
@@ -3992,8 +4111,8 @@ class ApiService {
   async findRpdlTorrents(gameId: number, version = "", refresh = false): Promise<RpdlSearchResponse> {
     return this.invoke<RpdlSearchResponse>("find_rpdl_torrents", gameId, version, refresh);
   }
-  async startRpdlDownload(gameId: number, torrentId: number, version = "", replaces: string | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
-    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_rpdl_download", gameId, torrentId, version, replaces);
+  async startRpdlDownload(gameId: number, torrentId: number, version = "", replaces: string | null = null, onNas: boolean | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
+    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_rpdl_download", gameId, torrentId, version, replaces, onNas);
   }
   async saveRpdlTorrent(torrentId: number, folder: string): Promise<RpdlTorrentExportResponse> {
     return this.invoke<RpdlTorrentExportResponse>("save_rpdl_torrent", torrentId, folder);
@@ -4038,8 +4157,38 @@ class ApiService {
     return this.invoke<ArchiveInstallStatus>("get_archive_install_status");
   }
 
+  async getNasDownloads(gameId: number | null = null): Promise<NasDownloads> {
+    return this.invoke<NasDownloads>("get_nas_downloads", gameId);
+  }
+
+  async getRemoteWorker(): Promise<RemoteWorkerSettings> {
+    return this.invoke<RemoteWorkerSettings>("get_remote_worker");
+  }
+
+  async saveRemoteWorker(options: RemoteWorkerSettingsInput): Promise<RemoteWorkerSettings> {
+    return this.invoke<RemoteWorkerSettings>("save_remote_worker", options);
+  }
+
+  async testRemoteWorker(options: { url?: string; token?: string; cert_sha256?: string } = {}): Promise<RemoteWorkerTestResult> {
+    return this.invoke<RemoteWorkerTestResult>("test_remote_worker", options);
+  }
+
+  async listNasArchives(): Promise<NasArchiveList> {
+    return this.invoke<NasArchiveList>("list_nas_archives");
+  }
+
   async cancelArchiveInstall(): Promise<ApiBasicResponse> {
     return this.invoke<ApiBasicResponse>("cancel_archive_install");
+  }
+
+  /** The install dialog closes while the install runs; a desktop notification says how it ends. */
+  async backgroundArchiveInstall(): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("background_archive_install");
+  }
+
+  /** Installs running while no dialog shows them (closed dialog, or the NAS going on with one). */
+  async getBackgroundInstalls(): Promise<BackgroundInstallsResponse> {
+    return this.invoke<BackgroundInstallsResponse>("get_background_installs");
   }
 
   async findDownloadOffers(): Promise<DownloadOffersResponse> {

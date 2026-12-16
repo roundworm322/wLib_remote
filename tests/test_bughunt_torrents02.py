@@ -355,7 +355,8 @@ def test_a_crash_after_the_window_restarts_a_later_download(
 
     now[0] += torrents.RESTART_WINDOW + 100  # the crash window is over
     later = _active_job(supervisor, tmp_path, "later")
-    assert supervisor._spawn()  # a new download starts a helper  # pyright: ignore[reportPrivateUsage]
+    spawned = supervisor._spawn()  # pyright: ignore[reportPrivateUsage]
+    assert spawned  # a new download starts a helper
     _crash(supervisor)
 
     assert later.restarting and len(timers.delays) == delays + 1

@@ -280,6 +280,18 @@ class DownloadManager:
             address = job.url if _keep_address(job.host, job.url) else ""
             return job.snapshot(), address
 
+    def handoff(self, job_id: str) -> dict[str, str] | None:
+        """A resolved link for the remote worker to fetch; never saved or logged."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or not job.url:
+                return None
+            return {
+                "url": job.url,
+                "share_url": job.share_url,
+                "user_agent": job.user_agent,
+            }
+
     def restore_address(self, job_id: str, address: str) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)

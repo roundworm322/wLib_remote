@@ -84,6 +84,8 @@ class BrowserWorker:
     """Track an archive downloaded outside wLib without taking ownership of it."""
 
     kind = BROWSER_KIND
+    in_download_root = False
+    runs_elsewhere = False
 
     def prepare(self, job: QueueJob, context: object) -> None:
         _ = job, context
@@ -155,6 +157,8 @@ class TorrentContext:
 @final
 class TorrentWorker:
     kind = "torrent"
+    in_download_root = True
+    runs_elsewhere = False
 
     def __init__(
         self,
@@ -417,6 +421,8 @@ class HostContext:
 @final
 class HostWorker:
     kind = "host"
+    in_download_root = True
+    runs_elsewhere = False
 
     def __init__(
         self,

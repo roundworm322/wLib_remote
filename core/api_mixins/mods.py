@@ -165,9 +165,11 @@ class ModsMixin(ApiBase):
             _ = self._mod_jobs.pop(game_id, None)
 
     def _mod_state_payload(self, game_id: int, root: str) -> dict[str, object]:
-        from core.game_mods import mods_payload, read_state, restore_changed
+        from core.game_mods import mods_payload, restore_changed
+        from core.mod_operations import mod_operations
 
-        state = read_state(root)
+        ops = mod_operations()
+        state = ops.read_state(root)
         return {
             "success": True,
             "game_id": game_id,
@@ -175,12 +177,15 @@ class ModsMixin(ApiBase):
             "badge": state.badge,
             "restore_set": list(state.restore_set),
             "restore_changed": restore_changed(state),
+            "on_nas": ops.on_worker(root),
         }
 
     def get_game_mods(self, game_id: object = None) -> dict[str, object]:
         """The game's mod list. Repairs an unfinished change first."""
-        from core.game_mods import ModError, discard_all_staged, recover_root
+        from core.game_mods import ModError
+        from core.mod_operations import mod_operations
 
+        ops = mod_operations()
         found = self._mod_root(game_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
@@ -211,8 +216,7 @@ class ModsMixin(ApiBase):
         try:
             if repair:
                 try:
-                    _ = recover_root(root)
-                    discard_all_staged(root, keep=staged)
+                    ops.tidy(root, keep=staged)
                 finally:
                     self._release_mod_slot(coerced_id)
             payload = self._mod_state_payload(coerced_id, root)
@@ -223,8 +227,10 @@ class ModsMixin(ApiBase):
 
     def mark_game_mods_seen(self, game_id: object = None) -> dict[str, object]:
         """The Mods tab was opened: drop its badge."""
-        from core.game_mods import ModError, mark_seen
+        from core.game_mods import ModError
+        from core.mod_operations import mod_operations
 
+        ops = mod_operations()
         found = self._mod_root(game_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
@@ -232,7 +238,7 @@ class ModsMixin(ApiBase):
         if not self._hold_mod_slot(coerced_id, "seen"):
             return {"success": True}
         try:
-            mark_seen(root)
+            ops.mark_seen(root)
         except (ModError, OSError) as exc:
             return self._mod_error(exc)
         finally:
@@ -265,17 +271,10 @@ class ModsMixin(ApiBase):
         "password": archive password, "job_id": the ready mod download the
         archive came from}. The path is the mod, never the game folder.
         """
-        from core.game_mods import (
-            build_preview,
-            detect_mod_root,
-            game_folders,
-            preview_payload,
-            read_state,
-            staged_folder_list,
-            staging_dir,
-        )
-        from core.game_mods_staging import hash_file, stage_archive, stage_folder
+        from core.game_mods import preview_payload
+        from core.mod_operations import mod_operations
 
+        ops = mod_operations()
         found = self._mod_root(game_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
@@ -316,10 +315,12 @@ class ModsMixin(ApiBase):
             if kind == "file":
                 # Recipes match mod files by size and SHA-256.
                 self._set_mod_job_action(coerced_id, "check")
-                size, digest = hash_file(source_path, cancel=cancel, bytes_cb=progress)
+                size, digest = ops.hash_file(
+                    root, source_path, cancel=cancel, bytes_cb=progress
+                )
                 source_info = {"source_size": size, "source_sha256": digest}
                 self._set_mod_job_action(coerced_id, "inspect")
-                staged_id = stage_archive(
+                staged_id = ops.stage_archive(
                     root,
                     source_path,
                     password=password or "",
@@ -327,7 +328,7 @@ class ModsMixin(ApiBase):
                     bytes_cb=progress,
                 )
             else:
-                staged_id = stage_folder(
+                staged_id = ops.stage_folder(
                     root, source_path, cancel=cancel, bytes_cb=progress
                 )
             with self._status_lock:
@@ -342,17 +343,18 @@ class ModsMixin(ApiBase):
                         **job_info,
                     },
                 )
-            detection = detect_mod_root(staging_dir(root, staged_id), root)
+            detection = ops.detect_mod_root(root, staged_id)
             best = detection.best
             preview = (
                 preview_payload(
-                    build_preview(
-                        root, staged_id, best.root, best.target, read_state(root)
+                    ops.build_preview(
+                        root, staged_id, best.root, best.target, ops.read_state(root)
                     )
                 )
                 if best is not None
                 else None
             )
+            mod_folders, game_folders = ops.preview_folders(root, staged_id)
             stem = source_name
             if kind == "file":
                 stem = os.path.splitext(source_name)[0] or source_name
@@ -368,8 +370,8 @@ class ModsMixin(ApiBase):
                     for c in detection.candidates
                 ],
                 "preview": preview,
-                "mod_folders": staged_folder_list(root, staged_id),
-                "game_folders": game_folders(root),
+                "mod_folders": mod_folders,
+                "game_folders": game_folders,
             }
 
         return self._start_mod_job(coerced_id, "inspect", work, needs_closed_game=False)
@@ -389,8 +391,10 @@ class ModsMixin(ApiBase):
         self, game_id: object = None, staged_id: object = None, choice: object = None
     ) -> dict[str, object]:
         """Counts for another mod folder or target folder in the preview."""
-        from core.game_mods import ModError, build_preview, preview_payload, read_state
+        from core.game_mods import ModError, preview_payload
+        from core.mod_operations import mod_operations
 
+        ops = mod_operations()
         found = self._mod_root(game_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
@@ -410,7 +414,9 @@ class ModsMixin(ApiBase):
                 "error": "Choose the mod folder and the target folder.",
             }
         try:
-            preview = build_preview(root, staged[0], mod_root, target, read_state(root))
+            preview = ops.build_preview(
+                root, staged[0], mod_root, target, ops.read_state(root)
+            )
         except (ModError, OSError) as exc:
             return self._mod_error(exc)
         return {"success": True, "preview": preview_payload(preview)}
@@ -419,8 +425,9 @@ class ModsMixin(ApiBase):
         self, game_id: object = None, staged_id: object = None
     ) -> dict[str, object]:
         """The preview was cancelled: delete the extracted files."""
-        from core.game_mods import discard_staged
+        from core.mod_operations import mod_operations
 
+        ops = mod_operations()
         found = self._mod_root(game_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
@@ -430,7 +437,7 @@ class ModsMixin(ApiBase):
             return {"success": True}
         with self._status_lock:
             _ = self._mod_staged.pop(staged[0], None)
-        discard_staged(staged[1], staged[0])
+        ops.discard_staged(staged[1], staged[0])
         return {"success": True}
 
     def add_game_mod(
@@ -441,8 +448,10 @@ class ModsMixin(ApiBase):
         options: {"root", "target", "name", "made_for", "enable"}.
         """
         from core import database
-        from core.game_mods import add_staged_mod, mods_payload, read_state
+        from core.game_mods import mods_payload
+        from core.mod_operations import mod_operations
 
+        ops = mod_operations()
         found = self._mod_root(game_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
@@ -473,7 +482,7 @@ class ModsMixin(ApiBase):
         def work(
             _cancel: threading.Event, _progress: Callable[[int, int], None]
         ) -> dict[str, object]:
-            mod = add_staged_mod(
+            mod = ops.add_staged_mod(
                 root,
                 coerced_id,
                 staged_key,
@@ -483,7 +492,6 @@ class ModsMixin(ApiBase):
                 made_for=made_for,
                 source=source,
                 added_at=database.local_now_iso(),
-                enable=False,
                 source_size=_int(info.get("source_size")),
                 source_sha256=str(info.get("source_sha256") or ""),
             )
@@ -493,13 +501,11 @@ class ModsMixin(ApiBase):
             result: dict[str, object] = {"success": True, "mod_id": mod.id}
             if enable:
                 try:
-                    from core.game_mods import set_enabled
-
-                    _ = set_enabled(root, coerced_id, mod.id, True)
+                    _ = ops.set_enabled(root, coerced_id, mod.id, True)
                 except Exception as exc:
                     # The mod stays in the list, turned off.
                     result = {**self._mod_error(exc), "mod_id": mod.id, "added": True}
-            result["mods"] = mods_payload(read_state(root))
+            result["mods"] = mods_payload(ops.read_state(root))
             return result
 
         return self._start_mod_job(coerced_id, "add", work, needs_closed_game=enable)
@@ -560,8 +566,10 @@ class ModsMixin(ApiBase):
     def set_game_mod_enabled(
         self, game_id: object = None, mod_id: object = None, enabled: object = None
     ) -> dict[str, object]:
-        from core.game_mods import mods_payload, set_enabled
+        from core.game_mods import mods_payload
+        from core.mod_operations import mod_operations
 
+        ops = mod_operations()
         found = self._mod_root(game_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
@@ -572,7 +580,7 @@ class ModsMixin(ApiBase):
         def work(
             _cancel: threading.Event, _progress: Callable[[int, int], None]
         ) -> dict[str, object]:
-            state = set_enabled(root, coerced_id, mod_id, enabled)
+            state = ops.set_enabled(root, coerced_id, mod_id, enabled)
             return {"success": True, "mods": mods_payload(state)}
 
         return self._start_mod_job(coerced_id, "enable" if enabled else "disable", work)
@@ -580,8 +588,10 @@ class ModsMixin(ApiBase):
     def set_game_mod_order(
         self, game_id: object = None, order: object = None
     ) -> dict[str, object]:
-        from core.game_mods import mods_payload, set_order
+        from core.game_mods import mods_payload
+        from core.mod_operations import mod_operations
 
+        ops = mod_operations()
         found = self._mod_root(game_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
@@ -595,7 +605,7 @@ class ModsMixin(ApiBase):
         def work(
             _cancel: threading.Event, _progress: Callable[[int, int], None]
         ) -> dict[str, object]:
-            state = set_order(root, coerced_id, ids)
+            state = ops.set_order(root, coerced_id, ids)
             return {"success": True, "mods": mods_payload(state)}
 
         return self._start_mod_job(coerced_id, "order", work)
@@ -604,8 +614,10 @@ class ModsMixin(ApiBase):
         self, game_id: object = None, mod_id: object = None, fields: object = None
     ) -> dict[str, object]:
         """Change a mod's name or "Made for" version. No game file changes."""
-        from core.game_mods import ModError, update_details
+        from core.game_mods import ModError
+        from core.mod_operations import mod_operations
 
+        ops = mod_operations()
         found = self._mod_root(game_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
@@ -623,7 +635,7 @@ class ModsMixin(ApiBase):
 
             return {"success": False, "error_code": "game_busy", "error": MODS_BUSY}
         try:
-            mod = update_details(root, mod_id, name=name, made_for=made_for)
+            mod = ops.update_details(root, mod_id, name=name, made_for=made_for)
         except (ModError, OSError) as exc:
             return self._mod_error(exc)
         finally:
@@ -633,8 +645,10 @@ class ModsMixin(ApiBase):
     def remove_game_mod(
         self, game_id: object = None, mod_id: object = None
     ) -> dict[str, object]:
-        from core.game_mods import mods_payload, remove_mod
+        from core.game_mods import mods_payload
+        from core.mod_operations import mod_operations
 
+        ops = mod_operations()
         found = self._mod_root(game_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
@@ -645,7 +659,7 @@ class ModsMixin(ApiBase):
         def work(
             _cancel: threading.Event, _progress: Callable[[int, int], None]
         ) -> dict[str, object]:
-            state = remove_mod(root, coerced_id, mod_id)
+            state = ops.remove_mod(root, coerced_id, mod_id)
             return {"success": True, "mods": mods_payload(state)}
 
         return self._start_mod_job(coerced_id, "remove", work)
@@ -659,14 +673,10 @@ class ModsMixin(ApiBase):
         returns error_code "mods_changed_files" with their names; the
         interface asks, then calls again with confirmed=True.
         """
-        from core.game_mods import (
-            ModError,
-            mods_payload,
-            read_state,
-            restore_after_update,
-            restore_changed,
-        )
+        from core.game_mods import ModError, mods_payload, restore_changed
+        from core.mod_operations import mod_operations
 
+        ops = mod_operations()
         found = self._mod_root(game_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
@@ -674,7 +684,7 @@ class ModsMixin(ApiBase):
         if not isinstance(confirmed, bool):
             return {"success": False, "error": "The mod change is not valid."}
         try:
-            changed = restore_changed(read_state(root))
+            changed = restore_changed(ops.read_state(root))
         except ModError as exc:
             return self._mod_error(exc)
         if changed and not confirmed:
@@ -688,7 +698,7 @@ class ModsMixin(ApiBase):
         def work(
             _cancel: threading.Event, _progress: Callable[[int, int], None]
         ) -> dict[str, object]:
-            state = restore_after_update(root, coerced_id)
+            state = ops.restore_after_update(root, coerced_id)
             return {"success": True, "mods": mods_payload(state)}
 
         return self._start_mod_job(coerced_id, "restore", work)

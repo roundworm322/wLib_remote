@@ -93,7 +93,8 @@ export function sectionHeading(section: DownloadSection, queue?: Pick<DownloadQu
 const HOST_NAMES: Record<string, string> = { pixeldrain: "Pixeldrain", mega: "MEGA", buzzheavier: "Buzzheavier", gofile: "Gofile" };
 
 /** "RPDL torrent", or the file host's name. */
-export function sourceLabel(job: Pick<DownloadQueueJob, "kind" | "source">): string {
+export function sourceLabel(job: Pick<DownloadQueueJob, "kind" | "source" | "on_nas">): string {
+  if (job.on_nas) return `${sourceLabel({ kind: job.kind, source: job.source })} on the NAS`;
   if (job.kind === "torrent") return "RPDL torrent";
   const host = (job.source.host ?? "").toLowerCase();
   const label = HOST_NAMES[host] ?? (job.source.host || "File host");
@@ -135,7 +136,8 @@ export function stateText(job: DownloadQueueJob): string {
       if (stage === "verifying") return job.kind === "host" && job.bytes_done === 0 ? "Checking the file" : "Verifying archive";
       if (job.details.hint) return job.details.hint;
       const percent = percentOf(job);
-      return percent === null ? "Downloading" : `Downloading ${percent}%`;
+      const where = job.on_nas ? " on NAS" : "";
+      return percent === null ? `Downloading${where}` : `Downloading${where} ${percent}%`;
     }
     case "paused": {
       const percent = percentOf(job);
@@ -311,6 +313,12 @@ export type RowAction = "pause" | "resume" | "now" | "up" | "down" | "top" | "re
 
 /** The actions a download offers in its state. */
 export function rowActions(job: DownloadQueueJob): RowAction[] {
+  if (job.on_nas) {
+    // The worker has its own order and slots; a hand-over in progress only ends.
+    if (job.state === "preparing") return ["remove"];
+    if (job.state === "queued" || job.state === "running") return ["pause", "remove"];
+    if (job.state === "paused") return ["resume", "remove"];
+  }
   switch (job.state) {
     case "running":
       return ["pause", "remove"];
@@ -342,7 +350,7 @@ export function totalTimeLeft(jobs: DownloadQueueJob[], speed: number): number |
   if (speed <= 0) return null;
   let remaining = 0;
   for (const job of jobs) {
-    if (job.kind === "browser") continue;
+    if (job.kind === "browser" || job.on_nas) continue;
     if (!["running", "queued", "preparing", "retry_wait", "held"].includes(job.state)) continue;
     if (!job.bytes_total) return null;
     remaining += Math.max(0, job.bytes_total - job.bytes_done);
@@ -381,7 +389,8 @@ export function gameDownloadStatus(job: DownloadQueueJob | undefined): string {
   switch (job.state) {
     case "running": {
       const percent = percentOf(job);
-      return percent === null ? "Downloading" : `Downloading ${percent}%`;
+      const where = job.on_nas ? " on NAS" : "";
+      return percent === null ? `Downloading${where}` : `Downloading${where} ${percent}%`;
     }
     case "preparing":
     case "queued":
@@ -568,3 +577,9 @@ export function addedNotice(title: string, waitsForGame: boolean): string {
     ? `${name} was added to Downloads. It starts when the game closes.`
     : `${name} was added to Downloads.`;
 }
+
+/** Whether the NAS can take the picked download (a file host, or a torrent). */
+export const nasCanDownload = (
+  nas: { hosts?: string[]; torrents?: boolean } | null,
+  pick: { torrent: boolean; host?: string | undefined },
+): boolean => pick.torrent ? nas?.torrents === true : !!pick.host && (nas?.hosts ?? []).includes(pick.host.toLowerCase());

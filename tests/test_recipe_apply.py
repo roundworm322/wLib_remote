@@ -18,6 +18,7 @@ from core import recipe_apply, recipes
 from core.api import Api
 from core.database import add_game, get_game, init_db, update_game, update_setting
 from core.host_platform import get_recipes_dir
+from core.mod_operations import mod_operations
 
 RECIPE_ID = "0b6a9f4e-3c1d-4b8a-9e2f-6d5c4b3a2190"
 
@@ -265,7 +266,7 @@ def test_a_failure_in_the_second_piece_leaves_the_game_as_before(env, monkeypatc
     ]
     assert _wait(api, game_id)["success"]
 
-    real_add = recipe_apply.add_staged_mod
+    real_add = mod_operations().add_staged_mod
     calls: list[str] = []
 
     def failing_add(*args, **kwargs):
@@ -274,7 +275,7 @@ def test_a_failure_in_the_second_piece_leaves_the_game_as_before(env, monkeypatc
             raise gm.ModError("disk full")
         return real_add(*args, **kwargs)
 
-    monkeypatch.setattr(recipe_apply, "add_staged_mod", failing_add)
+    monkeypatch.setattr(mod_operations(), "add_staged_mod", failing_add)
     assert api.apply_recipe(game_id, RECIPE_ID, {"step": "apply", "launch": {}})[
         "success"
     ]
@@ -298,7 +299,7 @@ def test_a_failure_while_turning_on_undoes_the_added_mods(env, monkeypatch):
     def failing_change(*_args, **_kwargs):
         raise gm.ModError("could not turn on")
 
-    monkeypatch.setattr(recipe_apply, "change_mods", failing_change)
+    monkeypatch.setattr(mod_operations(), "change_mods", failing_change)
     assert api.apply_recipe(game_id, RECIPE_ID, {"step": "apply", "launch": {}})[
         "success"
     ]
