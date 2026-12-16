@@ -1,251 +1,116 @@
 <p align="center">
-  <img src="docs/readme/wordmark.svg" alt="wLib" width="196">
+  <img src="icon.svg" alt="wLib Logo" width="120" />
+</p>
+
+<h1 align="center">wLib with a remote worker</h1>
+
+<p align="center">
+  <b>wLib for a game library on a NAS: installs, updates, mods and downloads run next to the storage</b>
 </p>
 
 <p align="center">
-  <strong>An open-source game manager for F95Zone and LewdCorner</strong><br>
-  Update your games and keep your saves on Linux, Windows and Steam Deck.
+  <a href="https://github.com/kirin-3/wLib"><img src="https://img.shields.io/badge/fork%20of-kirin--3%2FwLib-0969DA.svg?logo=github&amp;logoColor=white" alt="A fork of kirin-3/wLib" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3%2B-blue.svg" alt="License: GPLv3 or later" /></a>
+  <img src="https://img.shields.io/badge/app-Linux%20%7C%20Windows-lightgrey.svg" alt="App: Linux and Windows" />
+  <img src="https://img.shields.io/badge/worker-Docker%20%7C%20systemd-2496ED.svg" alt="Worker: Docker or systemd" />
+  <img src="https://img.shields.io/badge/storage-NFS%20%7C%20SMB-orange.svg" alt="Storage: NFS or SMB" />
+  <img src="https://img.shields.io/badge/python-3.12+-yellow.svg" alt="Python 3.12+" />
 </p>
 
 <p align="center">
-  <a href="https://github.com/kirin-3/wLib/releases/latest"><strong>Download wLib</strong></a> ·
-  <a href="#installing">Install</a> ·
   <a href="#features">Features</a> ·
-  <a href="https://github.com/kirin-3/wLib/wiki/Getting-Started">Getting started</a> ·
-  <a href="https://github.com/kirin-3/wLib/wiki">User guide</a> ·
-  <a href="https://github.com/users/kirin-3/projects/2">Roadmap</a>&nbsp;·&nbsp;<a href="https://thekirin.net/discord">Discord</a>
+  <a href="#setting-it-up">Set up</a> ·
+  <a href="#how-it-relates-to-wlib">wLib</a> ·
+  <a href="worker/README.md">Worker guide</a> ·
+  <a href="docs/remote-worker.md">Developer docs</a> ·
+  <a href="https://github.com/kirin-3/wLib#readme">wLib's own README</a>
 </p>
 
-![The wLib library with four updates marked in green on the game covers](docs/screenshots/library.png)
+---
 
-<p align="center">
-  No ads. No wLib account. Your library stays on your computer unless you turn on <a href="https://github.com/kirin-3/wLib/wiki/Sync-and-Backup">sync</a>.
-</p>
+This is [wLib](https://github.com/kirin-3/wLib), the open-source game manager for F95Zone, with one addition: an optional **remote worker** for a library kept on a NAS or a home server.
 
-## Installing
+Over a network share every file of a game crosses the network, often several times: the archive comes in, its files go out, the old version is read and deleted, and a mod rename checks both paths for each file. The remote worker is a small service that runs on the machine that holds the storage and does that work there. The app on each device keeps its own library and tells the worker what to do; game files do not cross the network.
 
-Pick a package from the [latest release](https://github.com/kirin-3/wLib/releases/latest). All builds are for x64.
+Without a worker set up, nothing changes: everything works as in wLib.
 
-| System | What to download |
-| --- | --- |
-| Linux | **AppImage** for most distros, or a `.tar.gz` archive |
-| Steam Deck | **Flatpak** or AppImage in Desktop Mode |
-| Debian, Ubuntu, Mint | `.deb` |
-| Fedora, openSUSE | `.rpm` |
-| Windows | **MSI installer** or portable `.zip` |
+**Highlights**
 
-On Arch, use `wlib-bin` from the AUR. On Nix, use the [flake](https://github.com/kirin-3/wLib/wiki/Installing#nixos-and-nix). See the [installation guide](https://github.com/kirin-3/wLib/wiki/Installing) for commands and optional tools.
-
-<details>
-<summary>Quick start for AppImage and Windows</summary>
-
-On Linux, open a terminal in the download folder and run this command. On Ubuntu 22.04 or newer, install `libfuse2` first.
-
-```bash
-chmod +x wLib-*.AppImage && ./wLib-*.AppImage
-```
-
-On Windows, run the installer or extract the portable archive to a folder you can write to and open `wLib.exe`. Windows may show a warning because the builds are unsigned. Each release includes SHA-256 checksums.
-
-</details>
+- **Installs at disk speed.** Archives extract on the NAS, the old version is removed there, and your saves and mods move across as usual. An archive on your device is copied to the share once, as one file.
+- **One library, many devices.** Every device uses the same worker and the same games. A game one device installs shows up as installed on the others, with its launch file.
+- **Downloads on the NAS.** Pixeldrain, MEGA, Buzzheavier and RPDL torrents can download straight onto the NAS, while your device sleeps or is off.
+- **Mods without the wait.** Turning a mod on or off renames its files on the NAS instead of over the network.
+- **Set up with one code.** The worker makes its own token and https certificate and logs a connection code; paste it in wLib and you are done.
+- **Measured.** With the library on NFS between two emulated machines, installs, updates and moves returned 2.5–4.5× sooner than in wLib alone, and the deletes wLib leaves for the background finished 5–12× sooner. Only an archive copied from the device still crosses the network. The [benchmarks](docs/remote-worker-benchmarks.md) give the setup and its limits.
+- **Safe when the NAS is away.** Work outside the NAS's folders never waits for it, and an install that loses the NAS finishes by itself when it comes back.
 
 ## Features
 
-### Organize your library
+### Remote worker
 
-Point wLib at a folder of games. It guesses each title, version and engine, then uses the local catalog to match folders to their threads offline. You can review the matches and correct them.
+- Install a new game or an update from an archive on your device, in a folder of the NAS, or in one of its **inbox folders** (a download manager's output folder), with **From NAS** in the install dialog.
+- Everything the install dialog does stays the same: password-protected and multi-part archives, launch file choice, save carry-over, mods kept across updates, the old version kept or removed.
+- Close the dialog or the app at any point: the install goes on on the NAS, and wLib adds the game to your library when it is done, at the next start too.
+- Move games between library folders on the NAS (a rename when they are on one filesystem), delete old versions, and measure folders for the **Storage** page there.
+- Works over **NFS** and **SMB**, with the library at another path on each device: wLib finds out which of its folders are the NAS's by itself. *Test connection* lists them and names an SMB mount that needs `closetimeo=0`.
 
-Already tracking games elsewhere? [Import your library](https://github.com/kirin-3/wLib/wiki/Sync-and-Backup#import-from-another-app) from F95Checker, Atlas, XLibrary, f69, Game-List, Playnite, F95zone Library or LewdCorner Launcher.
+### Downloads
 
-- **Smart collections** turn a filter into a tab that updates itself. Try one for installed RPG Maker games you haven’t started, then use **Random** to pick one from that tab.
-- **Unplayed update** finds games where the installed version differs from the one you last played. Open the **Journal** to see when you played each version and for how long.
-- **Bulk actions** let you tag a whole series, change launch settings or back up saves for several games at once. You can undo most edits with **Ctrl+Z**.
+- **Downloaded by: The NAS / This device** in the download dialog, with a default in Settings. The NAS downloads into its own downloads folder; this device into its own.
+- File hosts (Pixeldrain, MEGA, Buzzheavier) and RPDL torrents run on the NAS and land in its inbox, ready for **From NAS**. Torrents keep seeding by the rules you chose.
+- The **Downloads** page shows them with the others: pause, resume, remove and retry, from any device.
 
-<p align="center">
-  <img src="docs/screenshots/library-list.png" width="49%" alt="List view with versions, play status and ratings">
-  <img src="docs/screenshots/game-journal.png" width="49%" alt="A game’s play journal grouped by version">
-</p>
+### More than one device
 
-<details>
-<summary>Library views, filters and personal notes</summary>
+- One worker serves every device. Each keeps its own library database; sync works as in wLib.
+- Games other devices installed on the NAS are found at start and after a sync, with their launch files.
+- One install, move or mod change per game runs at a time, whichever device asked; other games install in parallel.
 
-- Switch between grid, list, compact and banner views. Choose a card size and whether animated covers play on hover, always or never.
-- Combine up to four filter groups with **OR**. Include or exclude tags, match any or all of them, and sort by recent activity or a rating weighted by review count.
-- Group games by series and put them in play order. Add custom statuses, colored tags, Markdown notes and PDF or text attachments.
-- Choose a light or dark theme, set an accent color, scale the interface from 80% to 150% and adjust text size separately.
+### Also without a worker
 
-[Library guide](https://github.com/kirin-3/wLib/wiki/Getting-Started#use-the-library) · [Compact view](docs/screenshots/library-compact.png) · [Banner view](docs/screenshots/library-banner.png) · [Appearance settings](docs/screenshots/settings-appearance.png)
+Two changes help on any device, with or without a NAS:
 
-</details>
+- **Continue in background** in the install dialog: the install goes on while you use the rest of wLib, the game being updated stays locked, and a notification says how it ended.
+- **RAR check:** wLib uses a 7-Zip for `.rar` only when it has the RAR codec, and unrar otherwise, so a 7-Zip without it no longer fails every compressed RAR file.
 
-### Discover games across eight sites
+### Security
 
-[Discover](https://github.com/kirin-3/wLib/wiki/Discover) combines listings from F95Zone, LewdCorner, DLsite, VNDB, Ryuugames, Steam, itch.io and Anime-Sharing. A game listed on several sites gets one card. Search by original title or developer, filter by tags, engine and rating, or hide games you already own. Open a card to preview screenshots.
+- Every request needs the worker's token (256 random bits); the connection code carries it with the address and the certificate's fingerprint, which the app pins.
+- The worker serves https with its own certificate, and refuses plain http off loopback.
+- It only writes inside the folders it serves, never opens a library database, and never logs a request body, so archive passwords and accounts stay out of its logs.
+- The token is the key to the whole library for anyone who can also reach the worker on your network. The worker listens only on your LAN (never forward its port), so a leaked code is not a way in from the internet; still keep it like a password, and make a new one with `python -m worker code --new` if it got anywhere else. The [privacy policy](PRIVACY.md) lists what goes to the worker and what it keeps.
 
-Waiting for a game to be finished? Put it on your **Wishlist** and wLib can notify you when it’s marked complete. You can also track abandoned or on-hold threads, choose which site supplies a game’s details and turn off sites you don’t use.
+## Setting it up
 
-### Update games without starting over
+You need a NAS or server that holds the library and runs Docker (or Python 3.12 with systemd), and the library shared with your devices over NFS or SMB.
 
-Check the whole library on demand or on a schedule. Click the green **Update** tag on a cover to [choose a build](https://github.com/kirin-3/wLib/wiki/Updates-and-Downloads). Skip a release if you’d rather wait for the next one.
+1. Share the library so every device reaches it as the same user (`all_squash` on NFS, `force user` on SMB).
+2. Build the worker image from this repository and start it with the compose file in `worker/`.
+3. Copy the connection code from the worker's log, and paste it in wLib, **Settings > Remote worker**.
 
-<p align="center">
-  <img src="docs/screenshots/updates.png" width="49%" alt="Updates showing installed and available versions">
-  <img src="docs/screenshots/downloads.png" width="49%" alt="Downloads with two games in progress and one queued">
-</p>
+The [worker guide](worker/README.md) has every step, the settings, and what each feature needs. The [developer docs](docs/remote-worker.md) explain how the code fits together, and how to try it on one machine without a NAS.
 
-- **Downloads** puts file hosts, RPDL torrents and files you’re getting through your browser in one queue. Reorder downloads, cap their speed or pause them while you play or run on battery.
-- **Archive installs** work with ZIP, 7z, RAR and tar, including multipart and password-protected builds. wLib can spot matching files in your Downloads folder and fill in passwords from the thread.
-- **After an update**, wLib moves your saves across and keeps your mods switched off. It shows which mods replace files the update changed so you can review them before turning them back on.
+## How it relates to wLib
 
-<details>
-<summary>File hosts, RPDL torrents and DLsite purchases</summary>
+This repository follows [kirin-3/wLib](https://github.com/kirin-3/wLib) and is meant to be offered back to it. All of wLib's features are here, unchanged: the library, Discover, updates and downloads, saves, mods and tools, launching through Wine or Proton, the Steam Deck mode, and sync. [wLib's own README](https://github.com/kirin-3/wLib#readme) and [user guide](https://github.com/kirin-3/wLib/wiki) describe them.
 
-The [browser extension](#browser-extension) reads thread links and separates full builds from compressed editions, episodes, patches and extras. Download directly from hosts such as MEGA, Pixeldrain and Buzzheavier, or open a mirror in your browser.
+- The worker joins wLib's code at a few hooks, and a device without a worker runs wLib's own code paths ([where it joins](docs/remote-worker.md#where-it-joins-wlibs-own-code)).
+- The app and the worker only need to speak the same protocol version; any wLib version that does works with any worker.
+- There are no release builds of this fork. Build the app as wLib's README explains, from this repository.
 
-**RPDL** torrents appear alongside thread links when the title and version match. Resume after restarting wLib, set a seeding time or ratio, or send the torrent to your own client’s watch folder.
-
-Sign in to **DLsite** on its own page to import your purchases and download them in wLib, including works split into several parts.
-
-</details>
-
-### Launch games on Linux, Windows and Steam Deck
-
-Choose a default executable for **Play** and keep alternate launch options for the same game. You can [set up each game](https://github.com/kirin-3/wLib/wiki/Launching-Games) separately, including commands to run before it starts and after it closes.
-
-- **Linux** runs native builds, Windows games through Wine or Proton via umu-launcher, and RPG Maker games through a dedicated Linux runner or EasyRPG Player.
-- **Windows** runs games directly, supports Java games and can use Locale Emulator for Japanese titles.
-- **Steam Deck** switches to TV mode in Gaming Mode. Navigate the whole app with a controller and use Steam’s on-screen keyboard. On Linux, [add games to Steam](https://github.com/kirin-3/wLib/wiki/Steam-and-Steam-Deck) and keep your wLib settings and playtime tracking.
-
-<p align="center">
-  <img src="docs/screenshots/game-launch.png" width="49%" alt="Launch settings for an individual game">
-  <img src="docs/screenshots/tv-mode.png" width="49%" alt="TV mode with a focused game and controller shortcuts">
-</p>
-
-**Sandboxing** uses bubblewrap on Linux and Sandboxie-Plus on Windows. If you enable it for a game and the sandbox can’t start, wLib refuses to launch that game. You can also block internet access per game.
-
-<details>
-<summary>Proton-GE, Winetricks, gamescope and the built-in HTML and Flash player</summary>
-
-On Linux, download Proton-GE, give a game its own Wine prefix and install missing runtimes, fonts or RPG Maker RTPs. You can also set a Japanese locale, launch custom tools and use Cheat Engine with Wine or Proton. Open Winecfg or Winetricks, choose X11 or Wayland, or set up GameMode, MangoHud and gamescope. wLib applies fixes for common RPG Maker and NW.js black screens automatically.
-
-On both platforms, the built-in player keeps separate saves for each HTML or Flash game and records playtime. Flash runs through Ruffle. wLib can use ffmpeg to convert videos that the player can’t play.
-
-</details>
-
-### Back up saves and manage mods
-
-Keep a copy of your saves before trying a different ending. When you restore a backup or import saves from another folder, wLib backs up your current saves first, then merges the files.
-
-Add [mods and patches](https://github.com/kirin-3/wLib/wiki/Game-Mods) from folders, archives or thread downloads. Reorder mods that replace the same file, switch them off to restore the original files, or share an **install recipe** with file names and checksums.
-
-| Engine | [Built-in tools](https://github.com/kirin-3/wLib/wiki/Saves-and-Game-Tools) |
-| --- | --- |
-| Ren’Py | Toggle the developer console or Universal Ren’Py Mod and extract `.rpa` archives. |
-| RPG Maker MV and MZ | Edit saves, decrypt assets and manage plugins. MZ also checks dependencies and load order. |
-| RPG Maker XP, VX and VX Ace | Extract RGSS archives and edit gold, items, actors, switches and variables. |
-| Unity | Manage BepInEx 5 or 6 with a backup. For Windows games, try the experimental Decensor tool. |
-
-<p align="center">
-  <img src="docs/screenshots/game-tools.png" width="49%" alt="RPG Maker tools and plugin switches">
-  <img src="docs/screenshots/sync.png" width="49%" alt="Library sync settings with Google Drive selected">
-</p>
-
-### Keep your library in sync
-
-[Export your library](https://github.com/kirin-3/wLib/wiki/Sync-and-Backup) to one JSON file or sync through a shared folder, Dropbox or Google Drive. Both support optional encryption. If you make changes on two computers, wLib asks how to handle them and keeps the last five local copies for recovery.
-
-**Collections, notes, ratings and playtime** follow you between computers. Game files, save backups, mods and per-game launch options stay on each device.
-
-### Free up disk space
-
-[Storage](https://github.com/kirin-3/wLib/wiki/Storage) shows how much room each game takes, including save backups, torrent data and Wine prefixes on Linux. Preview cleanup suggestions for old archives, caches and leftover files before confirming anything.
-
-You can also move games to another drive and let wLib update their paths, or uninstall a game and keep it on your wishlist.
-
-## How it compares
-
-With an empty library, **wLib 1.3.0 used about 170 MiB of RAM** at idle on Linux. The chart shows the median over four minutes for each app, measured on December 14–15, 2026.
-
-![Idle RAM on Linux in MiB. f69 10, wLib 170, LewdCorner Launcher 174, F95zone Library 201, Atlas 244, XLibrary 276 and F95Checker 286.](docs/readme/idle-memory.svg)
-
-[See the test method, app versions and CPU results](https://github.com/kirin-3/wLib/wiki/Performance-Comparison)
-
-<details>
-<summary>Compare features with other game managers</summary>
-
-Based on the December 2026 comparison for wLib 1.2.0. The Atlas comparison dates from November 2026.
-
-| | wLib | XLibrary | Atlas | F95Checker | F95zone Library |
-|---|---|---|---|---|---|
-| Source | Open, GPLv3+ | Closed | Open, GPLv3 | Open, GPLv3 | Closed |
-| Ads | No | Yes | No | No | Yes (sponsored spots) |
-| Platforms | Linux, Windows | Windows, Linux, macOS | Windows, Linux | Windows, Linux, macOS | Windows, Linux |
-| In-app update downloads | Yes | Yes | Yes | F95 Donor DDL only | No (installs a file you downloaded) |
-| Torrents (RPDL) | Yes | Yes | No | Opens in your torrent client | No |
-| Proton / umu-launcher | Yes | Yes | Manual | Manual | Yes |
-| Sandbox and per-game internet block | Yes | Yes (sandbox Windows only) | No | No | Partial (sandbox Windows only, internet block Linux only) |
-| Controller / Steam Deck UI | Yes | Yes | No | No | Yes |
-| Add games to Steam | Yes (Linux) | Yes | No | No | No |
-| Ren'Py and RPG Maker tools | Yes | No | No | No | Yes |
-| Save editor, RPG Maker plugin manager | Yes | No | No | No | Save editor only |
-| Mods and patches, with undo | Yes | Yes | No | No | No |
-| GameMode, MangoHud, Winetricks | Yes | No | No | No | Yes |
-| Cloud sync | Folder, Dropbox, Google Drive | Google Drive | No | No | No |
-| LewdCorner | Yes | Yes | Yes | No | No |
-| Steam and itch.io game data | Yes | Yes | Steam library only | No | No |
-| Browse the full catalog | Yes | Yes | Yes | No | Yes (sign-in needed) |
-| Import from other apps | 8 apps | 4 apps | 2 apps | None | 3 apps (+ CSV) |
-
-The [full comparison](https://github.com/kirin-3/wLib/wiki/Comparison) covers more apps and features wLib lacks, including machine translation and keeping multiple versions of a game.
-
-</details>
-
-## Browser extension
-
-Add a game to your library or wishlist straight from a thread in Chrome, Firefox, Brave or Edge. You can also import your F95Zone **Watched** and **Bookmarked** lists. The extension uses your browser’s sign-in to read thread links for downloads.
-
-In wLib, go to **Extension → Open Extension Folder**. [Install the extension for your browser](https://github.com/kirin-3/wLib/wiki/Browser-Extension) and approve the connection in wLib. Keep the app running while you use it.
-
-## Help and development
-
-The **What’s new** page shows release notes. You can [update wLib](https://github.com/kirin-3/wLib/wiki/Installing#update-wlib) directly from the app on Windows and with AppImage, DEB and RPM builds on Linux.
-
-- [Troubleshooting](https://github.com/kirin-3/wLib/wiki/Troubleshooting) covers startup crashes, blank windows and games that won’t launch.
-- [Report a bug](https://github.com/kirin-3/wLib/issues/new?template=bug_report.yml) with your OS, installation method and steps to reproduce it. You can copy a report from **Settings → Diagnostics**.
-- [Check the roadmap](https://github.com/users/kirin-3/projects/2), [explore the code](docs/README.md) or [contribute a change](CONTRIBUTING.md).
-
-<details>
-<summary>Build from source on Linux or Windows</summary>
+## Building from source
 
 You need Python 3.12, Node.js 22.12 or newer, and Git.
 
-**Linux**
-
 ```bash
-git clone https://github.com/kirin-3/wLib.git
-cd wLib
+git clone https://github.com/roundworm322/wLib_remote.git
+cd wLib_remote
 cd ui && npm ci && npm run build && cd ..
 ./wlib.sh
 ```
 
-`wlib.sh` sets up a virtual environment the first time you run it. GTK 3 and PyGObject are optional and add native desktop integration.
-
-**Windows (PowerShell)**
-
-```powershell
-git clone https://github.com/kirin-3/wLib.git
-Set-Location wLib
-uv sync --no-dev   # needs uv: https://docs.astral.sh/uv/
-Set-Location ui; npm ci; npm run build; Set-Location ..
-.\.venv\Scripts\python.exe main.py
-```
-
-Release packages are covered in [Build & Packaging](docs/build.md).
-
-</details>
+On Windows, follow [wLib's steps](https://github.com/kirin-3/wLib#building-from-source) in this repository's folder. The worker image builds with `docker build -f worker/Dockerfile .` from the repository root ([worker guide](worker/README.md#set-up)).
 
 ## License
 
-wLib is licensed under the [GNU General Public License v3.0 or later](LICENSE). The [privacy policy](PRIVACY.md) explains what wLib stores and sends.
-
-The Flatpak bundle includes [7-Zip](https://www.7-zip.org/) for `.7z` and `.rar` extraction, under the [GNU LGPL, BSD 3-clause license and unRAR restriction](https://www.7-zip.org/license.txt). Its license ships at `/app/share/licenses/7zip/License.txt`.
+wLib and the remote worker are licensed under the [GNU General Public License v3.0 or later](LICENSE). The [privacy policy](PRIVACY.md) explains what wLib and the worker store and send.
