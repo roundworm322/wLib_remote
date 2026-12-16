@@ -142,7 +142,7 @@ A worker and the app can run on one machine against two local folders. That is e
    WLIB_DATA_DIR=~/wlib-worker-test/app DEV_MODE=1 uv run python main.py
    ```
 
-4. In Settings → Library folders, add `~/wlib-worker-test/library`. In Settings → Remote worker, paste the code, turn the worker on and choose *Test connection*: it lists the library folder as served.
+4. In Settings → Library folders, add `~/wlib-worker-test/library`. In Settings → Remote worker, paste the code: the app tests the connection, turns *Use the remote worker* on and lists the library folder as served.
 5. Install the archive with *From NAS* in the install dialog, then update it, move it, add a mod and look at the Storage page. The worker's log shows each job.
 
 The device and the worker see the folder at the same path here. To try path translation (`shares.py`), give the app another path to the same folder, for example with `sudo mount --bind ~/wlib-worker-test/library /mnt/wlib-library`, and add `/mnt/wlib-library` as the library folder instead. To try the fallback, stop the worker: installs into another library folder run on the device, and installs into the served one fail with the reason.

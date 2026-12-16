@@ -1,34 +1,26 @@
 <p align="center">
-  <img src="icon.svg" alt="wLib Logo" width="120" />
-</p>
-
-<h1 align="center">wLib with a remote worker</h1>
-
-<p align="center">
-  <b>wLib for a game library on a NAS: installs, updates, mods and downloads run next to the storage</b>
+  <img src="docs/readme/wordmark.svg" alt="wLib" width="196">
 </p>
 
 <p align="center">
-  <a href="https://github.com/kirin-3/wLib"><img src="https://img.shields.io/badge/fork%20of-kirin--3%2FwLib-0969DA.svg?logo=github&amp;logoColor=white" alt="A fork of kirin-3/wLib" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3%2B-blue.svg" alt="License: GPLv3 or later" /></a>
-  <img src="https://img.shields.io/badge/app-Linux%20%7C%20Windows-lightgrey.svg" alt="App: Linux and Windows" />
-  <img src="https://img.shields.io/badge/worker-Docker%20%7C%20systemd-2496ED.svg" alt="Worker: Docker or systemd" />
-  <img src="https://img.shields.io/badge/storage-NFS%20%7C%20SMB-orange.svg" alt="Storage: NFS or SMB" />
-  <img src="https://img.shields.io/badge/python-3.12+-yellow.svg" alt="Python 3.12+" />
+  <strong>wLib with a remote worker, for a game library on a NAS</strong><br>
+  Installs, updates, mods and downloads run next to the storage, not over the network.
 </p>
 
 <p align="center">
+  <a href="https://github.com/roundworm322/wLib_remote/releases/latest"><strong>Download</strong></a> ·
+  <a href="#quick-start">Quick start</a> ·
   <a href="#features">Features</a> ·
-  <a href="#setting-it-up">Set up</a> ·
-  <a href="#how-it-relates-to-wlib">wLib</a> ·
   <a href="worker/README.md">Worker guide</a> ·
-  <a href="docs/remote-worker.md">Developer docs</a> ·
+  <a href="#how-it-relates-to-wlib">How it relates to wLib</a> ·
   <a href="https://github.com/kirin-3/wLib#readme">wLib's own README</a>
 </p>
 
----
+<p align="center">
+  A fork of <a href="https://github.com/kirin-3/wLib">kirin-3/wLib</a> · GPL-3.0-or-later · App for Linux and Windows · Worker in Docker or systemd · Storage over NFS or SMB
+</p>
 
-This is [wLib](https://github.com/kirin-3/wLib), the open-source game manager for F95Zone, with one addition: an optional **remote worker** for a library kept on a NAS or a home server.
+This is [wLib](https://github.com/kirin-3/wLib), the open-source game manager for Linux and Windows that keeps your games from F95Zone, LewdCorner, DLsite, Steam, itch.io and other sites in one library, with one addition: an optional **remote worker** for a library kept on a NAS or a home server.
 
 Over a network share every file of a game crosses the network, often several times: the archive comes in, its files go out, the old version is read and deleted, and a mod rename checks both paths for each file. The remote worker is a small service that runs on the machine that holds the storage and does that work there. The app on each device keeps its own library and tells the worker what to do; game files do not cross the network.
 
@@ -38,11 +30,37 @@ Without a worker set up, nothing changes: everything works as in wLib.
 
 - **Installs at disk speed.** Archives extract on the NAS, the old version is removed there, and your saves and mods move across as usual. An archive on your device is copied to the share once, as one file.
 - **One library, many devices.** Every device uses the same worker and the same games. A game one device installs shows up as installed on the others, with its launch file.
-- **Downloads on the NAS.** Pixeldrain, MEGA, Buzzheavier and RPDL torrents can download straight onto the NAS, while your device sleeps or is off.
+- **Downloads on the NAS.** Pixeldrain, MEGA, Buzzheavier and RPDL torrents can download straight onto the NAS, while your device sleeps or is off, and torrents seed there.
 - **Mods without the wait.** Turning a mod on or off renames its files on the NAS instead of over the network.
-- **Set up with one code.** The worker makes its own token and https certificate and logs a connection code; paste it in wLib and you are done.
+- **Set up with one code.** Fill in four values, start the container, and paste the connection code it logs into wLib. The worker makes its own token and https certificate.
 - **Measured.** With the library on NFS between two emulated machines, installs, updates and moves returned 2.5–4.5× sooner than in wLib alone, and the deletes wLib leaves for the background finished 5–12× sooner. Only an archive copied from the device still crosses the network. The [benchmarks](docs/remote-worker-benchmarks.md) give the setup and its limits.
 - **Safe when the NAS is away.** Work outside the NAS's folders never waits for it, and an install that loses the NAS finishes by itself when it comes back.
+
+## Quick start
+
+You need a NAS or home server that holds the game library, shares it with your devices over NFS or SMB, and runs Docker.
+
+**1. The app.** Download wLib with the remote worker from the [Releases](https://github.com/roundworm322/wLib_remote/releases) page, in the same formats as wLib: AppImage, deb, rpm, Flatpak or tar.gz for Linux, MSI or portable ZIP for Windows. It replaces wLib and keeps its library; without a worker it works exactly like wLib. Add the library share as a library folder (**Settings > Library**).
+
+**2. The worker.** On the NAS, in a new folder:
+
+```bash
+curl -fsSLo compose.yaml https://raw.githubusercontent.com/roundworm322/wLib_remote/master/worker/compose.example.yaml
+```
+
+```bash
+curl -fsSLo .env https://raw.githubusercontent.com/roundworm322/wLib_remote/master/worker/env.example
+```
+
+Open `.env` and fill in the four values at the top: the user and group that own the library (`stat -c '%u %g' /path/to/library` prints them), the NAS's IP address, and the library folder. Then:
+
+```bash
+docker compose up -d
+```
+
+**3. Connect.** `docker compose logs` shows a connection code (`wlib-worker:…`). Paste it in wLib, **Settings > Remote worker > Connection code**. wLib tests the connection, turns the worker on and lists the library folders it serves; a problem, such as a library the worker cannot write to, shows there with the fix.
+
+Every device in the house does step 3 with the same code. The [worker guide](worker/README.md) covers SMB, more folders, downloads into a folder of your own, Portainer and NAS container apps, running without Docker, and what to do when something does not work.
 
 ## Features
 
@@ -70,7 +88,7 @@ Without a worker set up, nothing changes: everything works as in wLib.
 
 Two changes help on any device, with or without a NAS:
 
-- **Continue in background** in the install dialog: the install goes on while you use the rest of wLib, the game being updated stays locked, and a notification says how it ended.
+- **Continue in background** in the install dialog: the install goes on while you use the rest of wLib, the game being updated stays locked, and a notification says how it ended. Installs on the NAS always offer it; for installs on the device, turn on **Continue in background for installs on this device** in **Settings > Remote worker**.
 - **RAR check:** wLib uses a 7-Zip for `.rar` only when it has the RAR codec, and unrar otherwise, so a 7-Zip without it no longer fails every compressed RAR file.
 
 ### Security
@@ -78,17 +96,7 @@ Two changes help on any device, with or without a NAS:
 - Every request needs the worker's token (256 random bits); the connection code carries it with the address and the certificate's fingerprint, which the app pins.
 - The worker serves https with its own certificate, and refuses plain http off loopback.
 - It only writes inside the folders it serves, never opens a library database, and never logs a request body, so archive passwords and accounts stay out of its logs.
-- The token is the key to the whole library for anyone who can also reach the worker on your network. The worker listens only on your LAN (never forward its port), so a leaked code is not a way in from the internet; still keep it like a password, and make a new one with `python -m worker code --new` if it got anywhere else. The [privacy policy](PRIVACY.md) lists what goes to the worker and what it keeps.
-
-## Setting it up
-
-You need a NAS or server that holds the library and runs Docker (or Python 3.12 with systemd), and the library shared with your devices over NFS or SMB.
-
-1. Share the library so every device reaches it as the same user (`all_squash` on NFS, `force user` on SMB).
-2. Build the worker image from this repository and start it with the compose file in `worker/`.
-3. Copy the connection code from the worker's log, and paste it in wLib, **Settings > Remote worker**.
-
-The [worker guide](worker/README.md) has every step, the settings, and what each feature needs. The [developer docs](docs/remote-worker.md) explain how the code fits together, and how to try it on one machine without a NAS.
+- The token is the key to the whole library for anyone who can also reach the worker on your network. The worker listens only on your LAN (never forward its port), so a leaked code is not a way in from the internet; still keep it like a password, and make a new one with `docker compose exec wlib-worker python -m worker code --new` if it got anywhere else. The [privacy policy](PRIVACY.md) lists what goes to the worker and what it keeps.
 
 ## How it relates to wLib
 
@@ -96,7 +104,7 @@ This repository follows [kirin-3/wLib](https://github.com/kirin-3/wLib) and is m
 
 - The worker joins wLib's code at a few hooks, and a device without a worker runs wLib's own code paths ([where it joins](docs/remote-worker.md#where-it-joins-wlibs-own-code)).
 - The app and the worker only need to speak the same protocol version; any wLib version that does works with any worker.
-- There are no release builds of this fork. Build the app as wLib's README explains, from this repository.
+- Releases carry the version of the wLib release they are based on, are built by wLib's own release workflow, and update themselves from this repository's releases. They ship wLib's signed browser extension, unchanged.
 
 ## Building from source
 
@@ -109,7 +117,7 @@ cd ui && npm ci && npm run build && cd ..
 ./wlib.sh
 ```
 
-On Windows, follow [wLib's steps](https://github.com/kirin-3/wLib#building-from-source) in this repository's folder. The worker image builds with `docker build -f worker/Dockerfile .` from the repository root ([worker guide](worker/README.md#set-up)).
+On Windows, follow [wLib's steps](https://github.com/kirin-3/wLib#building-from-source) in this repository's folder. To build the worker image yourself, see [Building the image](worker/README.md#building-the-image) in the worker guide.
 
 ## License
 
