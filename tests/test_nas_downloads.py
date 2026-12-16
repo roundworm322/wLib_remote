@@ -547,6 +547,10 @@ def _engine():
 
 @pytest.fixture
 def torrent_nas(tmp_path, monkeypatch):
+    # These run a real swarm over loopback, which finds no peers now and
+    # then on Windows runners; the worker's torrent engine runs on Linux only.
+    if sys.platform == "win32":
+        pytest.skip("the worker runs on Linux only")
     database.init_db()
     nas = Nas(tmp_path, monkeypatch)
 
