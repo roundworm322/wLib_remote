@@ -68,7 +68,7 @@ A separate `aur` job pushes the generated `wlib-bin` `PKGBUILD` and `.SRCINFO` t
 
 Versions follow the wLib release a fork is based on (`APP_VERSION`), with the same three-part tags. The fork's MSI has wLib's product codes: it replaces a wLib install of a lower version; uninstall wLib first to install the same version.
 
-The `worker-image` job builds `worker/Dockerfile` (x86_64, as the lock file covers) and, for tags, pushes `ghcr.io/<owner>/wlib-worker` as `X.Y.Z`, `X.Y` and, for tags without a suffix, `latest`. A new package on ghcr.io is private: set it to public once in the package's settings on GitHub, or nobody can pull it.
+The `worker-image` job builds `worker/Dockerfile` (x86_64, as the lock file covers) and, for tags, pushes `ghcr.io/<owner>/wlib-worker` as `X.Y.Z`, `X.Y` and, for tags without a suffix, `latest`. A new package on ghcr.io is private: set it to public once in the package's settings on GitHub, or nobody can pull it. Both steps are in `scripts/worker-image.sh`, which takes the base image from Amazon's or Google's mirror of Docker Hub when Docker Hub refuses the runner. When only the image of a release failed, run the **Remote Worker Image** workflow by hand with that release's tag (`release_tag`): it builds and pushes that tag's image without building the release again.
 
 ### In-app update inputs
 

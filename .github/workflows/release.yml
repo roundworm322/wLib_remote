@@ -629,45 +629,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Docker Hub can refuse a runner's pull (401), so the base image comes
-      # from Google's mirror of Docker Hub's official images when it does.
-      # The build then uses the local copy.
-      - name: Pull the base image
-        run: |
-          set -euo pipefail
-          BASE="$(awk '/^FROM / { print $2; exit }' worker/Dockerfile)"
-          for attempt in 1 2; do
-            if docker pull "$BASE"; then exit 0; fi
-            sleep 15
-          done
-          echo "::warning::Docker Hub refused $BASE; pulling it from mirror.gcr.io." >&2
-          docker pull "mirror.gcr.io/library/$BASE"
-          docker tag "mirror.gcr.io/library/$BASE" "$BASE"
-
+      # scripts/worker-image.sh takes the base image from a mirror of Docker
+      # Hub when Docker Hub refuses the runner.
       - name: Build
-        run: |
-          set -euo pipefail
-          docker build -f worker/Dockerfile \
-            --build-arg WLIB_BUILD_COMMIT="$GITHUB_SHA" \
-            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --label "org.opencontainers.image.description=wLib remote worker" \
-            --label "org.opencontainers.image.licenses=GPL-3.0-or-later" \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            -t wlib-worker:build .
+        run: scripts/worker-image.sh build . "$GITHUB_SHA" wlib-worker:build
 
-      # x.y.z and x.y for every tag; latest for stable tags (no suffix).
+      # x.y.z, and x.y and latest for stable tags. A failed push can be
+      # repeated for the same tag from the Remote Worker Image workflow.
       - name: Push to ghcr.io
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/wlib-worker"
-          VERSION="${GITHUB_REF_NAME#v}"
-          TAGS=("$VERSION")
-          if [[ "$VERSION" != *-* ]]; then TAGS+=("${VERSION%.*}" latest); fi
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          for tag in "${TAGS[@]}"; do
-            docker tag wlib-worker:build "$IMAGE:$tag"
-            docker push "$IMAGE:$tag"
-          done
+        run: scripts/worker-image.sh publish wlib-worker:build "$GITHUB_REF_NAME"
