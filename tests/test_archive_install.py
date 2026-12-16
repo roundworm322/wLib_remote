@@ -477,6 +477,43 @@ def test_staging_cleanup_and_stale(tmp_path):
     assert not stale.exists()
 
 
+def test_staging_in_use_elsewhere_is_left_alone(tmp_path):
+    import core.archive_install as ai
+
+    live = tmp_path / ".wlib-staging-live"
+    live.mkdir()
+    (live / "half-extracted.bin").write_text("x")
+    (tmp_path / ".wlib-staging-live.alive").write_text("")
+    crashed = tmp_path / ".wlib-staging-crashed"
+    crashed.mkdir()
+    crashed_beat = tmp_path / ".wlib-staging-crashed.alive"
+    crashed_beat.write_text("")
+    old = time.time() - ai.STAGING_LIVE_SECONDS - 60
+    os.utime(crashed_beat, (old, old))
+    assert cleanup_stale_staging(str(tmp_path)) == 1
+    # Another device (or the remote worker) is still extracting here.
+    assert (live / "half-extracted.bin").exists()
+    assert not crashed.exists() and not crashed_beat.exists()
+
+
+def test_install_keeps_its_staging_marked_live(tmp_path, monkeypatch):
+    import core.archive_install as ai
+
+    monkeypatch.setattr(ai, "STAGING_BEAT_SECONDS", 0.05)
+    staging = create_staging_dir(str(tmp_path))
+    beat = ai._StagingHeartbeat(staging)
+    marker = staging + ai.STAGING_ALIVE_SUFFIX
+    old = time.time() - ai.STAGING_LIVE_SECONDS - 60
+    os.utime(marker, (old, old))
+    deadline = time.monotonic() + 5
+    while os.stat(marker).st_mtime < old + 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert cleanup_stale_staging(str(tmp_path)) == 0
+    beat.stop()
+    assert not os.path.exists(marker)
+    assert cleanup_stale_staging(str(tmp_path)) == 1
+
+
 def test_free_space_check(monkeypatch, tmp_path):
     class _Usage:
         total = 100
@@ -2739,8 +2776,10 @@ def test_7z_listing_reports_tar_symlinks(tmp_path, monkeypatch):
 
 def test_install_same_folder_refuses_when_another_game_is_inside(tmp_path, monkeypatch):
     db = _isolated_db(tmp_path, monkeypatch)
+    import core.database as database
     from core.archive_install import ArchiveInstallError, install_archive
 
+    database.init_db()
     lib = tmp_path / "lib"
     dest = lib / "Game"
     nested = dest / "DLC"
@@ -4263,3 +4302,18 @@ def test_find_download_offers_includes_tarballs(tmp_path, monkeypatch):
         offers[0]["archive_version"]
     )
     assert offers[0]["guessed_title"] == "Eternum"
+
+
+def test_failed_install_leaves_no_live_marker(tmp_path, monkeypatch):
+    from core.archive_install import ArchiveInstallError, install_archive
+
+    _ = _isolated_db(tmp_path, monkeypatch)
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    broken = tmp_path / "broken.zip"
+    broken.write_bytes(b"PK\x03\x04 not really a zip")
+    with pytest.raises((ArchiveInstallError, OSError, ValueError)):
+        install_archive(
+            str(broken), library_folder=str(lib), pattern="{title}", title="G"
+        )
+    assert not [p for p in lib.iterdir() if p.name.endswith(".alive")]
