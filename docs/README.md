@@ -10,5 +10,6 @@ Welcome to the wLib developer documentation! These guides cover the shared Linux
 5. [Browser Extension API](extension_api.md) - Details on how the companion browser extension communicates with wLib.
 6. [Game Mods](game-mods.md) - Per-game mods: rename-only deploy, journal and recovery, adding mods, and mods across game updates.
 7. [Build & Packaging](build.md) - Linux release formats, Windows portable ZIP/MSI builds, signing, and platform CI verification.
+8. [Remote Worker](remote-worker.md) - The optional service next to a library on a NAS: where it joins wLib's own code, where work runs, its protocol and its files. Its [benchmarks](remote-worker-benchmarks.md) compare it with wLib alone over NFS.
 
 For source setup, platform-specific development commands, and running tests, see [CONTRIBUTING.md](../CONTRIBUTING.md). The [build guide](build.md#release-automation) also covers release automation across Linux and Windows. User-facing installs, the browser extension, and troubleshooting are in [README.md](../README.md); what wLib stores and syncs is in [PRIVACY.md](../PRIVACY.md).

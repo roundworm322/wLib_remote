@@ -93,6 +93,12 @@ At start, `ApiBase._recover_mod_changes()` runs `recover_pending_changes()` for 
 
 The Recipes section of the Mods tab applies, makes, imports, exports and deletes install recipes. Recipes reuse the staging, preview and mod change code above; see "Install recipes" in `docs/backend.md`.
 
+## Games on a NAS
+
+`core/remote/mods.py` has the functions of `core/game_mods.py` and `core/game_mods_staging.py` under the same names. The bridge and the install recipes call those: each runs on the remote worker when it serves the game's folder, and is the local function otherwise (`on_worker(root)`). `worker/mods.py` runs them there. See [Remote Worker](remote-worker.md) and "Mods" in [worker/README.md](../worker/README.md). `get_game_mods()` returns `on_nas`.
+
+`hash_file()`, `detect_mod_root()` and `preview_folders()` take the game folder first, which decides where they run. `tidy()` is the repair and the deletion of left-over previews in one. At start, `recover_pending_changes()` leaves the worker's games to a background thread; its notices arrive with the `wlib-mod-notices` event.
+
 ## Bridge and busy rules
 
 `get_game_mods`, `mark_game_mods_seen`, `get_game_mod_status`, `cancel_game_mod_job`, `inspect_mod_source`, `get_mod_preview`, `discard_mod_source`, `add_game_mod`, `set_game_mod_enabled`, `set_game_mod_order`, `update_game_mod`, `remove_game_mod`, `restore_mods_after_update`, `take_mod_notices` (`core/api_mixins/mods.py`), and `start_mod_download`, `open_mod_download_in_browser` (`core/api_mixins/downloads.py`).
@@ -130,6 +136,7 @@ An update of an additional launch target in another folder does not touch the mo
 
 ## Tests
 
+- `tests/test_remote_mods_same.py` and `tests/test_remote_recipes_same.py` run the bridge and recipe tests again with a worker serving the library; `tests/test_remote_mods.py` covers routing, failures, two devices and refused paths.
 - `tests/test_game_mods.py`: state files, planner, case, Ren'Py rule, executor failures at each step, recovery.
 - `tests/test_game_mods_add.py`: staging, root detection, preview, confirm, remove.
 - `tests/test_api_game_mods.py`: bridge, busy rules, startup recovery, scan skip.
