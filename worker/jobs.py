@@ -65,11 +65,23 @@ from worker.common import (
     mapping,
     optional_integer,
     optional_text,
+    permission_hint,
 )
 from worker.downloads import Downloads
 from worker.mods import ModJobs
 
 _log = logging.getLogger("wlib.worker")
+
+
+def _failure(exc: BaseException) -> dict[str, object]:
+    """A failed install's error fields, with what to change when the worker
+    was not allowed to write."""
+    payload = protocol.error_payload(exc)
+    hint = permission_hint(exc)
+    if hint:
+        payload["error"] = f"{payload['error']}. {hint}"
+    return payload
+
 
 _MARKER_RE = re.compile(re.escape(protocol.MARKER_PREFIX) + r"[0-9a-f]{32}")
 _JOB_ID_RE = re.compile(r"[0-9a-f]{32}")
@@ -235,6 +247,9 @@ class JobManager:
         # Library folders whose saved jobs were read.
         self._loaded: set[str] = set()
         self._staging_swept: float | None = None
+        # The last write check: (when, result). Each hello would otherwise
+        # create a file in every folder.
+        self._write_check: tuple[float, list[dict[str, str]]] | None = None
         self._load_new_folders()
 
     # -- requests ---------------------------------------------------------
@@ -249,9 +264,18 @@ class JobManager:
             "inbox": list(self.config.inboxes()),
             # Configured but not there now (a locked or unmounted share).
             "unavailable_folders": self.config.unavailable(),
+            # There, but the worker cannot create files in them (its uid).
+            "unwritable_folders": self.unwritable(),
             "tools": tools,
             "downloads": self.downloads.offer(),
         }
+
+    def unwritable(self) -> list[dict[str, str]]:
+        """config.unwritable(), checked at most every 30 seconds."""
+        now = self._clock()
+        if self._write_check is None or now - self._write_check[0] >= 30.0:
+            self._write_check = (now, self.config.unwritable())
+        return self._write_check[1]
 
     def locate(self, body: Mapping[str, object]) -> dict[str, object]:
         """Where an app put its marker file: a served folder or one directly
@@ -553,7 +577,7 @@ class JobManager:
                 if not isinstance(exc, ArchiveInstallError):
                     _log.exception("Placing job %s failed", job.id)
                 self.downloads.install_ended(request.archive_path, installed=False)
-                self._end(job, protocol.STATE_FAILED, error=protocol.error_payload(exc))
+                self._end(job, protocol.STATE_FAILED, error=_failure(exc))
                 return
             with self._lock:
                 job.placed = placed
@@ -589,7 +613,7 @@ class JobManager:
             except BaseException as exc:
                 _log.exception("Finishing job %s failed", job.id)
                 self.downloads.install_ended(placed.archive_path, installed=True)
-                self._end(job, protocol.STATE_FAILED, error=protocol.error_payload(exc))
+                self._end(job, protocol.STATE_FAILED, error=_failure(exc))
                 return
             if notes:
                 kept = str(result.get("kept_old_folder_reason") or "")

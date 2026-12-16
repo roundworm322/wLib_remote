@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# wLib remote worker. Copy this file and env.example (as .env) next to each
-# other on the machine that holds the library, fill in .env, then start it
-# with `docker compose up -d`. Nothing here needs editing for one library
-# folder; for more folders, add volumes and list them in WLIB_WORKER_FOLDERS.
+# wLib remote worker. Save this file as compose.yaml and env.example as .env
+# in one folder on the machine that holds the library, fill in the four
+# required values in .env, then run `docker compose up -d`. The connection
+# code for the apps is in `docker compose logs`.
+#
+# Every setting is in .env, with the worker's own variable names; nothing
+# here needs editing unless you add library folders or an inbox folder.
 services:
   wlib-worker:
-    # Built from a wLib checkout (see worker/Dockerfile).
-    image: local/wlib-worker:${WLIB_WORKER_TAG:?set WLIB_WORKER_TAG in .env}
-    # The uid:gid that owns the library files. With several devices, the
-    # NFS export squashes every device to this same uid (all_squash,
-    # anonuid, anongid), so files the worker creates stay writable for all.
+    # The published image; for one you built yourself, set WLIB_WORKER_IMAGE.
+    image: ${WLIB_WORKER_IMAGE:-ghcr.io/roundworm322/wlib-worker:latest}
+    # The owner of the library files (numeric), so that the files the worker
+    # makes stay writable for every device.
     user: "${WLIB_WORKER_UID:?set WLIB_WORKER_UID in .env}:${WLIB_WORKER_GID:?set WLIB_WORKER_GID in .env}"
     read_only: true
     tmpfs: ["/tmp:size=1g"]
@@ -19,42 +21,53 @@ services:
     # Published on one LAN address only; never forward this port on a router.
     ports: ["${WLIB_WORKER_ADDRESS:?set WLIB_WORKER_ADDRESS in .env}:${WLIB_WORKER_PORT:-7841}:7841"]
     environment:
-      # The worker makes its token and https certificate here on first start
-      # and logs the connection code for the apps (README, step 4).
+      # The token and https certificate, made on first start.
       WLIB_WORKER_STATE: /state
-      # The address in the connection code: where the devices reach the worker.
-      WLIB_WORKER_ADDRESS: ${WLIB_WORKER_ADDRESS}:${WLIB_WORKER_PORT:-7841}
-      # "false": do not log the connection code on first start.
-      WLIB_WORKER_LOG_CODE: ${WLIB_LOG_CODE:-true}
-      # Any path inside the container: the apps find out which of their folders it is.
-      WLIB_WORKER_FOLDERS: ${WLIB_LIBRARY_PATH:-/library}
-      # Optional: folders to install from with "From NAS" (a download
-      # manager's output folder). Empty: no inbox.
-      WLIB_WORKER_INBOX: ${WLIB_INBOX_PATH:-}
-      WLIB_WORKER_INBOX_DEPTH: ${WLIB_INBOX_DEPTH:-2}
-      # Optional: where the worker's own downloads go (Pixeldrain, MEGA,
-      # Buzzheavier, RPDL). Empty: the inbox folder above; "off": none.
-      WLIB_WORKER_DOWNLOADS: ${WLIB_DOWNLOADS_PATH:-}
-      # Where installed inbox archives go, inside the inbox folder; "keep"
-      # leaves them in place.
-      WLIB_WORKER_INBOX_INSTALLED: ${WLIB_INBOX_INSTALLED:-wlib-installed}
-      # Only for storage that can be absent while this runs; see the README.
-      WLIB_WORKER_MOUNTS: ${WLIB_MOUNTS:-}
+      # The address in the connection code: a name the devices know this
+      # machine by (WLIB_WORKER_NAME), else its IP address.
+      WLIB_WORKER_ADDRESS: ${WLIB_WORKER_NAME:-${WLIB_WORKER_ADDRESS}}:${WLIB_WORKER_PORT:-7841}
+      WLIB_WORKER_LOG_CODE: ${WLIB_WORKER_LOG_CODE:-true}
+      # Library folders as the worker sees them (the volumes below).
+      WLIB_WORKER_FOLDERS: ${WLIB_WORKER_FOLDERS:-/library}
+      # Downloads go into the /downloads volume; "off" leaves them on the devices.
+      WLIB_WORKER_DOWNLOADS: ${WLIB_WORKER_DOWNLOADS:-/downloads}
+      WLIB_WORKER_MAX_DOWNLOADS: ${WLIB_WORKER_MAX_DOWNLOADS:-2}
+      WLIB_WORKER_DOWNLOAD_LIMIT: ${WLIB_WORKER_DOWNLOAD_LIMIT:-0}
+      # Inbox folders (see the inbox volume below); empty: none.
+      WLIB_WORKER_INBOX: ${WLIB_WORKER_INBOX:-}
+      WLIB_WORKER_INBOX_DEPTH: ${WLIB_WORKER_INBOX_DEPTH:-2}
+      WLIB_WORKER_INBOX_INSTALLED: ${WLIB_WORKER_INBOX_INSTALLED:-wlib-installed}
+      WLIB_WORKER_MOUNTS: ${WLIB_WORKER_MOUNTS:-}
+      # Advanced: a token or certificate of your own (mount the files too),
+      # or plain http behind a reverse proxy. Empty: not used.
+      WLIB_WORKER_TOKEN_FILE: ${WLIB_WORKER_TOKEN_FILE:-}
+      WLIB_WORKER_TLS_CERT: ${WLIB_WORKER_TLS_CERT:-}
+      WLIB_WORKER_TLS_KEY: ${WLIB_WORKER_TLS_KEY:-}
+      WLIB_WORKER_ALLOW_HTTP: ${WLIB_WORKER_ALLOW_HTTP:-false}
     volumes:
       # The token and certificate. Removing the volume makes new ones, and
       # each device then needs the new connection code.
       - wlib-worker-state:/state
+      # The library. The folder must exist; the worker never creates it.
       - type: bind
         source: ${WLIB_LIBRARY_HOST_PATH:?set WLIB_LIBRARY_HOST_PATH in .env}
-        target: ${WLIB_LIBRARY_PATH:-/library}
+        target: /library
         bind: { create_host_path: false }
-      # Optional inbox: uncomment and set WLIB_INBOX_HOST_PATH and
-      # WLIB_INBOX_PATH in .env. Add `read_only: true` to keep installed
-      # archives where they are.
+      # Downloads: a folder of this machine (WLIB_DOWNLOADS_HOST_PATH), else
+      # a Docker volume. The devices do not need it mounted.
+      - ${WLIB_DOWNLOADS_HOST_PATH:-wlib-worker-downloads}:/downloads
+      # More library folders: one bind like /library's above per folder,
+      # with WLIB_WORKER_FOLDERS=/library:/library2 in .env.
+      #
+      # Inbox (a download manager's output folder, for "From NAS"): remove
+      # the # of the four lines below, and set WLIB_INBOX_HOST_PATH and
+      # WLIB_WORKER_INBOX=/inbox in .env. Add `read_only: true` to keep
+      # installed archives where they are.
       # - type: bind
       #   source: ${WLIB_INBOX_HOST_PATH}
-      #   target: ${WLIB_INBOX_PATH}
+      #   target: /inbox
       #   bind: { create_host_path: false }
 
 volumes:
   wlib-worker-state:
+  wlib-worker-downloads:

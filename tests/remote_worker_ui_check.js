@@ -41,7 +41,7 @@ async page => {
     await page.getByTestId('remote-worker-test').click();
     await page.getByTestId('remote-worker-result').waitFor();
     await page.getByTestId('remote-worker-off').waitFor();
-    check((await page.getByTestId('remote-worker-off').innerText()).includes('Install on the NAS is off'),
+    check((await page.getByTestId('remote-worker-off').innerText()).includes('Use the remote worker is off'),
       'a test with the worker off says so');
 
     await track('remote-worker-enabled').click();
@@ -61,6 +61,23 @@ async page => {
     }
     check((await saved()).enabled === true, 'the settings end as they began');
     check(await page.getByTestId('remote-worker-archive-gap').count() === 0, 'a worker with every tool shows no gap');
+
+    // A pasted code that connects turns the worker on.
+    await track('remote-worker-enabled').click();
+    await waitSaved('enabled', false);
+    const code = 'wlib-worker:' + btoa(JSON.stringify({v: 1, url: 'https://192.168.1.5:7841', token: 't'.repeat(43), cert: 'AB'.repeat(32)})).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    await page.fill('#remote-worker-code', code);
+    await page.locator('#remote-worker-code').dispatchEvent('change');
+    await waitSaved('enabled', true);
+    check(await enabled.isChecked(), 'a code that connects turns the worker on');
+
+    // A worker that cannot write to the library says how to fix it.
+    await page.goto(new URL('/?mock-worker=read-only#/settings#remote-worker', previousUrl).toString());
+    await page.reload();
+    await page.getByTestId('remote-worker-test').click();
+    await page.getByTestId('remote-worker-result').waitFor();
+    const unwritable = await page.getByTestId('remote-worker-unwritable').innerText();
+    check(unwritable.includes('/mnt/nas/games') && unwritable.includes('WLIB_WORKER_UID'), `the test names the folder and the fix (${unwritable})`);
 
     // A worker image without unrar or the RAR codec says so in the test.
     await page.goto(new URL('/?mock-worker=no-rar#/settings#remote-worker', previousUrl).toString());

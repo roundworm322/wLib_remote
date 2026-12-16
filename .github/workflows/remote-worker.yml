@@ -40,33 +40,34 @@ jobs:
             --build-arg WLIB_BUILD_COMMIT="$GITHUB_SHA" \
             -t local/wlib-worker:ci .
 
-      - name: Start and check
+      # With the compose file and env.example as a user fills them in.
+      - name: Start with the compose file and check
         run: |
           set -euo pipefail
-          mkdir -m 777 library
-          docker volume create wlib-worker-state
-          docker run -d --name wlib-worker --read-only --tmpfs /tmp \
-            --cap-drop ALL --security-opt no-new-privileges:true \
-            --user "$(id -u):$(id -g)" \
-            -p 127.0.0.1:7841:7841 \
-            -e WLIB_WORKER_STATE=/state \
-            -e WLIB_WORKER_ADDRESS=127.0.0.1:7841 \
-            -e WLIB_WORKER_FOLDERS=/library \
-            -e WLIB_WORKER_DOWNLOADS=off \
-            -v wlib-worker-state:/state \
-            -v "$PWD/library:/library" \
-            local/wlib-worker:ci
+          mkdir -p library run
+          cp worker/compose.example.yaml run/compose.yaml
+          sed -e "s#^WLIB_WORKER_UID=.*#WLIB_WORKER_UID=$(id -u)#" \
+              -e "s#^WLIB_WORKER_GID=.*#WLIB_WORKER_GID=$(id -g)#" \
+              -e "s#^WLIB_WORKER_ADDRESS=.*#WLIB_WORKER_ADDRESS=127.0.0.1#" \
+              -e "s#^WLIB_LIBRARY_HOST_PATH=.*#WLIB_LIBRARY_HOST_PATH=$PWD/library#" \
+              -e "s#^WLIB_WORKER_IMAGE=.*#WLIB_WORKER_IMAGE=local/wlib-worker:ci#" \
+              worker/env.example > run/.env
+          cd run
+          docker compose up -d
           for _ in $(seq 30); do
-            if docker logs wlib-worker 2>&1 | grep -q "remote worker on"; then break; fi
+            if docker compose logs 2>&1 | grep -q "remote worker on"; then break; fi
             sleep 1
           done
-          docker logs wlib-worker
-          docker logs wlib-worker 2>&1 | grep -q "Connection code"
-          docker exec wlib-worker python -m worker code | grep -q "^wlib-worker:"
+          docker compose logs
+          # A library it can write, a downloads volume, and a code.
+          if docker compose logs 2>&1 | grep -q "ERROR"; then exit 1; fi
+          docker compose logs 2>&1 | grep -q "Downloads go into /downloads"
+          docker compose logs 2>&1 | grep -q "wlib-worker:"
+          docker compose exec -T wlib-worker python -m worker code | grep -q "^wlib-worker:"
           # https with its own certificate; no token: 401.
           status=$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:7841/v1/hello)
           test "$status" = "401"
 
       - name: Stop
         if: always()
-        run: docker rm -f wlib-worker || true
+        run: cd run && docker compose down -v || true

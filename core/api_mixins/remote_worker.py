@@ -22,6 +22,7 @@ from core.remote.protocol import (
     build_note,
     CODE_CERT_UNTRUSTED,
     WorkerError,
+    as_dict,
     clean_fingerprint,
     read_connection_code,
     within,
@@ -259,6 +260,21 @@ class RemoteWorkerMixin(ApiBase):
         ]
         tools = info.get("tools")
         gaps = info.get("archive_gaps")
+        # The worker's name for each, with this device's name when it has one.
+        here_of = {there: here for here, there in cast(list[list[str]], info["shares"])}
+        unwritable: list[dict[str, str]] = []
+        for item in cast(list[object], info.get("unwritable_folders") or []):
+            entry = as_dict(item)
+            if entry is None:
+                continue
+            folder = str(entry.get("folder") or "")
+            unwritable.append(
+                {
+                    "folder": folder,
+                    "here": here_of.get(folder, ""),
+                    "reason": str(entry.get("reason") or ""),
+                }
+            )
         on_worker = [f for f in folders if within(f, served)]
         return {
             "success": True,
@@ -269,6 +285,8 @@ class RemoteWorkerMixin(ApiBase):
             "commit": str(info.get("commit") or ""),
             "served_folders": served,
             "unavailable_folders": unavailable,
+            # Folders the worker cannot create files in (it runs as another uid).
+            "unwritable_folders": unwritable,
             "library_folders_served": on_worker,
             # SMB mounts that need closetimeo=0 (core/remote/share_cache.py).
             "slow_close_folders": slow_close_mounts(on_worker),

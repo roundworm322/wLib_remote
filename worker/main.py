@@ -177,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     log = logging.getLogger("wlib.worker")
 
     from core.archive_install import archive_support_gaps
-    from worker.common import WorkerConfig
+    from worker.common import UID_HINT, WorkerConfig
     from worker.downloads import DEFAULT_ACTIVE, Downloads
     from worker.jobs import JobManager, configured_folders
     from worker.server import WorkerServer
@@ -287,6 +287,13 @@ def main(argv: list[str] | None = None) -> int:
         log.warning("Not available yet (served once they are): %s", ", ".join(missing))
     for gap in archive_support_gaps():
         log.warning("Cannot extract %s", gap)
+    for problem in jobs.unwritable():
+        log.error(
+            "Cannot create files in %s: %s. Installs there will fail. %s",
+            problem["folder"],
+            problem["reason"],
+            UID_HINT,
+        )
     swept = jobs.sweep_trash()
     if swept:
         log.info("Deleting %s trash folders left from before", swept)
@@ -294,11 +301,18 @@ def main(argv: list[str] | None = None) -> int:
         (bind, port), token=pairing.TokenFile(found.token_path), jobs=jobs, tls=tls
     )
     log.info("wLib remote worker on %s:%s for %s", bind, port, ", ".join(folders))
-    if inbox:
-        log.info("Inbox folders: %s", ", ".join(inbox))
-    if downloads_folder:
+    own_inbox = [f for f in inbox if f != downloads_folder]
+    if own_inbox:
+        log.info("Inbox folders: %s", ", ".join(own_inbox))
+    if downloads_folder in missing:
+        log.warning(
+            "The downloads folder %s is not there, so downloads stay on the"
+            + " devices until it is. With Docker, it needs a volume.",
+            downloads_folder,
+        )
+    elif downloads_folder:
         log.info(
-            "Downloads go into %s (torrents: %s)",
+            "Downloads go into %s, and From NAS lists them (torrents: %s)",
             downloads_folder,
             "yes" if engine is not None else "no, libtorrent is missing",
         )

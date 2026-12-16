@@ -47,9 +47,10 @@ from core.archive_install import archive_support_gaps as gaps; \
 print(*gaps(), sep='\n', file=sys.stderr); sys.exit(1 if gaps() else 0)" \
     && rm -rf /tmp/wlib-build-check
 
-# The worker's own token and certificate (worker/pairing.py). A new named
-# volume copies this mode, so the worker can write it whatever uid it runs as.
-RUN mkdir -m 1777 /state
+# The worker's own token and certificate (worker/pairing.py), and the
+# downloads volume of the compose file. A new named volume copies this
+# mode, so the worker can write it whatever uid it runs as.
+RUN mkdir -m 1777 /state /downloads
 
 USER 65534:65534
 EXPOSE 7841

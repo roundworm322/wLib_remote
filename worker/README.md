@@ -74,7 +74,7 @@ How it works inside, for people working on the code, is in
 5. **Apps.** In each app: Settings → Remote worker, paste the code into
    *Connection code*. The app fills in the address, the token and the
    certificate, then tests the connection: it lists the library folders the
-   worker serves (and says so while *Install on the NAS* is still off).
+   worker serves (and says so while *Use the remote worker* is still off).
    These settings stay on the device: backups and library sync do not
    include them.
 

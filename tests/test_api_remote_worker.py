@@ -96,10 +96,39 @@ def test_connection_test_reports_served_library_folders(bridge, tmp_path):
         assert result["served_folders"] == [str(served)]
         assert str(served) in result["library_folders_served"]
         assert str(local) in result["library_folders_local"]
+        assert result["unwritable_folders"] == []
 
         wrong = bridge.test_remote_worker({"url": url, "token": "x" * 40})
         assert wrong["success"] is False
         assert wrong["error_code"] == "unauthorized"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_connection_test_names_folders_the_worker_cannot_write(
+    bridge, tmp_path, monkeypatch
+):
+    served = tmp_path / "lib"
+    served.mkdir()
+    database.update_settings(
+        {"library_folders": f'["{served}"]', "library_folder": str(served)}
+    )
+    from worker import common
+
+    monkeypatch.setattr(common, "write_problem", lambda _folder: "Permission denied")
+    jobs = JobManager(WorkerConfig(folders=[str(served)]))
+    server = WorkerServer(("127.0.0.1", 0), token=TOKEN, jobs=jobs)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        host, port = server.server_address[:2]
+        result = bridge.test_remote_worker(
+            {"url": f"http://{host}:{port}", "token": TOKEN}
+        )
+        assert result["success"] is True, result
+        assert result["unwritable_folders"] == [
+            {"folder": str(served), "here": str(served), "reason": "Permission denied"}
+        ]
     finally:
         server.shutdown()
         server.server_close()

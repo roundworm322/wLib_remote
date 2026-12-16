@@ -1175,6 +1175,8 @@ export interface RemoteWorkerTestResult extends ApiBasicResponse {
   served_folders?: string[];
   /** Configured on the worker but not there now (a locked or unmounted share). */
   unavailable_folders?: string[];
+  /** Folders the worker cannot create files in: its name for each, this device's name ("" when none), and why. */
+  unwritable_folders?: { folder: string; here: string; reason: string }[];
   library_folders_served?: string[];
   /** Library folders on a Linux SMB mount without closetimeo=0. */
   slow_close_folders?: string[];

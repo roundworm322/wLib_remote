@@ -2122,6 +2122,9 @@ export class MockBackend {
           archive_gaps: new URLSearchParams(globalThis.location?.search ?? "").get("mock-worker") === "no-rar"
             ? [".rar archives: install unrar, or the RAR codec for 7-Zip."]
             : [],
+          unwritable_folders: new URLSearchParams(globalThis.location?.search ?? "").get("mock-worker") === "read-only"
+            ? [{ folder: "/srv/games", here: "/mnt/nas/games", reason: "Permission denied (owned by uid 0, gid 0; the worker runs as uid 1000, gid 1000)" }]
+            : [],
         };
       case "get_nas_downloads": {
         const worker = new URLSearchParams(globalThis.location?.search ?? "").get("mock-worker");

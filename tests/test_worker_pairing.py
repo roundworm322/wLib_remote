@@ -163,6 +163,9 @@ def test_a_ca_signed_certificate_is_not_pinned(tmp_path):
         ({"WLIB_WORKER_BIND": "192.168.1.5"}, True, "https://192.168.1.5:7841"),
         ({"WLIB_WORKER_BIND": "fd00::5"}, True, "https://[fd00::5]:7841"),
         ({"WLIB_WORKER_BIND": "0.0.0.0"}, True, ""),
+        ({"WLIB_WORKER_ADDRESS": "0.0.0.0"}, True, ""),
+        ({"WLIB_WORKER_ADDRESS": "0.0.0.0:7841"}, True, ""),
+        ({"WLIB_WORKER_ADDRESS": "[::]:7841"}, True, ""),
         ({"WLIB_WORKER_BIND": "127.0.0.1"}, True, ""),
         ({}, True, ""),
     ],
@@ -222,6 +225,47 @@ def test_the_code_is_logged_on_first_start_only(tmp_path, caplog):
     pairing.log_code(environ, pairing.from_environment(environ))
     assert "wlib-worker:" not in caplog.text
     assert "python -m worker code" in caplog.text
+
+
+def test_a_code_for_every_address_is_never_logged(tmp_path, caplog):
+    """0.0.0.0, the Docker habit, reaches nothing from another device: the
+    log says what to set, and shows the code at the start after the fix."""
+    caplog.set_level(logging.INFO, "wlib.worker")
+    environ = {
+        "WLIB_WORKER_STATE": str(tmp_path),
+        "WLIB_WORKER_ADDRESS": "0.0.0.0:7841",
+    }
+    pairing.log_code(environ, pairing.from_environment(environ))
+    assert "wlib-worker:" not in caplog.text
+    assert "LAN IP address" in caplog.text
+    assert any(r.levelno == logging.ERROR for r in caplog.records)
+    caplog.clear()
+    fixed = {**environ, "WLIB_WORKER_ADDRESS": "192.168.1.20:7841"}
+    pairing.log_code(fixed, pairing.from_environment(fixed))
+    logged = read_connection_code(caplog.records[-1].getMessage())
+    assert logged is not None
+    assert logged["url"] == "https://192.168.1.20:7841"
+    caplog.clear()
+    pairing.log_code(fixed, pairing.from_environment(fixed))
+    assert "wlib-worker:" not in caplog.text
+
+
+def test_a_loopback_code_is_logged_with_a_warning(tmp_path, caplog):
+    caplog.set_level(logging.INFO, "wlib.worker")
+    environ = {"WLIB_WORKER_STATE": str(tmp_path), "WLIB_WORKER_ADDRESS": "127.0.0.1"}
+    pairing.log_code(environ, pairing.from_environment(environ))
+    assert "wlib-worker:" in caplog.text
+    assert "only this machine" in caplog.text
+
+
+def test_the_code_command_names_a_bad_address(tmp_path, capsys):
+    environ = {"WLIB_WORKER_STATE": str(tmp_path), "WLIB_WORKER_ADDRESS": "0.0.0.0"}
+    assert pairing.code_command([], environ) == 0
+    output = capsys.readouterr().out
+    found = read_connection_code(output.split("\n\n")[1])
+    assert found is not None
+    assert found["url"] == ""
+    assert "hostname -I" in output
 
 
 def test_the_code_can_stay_out_of_the_log(tmp_path, caplog):

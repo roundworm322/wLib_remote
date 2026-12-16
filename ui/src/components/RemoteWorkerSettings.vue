@@ -115,12 +115,15 @@ const commitCert = (event: Event) => {
   void save(certSave, { cert_sha256: (event.target as HTMLInputElement).value });
 };
 
-// A pasted code fills in the address, token and fingerprint, then checks them.
+// A pasted code fills in the address, token and fingerprint, then checks
+// them; a code that connects turns the worker on, which is why it was pasted.
 const commitCode = async () => {
   if (!codeText.value.trim()) return;
   if (!(await save(codeSave, { code: codeText.value }))) return;
   codeText.value = "";
-  if (url.value.trim()) await test();
+  if (!url.value.trim()) return;
+  await test();
+  if (testResult.value?.success && !enabled.value) await save(enabledSave, { enabled: true });
 };
 
 const plainHttp = computed(() => /^http:\/\//i.test(url.value.trim()));
@@ -146,11 +149,11 @@ onMounted(() => onWebviewReady(() => { void load(); }));
   <SettingsGroup id="remote-worker" title="Remote worker">
 
     <SettingRow data-settings-row="remote-worker-enabled" data-keywords="remote worker nas server remote extract network share" data-settings-bound v-show="settingsRowVisible('remote-worker-enabled')"
-      label="Install on the NAS" control-id="remote-worker-enabled"
-      help="Extraction, updates and clean-up of games in a library folder the worker serves run on the NAS, so the game files never cross this device's network. Other installs run here as before. This device only."
+      label="Use the remote worker" control-id="remote-worker-enabled"
+      help="Installs, updates and clean-up of games in a library folder the worker serves run on the NAS, so the game files never cross this device's network; the switches below send downloads and mods there too. Off: everything runs on this device, as in wLib without a worker. Turns on when a pasted connection code connects. This device only."
       :save-state="enabledState" :save-error="enabledError">
       <label class="relative inline-flex items-center cursor-pointer shrink-0">
-        <input id="remote-worker-enabled" type="checkbox" role="switch" :checked="enabled" :disabled="!loaded" class="sr-only peer" aria-label="Install on the NAS" @change="saveEnabled" />
+        <input id="remote-worker-enabled" type="checkbox" role="switch" :checked="enabled" :disabled="!loaded" class="sr-only peer" aria-label="Use the remote worker" @change="saveEnabled" />
         <span class="ui-toggle"></span>
       </label>
     </SettingRow>
@@ -224,7 +227,7 @@ onMounted(() => onWebviewReady(() => { void load(); }));
           <template v-if="testResult.success">
             <p style="color:var(--text-primary)">Connected to wLib {{ testResult.version }}{{ testResult.commit ? ` (${testResult.commit.slice(0, 12)})` : "" }}.</p>
             <p v-if="testResult.build_note" style="color:var(--text-muted)" data-testid="remote-worker-build-note">The worker runs {{ testResult.build_note }}. They work together; update the worker when you can.</p>
-            <p v-if="!enabled" style="color:var(--warning-text)" data-testid="remote-worker-off">Install on the NAS is off: installs, downloads and mods still run on this device. Turn it on above to use the worker.</p>
+            <p v-if="!enabled" style="color:var(--warning-text)" data-testid="remote-worker-off">Use the remote worker is off: installs, downloads and mods still run on this device. Turn it on above to use the worker.</p>
             <p v-if="testResult.library_folders_served?.length" style="color:var(--text-muted)">Installs on the NAS: {{ testResult.library_folders_served.join(", ") }}</p>
             <p v-else style="color:var(--warning-text)">The worker serves none of your library folders ({{ (testResult.served_folders || []).join(", ") || "none" }}). Mount the library at the same path on this device.</p>
             <p v-if="testResult.slow_close_folders?.length" style="color:var(--warning-text)" data-testid="remote-worker-slow-close">Mount {{ testResult.slow_close_folders.join(", ") }} with the option closetimeo=0. Without it this device can read the old version of a file for a moment after an update on the NAS.</p>
@@ -232,6 +235,7 @@ onMounted(() => onWebviewReady(() => { void load(); }));
             <p v-for="folder in testResult.library_folders_renamed ?? []" :key="folder.here" style="color:var(--text-muted)" data-testid="remote-worker-renamed">{{ folder.here }} is {{ folder.there }} on the NAS.</p>
             <p v-if="testResult.downloads" style="color:var(--text-muted)" data-testid="remote-worker-downloads-offer">{{ testResult.downloads.folder ? `Downloads on the NAS go into ${testResult.downloads.folder}${testResult.downloads.torrents ? "" : " (no torrents)"}` : "The worker has no downloads folder, so downloads run on this device." }}</p>
             <p v-for="gap in testResult.archive_gaps ?? []" :key="gap" style="color:var(--warning-text)" data-testid="remote-worker-archive-gap">The worker cannot extract {{ gap }} Those installs fail on the NAS until its image has the tool.</p>
+            <p v-for="folder in testResult.unwritable_folders ?? []" :key="folder.folder" style="color:var(--warning-text)" data-testid="remote-worker-unwritable">The worker cannot create files in {{ folder.here || folder.folder }}{{ folder.here && folder.here !== folder.folder ? ` (${folder.folder} on the NAS)` : "" }}: {{ folder.reason }}. Installs there fail until WLIB_WORKER_UID and WLIB_WORKER_GID in the worker's .env match the folder's owner.</p>
             <p v-if="testResult.unavailable_folders?.length" style="color:var(--warning-text)" data-testid="remote-worker-unavailable">Not available on the NAS right now: {{ testResult.unavailable_folders.join(", ") }}</p>
           </template>
           <template v-else>

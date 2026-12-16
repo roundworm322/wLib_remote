@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -137,6 +139,19 @@ class WorkerConfig:
         """Configured folders that are not there now."""
         return [f for f in [*self.folders, *self.inbox] if not self.available(f)]
 
+    def unwritable(self) -> list[dict[str, str]]:
+        """Library folders, and the downloads folder, that are there but the
+        worker cannot create files in: [{"folder", "reason"}]."""
+        wanted = [*self.served()]
+        if self.downloads and self.available(self.downloads):
+            wanted.append(self.downloads)
+        found: list[dict[str, str]] = []
+        for folder in wanted:
+            reason = write_problem(folder)
+            if reason:
+                found.append({"folder": folder, "reason": reason})
+        return found
+
     def archive_roots(self) -> list[str]:
         return [*self.served(), *self.inboxes()]
 
@@ -146,6 +161,63 @@ class WorkerConfig:
         if not self.downloads or not self.available(self.downloads):
             return None
         return Path(self.downloads) / SUBFOLDER
+
+
+# --- write access --------------------------------------------------------------
+# The most common setup mistake: the worker runs as a uid that cannot write
+# to the library (a folder made with sudo, a NAS user other than 1000).
+
+
+def identity() -> str:
+    """The uid and gid the worker runs as, for messages."""
+    return f"uid {os.getuid()}, gid {os.getgid()}"
+
+
+def write_problem(folder: str) -> str:
+    """Why the worker cannot create files in `folder`, or "" when it can.
+
+    Creates and deletes a small file: permission bits alone do not tell (a
+    squashing NFS export, ACLs, a read-only mount)."""
+    probe = os.path.join(folder, f".wlib-write-check-{secrets.token_hex(6)}")
+    try:
+        handle = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except OSError as exc:
+        reason = exc.strerror or str(exc)
+        try:
+            stat = os.stat(folder)
+            owner = f"owned by uid {stat.st_uid}, gid {stat.st_gid}; "
+        except OSError:
+            owner = ""
+        return f"{reason} ({owner}the worker runs as {identity()})"
+    os.close(handle)
+    try:
+        os.unlink(probe)
+    except OSError:
+        pass
+    return ""
+
+
+UID_HINT = (
+    "Set WLIB_WORKER_UID and WLIB_WORKER_GID (in .env) to the folder's owner,"
+    + " or give the worker's uid write access to it."
+)
+
+
+def permission_hint(exc: BaseException) -> str:
+    """A sentence on what to change when `exc` (or what caused it) is a
+    permission error, else ""."""
+    seen: BaseException | None = exc
+    for _ in range(5):
+        if seen is None:
+            break
+        if isinstance(seen, PermissionError) or (
+            isinstance(seen, OSError) and seen.errno in (errno.EACCES, errno.EPERM)
+        ):
+            return f"The worker runs as {identity()} and cannot write there. {UID_HINT}"
+        seen = seen.__cause__ or seen.__context__
+    if "[Errno 13]" in str(exc) or "[Errno 1]" in str(exc):
+        return f"The worker runs as {identity()} and cannot write there. {UID_HINT}"
+    return ""
 
 
 def _at_or_below(folder: str, mount: str) -> bool:

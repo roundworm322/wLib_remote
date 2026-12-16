@@ -36,6 +36,13 @@ from core.remote import protocol
 
 TOKEN_NAME = "token"
 TLS_NAME = "tls.pem"
+# Made once the log has shown a connection code with a usable address, so
+# a worker started with a wrong address logs it after the fix.
+SHOWN_NAME = "code-shown"
+
+# Addresses that mean "every address of this machine": useless in a code.
+_UNSPECIFIED = ("0.0.0.0", "::", "[::]")
+_LOOPBACK = re.compile(r"^(127\.\d+\.\d+\.\d+|::1|\[::1\]|localhost)$", re.I)
 MIN_TOKEN_LENGTH = 32
 
 _log = logging.getLogger("wlib.worker")
@@ -193,12 +200,47 @@ class TokenFile:
             return self._token
 
 
+def _given_host(environ: Mapping[str, str]) -> str:
+    """WLIB_WORKER_ADDRESS without scheme, path or port."""
+    host = (environ.get("WLIB_WORKER_ADDRESS") or "").strip().rstrip("/")
+    host = host.split("://", 1)[-1].split("/", 1)[0]
+    if host.startswith("["):
+        return host.split("]", 1)[0] + "]"
+    return re.sub(r":\d+$", "", host) if host.count(":") == 1 else host
+
+
+def address_problem(environ: Mapping[str, str]) -> str:
+    """Why the address for the code is unusable or limited, or ""."""
+    host = _given_host(environ)
+    if host in _UNSPECIFIED:
+        return (
+            f"WLIB_WORKER_ADDRESS is {host}, which means every address of this"
+            + " machine and cannot be reached from another device. Set it (in"
+            + " .env) to this machine's LAN IP address, such as 192.168.1.20"
+            + " (`hostname -I` lists them)."
+        )
+    if not address(environ, https=True):
+        return (
+            "WLIB_WORKER_ADDRESS is not set, so the connection code has no"
+            + " address. Set it (in .env) to this machine's LAN IP address, or"
+            + " enter the address in the apps as well."
+        )
+    if _LOOPBACK.match(host or (environ.get("WLIB_WORKER_BIND") or "").strip()):
+        return (
+            f"WLIB_WORKER_ADDRESS is {host}: only this machine can use the"
+            + " connection code."
+        )
+    return ""
+
+
 def address(environ: Mapping[str, str], https: bool) -> str:
     """The address devices reach the worker at, for the connection code:
     WLIB_WORKER_ADDRESS, else the address it listens on when that is one
-    LAN address; "" when unknown."""
+    LAN address; "" when unknown or when it is 0.0.0.0."""
     host = (environ.get("WLIB_WORKER_ADDRESS") or "").strip().rstrip("/")
     host = host.split("://", 1)[-1]
+    if _given_host(environ) in _UNSPECIFIED:
+        return ""
     if not host:
         bind = (environ.get("WLIB_WORKER_BIND") or "").strip()
         if bind in ("", "0.0.0.0", "::", "127.0.0.1", "::1", "localhost"):
@@ -244,27 +286,47 @@ def code(environ: Mapping[str, str], found: Secrets) -> str:
     )
 
 
+_PRINT = (
+    "`python -m worker code` prints it (with Docker:"
+    + " `docker compose exec wlib-worker python -m worker code`)"
+)
+
+
 def log_code(environ: Mapping[str, str], found: Secrets) -> None:
-    """At startup: the code when the token is new (unless hidden), and how to
-    get it otherwise."""
-    shown = (environ.get("WLIB_WORKER_LOG_CODE") or "true").strip().lower()
-    if found.created and shown not in ("false", "0", "no", "off"):
+    """At startup: the code until the log has shown it once with a usable
+    address (unless hidden), and how to get it otherwise."""
+    allowed = (environ.get("WLIB_WORKER_LOG_CODE") or "true").strip().lower() not in (
+        "false",
+        "0",
+        "no",
+        "off",
+    )
+    marker = os.path.join(os.path.dirname(found.token_path), SHOWN_NAME)
+    due = found.created or (found.own_token and not os.path.exists(marker))
+    problem = address_problem(environ)
+    usable = bool(address(environ, https=bool(found.cert)))
+    if problem and not usable:
+        _log.error("%s", problem)
+    elif problem:
+        _log.warning("%s", problem)
+    if allowed and due and usable:
         _log.info(
             "Connection code: paste it in wLib, Settings > Remote worker. Anyone"
-            + " with it can use this worker. Logged on first start only; make a"
-            + " new one with `python -m worker code --new`."
+            + " who has it and can reach this worker on the network can use it,"
+            + " so keep it like a password. Logged this once; %s, and"
+            + " `code --new` makes a new one.",
+            _PRINT,
         )
         _log.info("%s", code(environ, found))
+        if found.own_token:
+            try:
+                _write_private(marker, b"")
+            except OSError:
+                pass
+    elif allowed and due:
+        _log.info("Connection code: logged once the address is fixed; or %s.", _PRINT)
     else:
-        _log.info(
-            "Connection code: `python -m worker code` prints it (with Docker:"
-            + " `docker compose exec wlib-worker python -m worker code`)."
-        )
-    if not address(environ, https=bool(found.cert)):
-        _log.warning(
-            "WLIB_WORKER_ADDRESS is not set, so the connection code has no"
-            + " address: enter it in the apps as well."
-        )
+        _log.info("Connection code: %s.", _PRINT)
 
 
 def code_command(args: list[str], environ: Mapping[str, str]) -> int:
@@ -294,8 +356,7 @@ def code_command(args: list[str], environ: Mapping[str, str]) -> int:
     print()
     print(text)
     print()
-    if not address(environ, https=bool(found.cert)):
-        print(
-            "WLIB_WORKER_ADDRESS is not set: enter the worker's address in the apps too."
-        )
+    problem = address_problem(environ)
+    if problem:
+        print(problem)
     return 0
