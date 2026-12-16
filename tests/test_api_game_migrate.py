@@ -530,6 +530,11 @@ def test_snapshot_covers_all_reset_columns_and_token_undo_restores_exact_state(
     conn = _make_catalog_and_index(tmp_path)
     try:
         api = _api(tmp_path, monkeypatch)
+        # This checks the snapshot and its undo. The background resolve that
+        # a link change queues would race the snapshots: when it runs between
+        # the replace and its undo, it fills `developer` from the new thread,
+        # which undo does not restore.
+        monkeypatch.setattr(api.source_resolver, "enqueue", lambda *_a, **_k: None)
         gid = database.add_game(
             "Full State Game",
             "/games/Full/Game.exe",
