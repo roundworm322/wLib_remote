@@ -4,6 +4,7 @@
 import io
 import logging
 import os
+import sys
 
 import pytest
 
@@ -17,6 +18,11 @@ ENV = {
     "WLIB_WORKER_REDACT_LOGS": "true",
 }
 FINGERPRINT = ":".join(["0C"] * 32)
+
+# The worker's paths and folder lists are POSIX ones.
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="the worker runs on Linux only"
+)
 
 
 @pytest.fixture
