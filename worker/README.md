@@ -139,14 +139,22 @@ the `wlib-worker-state` volume) and logs a connection code. The code holds
 the worker's address, its token and its certificate's fingerprint, which the
 apps pin. Keep it like a password (see [Safety](#safety)).
 
+The code is logged again at the first start of each new container: after
+`docker compose up -d` with a new image or a changed setting, after
+`docker compose up -d --force-recreate`, or after recreating the container
+in an app such as Portainer or Dockhand. A restart keeps the container and
+its log, so the code is not logged again.
+
 - `docker compose exec wlib-worker python -m worker code` prints the code
-  again.
+  at any time. It must run as the worker's user, which `docker compose exec`
+  does by itself; in an app's container console, set the user to
+  `WLIB_WORKER_UID:WLIB_WORKER_GID` first.
 - `docker compose exec wlib-worker python -m worker code --new` makes a new
   token, and so a new code, when the old one got somewhere it should not be
   (a log you shared, a chat). The old code stops working at once, with no
   restart; paste the new one on each device.
-- `WLIB_WORKER_LOG_CODE=false` keeps the code out of the log. Set it before
-  the first start, or run `code --new` after setting it.
+- `WLIB_WORKER_LOG_CODE=false` keeps the code out of the log. If the log
+  already showed it, run `code --new` after setting it.
 - Removing the `wlib-worker-state` volume makes a new token and certificate:
   every device then needs the new code.
 
@@ -176,7 +184,7 @@ folders, addresses and links are taken out (see [Settings](#settings)).
 | `denied` or `not found` when Docker pulls `ghcr.io/…/wlib-worker` | The image is not published, or not public, yet. [Build it yourself](#building-the-image). |
 | `ERROR … WLIB_WORKER_ADDRESS is 0.0.0.0` | Set `WLIB_WORKER_ADDRESS` to the NAS's IP address. The code is logged at the next start. |
 | `ERROR … Cannot create files in /library: Permission denied (owned by uid 0, gid 0; the worker runs as uid 1000, gid 1000)` | The worker runs as another user than the library's owner. Set `WLIB_WORKER_UID` and `WLIB_WORKER_GID` to the owner's numbers (`stat -c '%u %g' /path/to/library`), then `docker compose up -d`. If the owner is root, give the library to the user your devices write as instead. |
-| No connection code in the log | It is logged once, on the first start (never with `WLIB_WORKER_REDACT_LOGS=true`). `docker compose exec wlib-worker python -m worker code` prints it. |
+| No connection code in the log | It is logged at the first start of each container, not at a restart, and never with `WLIB_WORKER_REDACT_LOGS=true`. Recreate the container (`docker compose up -d --force-recreate`, or recreate it in your container app), or run `docker compose exec wlib-worker python -m worker code`. |
 | `python -m worker code` says *permission denied* | The shell runs as another user than the worker, often root in a container console (Portainer, Dockge, Docker Desktop). Root cannot read the worker's files there, because the container drops root's privileges. Run `docker compose exec wlib-worker python -m worker code` in the folder of compose.yaml, which uses the worker's user, or set the console's user to `WLIB_WORKER_UID:WLIB_WORKER_GID` first. |
 | `The downloads folder /downloads is not there` | `WLIB_WORKER_DOWNLOADS` names a folder with no volume. Keep the compose file's `/downloads` volume, or set `WLIB_WORKER_DOWNLOADS=off`. |
 | `Cannot extract …` | The image misses an archive tool. The published image has all of them; build your own from `worker/Dockerfile`. |
@@ -459,8 +467,9 @@ shares and deletes.
   which can carry archive passwords, are never logged.
 - The token is 256 random bits. It and the certificate's private key are
   files only the worker's user can read. The connection code carries the
-  token, so it is logged only once (and not at all with
-  `WLIB_WORKER_LOG_CODE=false`); `code --new` replaces the token, and the
+  token, so it is logged only at the first start of each container (and not
+  at all with `WLIB_WORKER_LOG_CODE=false` or
+  `WLIB_WORKER_REDACT_LOGS=true`); `code --new` replaces the token, and the
   running worker refuses the old one from the next request.
 - The torrents' files hold the user's RPDL passkey and the records the
   file-host links: both are readable by the worker's user only. Links are

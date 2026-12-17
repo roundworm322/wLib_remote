@@ -10,8 +10,10 @@ keeps them there:
 
 The connection code (core.remote.protocol.connection_code) holds the address
 devices reach the worker at, the token and the certificate's fingerprint, so
-a user pastes one string into each app. The worker logs it when it makes the
-token, unless WLIB_WORKER_LOG_CODE is false. `python -m worker code` prints
+a user pastes one string into each app. The worker logs it at the first
+start of each container (a recreate drops the old container's log, and the
+code with it; a restart keeps both), unless WLIB_WORKER_LOG_CODE is false or
+WLIB_WORKER_REDACT_LOGS is true. `python -m worker code` prints
 it again; `python -m worker code --new` replaces the token, and with it the
 code: the running worker picks the new token up at the next request.
 
@@ -27,6 +29,7 @@ import logging
 import os
 import re
 import secrets
+import socket
 import tempfile
 import threading
 from collections.abc import Mapping
@@ -36,8 +39,9 @@ from core.remote import protocol
 
 TOKEN_NAME = "token"
 TLS_NAME = "tls.pem"
-# Made once the log has shown a connection code with a usable address, so
-# a worker started with a wrong address logs it after the fix.
+# Holds container_identity() once the log has shown a connection code with
+# a usable address: a worker started with a wrong address logs it after the
+# fix, and a new container logs it again.
 SHOWN_NAME = "code-shown"
 
 # Addresses that mean "every address of this machine": useless in a code.
@@ -303,9 +307,34 @@ _PRINT = (
 )
 
 
+def container_identity(mountinfo: str = "/proc/self/mountinfo") -> str:
+    """What is new when the container is made again, and the same when it
+    only restarts: where its /etc/hostname comes from, which Docker and
+    Podman keep in a folder named after the container's id (a path, so it
+    starts with "/"). Without a container, this machine's name."""
+    try:
+        with open(mountinfo, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                fields = line.split()
+                if len(fields) > 4 and fields[4] == "/etc/hostname":
+                    return fields[3]
+    except OSError:
+        pass
+    return socket.gethostname()
+
+
+def _shown_for(marker: str) -> str | None:
+    """The container the code was last logged in; None when never."""
+    try:
+        with open(marker, encoding="utf-8", errors="replace") as handle:
+            return handle.read().strip()
+    except OSError:
+        return None
+
+
 def log_code(environ: Mapping[str, str], found: Secrets) -> None:
-    """At startup: the code until the log has shown it once with a usable
-    address (unless hidden), and how to get it otherwise."""
+    """At startup: the code until the log has shown it with a usable address
+    in this container (unless hidden), and how to get it otherwise."""
     allowed = (environ.get("WLIB_WORKER_LOG_CODE") or "true").strip().lower() not in (
         "false",
         "0",
@@ -313,7 +342,10 @@ def log_code(environ: Mapping[str, str], found: Secrets) -> None:
         "off",
     )
     marker = os.path.join(os.path.dirname(found.token_path), SHOWN_NAME)
-    due = found.created or (found.own_token and not os.path.exists(marker))
+    identity = container_identity()
+    container = identity.startswith("/")
+    shown = _shown_for(marker) if found.own_token else None
+    due = found.created or (found.own_token and shown != identity)
     problem = address_problem(environ)
     usable = bool(address(environ, https=bool(found.cert)))
     if problem and not usable:
@@ -331,19 +363,26 @@ def log_code(environ: Mapping[str, str], found: Secrets) -> None:
         _log.info(
             "Connection code: paste it in wLib, Settings > Remote worker. Anyone"
             + " who has it and can reach this worker on the network can use it,"
-            + " so keep it like a password. Logged this once; %s, and"
-            + " `code --new` makes a new one.",
+            + " so keep it like a password. Logged at the first start%s only;"
+            + " %s, and `code --new` makes a new one.",
+            " of this container" if container else "",
             _PRINT,
         )
         _log.info("%s", code(environ, found))
         if found.own_token:
             try:
-                _write_private(marker, b"")
+                _write_private(marker, (identity + "\n").encode())
             except OSError:
                 pass
     elif allowed and due:
         _log.info("Connection code: logged once the address is fixed; or %s.", _PRINT)
-    elif allowed and not found.created and os.path.exists(marker):
+    elif allowed and shown is not None and container:
+        _log.info(
+            "Connection code: logged at the first start of this container;"
+            + " %s. Recreating the container logs it again.",
+            _PRINT,
+        )
+    elif allowed and shown is not None:
         _log.info("Connection code: logged at the first start; %s.", _PRINT)
     else:
         _log.info("Connection code: %s.", _PRINT)
@@ -355,11 +394,20 @@ def _other_user(environ: Mapping[str, str]) -> str:
     getuid = getattr(os, "getuid", None)
     getgid = getattr(os, "getgid", None)
     me = f"{getuid()}:{getgid()}" if getuid and getgid else ""
-    try:
-        info = os.stat(state) if state else None
-    except OSError:
-        info = None
-    owner = f"{info.st_uid}:{info.st_gid}" if info else ""
+    # The files' owner, not the folder's: a Docker volume's folder is root's.
+    owner = ""
+    if state:
+        for path in (
+            os.path.join(state, TOKEN_NAME),
+            os.path.join(state, TLS_NAME),
+            state,
+        ):
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            owner = f"{info.st_uid}:{info.st_gid}"
+            break
     who = f"This shell runs as user {me}" if me else "This shell runs as another user"
     if me.startswith("0:"):
         who += " (root, which in this container cannot read other users' files)"

@@ -12,7 +12,8 @@ line):
                             certificate in (worker/pairing.py)
     WLIB_WORKER_ADDRESS     the address devices reach the worker at, for the
                             connection code (host or host:port)
-    WLIB_WORKER_LOG_CODE    "false": do not log the code on first start
+    WLIB_WORKER_LOG_CODE    "false": do not log the code at the first start of
+                            each container
     WLIB_WORKER_REDACT_LOGS "true": no paths, addresses, host names, links or
                             code in the log, so it can be shared (worker/redact.py)
     WLIB_WORKER_TOKEN_FILE  a token of one's own instead (no state needed)

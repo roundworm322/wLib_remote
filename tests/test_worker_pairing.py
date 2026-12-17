@@ -4,6 +4,7 @@
 import datetime
 import logging
 import os
+import socket
 import stat
 import threading
 
@@ -251,6 +252,46 @@ def test_another_user_gets_no_new_token(tmp_path, capsys, monkeypatch):
         pairing.TLS_NAME,
         pairing.TOKEN_NAME,
     ]
+
+
+def test_the_code_is_logged_again_in_a_new_container(tmp_path, caplog, monkeypatch):
+    """A restart keeps the container and its log: no code. A recreate (a new
+    image, a changed setting) drops the old log: the code again."""
+    caplog.set_level(logging.INFO, "wlib.worker")
+    environ = {"WLIB_WORKER_STATE": str(tmp_path), "WLIB_WORKER_ADDRESS": "nas.lan"}
+    first = "/var/lib/docker/containers/aaa/hostname"
+    monkeypatch.setattr(pairing, "container_identity", lambda: first)
+    pairing.log_code(environ, pairing.from_environment(environ))
+    assert "wlib-worker:" in caplog.text
+    caplog.clear()
+    pairing.log_code(environ, pairing.from_environment(environ))
+    assert "wlib-worker:" not in caplog.text
+    assert "Recreating the container logs it again" in caplog.text
+    caplog.clear()
+    second = "/var/lib/docker/containers/bbb/hostname"
+    monkeypatch.setattr(pairing, "container_identity", lambda: second)
+    pairing.log_code(environ, pairing.from_environment(environ))
+    assert "wlib-worker:" in caplog.text
+    # A marker of a version that did not note the container: logged once.
+    (tmp_path / pairing.SHOWN_NAME).write_text("")
+    caplog.clear()
+    pairing.log_code(environ, pairing.from_environment(environ))
+    assert "wlib-worker:" in caplog.text
+
+
+def test_the_container_is_told_by_its_hostname_file(tmp_path):
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        "22 1 0:21 / / rw - overlay overlay rw\n"
+        + "31 22 253:1 /var/lib/docker/containers/0123abc/hostname /etc/hostname"
+        + " rw,relatime - ext4 /dev/sda1 rw\n"
+    )
+    assert (
+        pairing.container_identity(str(mountinfo))
+        == "/var/lib/docker/containers/0123abc/hostname"
+    )
+    mountinfo.write_text("22 1 0:21 / / rw - ext4 /dev/sda1 rw\n")
+    assert pairing.container_identity(str(mountinfo)) == socket.gethostname()
 
 
 def test_the_start_says_the_code_was_logged_before(tmp_path, caplog):
