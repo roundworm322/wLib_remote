@@ -145,11 +145,14 @@ The code is logged again at the first start of each new container: after
 in an app such as Portainer or Dockhand. A restart keeps the container and
 its log, so the code is not logged again.
 
-- `docker compose exec wlib-worker python -m worker code` prints the code
-  at any time. It must run as the worker's user, which `docker compose exec`
-  does by itself; in an app's container console, set the user to
-  `WLIB_WORKER_UID:WLIB_WORKER_GID` first.
-- `docker compose exec wlib-worker python -m worker code --new` makes a new
+- `docker exec wlib-worker python -m worker code`, run on the NAS, prints
+  the code at any time. `wlib-worker` is the container's name from the
+  compose file; a stack made from an older compose file has another name
+  (`docker ps` lists it), and the log's *Connection code* line gives the
+  command with this container's id. It must run as the worker's user, which
+  `docker exec` does by itself; in an app's container console (Portainer,
+  Dockhand), set the user to `WLIB_WORKER_UID:WLIB_WORKER_GID` first.
+- `docker exec wlib-worker python -m worker code --new` makes a new
   token, and so a new code, when the old one got somewhere it should not be
   (a log you shared, a chat). The old code stops working at once, with no
   restart; paste the new one on each device.
@@ -184,8 +187,9 @@ folders, addresses and links are taken out (see [Settings](#settings)).
 | `denied` or `not found` when Docker pulls `ghcr.io/…/wlib-worker` | The image is not published, or not public, yet. [Build it yourself](#building-the-image). |
 | `ERROR … WLIB_WORKER_ADDRESS is 0.0.0.0` | Set `WLIB_WORKER_ADDRESS` to the NAS's IP address. The code is logged at the next start. |
 | `ERROR … Cannot create files in /library: Permission denied (owned by uid 0, gid 0; the worker runs as uid 1000, gid 1000)` | The worker runs as another user than the library's owner. Set `WLIB_WORKER_UID` and `WLIB_WORKER_GID` to the owner's numbers (`stat -c '%u %g' /path/to/library`), then `docker compose up -d`. If the owner is root, give the library to the user your devices write as instead. |
-| No connection code in the log | It is logged at the first start of each container, not at a restart, and never with `WLIB_WORKER_REDACT_LOGS=true`. Recreate the container (`docker compose up -d --force-recreate`, or recreate it in your container app), or run `docker compose exec wlib-worker python -m worker code`. |
-| `python -m worker code` says *permission denied* | The shell runs as another user than the worker, often root in a container console (Portainer, Dockge, Docker Desktop). Root cannot read the worker's files there, because the container drops root's privileges. Run `docker compose exec wlib-worker python -m worker code` in the folder of compose.yaml, which uses the worker's user, or set the console's user to `WLIB_WORKER_UID:WLIB_WORKER_GID` first. |
+| No connection code in the log | It is logged at the first start of each container, not at a restart, and never with `WLIB_WORKER_REDACT_LOGS=true`. Recreate the container (`docker compose up -d --force-recreate`, or recreate it in your container app), or run `docker exec wlib-worker python -m worker code` on the NAS. |
+| `no configuration file provided: not found` from `docker compose exec` | `docker compose` needs the folder that holds the stack's `compose.yaml`, which apps such as Dockhand keep to themselves. Use `docker exec wlib-worker python -m worker code` instead, from anywhere on the NAS. |
+| `python -m worker code` says *permission denied* | The shell runs as another user than the worker, often root in a container console (Portainer, Dockhand, Dockge, Docker Desktop). Root cannot read the worker's files there, because the container drops root's privileges. Run `docker exec wlib-worker python -m worker code` on the NAS, which uses the worker's user, or set the console's user to `WLIB_WORKER_UID:WLIB_WORKER_GID` first. |
 | `The downloads folder /downloads is not there` | `WLIB_WORKER_DOWNLOADS` names a folder with no volume. Keep the compose file's `/downloads` volume, or set `WLIB_WORKER_DOWNLOADS=off`. |
 | `Cannot extract …` | The image misses an archive tool. The published image has all of them; build your own from `worker/Dockerfile`. |
 

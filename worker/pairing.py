@@ -301,10 +301,29 @@ def code(environ: Mapping[str, str], found: Secrets) -> str:
     )
 
 
-_PRINT = (
-    "`python -m worker code` prints it (with Docker:"
-    + " `docker compose exec wlib-worker python -m worker code`)"
-)
+def container_id(identity: str | None = None) -> str:
+    """This container's short id, as `docker exec` takes it; "" outside one.
+    Docker's and Podman's /etc/hostname sit in a folder named after it."""
+    found = re.search(
+        r"\b([0-9a-f]{64})\b", container_identity() if identity is None else identity
+    )
+    return found[1][:12] if found else ""
+
+
+def print_hint() -> str:
+    """How to print the code, with the command for this very container: a
+    stack made by an app (Dockhand, Portainer) has no compose.yaml at hand
+    for `docker compose exec`, and may not use the name compose.yaml sets."""
+    short = container_id()
+    if short:
+        return (
+            f"`docker exec {short} python -m worker code` on this machine prints"
+            + " it (or `docker exec wlib-worker …` when the container has that name)"
+        )
+    return (
+        "`python -m worker code` prints it (with Docker:"
+        + " `docker exec wlib-worker python -m worker code`)"
+    )
 
 
 def container_identity(mountinfo: str = "/proc/self/mountinfo") -> str:
@@ -357,7 +376,7 @@ def log_code(environ: Mapping[str, str], found: Secrets) -> None:
     if redacting(environ):
         _log.info(
             "Connection code: not logged, as WLIB_WORKER_REDACT_LOGS is on; %s.",
-            _PRINT,
+            print_hint(),
         )
     elif allowed and due and usable:
         _log.info(
@@ -366,7 +385,7 @@ def log_code(environ: Mapping[str, str], found: Secrets) -> None:
             + " so keep it like a password. Logged at the first start%s only;"
             + " %s, and `code --new` makes a new one.",
             " of this container" if container else "",
-            _PRINT,
+            print_hint(),
         )
         _log.info("%s", code(environ, found))
         if found.own_token:
@@ -375,17 +394,19 @@ def log_code(environ: Mapping[str, str], found: Secrets) -> None:
             except OSError:
                 pass
     elif allowed and due:
-        _log.info("Connection code: logged once the address is fixed; or %s.", _PRINT)
+        _log.info(
+            "Connection code: logged once the address is fixed; or %s.", print_hint()
+        )
     elif allowed and shown is not None and container:
         _log.info(
             "Connection code: logged at the first start of this container;"
             + " %s. Recreating the container logs it again.",
-            _PRINT,
+            print_hint(),
         )
     elif allowed and shown is not None:
-        _log.info("Connection code: logged at the first start; %s.", _PRINT)
+        _log.info("Connection code: logged at the first start; %s.", print_hint())
     else:
-        _log.info("Connection code: %s.", _PRINT)
+        _log.info("Connection code: %s.", print_hint())
 
 
 def _other_user(environ: Mapping[str, str]) -> str:
@@ -413,13 +434,13 @@ def _other_user(environ: Mapping[str, str]) -> str:
         who += " (root, which in this container cannot read other users' files)"
     whose = f"belong to user {owner}" if owner else "belong to the worker's user"
     target = owner or "WLIB_WORKER_UID:WLIB_WORKER_GID"
+    name = container_id() or "wlib-worker"
     return (
         f"{who}, and the worker's token and certificate {whose}.\n"
-        + "Run the command as the worker's user:\n"
-        + "    docker compose exec wlib-worker python -m worker code\n"
-        + "(in the folder of compose.yaml; it uses the user set there), or\n"
-        + f"    docker exec -u {target} <container> python -m worker code\n"
-        + f"In a console such as Portainer's, set its user to {target} first."
+        + "Run the command as the worker's user, on the machine Docker runs on\n"
+        + "(docker exec uses the user the container was started with):\n"
+        + f"    docker exec {name} python -m worker code\n"
+        + f"In a console such as Portainer's or Dockhand's, set its user to {target} first."
     )
 
 

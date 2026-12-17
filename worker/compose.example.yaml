@@ -8,6 +8,8 @@
 # here needs editing unless you add library folders or an inbox folder.
 services:
   wlib-worker:
+    # So that `docker exec wlib-worker …` finds it wherever you run it.
+    container_name: wlib-worker
     # The published image; for one you built yourself, set WLIB_WORKER_IMAGE.
     image: ${WLIB_WORKER_IMAGE:-ghcr.io/roundworm322/wlib-worker:latest}
     # The owner of the library files (numeric), so that the files the worker

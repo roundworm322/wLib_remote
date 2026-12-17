@@ -244,8 +244,8 @@ def test_another_user_gets_no_new_token(tmp_path, capsys, monkeypatch):
         assert pairing.code_command(args, environ) == 2
         output = capsys.readouterr().out
         assert "permission denied" in output
-        assert "docker compose exec wlib-worker python -m worker code" in output
-        assert "docker exec -u " in output
+        assert "python -m worker code" in output
+        assert "docker exec " in output
     monkeypatch.undo()
     assert (tmp_path / pairing.TOKEN_NAME).read_text() == token
     assert sorted(p.name for p in tmp_path.iterdir()) == [
@@ -292,6 +292,20 @@ def test_the_container_is_told_by_its_hostname_file(tmp_path):
     )
     mountinfo.write_text("22 1 0:21 / / rw - ext4 /dev/sda1 rw\n")
     assert pairing.container_identity(str(mountinfo)) == socket.gethostname()
+
+
+def test_the_hint_names_this_container(monkeypatch):
+    """`docker compose exec` needs the stack's compose.yaml at hand, which an
+    app such as Dockhand keeps to itself: the hint names the container."""
+    full = "564ce253f81da134154468543403fc8738bf58834eedda16008fe67b421f6642"
+    docker = f"/var/lib/docker/containers/{full}/hostname"
+    podman = f"/var/lib/containers/storage/overlay-containers/{full}/userdata/hostname"
+    assert pairing.container_id(docker) == pairing.container_id(podman) == full[:12]
+    assert pairing.container_id("nas") == ""
+    monkeypatch.setattr(pairing, "container_identity", lambda: docker)
+    assert f"`docker exec {full[:12]} python -m worker code`" in pairing.print_hint()
+    monkeypatch.setattr(pairing, "container_identity", lambda: "nas")
+    assert "`docker exec wlib-worker python -m worker code`" in pairing.print_hint()
 
 
 def test_the_start_says_the_code_was_logged_before(tmp_path, caplog):

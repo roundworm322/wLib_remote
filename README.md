@@ -96,7 +96,7 @@ Two changes help on any device, with or without a NAS:
 - Every request needs the worker's token (256 random bits); the connection code carries it with the address and the certificate's fingerprint, which the app pins.
 - The worker serves https with its own certificate, and refuses plain http off loopback.
 - It only writes inside the folders it serves, never opens a library database, and never logs a request body, so archive passwords and accounts stay out of its logs.
-- The token is the key to the whole library for anyone who can also reach the worker on your network. The worker listens only on your LAN (never forward its port), so a leaked code is not a way in from the internet; still keep it like a password, and make a new one with `docker compose exec wlib-worker python -m worker code --new` if it got anywhere else. The [privacy policy](PRIVACY.md) lists what goes to the worker and what it keeps.
+- The token is the key to the whole library for anyone who can also reach the worker on your network. The worker listens only on your LAN (never forward its port), so a leaked code is not a way in from the internet; still keep it like a password, and make a new one with `docker exec wlib-worker python -m worker code --new` if it got anywhere else. The [privacy policy](PRIVACY.md) lists what goes to the worker and what it keeps.
 
 ## How it relates to wLib
 
