@@ -83,6 +83,17 @@ def _write_private(path: str, data: bytes) -> None:
         raise
 
 
+def _present(path: str) -> bool:
+    """Whether `path` exists. Unlike os.path.exists, a folder this user may
+    not look into raises PermissionError instead of reading as empty: a shell
+    as another user must not make a new token next to the worker's."""
+    try:
+        _ = os.stat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def new_token(state: str) -> str:
     """Make a new token in `state` and return it."""
     token = secrets.token_urlsafe(32)
@@ -143,12 +154,12 @@ def from_environment(environ: Mapping[str, str]) -> Secrets:
         token_path = token_file
     else:
         token_path = os.path.join(state, TOKEN_NAME)
-        if not os.path.exists(token_path):
+        if not _present(token_path):
             _ = new_token(state)
             created = True
     if not cert and state:
         cert = key = os.path.join(state, TLS_NAME)
-        if not os.path.exists(cert):
+        if not _present(cert):
             _write_private(cert, _self_signed())
     return Secrets(
         token_path=token_path,
@@ -325,8 +336,36 @@ def log_code(environ: Mapping[str, str], found: Secrets) -> None:
                 pass
     elif allowed and due:
         _log.info("Connection code: logged once the address is fixed; or %s.", _PRINT)
+    elif allowed and not found.created and os.path.exists(marker):
+        _log.info("Connection code: logged at the first start; %s.", _PRINT)
     else:
         _log.info("Connection code: %s.", _PRINT)
+
+
+def _other_user(environ: Mapping[str, str]) -> str:
+    """Why this shell cannot read the worker's files, and what to run instead."""
+    state = (environ.get("WLIB_WORKER_STATE") or "").strip()
+    getuid = getattr(os, "getuid", None)
+    getgid = getattr(os, "getgid", None)
+    me = f"{getuid()}:{getgid()}" if getuid and getgid else ""
+    try:
+        info = os.stat(state) if state else None
+    except OSError:
+        info = None
+    owner = f"{info.st_uid}:{info.st_gid}" if info else ""
+    who = f"This shell runs as user {me}" if me else "This shell runs as another user"
+    if me.startswith("0:"):
+        who += " (root, which in this container cannot read other users' files)"
+    whose = f"belong to user {owner}" if owner else "belong to the worker's user"
+    target = owner or "WLIB_WORKER_UID:WLIB_WORKER_GID"
+    return (
+        f"{who}, and the worker's token and certificate {whose}.\n"
+        + "Run the command as the worker's user:\n"
+        + "    docker compose exec wlib-worker python -m worker code\n"
+        + "(in the folder of compose.yaml; it uses the user set there), or\n"
+        + f"    docker exec -u {target} <container> python -m worker code\n"
+        + f"In a console such as Portainer's, set its user to {target} first."
+    )
 
 
 def code_command(args: list[str], environ: Mapping[str, str]) -> int:
@@ -345,6 +384,10 @@ def code_command(args: list[str], environ: Mapping[str, str]) -> int:
                 return 2
             _ = new_token(os.path.dirname(found.token_path))
         text = code(environ, found)
+    except PermissionError:
+        print("Could not read the worker's token: permission denied.")
+        print(_other_user(environ))
+        return 2
     except (SetupError, OSError, ValueError) as exc:
         print(f"Could not make the connection code: {exc}")
         return 2

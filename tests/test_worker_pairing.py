@@ -217,6 +217,51 @@ def test_the_code_command_leaves_a_token_file_of_ones_own(tmp_path, capsys):
     assert token_file.read_text() == "o" * 40
 
 
+def _hidden_inside(monkeypatch, folder):
+    """Files in `folder` refuse stat with EACCES, as a 0700 folder of another
+    user does (root in the container has no capabilities to bypass it)."""
+    real = os.stat
+
+    def stat_(path, *args, **kwargs):
+        if os.path.dirname(os.fspath(path)) == str(folder):
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(pairing.os, "stat", stat_)
+
+
+def test_another_user_gets_no_new_token(tmp_path, capsys, monkeypatch):
+    """A console as root (or anyone but the worker's user) cannot see into
+    the state folder: the command says whose it is, and makes no token."""
+    environ = {"WLIB_WORKER_STATE": str(tmp_path), "WLIB_WORKER_ADDRESS": "nas.lan"}
+    assert pairing.code_command([], environ) == 0
+    token = (tmp_path / pairing.TOKEN_NAME).read_text()
+    _ = capsys.readouterr()
+
+    _hidden_inside(monkeypatch, tmp_path)
+    for args in ([], ["--new"]):
+        assert pairing.code_command(args, environ) == 2
+        output = capsys.readouterr().out
+        assert "permission denied" in output
+        assert "docker compose exec wlib-worker python -m worker code" in output
+        assert "docker exec -u " in output
+    monkeypatch.undo()
+    assert (tmp_path / pairing.TOKEN_NAME).read_text() == token
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        pairing.TLS_NAME,
+        pairing.TOKEN_NAME,
+    ]
+
+
+def test_the_start_says_the_code_was_logged_before(tmp_path, caplog):
+    caplog.set_level(logging.INFO, "wlib.worker")
+    environ = {"WLIB_WORKER_STATE": str(tmp_path), "WLIB_WORKER_ADDRESS": "nas.lan"}
+    pairing.log_code(environ, pairing.from_environment(environ))
+    caplog.clear()
+    pairing.log_code(environ, pairing.from_environment(environ))
+    assert "logged at the first start" in caplog.text
+
+
 def test_the_code_is_logged_on_first_start_only(tmp_path, caplog):
     caplog.set_level(logging.INFO, "wlib.worker")
     environ = {"WLIB_WORKER_STATE": str(tmp_path), "WLIB_WORKER_ADDRESS": "nas.lan"}
