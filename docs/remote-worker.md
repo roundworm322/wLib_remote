@@ -33,6 +33,7 @@ Without a worker set up nothing changes: every hook below answers "not mine" and
 | `core/api_mixins/remote_worker.py` | Bridge methods: settings, *Test connection*, the NAS archive list, the download picker |
 | `worker/main.py`, `worker/server.py` | Configuration from the environment, the HTTP server and its route table (`ROUTES`) |
 | `worker/pairing.py` | The worker's own token and self-signed certificate, and the connection code (`python -m worker code [--new]`) that carries the address, token and fingerprint to the apps |
+| `worker/redact.py` | `WLIB_WORKER_REDACT_LOGS`: a log formatter that redacts each argument of a log call (paths to `<library>/…`, addresses to `<ip>`) before the message is put together, then searches the finished line, tracebacks included, for paths, links, host names and connection codes in free text |
 | `worker/jobs.py` | Install jobs: place, then finish or undo; saved so they survive a worker restart |
 | `worker/downloads.py`, `worker/inbox.py`, `worker/installed.py`, `worker/mods.py`, `worker/moves.py`, `worker/storage.py` | One module for each kind of work in the table above |
 | `worker/common.py` | `WorkerConfig`, `Claims` (what running jobs hold) and request-body checks |
@@ -156,7 +157,7 @@ The worker tests start a real worker on `127.0.0.1` against temporary folders.
 - `tests/test_remote_shares.py`, `tests/test_remote_tls.py`: path translation; https and certificate pinning.
 - `tests/test_remote_moves.py`, `tests/test_remote_storage.py`, `tests/test_remote_inbox.py`, `tests/test_nas_installed.py`, `tests/test_nas_downloads.py`: one each for moves, the Storage page, inbox folders, install locations and downloads.
 - `tests/test_remote_mods.py`; `tests/test_remote_mods_same.py` and `tests/test_remote_recipes_same.py` run the Mods tab and recipe tests again with the library served by a worker (`tests/mods_worker.py`).
-- `tests/test_worker_routes.py`: the route table. `tests/test_api_remote_worker.py`: the settings bridge. `tests/test_worker_pairing.py`: the token, certificate, connection code and the http refusal. `tests/test_worker_requirements.py`: `worker/requirements.txt` matches `uv.lock`.
+- `tests/test_worker_routes.py`: the route table. `tests/test_api_remote_worker.py`: the settings bridge. `tests/test_worker_pairing.py`: the token, certificate, connection code and the http refusal. `tests/test_worker_redact.py`: the redacted log. `tests/test_worker_requirements.py`: `worker/requirements.txt` matches `uv.lock`.
 - CI: `.github/workflows/remote-worker.yml` builds the image, starts it, and checks the connection code and the token refusal.
 - `tests/test_archive_install_split.py`, `tests/test_archive_rar_codec.py`, `tests/test_install_background.py`: the install split, the RAR codec check, *Continue in background*.
 - UI: `tests/remote_worker_ui_check.js` and `tests/background_installs_ui_check.js` (browser mocks `?mock-worker` and `?mock-installs`, see [Frontend](frontend.md)).

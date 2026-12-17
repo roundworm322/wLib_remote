@@ -13,6 +13,8 @@ line):
     WLIB_WORKER_ADDRESS     the address devices reach the worker at, for the
                             connection code (host or host:port)
     WLIB_WORKER_LOG_CODE    "false": do not log the code on first start
+    WLIB_WORKER_REDACT_LOGS "true": no paths, addresses, host names, links or
+                            code in the log, so it can be shared (worker/redact.py)
     WLIB_WORKER_TOKEN_FILE  a token of one's own instead (no state needed)
     WLIB_WORKER_FOLDERS     library folders to serve, os.pathsep-separated,
                             as this machine names them (required)
@@ -53,6 +55,7 @@ if TYPE_CHECKING:
     from core.downloads.torrents import TorrentSupervisor
 
 DEFAULT_PORT = 7841
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 
 def _guard_database() -> None:
@@ -171,9 +174,11 @@ def main(argv: list[str] | None = None) -> int:
         print("Usage: python -m worker [code [--new]]")
         return 2
     _stop_on_signals()
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-    )
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
+    from worker import redact
+
+    if redact.enabled(os.environ):
+        redact.install(os.environ, LOG_FORMAT)
     log = logging.getLogger("wlib.worker")
 
     from core.archive_install import archive_support_gaps

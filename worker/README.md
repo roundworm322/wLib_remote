@@ -162,6 +162,10 @@ their trusted CAs.
 
 ## Troubleshooting
 
+To ask for help with a log, set `WLIB_WORKER_REDACT_LOGS=true` in `.env`,
+run `docker compose up -d`, and post `docker compose logs`. Your game names,
+folders, addresses and links are taken out (see [Settings](#settings)).
+
 **When starting, or in `docker compose logs`**
 
 | You see | What to do |
@@ -172,7 +176,7 @@ their trusted CAs.
 | `denied` or `not found` when Docker pulls `ghcr.io/…/wlib-worker` | The image is not published, or not public, yet. [Build it yourself](#building-the-image). |
 | `ERROR … WLIB_WORKER_ADDRESS is 0.0.0.0` | Set `WLIB_WORKER_ADDRESS` to the NAS's IP address. The code is logged at the next start. |
 | `ERROR … Cannot create files in /library: Permission denied (owned by uid 0, gid 0; the worker runs as uid 1000, gid 1000)` | The worker runs as another user than the library's owner. Set `WLIB_WORKER_UID` and `WLIB_WORKER_GID` to the owner's numbers (`stat -c '%u %g' /path/to/library`), then `docker compose up -d`. If the owner is root, give the library to the user your devices write as instead. |
-| No connection code in the log | It is logged once, on the first start. `docker compose exec wlib-worker python -m worker code` prints it. |
+| No connection code in the log | It is logged once, on the first start (never with `WLIB_WORKER_REDACT_LOGS=true`). `docker compose exec wlib-worker python -m worker code` prints it. |
 | `python -m worker code` says *permission denied* | The shell runs as another user than the worker, often root in a container console (Portainer, Dockge, Docker Desktop). Root cannot read the worker's files there, because the container drops root's privileges. Run `docker compose exec wlib-worker python -m worker code` in the folder of compose.yaml, which uses the worker's user, or set the console's user to `WLIB_WORKER_UID:WLIB_WORKER_GID` first. |
 | `The downloads folder /downloads is not there` | `WLIB_WORKER_DOWNLOADS` names a folder with no volume. Keep the compose file's `/downloads` volume, or set `WLIB_WORKER_DOWNLOADS=off`. |
 | `Cannot extract …` | The image misses an archive tool. The published image has all of them; build your own from `worker/Dockerfile`. |
@@ -226,6 +230,7 @@ the compose file. Without Docker, see the last rows and
 | `WLIB_WORKER_INBOX_DEPTH` | `2` | Folder levels of an inbox folder listed: `1` is only its files, `2` adds one level of subfolders. |
 | `WLIB_WORKER_INBOX_INSTALLED` | `wlib-installed` | The folder inside an inbox folder that installed archives move into, or `keep`. |
 | `WLIB_WORKER_LOG_CODE` | `true` | `false`: the connection code is never logged. |
+| `WLIB_WORKER_REDACT_LOGS` | `false` | `true`: a log you can post as it is. Folders and files show as `<library>/…`, `<downloads>/…` or `<path>`, IP addresses as `<ip>`, the NAS's name as `<host>`, and download links as their site alone. The connection code is never logged. Kept: times, job and download ids, error reasons and the certificate fingerprint, which is no secret. |
 | `WLIB_WORKER_MOUNTS` | none | Only for storage that can be absent while the worker runs (an encrypted dataset, an automount): mount points, `:`-separated, that must be mounted before folders at or below them are used, so nothing is written to the bare folder. |
 | `WLIB_WORKER_TOKEN_FILE` | none | A token file of your own instead (at least 32 characters; mount it too). The worker reads it again when it changes. |
 | `WLIB_WORKER_TLS_CERT`, `WLIB_WORKER_TLS_KEY` | none | A certificate and its private key (PEM) of your own to serve https with; mount them too. |

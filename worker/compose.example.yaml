@@ -27,6 +27,7 @@ services:
       # machine by (WLIB_WORKER_NAME), else its IP address.
       WLIB_WORKER_ADDRESS: ${WLIB_WORKER_NAME:-${WLIB_WORKER_ADDRESS}}:${WLIB_WORKER_PORT:-7841}
       WLIB_WORKER_LOG_CODE: ${WLIB_WORKER_LOG_CODE:-true}
+      WLIB_WORKER_REDACT_LOGS: ${WLIB_WORKER_REDACT_LOGS:-false}
       # Library folders as the worker sees them (the volumes below).
       WLIB_WORKER_FOLDERS: ${WLIB_WORKER_FOLDERS:-/library}
       # Downloads go into the /downloads volume; "off" leaves them on the devices.

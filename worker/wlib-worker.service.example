@@ -25,6 +25,7 @@ StateDirectory=wlib-worker
 StateDirectoryMode=0700
 Environment=WLIB_WORKER_STATE=/var/lib/wlib-worker
 #Environment=WLIB_WORKER_LOG_CODE=false
+#Environment=WLIB_WORKER_REDACT_LOGS=true
 Environment=WLIB_WORKER_FOLDERS=<library folder>[:<another>]
 #Environment=WLIB_WORKER_INBOX=<inbox folder>
 #Environment=WLIB_WORKER_MOUNTS=<mount point>[:<another>]

@@ -320,7 +320,14 @@ def log_code(environ: Mapping[str, str], found: Secrets) -> None:
         _log.error("%s", problem)
     elif problem:
         _log.warning("%s", problem)
-    if allowed and due and usable:
+    from worker.redact import enabled as redacting
+
+    if redacting(environ):
+        _log.info(
+            "Connection code: not logged, as WLIB_WORKER_REDACT_LOGS is on; %s.",
+            _PRINT,
+        )
+    elif allowed and due and usable:
         _log.info(
             "Connection code: paste it in wLib, Settings > Remote worker. Anyone"
             + " who has it and can reach this worker on the network can use it,"
