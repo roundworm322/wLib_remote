@@ -906,6 +906,8 @@ export interface ArchiveInspectResponse extends ApiBasicResponse {
   torrent_source?: boolean;
   /** Its torrent is still sharing the files, so install copies them and keeps them. */
   torrent_seeding?: boolean;
+  /** Only the remote worker sees the file (its downloads or inbox folders). */
+  on_nas?: boolean;
 }
 
 export interface UpdateMirror { link_id: string; host: string; label: string; part: string; split: boolean; /** True when wLib can download it itself (the backend decides: host, link form, split parts). */ in_app: boolean }

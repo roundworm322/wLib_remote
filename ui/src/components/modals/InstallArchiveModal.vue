@@ -427,6 +427,7 @@ const inspect = async () => {
       return;
     }
     if (staged) heldArchive = path;
+    inspectedOnNas.value = info.on_nas ? path : "";
     sourceKind.value = info.source_kind === 'folder' ? 'folder' : 'archive';
     torrentSource.value = !!info.torrent_source;
     browserFile.value = !!info.browser_file;
@@ -497,7 +498,13 @@ const nasOpen = ref(false);
 const nasLoading = ref(false);
 const nasError = ref("");
 const nasArchives = ref<NasArchive[]>([]);
-const fromNas = computed(() => nasArchives.value.some((item) => item.path === archive.value.trim()));
+// The path inspection found on the NAS: a download the worker made (its
+// torrents are not in the From NAS list) or an archive picked from that list.
+const inspectedOnNas = ref("");
+const fromNas = computed(() => {
+  const path = archive.value.trim();
+  return inspectedOnNas.value === path || nasArchives.value.some((item) => item.path === path);
+});
 
 const checkWorker = async () => {
   try {
@@ -518,6 +525,7 @@ watch(
     nasOpen.value = false;
     nasError.value = "";
     nasArchives.value = [];
+    inspectedOnNas.value = "";
   },
   { immediate: true },
 );
