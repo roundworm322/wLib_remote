@@ -216,12 +216,19 @@ folders, addresses and links are taken out (see [Settings](#settings)).
   such games at start and after a library sync. Open wLib again, or sync.
 - A device shows a game or folder as it was before a change on the NAS: on a
   Linux SMB mount, see `closetimeo=0`; on Windows, wait a few seconds.
-- An install fails with *the system stopped 7z before it finished (SIGKILL),
-  most likely because the machine ran out of memory*: 7-Zip needs about as
-  much memory as the archive's compression dictionary, which the message
-  names (large repacks use 1 GiB or more). Check `free -h` on the NAS and any
-  memory limit on the container (`docker stats`), stop what else uses memory,
-  or install that archive on a device with more memory.
+- An install fails with *Not enough memory to unpack this archive: it needs
+  about …*: 7-Zip needs at least as much memory as the archive's compression
+  dictionary (large repacks use 1 GiB or more), and the NAS, or the
+  container's memory limit, has less free, swap included. The worker checks
+  this before it unpacks anything. When memory is short it tells 7-Zip to
+  use fewer threads, down to one, which is slower but needs little more than
+  the dictionary, and an extraction that would not fit next to another waits
+  for it. Check `free -h` on the NAS and any memory limit on the container
+  (`docker stats`), stop what else uses memory, raise the limit, or install
+  that archive on a device with more memory.
+- An install fails with *the system stopped 7z before it finished
+  (SIGKILL), most likely because the machine ran out of memory*: something
+  else took the memory while 7-Zip ran. As above.
 
 ## Settings
 

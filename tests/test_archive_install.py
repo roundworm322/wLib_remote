@@ -332,7 +332,10 @@ def test_external_tool_traversal_rejected_before_run(monkeypatch, tmp_path):
     monkeypatch.setattr(
         ai,
         "list_tool_entries",
-        lambda _t, _a, _links=None, password="": ["ok.txt", "../../evil.txt"],
+        lambda _t, _a, _links=None, password="", listing=None: [
+            "ok.txt",
+            "../../evil.txt",
+        ],
     )
     called = []
 
@@ -351,7 +354,9 @@ def test_external_tool_nonzero_exit_fails(monkeypatch, tmp_path):
     import core.archive_install as ai
 
     monkeypatch.setattr(
-        ai, "list_tool_entries", lambda _t, _a, _links=None, password="": ["ok.txt"]
+        ai,
+        "list_tool_entries",
+        lambda _t, _a, _links=None, password="", listing=None: ["ok.txt"],
     )
 
     class _Result:
@@ -1670,7 +1675,9 @@ def test_extract_with_tool_flatpak_argv_and_default_path(monkeypatch, tmp_path):
     archive = str(tmp_path / "game.7z")
 
     monkeypatch.setattr(
-        ai, "list_tool_entries", lambda _t, _a, _links=None, password="": ["Game.exe"]
+        ai,
+        "list_tool_entries",
+        lambda _t, _a, _links=None, password="", listing=None: ["Game.exe"],
     )
 
     calls: list[list[str]] = []
@@ -1844,7 +1851,7 @@ def test_external_tool_duplicate_precheck(monkeypatch, tmp_path):
     monkeypatch.setattr(
         ai,
         "list_tool_entries",
-        lambda _t, _a, _links=None, password="": ["a.txt", "a.txt"],
+        lambda _t, _a, _links=None, password="", listing=None: ["a.txt", "a.txt"],
     )
     called = []
 
@@ -1864,7 +1871,7 @@ def test_external_tool_case_collision_precheck(monkeypatch, tmp_path):
     monkeypatch.setattr(
         ai,
         "list_tool_entries",
-        lambda _t, _a, _links=None, password="": ["Game.exe", "game.exe"],
+        lambda _t, _a, _links=None, password="", listing=None: ["Game.exe", "game.exe"],
     )
 
     def _fail(cmd, **kwargs):
@@ -3046,7 +3053,7 @@ def test_extract_with_tool_kills_the_extractor_on_cancel(tmp_path, monkeypatch):
     monkeypatch.setattr(
         archive_install,
         "list_tool_entries",
-        lambda tool, path, links, password="": ["a.txt"],
+        lambda tool, path, links, password="", listing=None: ["a.txt"],
     )
     monkeypatch.setattr(
         archive_install,
