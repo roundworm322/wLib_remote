@@ -36,9 +36,12 @@ GiB = 1024**3
 # Buffers, the program and its libraries on top of the dictionary: 7-Zip
 # 25.01 peaked at 199 MiB on one thread for a 192 MiB dictionary.
 OVERHEAD = 16 * MiB
-# Leave this share of the free memory to everything else when 7-Zip may
-# add threads.
-_BUDGET_SHARE = 0.75
+# What 7-Zip's threads leave free for the rest: whatever else grows while it
+# runs (a download, files written but not yet on disk, a tmpfs) and the
+# buffers 7-Zip does not count. An eighth of the free memory, at least
+# 128 MiB.
+_RESERVE_MIN = 128 * MiB
+_RESERVE_SHARE = 8
 # 7-Zip's multithreaded LZMA2 decoder: per thread, an output block, an
 # input block a 16th larger, and small buffers.
 _MIN_BLOCK = MiB
@@ -131,7 +134,9 @@ def _records(listing: str) -> tuple[dict[str, str], list[dict[str, str]]]:
                 header = current
         if current is not None:
             current[key] = value.strip()
-        elif not in_members:
+        elif not in_members or not members:
+            # unrar names the archive ("Details: RAR 5, solid") before
+            # its first member.
             header[key] = value.strip()
     return header, members
 
@@ -156,7 +161,10 @@ def dictionary_size(listing: str) -> int:
     for index, member in enumerate(members):
         block = member.get("Block", "")
         if not block:
-            block = "solid" if solid or member.get("Solid") == "+" else f"#{index}"
+            solid_member = member.get("Solid") == "+" or "solid" in member.get(
+                "Flags", ""
+            )
+            block = "solid" if solid or solid_member else f"#{index}"
         blocks.setdefault(block, []).append(member)
     largest = 0
     for records in blocks.values():
@@ -260,16 +268,43 @@ def _number(text: str | None) -> int | None:
     return None if value >= 1 << 62 else value
 
 
-def _stat(path: str, key: str) -> int:
+def _stats(path: str) -> dict[str, int]:
+    values: dict[str, int] = {}
     for line in (_read(path) or "").splitlines():
         name, _, value = line.partition(" ")
-        if name == key and value.isdigit():
-            return int(value)
-    return 0
+        if value.isdigit():
+            values[name] = int(value)
+    return values
 
 
-def _meminfo(path: str = "/proc/meminfo") -> tuple[Room | None, int]:
-    """The machine's free memory, and its free swap."""
+def _droppable_cache(stats: dict[str, int], prefix: str) -> int:
+    """File cache the kernel can drop when the cgroup needs memory: active
+    and inactive alike (a file read twice is active, and still dropped),
+    less what is not yet written to disk. tmpfs is not file cache here."""
+    cache = stats.get(f"{prefix}active_file", 0) + stats.get(
+        f"{prefix}inactive_file", 0
+    )
+    waiting = stats.get(f"{prefix}file_dirty", stats.get(f"{prefix}dirty", 0))
+    waiting += stats.get(f"{prefix}file_writeback", stats.get(f"{prefix}writeback", 0))
+    return max(0, cache - waiting)
+
+
+def _zfs_arc(path: str = "/proc/spl/kstat/zfs/arcstats") -> int:
+    """What ZFS's cache would give back: the kernel counts it as used, not
+    in MemAvailable, though it shrinks when memory runs short."""
+    values: dict[str, int] = {}
+    for line in (_read(path) or "").splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[2].isdigit():
+            values[parts[0]] = int(parts[2])
+    return max(0, values.get("size", 0) - values.get("c_min", 0))
+
+
+def _meminfo(
+    path: str = "/proc/meminfo", arcstats: str = "/proc/spl/kstat/zfs/arcstats"
+) -> tuple[Room | None, int]:
+    """The machine's free memory, and its free swap. MemAvailable already
+    counts the page cache the kernel can drop."""
     values: dict[str, int] = {}
     for line in (_read(path) or "").splitlines():
         name, _, rest = line.partition(":")
@@ -279,7 +314,7 @@ def _meminfo(path: str = "/proc/meminfo") -> tuple[Room | None, int]:
     if "MemAvailable" not in values:
         return None, 0
     swap = values.get("SwapFree", 0)
-    free = values["MemAvailable"]
+    free = values["MemAvailable"] + _zfs_arc(arcstats)
     return Room(free, free + swap, container=False), swap
 
 
@@ -315,7 +350,7 @@ def _cgroup_room(
         if version == 2:
             limit = _number(_read(os.path.join(folder, "memory.max")))
             used = _number(_read(os.path.join(folder, "memory.current")))
-            cache = _stat(os.path.join(folder, "memory.stat"), "inactive_file")
+            cache = _droppable_cache(_stats(os.path.join(folder, "memory.stat")), "")
             swap_limit = _number(_read(os.path.join(folder, "memory.swap.max")))
             swap_used = _number(_read(os.path.join(folder, "memory.swap.current")))
             swap_room = (
@@ -326,7 +361,9 @@ def _cgroup_room(
         else:
             limit = _number(_read(os.path.join(folder, "memory.limit_in_bytes")))
             used = _number(_read(os.path.join(folder, "memory.usage_in_bytes")))
-            cache = _stat(os.path.join(folder, "memory.stat"), "total_inactive_file")
+            cache = _droppable_cache(
+                _stats(os.path.join(folder, "memory.stat")), "total_"
+            )
             both = _number(_read(os.path.join(folder, "memory.memsw.limit_in_bytes")))
             both_used = _number(
                 _read(os.path.join(folder, "memory.memsw.usage_in_bytes"))
@@ -436,7 +473,8 @@ class _Gate:
                         # Next to others, one thread: the least it needs.
                         budget = need
                     else:
-                        budget = max(need, int(found.free * _BUDGET_SHARE))
+                        reserve = max(_RESERVE_MIN, found.free // _RESERVE_SHARE)
+                        budget = max(need, found.free - reserve)
                     use = estimated_use(dictionary, window, budget, threads)
                     break
                 if not others:

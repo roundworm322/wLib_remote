@@ -54,6 +54,7 @@ def _seven_zip_listing(
         ("PPMD:o32:mem192m", 192 * MiB),
         ("PPMD:o6:mem24", 16 * MiB),
         ("v6:m3:128M", 128 * MiB),
+        ("m3:28", 256 * MiB),  # 7-Zip 23 on RAR5: the window in bits
         ("v5:m5:4G AES", 4096 * MiB),
         ("Deflate", 0),
         ("Copy", 0),
@@ -102,6 +103,31 @@ Details: RAR 5, solid
  Compression: RAR 5.0(v50) -m3 -md=1G
 """
     assert um.dictionary_size(listing) == 1024 * MiB
+
+
+def test_a_solid_rar_listed_by_unrar_caps_by_the_whole_archive():
+    # unrar 7.12 on a solid archive: the first member has no "solid" flag.
+    member = """
+        Name: src/data{n}.bin
+        Type: File
+        Size: 101882158
+ Compression: RAR 5.0(v50) -m3 -md=256m
+"""
+    listing = (
+        "\nUNRAR 7.12 freeware\n\nArchive: solid256.rar\nDetails: RAR 5, solid\n"
+        + "".join(member.format(n=n) for n in range(6))
+    )
+    assert um.dictionary_size(listing) == 256 * MiB
+
+
+def test_a_solid_rar_listed_by_seven_zip():
+    listing = "Path = solid256.rar\nType = Rar5\nSolid = +\n\n----------\n" + "".join(
+        f"Path = src/data{n}.bin\nSize = 101882158\nSolid = {'+' if n else '-'}\n"
+        + "Method = m3:28\n\n"
+        for n in range(6)
+    )
+    assert um.dictionary_size(listing) == 256 * MiB
+    assert not um.is_7z_archive(listing)
 
 
 def test_a_non_solid_rar_caps_each_file():
@@ -174,7 +200,7 @@ def test_meminfo(tmp_path):
         "MemTotal: 2048000 kB\nMemAvailable: 1024000 kB\n"
         + "SwapTotal: 512000 kB\nSwapFree: 256000 kB\n",
     )
-    room, swap = um._meminfo(str(meminfo))  # pyright: ignore[reportPrivateUsage]
+    room, swap = um._meminfo(str(meminfo), str(tmp_path / "none"))  # pyright: ignore[reportPrivateUsage]
     assert room == um.Room(1024000 * 1024, 1280000 * 1024, container=False)
     assert swap == 256000 * 1024
 
@@ -194,6 +220,53 @@ def test_cgroup_v2_limit_counts_cache_and_swap(tmp_path):
     _write(root / "memory.swap.max", "max")
     room = um._cgroup_room(GIB, str(proc), str(root))  # pyright: ignore[reportPrivateUsage]
     assert room == um.Room(250 * MiB, 250 * MiB + GIB, container=True)
+
+
+def test_zfs_cache_counts_as_free(tmp_path):
+    meminfo = tmp_path / "meminfo"
+    _write(meminfo, "MemAvailable: 1024000 kB\nSwapFree: 0 kB\n")
+    arcstats = tmp_path / "arcstats"
+    _write(
+        arcstats,
+        "13 1 0x01 123 33456 1 2\nname type data\n"
+        + f"size 4 {3000 * MiB}\nc_min 4 {1000 * MiB}\n",
+    )
+    room, _swap = um._meminfo(str(meminfo), str(arcstats))  # pyright: ignore[reportPrivateUsage]
+    assert room is not None
+    assert room.free == 1024000 * 1024 + 2000 * MiB
+
+
+def test_cgroup_cache_read_twice_is_free_too(tmp_path):
+    """A 1 GiB container that wrote and read a 600 MiB file: the cache is
+    active, and the kernel still drops it (measured in Docker)."""
+    proc = tmp_path / "cgroup"
+    _write(proc, "4:memory:/docker/abc\n")
+    memory = tmp_path / "sys" / "memory"
+    _write(memory / "memory.limit_in_bytes", str(1024 * MiB))
+    _write(memory / "memory.usage_in_bytes", str(638 * MiB))
+    _write(
+        memory / "memory.stat",
+        f"total_active_file {601 * MiB}\ntotal_inactive_file {8 * MiB}\n"
+        + f"total_dirty {20 * MiB}\ntotal_writeback 0\n",
+    )
+    room = um._cgroup_room(0, str(proc), str(tmp_path / "sys"))  # pyright: ignore[reportPrivateUsage]
+    # Not yet written to disk: not free yet.
+    assert room == um.Room(975 * MiB, 975 * MiB, container=True)
+
+
+def test_cgroup_v2_dirty_file_cache_is_not_free(tmp_path):
+    proc = tmp_path / "cgroup"
+    _write(proc, "0::/\n")
+    root = tmp_path / "sys"
+    _write(root / "memory.max", str(1024 * MiB))
+    _write(root / "memory.current", str(800 * MiB))
+    _write(
+        root / "memory.stat",
+        f"active_file {300 * MiB}\ninactive_file {200 * MiB}\n"
+        + f"file_dirty {100 * MiB}\nfile_writeback {50 * MiB}\n",
+    )
+    room = um._cgroup_room(0, str(proc), str(root))  # pyright: ignore[reportPrivateUsage]
+    assert room == um.Room(574 * MiB, 574 * MiB, container=True)
 
 
 def test_cgroup_v2_takes_the_tightest_parent(tmp_path):
@@ -249,7 +322,8 @@ def _room(free: int, possible: int | None = None):
 def test_alone_it_gets_most_of_the_free_memory():
     gate = um._Gate()  # pyright: ignore[reportPrivateUsage]
     with gate.budget(100 * MiB, None, _Cancelled, room=_room(1000 * MiB)) as budget:
-        assert budget == 750 * MiB
+        # An eighth stays free for the rest, at least 128 MiB.
+        assert budget == 872 * MiB
 
 
 def test_too_big_for_the_machine_is_refused_before_it_starts():
@@ -344,7 +418,7 @@ def test_seven_zip_gets_a_memory_budget(tmp_path, seven_zip, monkeypatch):
     monkeypatch.setattr(um.GATE, "budget", um._Gate().budget)  # pyright: ignore[reportPrivateUsage]
     _ = ai.extract_with_tool("7z", str(tmp_path / "game.7z"), str(tmp_path / "out"))
     (args,) = _extract_args(calls)
-    assert "-mmemuse=600m" in args
+    assert "-mmemuse=672m" in args
 
 
 def test_a_seven_zip_without_the_switch_runs_as_before(tmp_path, seven_zip):
@@ -352,7 +426,7 @@ def test_a_seven_zip_without_the_switch_runs_as_before(tmp_path, seven_zip):
     state["extract_code"] = 7
     _ = ai.extract_with_tool("7z", str(tmp_path / "game.7z"), str(tmp_path / "out"))
     first, second = _extract_args(calls)
-    assert "-mmemuse=600m" in first
+    assert "-mmemuse=672m" in first
     assert not any(arg.startswith("-mmemuse") for arg in second)
 
 
