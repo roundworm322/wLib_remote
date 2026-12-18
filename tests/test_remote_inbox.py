@@ -199,6 +199,8 @@ def test_dialog_reads_an_archive_this_device_cannot_see(
     assert (info["title"], info["version"]) == ("Alpha", "1.0")
     assert info["destination"] == str(lib / "Alpha" / "1.0")
     assert info["tool_error"] == ""
+    # The install dialog shows "On the NAS" rather than checking this device.
+    assert info["on_nas"] is True
     missing = api.inspect_archive(str(inbox_dir / "Beta.part2.rar"))
     assert missing["success"] is False
 

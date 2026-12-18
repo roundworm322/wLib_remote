@@ -1159,6 +1159,8 @@ class DownloadsMixin(ApiBase):
             or (on_worker or {}).get("torrent_seeding") is True,
             "downloaded_by_wlib": downloaded_by_wlib,
             "browser_file": browser_file,
+            # Read by the remote worker: this device does not see the file.
+            "on_nas": on_worker is not None,
             "title": title,
             "version": version,
             "creator": creator,

@@ -1985,6 +1985,80 @@ def _tool_failure(
     return ArchiveInstallError(f"{what} ({detail})")
 
 
+# "Method = LZMA2:384m" (bytes, with a unit) or "LZMA:24" (2**24 bytes) in
+# 7-Zip's technical listing: the dictionary the decoder allocates in full.
+_DICTIONARY_RE = re.compile(r"\bLZMA2?:(\d+)([kmg]?)(?=[\s:,]|$)", re.I)
+
+
+def _unpack_memory(
+    tool: str, archive_path: str, password: str, env: dict[str, str] | None
+) -> int:
+    """The memory 7-Zip needs for this archive's largest dictionary; 0 when
+    unknown (another tool, another method, or the listing failed)."""
+    base = _tool_basename(tool)
+    if "unrar" in base or "bsdtar" in base or base == "tar":
+        return 0
+    try:
+        listing = _run_tool(tool, ["l", "-slt", f"-p{password}", archive_path], env)
+    except OSError:
+        return 0
+    units = {"": 0, "k": 1024, "m": 1024**2, "g": 1024**3}
+    largest = 0
+    for match in _DICTIONARY_RE.finditer(listing.stdout or ""):
+        number, unit = int(str(match[1])), str(match[2]).lower()
+        if unit:
+            size = number * units[unit]
+        elif number <= 40:
+            size = 1 << number
+        else:
+            size = number
+        largest = max(largest, size)
+    return largest
+
+
+def _killed_failure(
+    completed: subprocess.CompletedProcess[str],
+    what: str,
+    tool: str,
+    archive_path: str,
+    password: str,
+    env: dict[str, str] | None,
+) -> ArchiveInstallError | None:
+    """The tool was ended by a signal: it printed no error of its own, and
+    its output so far is only 7-Zip's banner. SIGKILL almost always comes
+    from the kernel's out-of-memory killer (or a container's memory limit)."""
+    if completed.returncode >= 0:
+        return None
+    import signal
+
+    number = -completed.returncode
+    try:
+        name = signal.Signals(number).name
+    except ValueError:
+        name = f"signal {number}"
+    label = os.path.basename(tool)
+    if number != getattr(signal, "SIGKILL", 9):
+        return ArchiveInstallError(f"{what}: {label} was stopped ({name}).")
+    message = (
+        f"{what}: the system stopped {label} before it finished ({name}),"
+        + " most likely because the machine ran out of memory."
+    )
+    need = _unpack_memory(tool, archive_path, password, env)
+    if need >= 1024**3:
+        message += (
+            f" This archive needs about {need / 1024**3:.1f} GiB of memory to unpack."
+        )
+    elif need >= 64 * 1024**2:
+        message += (
+            f" This archive needs about {need // 1024**2} MiB of memory to unpack."
+        )
+    return ArchiveInstallError(
+        message
+        + " Free some memory, or give the machine (or its container) more,"
+        + " then install again."
+    )
+
+
 # 7-Zip prints one "ERROR: <reason> : <member>" line for each failed member.
 _MEMBER_ERROR_RE = re.compile(r"^ERROR:\s*(?P<reason>[^:]+?)\s+:\s+(?P<member>.+)$")
 _RAR_TYPE_RE = re.compile(r"^Type = Rar5?$", re.M)
@@ -2562,7 +2636,9 @@ def extract_with_tool(
             detail = _sanitize_error_detail(str(exc), password)
             raise ArchiveInstallError(f"Extraction failed: {detail}") from exc
         if completed.returncode != 0:
-            raise _tool_failure(completed, "Extraction failed", password=password)
+            raise _killed_failure(
+                completed, "Extraction failed", tool, archive_path, password, env
+            ) or _tool_failure(completed, "Extraction failed", password=password)
         check_symlinks_inside_staging(staging_dir)
         return len(meaningful)
     try:
@@ -2590,7 +2666,9 @@ def extract_with_tool(
                 raise InstallCancelled() from None
     completed = subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
     if completed.returncode != 0:
-        raise _tool_failure(completed, "Extraction failed", password=password)
+        raise _killed_failure(
+            completed, "Extraction failed", tool, archive_path, password, env
+        ) or _tool_failure(completed, "Extraction failed", password=password)
     check_symlinks_inside_staging(staging_dir)
     return len(meaningful)
 

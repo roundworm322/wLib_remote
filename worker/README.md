@@ -216,6 +216,12 @@ folders, addresses and links are taken out (see [Settings](#settings)).
   such games at start and after a library sync. Open wLib again, or sync.
 - A device shows a game or folder as it was before a change on the NAS: on a
   Linux SMB mount, see `closetimeo=0`; on Windows, wait a few seconds.
+- An install fails with *the system stopped 7z before it finished (SIGKILL),
+  most likely because the machine ran out of memory*: 7-Zip needs about as
+  much memory as the archive's compression dictionary, which the message
+  names (large repacks use 1 GiB or more). Check `free -h` on the NAS and any
+  memory limit on the container (`docker stats`), stop what else uses memory,
+  or install that archive on a device with more memory.
 
 ## Settings
 
