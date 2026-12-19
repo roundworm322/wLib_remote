@@ -11,12 +11,13 @@ threads from 53% of the machine's total RAM, without looking at the memory
 that is free or at a container's limit, so on a small NAS or in a container
 with a memory limit it can ask for more than there is and be killed.
 
-`budget()` measures the memory that is free, refuses an archive that cannot
-fit before anything is unpacked, and returns the budget to hand 7-Zip as
-`-mmemuse` (7-Zip 21.06 and later) or as a thread count (18.00 to 21.05).
-7-Zip then uses fewer threads, or one, which needs little more than the
-dictionary. Extractions in this process share the memory through a gate:
-one that would not fit next to the others waits for them.
+`GATE.budget()` measures the memory that is free and returns the budget to
+hand 7-Zip as `-mmemuse` (7-Zip 21.06 and later; older builds run as they
+always did). 7-Zip then uses fewer threads, or one, which needs little more
+than the dictionary. On Linux, where a process that runs out of memory is
+killed, an archive that cannot fit even on one thread is refused before
+anything is unpacked. Extractions in this process share the memory: one that
+would not fit next to the others waits for them.
 """
 
 from __future__ import annotations
@@ -47,9 +48,8 @@ _RESERVE_SHARE = 8
 _MIN_BLOCK = MiB
 _MAX_BLOCK = 256 * MiB
 _THREAD_EXTRA = (1 << 18) + (1 << 16)
-# -mmemuse arrived in 7-Zip 21.06; multithreaded 7z decoding in 18.00.
+# -mmemuse arrived in 7-Zip 21.06.
 _MEMUSE_VERSION = (21, 6)
-_MT_DECODE_VERSION = (18, 0)
 _POLL_SECONDS = 0.5
 
 
@@ -221,17 +221,11 @@ def estimated_use(dictionary: int, window: int, budget: int, cpus: int) -> int:
     return max(single, threads * cost + OVERHEAD)
 
 
-def seven_zip_switches(
-    version: tuple[int, int] | None, window: int, budget: int, cpus: int
-) -> list[str]:
-    """`-mmemuse` where 7-Zip has it; a thread count for 18.00 to 21.05;
-    nothing for older builds, which decode on one thread."""
-    if version is None or version < _MT_DECODE_VERSION:
+def seven_zip_switches(version: tuple[int, int] | None, budget: int) -> list[str]:
+    """`-mmemuse` where 7-Zip has it (21.06 and later); nothing otherwise."""
+    if version is None or version < _MEMUSE_VERSION:
         return []
-    if version >= _MEMUSE_VERSION:
-        return [f"-mmemuse={max(1, budget // MiB)}m"]
-    threads = max(1, min(cpus, budget // _thread_cost(window)))
-    return [] if threads >= cpus else [f"-mmt={threads}"]
+    return [f"-mmemuse={max(1, budget // MiB)}m"]
 
 
 # --- What this machine can give --------------------------------------------
@@ -244,6 +238,10 @@ class Room:
     free: int  # RAM, counting cache the kernel can drop
     possible: int  # free plus free swap
     container: bool  # a cgroup limit is the tighter bound
+    # Linux kills a process that runs out of memory. Windows refuses the
+    # allocation instead (7-Zip then says so), and can grow its page file,
+    # so `possible` there is no ceiling to refuse an archive by.
+    kills: bool = True
 
     def tighter(self, other: Room | None) -> Room:
         if other is None or other.possible >= self.possible:
@@ -364,14 +362,7 @@ def _cgroup_room(
             cache = _droppable_cache(
                 _stats(os.path.join(folder, "memory.stat")), "total_"
             )
-            both = _number(_read(os.path.join(folder, "memory.memsw.limit_in_bytes")))
-            both_used = _number(
-                _read(os.path.join(folder, "memory.memsw.usage_in_bytes"))
-            )
             swap_room = swap_free
-            if limit is not None and both is not None and both_used is not None:
-                # memsw counts memory and swap together.
-                swap_room = max(0, (both - both_used) - (limit - (used or 0)))
         if limit is None or used is None:
             continue
         free = max(0, limit - used + cache)
@@ -408,7 +399,12 @@ def _windows_room() -> Room | None:
         return None
     free = cast(int, status.ullAvailPhys)
     # Windows does not overcommit: the commit charge left is the ceiling.
-    return Room(free, max(free, cast(int, status.ullAvailPageFile)), container=False)
+    return Room(
+        free,
+        max(free, cast(int, status.ullAvailPageFile)),
+        container=False,
+        kills=False,
+    )
 
 
 def measure(platform: str | None = None) -> Room | None:
@@ -476,6 +472,12 @@ class _Gate:
                         reserve = max(_RESERVE_MIN, found.free // _RESERVE_SHARE)
                         budget = max(need, found.free - reserve)
                     use = estimated_use(dictionary, window, budget, threads)
+                    break
+                if not others and not found.kills:
+                    # Windows: one thread, and 7-Zip reports a failed
+                    # allocation itself.
+                    budget = need
+                    use = estimated_use(dictionary, window, budget, 1)
                     break
                 if not others:
                     where = (

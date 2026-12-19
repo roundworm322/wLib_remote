@@ -5,6 +5,7 @@ container can give, and what 7-Zip is told."""
 from __future__ import annotations
 
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -164,16 +165,12 @@ def test_only_7z_and_xz_decode_on_threads():
 
 
 def test_switches_by_version():
-    window = 192 * MiB
-    assert um.seven_zip_switches((25, 1), window, 600 * MiB, 8) == ["-mmemuse=600m"]
-    assert um.seven_zip_switches((21, 6), window, 600 * MiB, 8) == ["-mmemuse=600m"]
-    # 18.00 to 21.05 have no -mmemuse: threads that fit (528 MiB each here).
-    assert um.seven_zip_switches((19, 0), window, 600 * MiB, 8) == ["-mmt=1"]
-    assert um.seven_zip_switches((19, 0), window, 1200 * MiB, 8) == ["-mmt=2"]
-    assert um.seven_zip_switches((19, 0), window, 64 * 1024 * MiB, 8) == []
-    # Older builds decode on one thread anyway.
-    assert um.seven_zip_switches((16, 2), window, 100 * MiB, 8) == []
-    assert um.seven_zip_switches(None, window, 100 * MiB, 8) == []
+    assert um.seven_zip_switches((25, 1), 600 * MiB) == ["-mmemuse=600m"]
+    assert um.seven_zip_switches((21, 6), 600 * MiB) == ["-mmemuse=600m"]
+    # Before 21.06 there is no -mmemuse: 7-Zip runs as it always did.
+    assert um.seven_zip_switches((21, 5), 600 * MiB) == []
+    assert um.seven_zip_switches((16, 2), 100 * MiB) == []
+    assert um.seven_zip_switches(None, 100 * MiB) == []
 
 
 def test_estimated_use():
@@ -289,10 +286,10 @@ def test_cgroup_v1(tmp_path):
     _write(memory / "memory.limit_in_bytes", str(1024 * MiB))
     _write(memory / "memory.usage_in_bytes", str(600 * MiB))
     _write(memory / "memory.stat", f"total_inactive_file {100 * MiB}\n")
-    _write(memory / "memory.memsw.limit_in_bytes", str(1024 * MiB))
-    _write(memory / "memory.memsw.usage_in_bytes", str(600 * MiB))
     room = um._cgroup_room(512 * MiB, str(proc), str(tmp_path / "sys"))  # pyright: ignore[reportPrivateUsage]
-    assert room == um.Room(524 * MiB, 524 * MiB, container=True)
+    # v1 limits swap only through memsw, which is not read: the machine's
+    # free swap counts.
+    assert room == um.Room(524 * MiB, 1036 * MiB, container=True)
 
 
 def test_no_limit_means_no_cgroup_room(tmp_path):
@@ -340,6 +337,26 @@ def test_swap_lets_it_run_on_one_thread():
     room = _room(300 * MiB, 2048 * MiB)
     with gate.budget(1024 * MiB, None, _Cancelled, room=room) as budget:
         assert budget == 1024 * MiB + um.OVERHEAD
+
+
+def test_windows_is_never_refused_up_front():
+    """Windows fails the allocation instead of killing 7-Zip, and can grow
+    its page file: too little memory means one thread, not a refusal."""
+    gate = um._Gate()  # pyright: ignore[reportPrivateUsage]
+    room = lambda: um.Room(300 * MiB, 300 * MiB, container=False, kills=False)  # noqa: E731
+    with gate.budget(1024 * MiB, None, _Cancelled, room=room) as budget:
+        assert budget == 1024 * MiB + um.OVERHEAD
+
+
+@pytest.mark.skipif(
+    not (sys.platform == "win32" or sys.platform.startswith("linux")),
+    reason="memory is measured on Linux and Windows only",
+)
+def test_measure_this_machine():
+    room = um.measure()
+    assert room is not None
+    assert 0 < room.free <= room.possible
+    assert room.kills is (sys.platform != "win32")
 
 
 def test_unknown_memory_gives_no_budget():
@@ -446,3 +463,71 @@ def test_zip_archives_get_no_switch(tmp_path, seven_zip):
     _ = ai.extract_with_tool("7z", str(tmp_path / "game.zip"), str(tmp_path / "out"))
     (args,) = _extract_args(calls)
     assert not any(arg.startswith("-mm") for arg in args)
+
+
+# --- With a real 7-Zip -----------------------------------------------------
+
+
+@pytest.fixture
+def real_archive(tmp_path):
+    """A small 7z archive made by the 7-Zip on this machine."""
+    archive = tmp_path / "game.7z"
+    tool = ai.find_7zip_tool(str(archive))
+    if tool is None or ai._tool_basename(tool) == "bsdtar":  # pyright: ignore[reportPrivateUsage]
+        pytest.skip("7-Zip is not installed")
+    source = tmp_path / "src" / "Game"
+    source.mkdir(parents=True)
+    _ = (source / "readme.txt").write_text("words " * 50_000)
+    made = subprocess.run(
+        [tool, "a", "-t7z", "-mx1", "-md=1m", str(archive), str(source)],
+        capture_output=True,
+        check=False,
+    )
+    assert made.returncode == 0, made.stdout
+    listing: list[str] = []
+    _ = ai.list_tool_entries(tool, str(archive), listing=listing)
+    text = "\n".join(listing)
+    return tool, archive, um.seven_zip_version(text), um.dictionary_size(text)
+
+
+def _spy_memory_args(monkeypatch) -> list[list[str]]:
+    seen: list[list[str]] = []
+    run = ai._run_extraction  # pyright: ignore[reportPrivateUsage]
+
+    def spy(*args, **kwargs):
+        seen.append(list(kwargs["memory_args"]))
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(ai, "_run_extraction", spy)
+    return seen
+
+
+def test_real_seven_zip_takes_the_budget(tmp_path, real_archive, monkeypatch):
+    """This machine's memory and 7-Zip, end to end."""
+    tool, archive, version, _dictionary = real_archive
+    seen = _spy_memory_args(monkeypatch)
+    monkeypatch.setattr(um.GATE, "budget", um._Gate().budget)  # pyright: ignore[reportPrivateUsage]
+    out = tmp_path / "out"
+    assert ai.extract_with_tool(tool, str(archive), str(out)) >= 1
+    assert (out / "Game" / "readme.txt").read_text() == "words " * 50_000
+    if version is not None and version >= (21, 6) and um.measure() is not None:
+        assert any(arg.startswith("-mmemuse=") for arg in seen[-1])
+
+
+def test_real_seven_zip_unpacks_with_the_least_budget(
+    tmp_path, real_archive, monkeypatch
+):
+    """A budget below what one thread needs: 7-Zip decodes on one thread
+    rather than refusing."""
+    tool, archive, version, dictionary = real_archive
+    if version is None or version < (21, 6):
+        pytest.skip("this 7-Zip has no -mmemuse")
+    seen = _spy_memory_args(monkeypatch)
+    monkeypatch.setattr(
+        um, "measure", lambda platform=None: um.Room(20 * MiB, 20 * MiB, True)
+    )
+    monkeypatch.setattr(um.GATE, "budget", um._Gate().budget)  # pyright: ignore[reportPrivateUsage]
+    out = tmp_path / "out"
+    assert ai.extract_with_tool(tool, str(archive), str(out)) >= 1
+    assert (out / "Game" / "readme.txt").read_text() == "words " * 50_000
+    assert seen[-1] == [f"-mmemuse={(um.OVERHEAD + dictionary) // MiB}m"]

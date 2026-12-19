@@ -2599,9 +2599,7 @@ def extract_with_tool(
         ) as budget:
             memory_args: list[str] = []
             if budget is not None and threaded:
-                memory_args = unpack_memory.seven_zip_switches(
-                    version, window, budget, cpus
-                )
+                memory_args = unpack_memory.seven_zip_switches(version, budget)
 
             def run(memory_args: list[str]) -> subprocess.CompletedProcess[str]:
                 return _run_extraction(
