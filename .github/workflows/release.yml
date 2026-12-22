@@ -530,7 +530,7 @@ jobs:
           fi
           {
             echo "name=wLib ${GITHUB_REF_NAME} with the remote worker"
-            echo "intro=wLib ${GITHUB_REF_NAME} from [${GITHUB_REPOSITORY}](https://github.com/${GITHUB_REPOSITORY}), a fork of [${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO}) with the optional remote worker for a library on a NAS. Without a worker set up it works as wLib. This build updates itself from this repository's releases. The notes below are wLib's for ${GITHUB_REF_NAME}; the commits list what the fork adds."
+            echo "intro=wLib ${GITHUB_REF_NAME} from [${GITHUB_REPOSITORY}](https://github.com/${GITHUB_REPOSITORY}), a fork of [${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO}) with the optional remote worker for a library on a NAS. Without a worker set up it works as wLib. This build updates itself from this repository's releases."
             echo "image=- Remote worker (Docker, x86_64): \`ghcr.io/${OWNER}/wlib-worker:${GITHUB_REF_NAME#v}\`; set it up with the [worker guide](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/worker/README.md)"
           } >> "$GITHUB_OUTPUT"
 
@@ -618,8 +618,9 @@ jobs:
 
   worker-image:
     name: Build and Publish the Remote Worker Image
-    # Tagged releases push it; manual runs only build it.
-    needs: [checks, version]
+    # Tagged releases push it, once the app's builds worked; manual runs only
+    # build it.
+    needs: [checks, version, linux, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

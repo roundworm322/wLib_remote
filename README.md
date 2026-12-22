@@ -105,7 +105,7 @@ This repository follows [kirin-3/wLib](https://github.com/kirin-3/wLib) and is m
 
 - The worker joins wLib's code at a few hooks, and a device without a worker runs wLib's own code paths ([where it joins](docs/remote-worker.md#where-it-joins-wlibs-own-code)).
 - The app and the worker only need to speak the same protocol version; any wLib version that does works with any worker.
-- Releases carry the version of the wLib release they are based on, are built by wLib's own release workflow, and update themselves from this repository's releases. They ship wLib's signed browser extension, unchanged.
+- Releases are numbered on from the wLib release they are based on (1.3.1 and 1.3.2 are this fork's, on wLib 1.3.0), are built by wLib's own release workflow, and update themselves from this repository's releases. They ship wLib's signed browser extension, unchanged.
 
 ## Building from source
 

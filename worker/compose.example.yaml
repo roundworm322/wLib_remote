@@ -20,6 +20,8 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
+    # A stopping worker lets a running mod change and the torrents finish.
+    stop_grace_period: 40s
     # Published on one LAN address only; never forward this port on a router.
     ports: ["${WLIB_WORKER_ADDRESS:?set WLIB_WORKER_ADDRESS in .env}:${WLIB_WORKER_PORT:-7841}:7841"]
     environment:
