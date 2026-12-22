@@ -182,11 +182,12 @@ folders, addresses and links are taken out (see [Settings](#settings)).
 | You see | What to do |
 | --- | --- |
 | `required variable WLIB_… is missing a value` | Fill in that value in `.env`, next to `compose.yaml` (in Portainer and similar apps: in the stack's environment variables). |
-| `bind source path does not exist` | `WLIB_LIBRARY_HOST_PATH` (or the downloads or inbox path) is not a folder on the NAS. Check the path: Docker never creates these folders. |
+| `bind source path does not exist` | `WLIB_LIBRARY_HOST_PATH` (or the inbox path) is not a folder on the NAS. Check the path: Docker does not create these folders. |
 | `invalid IP address: nas.lan` | `WLIB_WORKER_ADDRESS` must be an IP address. To put a name in the connection code, set `WLIB_WORKER_NAME` as well. |
 | `denied` or `not found` when Docker pulls `ghcr.io/…/wlib-worker` | The image is not published, or not public, yet. [Build it yourself](#building-the-image). |
 | `ERROR … WLIB_WORKER_ADDRESS is 0.0.0.0` | Set `WLIB_WORKER_ADDRESS` to the NAS's IP address. The code is logged at the next start. |
-| `ERROR … Cannot create files in /library: Permission denied (owned by uid 0, gid 0; the worker runs as uid 1000, gid 1000)` | The worker runs as another user than the library's owner. Set `WLIB_WORKER_UID` and `WLIB_WORKER_GID` to the owner's numbers (`stat -c '%u %g' /path/to/library`), then `docker compose up -d`. If the owner is root, give the library to the user your devices write as instead. |
+| `ERROR … Cannot create files in /library: Permission denied (owned by uid 0, gid 0; the worker runs as uid 1000, gid 1000)` | The worker runs as another user than the library's owner. Set `WLIB_WORKER_UID` and `WLIB_WORKER_GID` to the owner's numbers (`stat -c '%u %g' /path/to/library`), then `docker compose up -d`. The state volume belongs to the first user, so remove it as well (next row). If the owner is root, give the library to the user your devices write as instead. |
+| `ERROR … No token or certificate: … Permission denied: '/state/token'` | `WLIB_WORKER_UID` was changed after the first start, and the token and certificate belong to the old one. Run `docker compose down`, remove the state volume (`docker volume ls` shows its name, which ends in `wlib-worker-state`; `docker volume rm <name>`) and start again. Each device then needs the new connection code. |
 | No connection code in the log | It is logged at the first start of each container, not at a restart, and never with `WLIB_WORKER_REDACT_LOGS=true`. Recreate the container (`docker compose up -d --force-recreate`, or recreate it in your container app), or run `docker exec wlib-worker python -m worker code` on the NAS. |
 | `no configuration file provided: not found` from `docker compose exec` | `docker compose` needs the folder that holds the stack's `compose.yaml`, which apps such as Dockhand keep to themselves. Use `docker exec wlib-worker python -m worker code` instead, from anywhere on the NAS. |
 | `python -m worker code` says *permission denied* | The shell runs as another user than the worker, often root in a container console (Portainer, Dockhand, Dockge, Docker Desktop). Root cannot read the worker's files there, because the container drops root's privileges. Run `docker exec wlib-worker python -m worker code` on the NAS, which uses the worker's user, or set the console's user to `WLIB_WORKER_UID:WLIB_WORKER_GID` first. |
@@ -462,7 +463,7 @@ the same games:
 The worker and the apps must speak the same protocol (`PROTOCOL_VERSION`).
 It changes only when what they send each other changes, and a release that
 changes it says so: update the worker with the apps then. Another wLib
-version or build is fine otherwise; *Test connection* names it.
+version is fine otherwise; *Test connection* names it.
 
 Tested over NFS, and over SMB 3.1.1 from a Linux device (kernel 6.8, Samba
 4.19): pairing, installs from the device and the NAS, updates, moves between

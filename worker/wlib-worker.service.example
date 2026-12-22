@@ -2,7 +2,7 @@
 # /etc/systemd/system/wlib-worker.service, fill in the <...> values, then
 #   systemctl daemon-reload && systemctl enable --now wlib-worker
 # Close to the container's limits: own uid, no privileges, read-only
-# system folders; elsewhere the uid's own permissions apply.
+# system folders and /home; elsewhere the uid's own permissions apply.
 [Unit]
 Description=wLib remote worker
 After=network-online.target
@@ -38,6 +38,8 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 ProtectSystem=full
 ProtectHome=read-only
+# Library, inbox and downloads folders under /home, if any.
+#ReadWritePaths=<folder under /home>
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
@@ -45,7 +47,8 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# AF_NETLINK: libtorrent lists the network interfaces with it.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 UMask=0022
 
 [Install]

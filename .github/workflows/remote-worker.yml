@@ -111,4 +111,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
-        run: ci/scripts/worker-image.sh publish wlib-worker:build "$RELEASE_TAG"
+        # An older release must not take :latest back.
+        run: |
+          set -euo pipefail
+          newest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          ci/scripts/worker-image.sh publish wlib-worker:build "$RELEASE_TAG" "$newest"

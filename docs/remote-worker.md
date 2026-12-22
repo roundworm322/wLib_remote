@@ -69,7 +69,7 @@ Two changes in the fork do not need a worker and work on any device: *Continue i
 
 Every piece of work asks the same question: does the worker serve every folder this touches?
 
-1. `settings.hello()` calls `GET /v1/hello`, refuses a worker of another `PROTOCOL_VERSION` (another wLib version or build is only noted: `build_note()`), and translates its folders into this device's paths (`seen_from_here()`). What it said is remembered in the `remote_worker_folders` setting.
+1. `settings.hello()` calls `GET /v1/hello`, refuses a worker of another `PROTOCOL_VERSION` (another wLib version is only noted: `build_note()`), and translates its folders into this device's paths (`seen_from_here()`). What it said is remembered in the `remote_worker_folders` setting.
 2. If the worker serves every folder involved (for an install: the library folder, the archive or an inbox, and the previous version's launch files), the work goes to the worker. If it serves the library folder but the archive is a file on this device, `upload.py` copies the archive into a `.wlib-staging-upload-*` folder in the library folder first. Otherwise the work runs on the device.
 3. If the worker cannot be used (it does not answer, speaks another protocol, refuses the token, or presents another certificate), `outside_worker()` compares the paths with the folders it served when it was last reached, without touching them (`lexically_within()`: an NFS mount can hang while its server is away). Paths outside those folders run on the device; paths inside fail with the reason. A device that never reached its worker waits for it everywhere.
 
@@ -132,10 +132,10 @@ A worker and the app can run on one machine against two local folders. That is e
 2. Start the worker from the repository root. It listens on loopback, makes its token and certificate in the state folder and logs the connection code:
 
    ```bash
-   WLIB_WORKER_STATE=~/wlib-worker-test/state WLIB_WORKER_FOLDERS=~/wlib-worker-test/library WLIB_WORKER_INBOX=~/wlib-worker-test/inbox WLIB_WORKER_DOWNLOADS=off uv run python -m worker
+   WLIB_WORKER_ADDRESS=127.0.0.1 WLIB_WORKER_STATE=~/wlib-worker-test/state WLIB_WORKER_FOLDERS=~/wlib-worker-test/library WLIB_WORKER_INBOX=~/wlib-worker-test/inbox WLIB_WORKER_DOWNLOADS=off uv run python -m worker
    ```
 
-   `uv run python -m worker code` (with the same `WLIB_WORKER_STATE`) prints the code again.
+   `uv run python -m worker code` (with the same `WLIB_WORKER_ADDRESS` and `WLIB_WORKER_STATE`) prints the code again.
 
 3. Start the app with a data folder of its own, so the test does not touch your library:
 
