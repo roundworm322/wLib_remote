@@ -119,6 +119,8 @@ class View:
     away: list[str]
     # Folders here that only share their path with one of the worker's.
     other: list[str]
+    # The worker's, but not mounted on this device at the moment.
+    absent: list[str]
     pairs: Pairs
 
 
@@ -194,9 +196,12 @@ def look(
     pairs: dict[str, str] = {}
     other: list[str] = []
     known = dict(before)
+    seen_here: set[str] = set()  # The worker found this device's marker there.
 
     def locate(folder: str) -> str | None:
         found = _locate(client, folder, served)
+        if found:
+            seen_here.add(folder)
         # No marker now (a full disk): what was found before still holds.
         return known.get(folder) if found is None else found
 
@@ -229,5 +234,6 @@ def look(
             *(h for h, t in pairs.items() if t in away and h != t),
         ],
         other=other,
+        absent=[f for f in seen if f not in seen_here and not _holds_files(f)],
         pairs=tuple(sorted(pairs.items())),
     )

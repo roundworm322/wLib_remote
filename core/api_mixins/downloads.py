@@ -1631,6 +1631,8 @@ class DownloadsMixin(ApiBase):
             self._set_archive_install_status(running=False, stage="on the NAS")
             from core.remote import resume
 
+            if torrent_source:
+                torrent_supervisor.release(archive_path)
             resume.start()
             return {
                 "success": False,

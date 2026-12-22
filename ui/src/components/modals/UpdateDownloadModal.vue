@@ -295,9 +295,12 @@ async function startExtra(build: UpdateBuild, mirror: UpdateMirror, browser: boo
   if (!current || (extraStatus.value[buildKey(build)] ?? IDLE_ROW).state === 'busy') return;
   const session = pickerSession;
   setExtraStatus(build, {state: 'busy'});
+  // The NAS as chosen, where it can take this file; else as the setting says.
+  const modsOnNas = nas.value?.mods === true && nasCanDownload(nas.value, {torrent: false, host: mirror.host});
+  const chosen = nasChoice.value === true && !modsOnNas ? null : nasChoice.value;
   const status = await settleExtraStart(browser
     ? api.openModDownloadInBrowser(current.id, mirror.link_id)
-    : api.startModDownload(current.id, mirror.link_id, null, nasChoice.value === false ? false : null));
+    : api.startModDownload(current.id, mirror.link_id, null, chosen));
   if (status.state === 'added') {
     downloads.refresh();
     const message = browser

@@ -32,7 +32,12 @@ from core.downloads.queue import (
     QueueJob,
     WorkerState,
 )
-from core.downloads.workers import LINK_FAILURES, HostContext, TorrentContext
+from core.downloads.workers import (
+    _TORRENT_DETAIL_KEYS,  # pyright: ignore[reportPrivateUsage]
+    LINK_FAILURES,
+    HostContext,
+    TorrentContext,
+)
 from core.remote.protocol import as_int
 
 ACTIVE_POLL_SECONDS = 1.0
@@ -50,20 +55,6 @@ _PHASES = {
     "done": PHASE_DONE,
     "failed": PHASE_FAILED,
 }
-_DETAILS = (
-    "stage",
-    "hint",
-    "peers",
-    "upload_speed",
-    "ratio",
-    "ratio_target",
-    "seed_state",
-    "archive_path",
-    "folder_path",
-    "payload_kind",
-    "installed",
-    "restarting",
-)
 # This row's own bookkeeping, which other devices have no use for.
 _PRIVATE_SOURCE = ("engine", "sent", "adopted")
 
@@ -88,6 +79,16 @@ def _items(value: object) -> dict[str, dict[str, object]]:
         for item in cast(list[object], value)
         if isinstance(item, dict)
     }
+
+
+def _account(host: str) -> dict[str, object]:
+    """This device's account at `host`, for a request to the worker."""
+    if host == "pixeldrain":
+        key = credentials.get(credentials.PIXELDRAIN_API_KEY)
+        return {"pixeldrain_api_key": key}
+    if host == "mega":
+        return {"mega_session": credentials.get(credentials.MEGA_SESSION)}
+    return {}
 
 
 def _left(item: Mapping[str, object]) -> bool:
@@ -268,13 +269,7 @@ class NasWorker:
         self._manager.forget(job.id)
         if link is None:
             raise RuntimeError("Download link is unavailable; reload the picker")
-        body: dict[str, object] = dict(link)
-        host = _text(job.source.get("host"))
-        if host == "pixeldrain":
-            body["pixeldrain_api_key"] = credentials.get(credentials.PIXELDRAIN_API_KEY)
-        elif host == "mega":
-            body["mega_session"] = credentials.get(credentials.MEGA_SESSION)
-        return body
+        return {**link, **_account(_text(job.source.get("host")))}
 
     def prepare(self, job: QueueJob, context: object) -> None:
         self._known.add(job.id)
@@ -344,13 +339,14 @@ class NasWorker:
             self._resolving.discard(job.id)
             if self._sending.get(job.id):
                 del self._sending[job.id]
-        _ = self._act(job.id, "resume", expect="queued")
+        # The account as it is now: the user may have signed in since.
+        account = _account(_text(job.source.get("host")))
+        _ = self._act(job.id, "resume", expect="queued", **account)
 
     def stop(self, job: QueueJob) -> None:
         _ = self._act(job.id, "pause", expect="paused")
 
     def remove(self, job: QueueJob, *, keep_partial: bool = False) -> None:
-        del keep_partial  # The worker keys partial files by the host's file.
         with self._lock:
             # A hand-over that failed here may still have reached the worker,
             # and snapshot() may not have marked a new one as sent yet.
@@ -358,7 +354,7 @@ class NasWorker:
             self._resolving.discard(job.id)
         self._manager.forget(job.id)
         if job.source.get("sent") or tried:
-            _ = self._act(job.id, "remove")
+            _ = self._act(job.id, "remove", keep_partial=keep_partial)
 
     def forget(self, job: QueueJob) -> None:
         del job
@@ -398,7 +394,7 @@ class NasWorker:
             )
         if not job.source.get("sent"):
             job.source["sent"] = True
-        details = {key: item[key] for key in _DETAILS if key in item}
+        details = {key: item[key] for key in _TORRENT_DETAIL_KEYS if key in item}
         if error and item.get("state") in ("queued", "running"):
             details["hint"] = MSG_UNREACHABLE
         total = as_int(item.get("total"))

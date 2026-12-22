@@ -168,7 +168,8 @@ by one.
 A certificate of your own (one a CA signed, say) also works: set
 `WLIB_WORKER_TLS_CERT` and `WLIB_WORKER_TLS_KEY`, and mount the files into the
 container. The code pins only a self-signed certificate; the devices check a
-CA-signed one against their trusted CAs. Behind a reverse proxy, point the
+CA-signed one against their trusted CAs, so also set `WLIB_WORKER_NAME` to a
+name in the certificate. Restart the worker after renewing it. Behind a reverse proxy, point the
 proxy at the worker's https address.
 
 ## Troubleshooting
@@ -186,7 +187,7 @@ folders, addresses and links are taken out (see [Settings](#settings)).
 | `invalid IP address: nas.lan` | `WLIB_WORKER_ADDRESS` must be an IP address. To put a name in the connection code, set `WLIB_WORKER_NAME` as well. |
 | `denied` or `not found` when Docker pulls `ghcr.io/…/wlib-worker` | The image is not published, or not public, yet. [Build it yourself](#building-the-image). |
 | `ERROR … WLIB_WORKER_ADDRESS is 0.0.0.0` | Set `WLIB_WORKER_ADDRESS` to the NAS's IP address. The code is logged at the next start. |
-| `ERROR … Cannot create files in /library: Permission denied (owned by uid 0, gid 0; the worker runs as uid 1000, gid 1000)` | The worker runs as another user than the library's owner. Set `WLIB_WORKER_UID` and `WLIB_WORKER_GID` to the owner's numbers (`stat -c '%u %g' /path/to/library`), then `docker compose up -d`. The state volume belongs to the first user, so remove it as well (next row). If the owner is root, give the library to the user your devices write as instead. |
+| `ERROR … Cannot create files in /library: Permission denied (owned by uid 0, gid 0; the worker runs as uid 1000, gid 1000)` | The worker runs as another user than the library's owner. Set `WLIB_WORKER_UID` and `WLIB_WORKER_GID` to the owner's numbers (`stat -c '%u %g' /path/to/library`), then `docker compose up -d`. The state volume belongs to the first user, so remove it as well (next row). If downloads already ran on the NAS, also remove the volume that ends in `wlib-worker-downloads`, or give the folder in `WLIB_DOWNLOADS_HOST_PATH` to the new user (`chown -R`). If the owner is root, give the library to the user your devices write as instead. |
 | `ERROR … No token or certificate: … Permission denied: '/state/token'` | `WLIB_WORKER_UID` was changed after the first start, and the token and certificate belong to the old one. Run `docker compose down`, remove the state volume (`docker volume ls` shows its name, which ends in `wlib-worker-state`; `docker volume rm <name>`) and start again. Each device then needs the new connection code. |
 | No connection code in the log | It is logged at the first start of each container, not at a restart, and never with `WLIB_WORKER_REDACT_LOGS=true`. Recreate the container (`docker compose up -d --force-recreate`, or recreate it in your container app), or run `docker exec wlib-worker python -m worker code` on the NAS. |
 | `no configuration file provided: not found` from `docker compose exec` | `docker compose` needs the folder that holds the stack's `compose.yaml`, which apps such as Dockhand keep to themselves. Use `docker exec wlib-worker python -m worker code` instead, from anywhere on the NAS. |
@@ -210,7 +211,7 @@ folders, addresses and links are taken out (see [Settings](#settings)).
 
 **Later**
 
-- An install fails with *The worker runs as uid … and cannot write there*:
+- An install fails with *The worker runs as uid … and has no access there*:
   the worker's user is not the files' owner. Files a device wrote as its own
   login (no squashing) cause this too.
 - A game another device installed does not show as installed: devices link
@@ -279,7 +280,7 @@ Then set `WLIB_WORKER_IMAGE=local/wlib-worker:dev` in `.env` and run
 The image is Debian 13 with Python 3.12, wLib's `core/`, and `cryptography`
 and `libtorrent` at the versions and hashes the app's lock file pins. It
 extracts every archive the apps do: zip and tar with Python, 7z and split
-zips with 7-Zip, rar with 7-Zip's RAR codec (`7zip-rar`) or `unrar`. Debian's
+zips with 7-Zip, rar with 7-Zip's RAR codec (`7zip-rar`). Debian's
 `7zip` alone has no RAR codec, so `7z x` fails every compressed RAR member
 with "Unsupported Method"; the build stops if a tool is missing. It is
 x86_64 only, like wLib's own builds: the app's lock file pins `libtorrent`
@@ -495,7 +496,8 @@ shares and deletes.
   running worker refuses the old one from the next request.
 - The torrents' files hold the user's RPDL passkey and the records the
   file-host links: both are readable by the worker's user only. Links are
-  dropped from a record when the file is there. Accounts (a Pixeldrain key,
+  dropped from a record when the file is there; an archive's password stays
+  in it until the download is installed or removed. Accounts (a Pixeldrain key,
   a MEGA session) are used from memory and never written.
 - The worker serves https only (TLS 1.2 or later), with its own certificate
   or yours. The app checks the certificate against the fingerprint from the

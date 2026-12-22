@@ -703,6 +703,26 @@ def test_abandoned_placed_install_is_closed_by_the_worker(lib, inbox, recording)
     assert _wait(jobs, again.id, {protocol.STATE_PLACED})["state"] == "placed"
 
 
+def test_an_install_in_a_locked_folder_waits_and_writes_nothing(
+    lib, inbox, monkeypatch
+):
+    now = [1000.0]
+    config = WorkerConfig(folders=[str(lib)], inbox=[str(inbox)])
+    jobs = JobManager(config, clock=lambda: now[0])
+    job, _status, _old = _update_job(jobs, lib, inbox, now)
+    config.mounts.append(str(lib))  # Locked: not a mount point any more.
+    record = _record_dir(lib) / f"{job.id}.json"
+    record.unlink()
+    now[0] += worker_jobs.PLACED_WAIT_SECONDS + 1
+    jobs.expire()
+    jobs._save_locked(job)
+    assert job.state == protocol.STATE_PLACED and not record.exists()
+    config.mounts.clear()
+    jobs.expire()
+    end = _wait(jobs, job.id, {protocol.STATE_UNDONE})
+    assert "new files are still in" in str(end["error"])
+
+
 def test_an_abandoned_install_that_cannot_be_undone_says_so(lib, inbox, monkeypatch):
     now = [1000.0]
     jobs = JobManager(

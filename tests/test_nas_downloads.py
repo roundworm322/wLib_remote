@@ -18,6 +18,7 @@ import pytest
 import core.database as database
 from core.downloads import roots, torrents
 from core.downloads.manager import DownloadManager
+from core.downloads import credentials
 from core.downloads.nas import NasWorker
 from core.downloads.workers import HostContext, TorrentContext
 from core.downloads.queue import (
@@ -61,11 +62,13 @@ class FakeHost:
         self.release = threading.Event()
         self.offsets = []
         self.jobs = []
+        self.accounts = []
         self.error = None
 
     def probe(self, job, cancel):
         del cancel
         self.jobs.append(job)
+        self.accounts.append(job.pixeldrain_api_key)
         if self.error is not None:
             raise self.error
         host = self
@@ -164,7 +167,7 @@ class Device:
         self.queue = DownloadQueue([self.nas], run_thread=False)
         self.queue.load()
 
-    def add(self, **source):
+    def add(self, replaces=None, **source):
         return self.queue.add(
             NAS_KIND,
             1,
@@ -172,6 +175,7 @@ class Device:
             "1.0",
             {"engine": "host", "host": "pixeldrain", **source},
             HostContext(resolve=lambda *_: {"ok": True, "url": URL}),
+            replaces=replaces,
         )
 
     def sync(self):
@@ -355,6 +359,43 @@ def test_an_expired_link_gets_a_new_one_and_keeps_the_partial_file(nas):
     device.until(lambda: job.state == READY)
     assert linked == [True, True]
     assert nas.host.offsets[-1] >= 100_000
+
+
+def test_retry_sends_the_account_the_user_added(nas):
+    nas.host.error = DownloadError("transfer quota or rate limit reached")
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == ATTENTION)
+    assert job.error_code == "quota"
+    credentials.put({credentials.PIXELDRAIN_API_KEY: "new-key"})
+    nas.host.error = None
+    assert device.queue.retry(job.id)
+    device.until(lambda: job.state == READY)
+    assert nas.host.accounts == ["", "new-key"]
+
+
+def test_the_same_mirror_again_continues_the_partial_file(nas):
+    nas.host.hold_at = 150_000
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.bytes_done >= 150_000)
+    assert device.queue.pause(job.id)
+    device.until(lambda: nas.all()[0]["state"] == "paused")
+    nas.host.release.set()
+    nas.host.hold_at = None
+    again = device.add(replaces=job.id)
+    device.until(lambda: again.state == READY)
+    assert again.id != job.id and nas.host.offsets[-1] >= 100_000
+
+
+def test_a_removed_download_leaves_an_archive_that_is_being_installed(nas):
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == READY)
+    archive = nas.folder / "Some Game v1.zip"
+    nas.downloads.install_started(str(archive))
+    _ = nas.client().download_action(job.id, "remove")
+    assert nas.all() == [] and archive.exists()
 
 
 def test_a_finished_download_whose_archive_is_gone_is_forgotten(nas):

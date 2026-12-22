@@ -3,7 +3,7 @@
 # Build and publish the remote worker's image (worker/Dockerfile), for the
 # release and remote-worker workflows.
 #
-#   worker-image.sh build <source dir> <commit> <local tag>
+#   worker-image.sh build <local tag>
 #   worker-image.sh publish <local tag> <release tag, e.g. v1.3.0>
 #
 # build pulls the base image first: Docker Hub refuses pulls from shared
@@ -12,8 +12,8 @@
 # of Docker Hub, and the build uses the local copy.
 #
 # publish pushes ghcr.io/<owner>/wlib-worker:<x.y.z>, and for a tag without
-# a suffix also :<x.y> and :latest. It logs in
-# with GH_TOKEN as GITHUB_ACTOR and reads GITHUB_REPOSITORY_OWNER.
+# a suffix also :<x.y> and :latest. It logs in with GH_TOKEN as GITHUB_ACTOR
+# and reads GITHUB_REPOSITORY_OWNER.
 set -euo pipefail
 
 pull_base() {
@@ -40,14 +40,13 @@ pull_base() {
 }
 
 build() {
-    local src="$1" commit="$2" tag="$3"
-    pull_base "$src/worker/Dockerfile"
-    docker build -f "$src/worker/Dockerfile" \
+    pull_base worker/Dockerfile
+    docker build -f worker/Dockerfile \
         --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY:-}" \
         --label "org.opencontainers.image.description=wLib remote worker" \
         --label "org.opencontainers.image.licenses=GPL-3.0-or-later" \
-        --label "org.opencontainers.image.revision=${commit}" \
-        -t "$tag" "$src"
+        --label "org.opencontainers.image.revision=${GITHUB_SHA:-}" \
+        -t "$1" .
 }
 
 publish() {
@@ -71,7 +70,7 @@ case "${1:-}" in
     build) shift; build "$@" ;;
     publish) shift; publish "$@" ;;
     *)
-        echo "usage: $0 build <source dir> <commit> <local tag> | publish <local tag> <release tag>" >&2
+        echo "usage: $0 build <local tag> | publish <local tag> <release tag>" >&2
         exit 2
         ;;
 esac

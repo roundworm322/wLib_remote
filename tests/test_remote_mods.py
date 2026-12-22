@@ -177,7 +177,7 @@ def test_a_mod_change_and_an_install_of_the_game_exclude_each_other(nas, tmp_pat
     jobs.claims.claim("install", [real])
     assert api.set_game_mod_enabled(game_id, mod_id, True)["success"]
     result = _wait(api, game_id)
-    assert result == {"success": False, "error": gm.MODS_BUSY}
+    assert "Another install or move" in result["error"]
     jobs.claims.release("install")
     client = _client(jobs)
     # The other way round: an update is refused while its mods change.
@@ -384,6 +384,58 @@ def test_a_mod_folder_around_the_game_is_refused_before_it_is_sent(nas, monkeypa
     with pytest.raises(gm.ModError, match="outside the game folder"):
         _ = remote_mods.OPERATIONS.stage_folder(root, str(library.parent))
     assert not os.path.exists(os.path.join(root, ".wlib-mods", "staging"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="names Windows cannot have")
+def test_a_mod_folder_no_archive_can_hold_is_copied(nas, tmp_path):
+    _api, library, _jobs = nas
+    _game_id, root = _install(library)
+    mod = tmp_path / "mod"
+    for name in ("D/x", "d/y", "con"):
+        (mod / name).parent.mkdir(parents=True, exist_ok=True)
+        (mod / name).write_text(name)
+    staged = remote_mods.OPERATIONS.stage_folder(root, str(mod))
+    folder = gm.staging_dir(root, staged)
+    assert {n for n in ("D/x", "d/y", "con") if os.path.isfile(f"{folder}/{n}")} == {
+        "D/x",
+        "d/y",
+        "con",
+    }
+
+
+def test_packing_a_mod_folder_stops_for_cancel_and_unreadable_folders(
+    nas, tmp_path, monkeypatch
+):
+    _api, library, _jobs = nas
+    _game_id, root = _install(library)
+    mod = tmp_path / "mod"
+    mod.mkdir()
+    (mod / "big.rpa").write_bytes(b"x" * (3 << 20))
+    cancel, seen = threading.Event(), []
+
+    def progress(done, _total):
+        seen.append(done)
+        cancel.set()
+
+    with pytest.raises(gm.ModError, match=gm.CANCELLED):
+        _ = remote_mods.OPERATIONS.stage_folder(
+            root, str(mod), cancel=cancel, bytes_cb=progress
+        )
+    assert seen == [1 << 20]  # In the middle of the file.
+
+    real = os.walk
+
+    def walk(top, *args, onerror=None, **kwargs):
+        if top == str(mod):
+            onerror(PermissionError(13, "Permission denied", top))
+        return real(top, *args, onerror=onerror, **kwargs)
+
+    monkeypatch.setattr(remote_mods.os, "walk", walk)
+    with (
+        remote_mods._Parcel(root, None, None) as parcel,
+        pytest.raises(PermissionError),
+    ):
+        _ = parcel.pack(str(mod))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="links need rights on Windows")

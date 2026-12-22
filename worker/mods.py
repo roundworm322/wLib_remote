@@ -164,8 +164,8 @@ class ModJobs:
                 if name in self._run:
                     try:
                         self._claims.claim(op_id, [real], message=game_mods.MODS_BUSY)
-                    except JobError:
-                        return self._taken(op)
+                    except JobError as exc:
+                        return self._taken(op, str(exc))
                 self._ops[op_id] = op
             else:
                 op = known  # The app asked again after a lost answer.
@@ -175,12 +175,12 @@ class ModJobs:
             ).start()
         return self._answer(op)
 
-    def _taken(self, op: _Op) -> dict[str, object]:
+    def _taken(self, op: _Op, reason: str) -> dict[str, object]:
         if op.name == "tidy":
             op.state, op.result = protocol.STATE_DONE, {"busy": True}
         else:
             op.state = protocol.STATE_FAILED
-            op.error = {"error": game_mods.MODS_BUSY, "kind": ModError.__name__}
+            op.error = {"error": reason, "kind": ModError.__name__}
         return op.status()
 
     def status(self, op_id: str) -> dict[str, object]:

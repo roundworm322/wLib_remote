@@ -81,6 +81,20 @@ def test_names_the_apps_code_logs_are_left_out():
     )
 
 
+def test_an_operation_or_error_that_names_a_file_is_left_out():
+    redactor = redact.Redactor(ENV)
+
+    class Named(Exception):
+        pass
+
+    for message in ("Mods/Secret Girl.pak is missing.", "Secret Girl.pak is gone"):
+        assert redactor.arg(Named(message), names=True) == "<Named>"
+    # Its other text says what went wrong: kept, and searched for folders later.
+    kept = Named("7-Zip stopped at /library/Secret Game with code 2")
+    assert redactor.arg(kept, names=True) is kept
+    assert redactor.arg(7, names=True) == 7
+
+
 def test_free_text_is_searched_too(lines):
     logger, text = lines
     logger.error(

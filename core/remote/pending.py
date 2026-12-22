@@ -61,9 +61,6 @@ class PendingInstall:
     # its parts, deleted here after a successful install when asked.
     originals: list[str] = field(default_factory=list)
     reported: bool = False
-    # False until the worker answered the request: an entry is saved before
-    # it, so a crash never leaves a job this device does not know.
-    sent: bool = True
     # The user cancelled it while the worker did not answer.
     cancelled: bool = False
     # How this device's folders and the worker's matched when it started
@@ -93,7 +90,6 @@ class PendingInstall:
             if data.get("delete_originals") is not False
             else [],
             reported=data.get("reported") is True,
-            sent=data.get("sent") is not False,
             cancelled=data.get("cancelled") is True,
             shares=[
                 pair

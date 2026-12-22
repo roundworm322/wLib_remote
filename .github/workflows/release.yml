@@ -633,7 +633,7 @@ jobs:
       # scripts/worker-image.sh takes the base image from a mirror of Docker
       # Hub when Docker Hub refuses the runner.
       - name: Build
-        run: scripts/worker-image.sh build . "$GITHUB_SHA" wlib-worker:build
+        run: scripts/worker-image.sh build wlib-worker:build
 
       # x.y.z, and x.y and latest for stable tags. After a failed
       # push, run this job again: the release itself is not touched.

@@ -15,29 +15,31 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import threading
 import time
 import uuid
 import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import cast, override
+from typing import IO, Unpack, cast, override
 
 from core import game_mods
-from core.archive_install import ArchiveInstallError, ensure_free_space
+from core.archive_install import (
+    ArchiveInstallError,
+    InstallCancelled,
+    ensure_free_space,
+)
 from core.archive_volumes import volume_set
 from core.game_mods import (
     Mod,
     ModError,
     ModState,
     Preview,
-    RecipeRef,
     RecoveredChange,
     RootCandidate,
     RootDetection,
 )
 from core.game_mods_staging import check_mod_folder
-from core.mod_operations import ModOperations
+from core.mod_operations import ModDetails, ModOperations
 from core.remote import settings as remote_settings
 from core.remote import protocol
 from core.remote.connection import WorkerClient
@@ -203,7 +205,9 @@ def _change(
     except LostWorker:
         raise
     except BaseException:
-        game_mods.remove_pending_change(root)
+        # A change the worker could not take back is repaired at the next start.
+        if not os.path.exists(game_mods.journal_path(root)):
+            game_mods.remove_pending_change(root)
         raise
     game_mods.remove_pending_change(root)
     return result
@@ -264,12 +268,15 @@ class _Parcel:
     def copy(self, path: str, total: int) -> None:
         target = os.path.join(self.folder, os.path.basename(path))
         with open(path, "rb") as source, open(target, "xb") as sent:
-            while chunk := source.read(1 << 20):
-                self._check()
-                _ = sent.write(chunk)
-                self.done += len(chunk)
-                if self.bytes_cb is not None:
-                    self.bytes_cb(self.done, total)
+            self._send(source, sent, total)
+
+    def _send(self, source: IO[bytes], sent: IO[bytes], total: int) -> None:
+        while chunk := source.read(1 << 20):
+            self._check()
+            _ = sent.write(chunk)
+            self.done += len(chunk)
+            if self.bytes_cb is not None:
+                self.bytes_cb(self.done, total)
 
     def pack(self, source: str) -> str | None:
         """The folder as one uncompressed .zip; None when a .zip cannot hold it
@@ -277,16 +284,19 @@ class _Parcel:
         target = os.path.join(self.folder, "mod.zip")
         entries: list[tuple[str, str]] = []
         total = 0
-        for current, dirs, files in os.walk(source):
-            for name in [*dirs, *files]:
-                path = os.path.join(current, name)
-                if os.path.islink(path) or "\\" in name:
+
+        def unreadable(error: OSError) -> None:
+            raise error  # Never a mod with a folder missing.
+
+        for current, dirs, files in os.walk(source, onerror=unreadable):
+            paths = [os.path.join(current, name) for name in (*dirs, *files)]
+            if any(os.path.islink(path) or "\\" in path for path in paths):
+                return None
+            for path in paths[len(dirs) :]:
+                if not os.path.isfile(path):
                     return None
-                entries.append((path, os.path.relpath(path, source)))
-                if name in files:
-                    if not os.path.isfile(path):
-                        return None
-                    total += os.path.getsize(path)
+                total += os.path.getsize(path)
+            entries += [(path, os.path.relpath(path, source)) for path in paths]
         try:
             with zipfile.ZipFile(target, "x", strict_timestamps=False) as packed:
                 for path, rel in entries:
@@ -296,10 +306,7 @@ class _Parcel:
                         continue
                     info = zipfile.ZipInfo.from_file(path, rel, strict_timestamps=False)
                     with open(path, "rb") as data, packed.open(info, "w") as sent:
-                        shutil.copyfileobj(data, sent, 1 << 20)
-                    self.done += info.file_size
-                    if self.bytes_cb is not None and total:
-                        self.bytes_cb(self.done, total)
+                        self._send(data, sent, total)
         except (UnicodeError, ValueError, zipfile.LargeZipFile) as exc:
             _log.info("A mod folder is copied file by file: %s", type(exc).__name__)
             return None
@@ -464,7 +471,14 @@ class WorkerModOperations(ModOperations):
             with _Parcel(root, cancel, bytes_cb) as parcel:
                 packed = parcel.pack(source)
                 if packed is not None:
-                    return _stage(client, root, packed, "", cancel, bytes_cb)
+                    try:
+                        return _stage(client, root, packed, "", cancel, bytes_cb)
+                    except InstallCancelled:
+                        raise
+                    except ArchiveInstallError as exc:
+                        # Names an archive may not have (`con`, or two that
+                        # differ in case only) but a folder may.
+                        _log.info("A mod folder is copied file by file: %s", exc)
         return super().stage_folder(root, folder, cancel=cancel, bytes_cb=bytes_cb)
 
     @override
@@ -525,51 +539,18 @@ class WorkerModOperations(ModOperations):
 
     @override
     def add_staged_mod(
-        self,
-        root: str,
-        game_id: int,
-        staged_id: str,
-        *,
-        mod_root: str,
-        target: str,
-        name: str,
-        made_for: str,
-        source: str,
-        added_at: str,
-        source_size: int = 0,
-        source_sha256: str = "",
-        recipe: RecipeRef | None = None,
+        self, root: str, game_id: int, staged_id: str, **details: Unpack[ModDetails]
     ) -> Mod:
         client = _worker(root)
         if client is None:
-            return super().add_staged_mod(
-                root,
-                game_id,
-                staged_id,
-                mod_root=mod_root,
-                target=target,
-                name=name,
-                made_for=made_for,
-                source=source,
-                added_at=added_at,
-                source_size=source_size,
-                source_sha256=source_sha256,
-                recipe=recipe,
-            )
+            return super().add_staged_mod(root, game_id, staged_id, **details)
+        recipe = details.get("recipe")
         args: dict[str, object] = {
+            **details,
             "game_id": game_id,
             "staged_id": staged_id,
-            "mod_root": mod_root,
-            "target": target,
-            "name": name,
-            "made_for": made_for,
-            "source": source,
-            "added_at": added_at,
-            "source_size": source_size,
-            "source_sha256": source_sha256,
+            "recipe": recipe and {"id": recipe.id, "name": recipe.name},
         }
-        if recipe is not None:
-            args["recipe"] = {"id": recipe.id, "name": recipe.name}
         mod = _state(_run(client, root, "add", args)).mod(staged_id)
         if mod is None:
             raise ModError("The mod was not added.")

@@ -12,13 +12,13 @@ FROM python:3.12-slim-trixie
 # Every archive wLib installs: Python reads zip and tar (gzip, bzip2, xz).
 # Debian's 7zip reads 7z, zips split into parts and the zip methods Python
 # lacks, but it is built without the RAR codec: "7z x" fails each compressed
-# RAR member with "Unsupported Method". 7zip-rar adds that codec, and unrar
-# is there as well; both are in Debian's non-free component.
+# RAR member with "Unsupported Method". 7zip-rar, in Debian's non-free
+# component, adds that codec.
 RUN . /etc/os-release \
     && echo "deb http://deb.debian.org/debian ${VERSION_CODENAME} non-free" \
         > /etc/apt/sources.list.d/non-free.list \
     && apt-get update \
-    && apt-get install -y --no-install-recommends 7zip 7zip-rar unrar \
+    && apt-get install -y --no-install-recommends 7zip 7zip-rar \
     && rm -rf /var/lib/apt/lists/*
 
 # cryptography (MEGA) and libtorrent (RPDL torrents) at the versions and

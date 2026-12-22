@@ -43,7 +43,7 @@ Without a worker set up nothing changes: every hook below answers "not mine" and
 
 ## Where it joins wLib's own code
 
-wLib's modules that do the work (`core/archive_install.py`, `core/game_files.py`, `core/game_mods.py`, `core/recipe_apply.py`, `core/storage_usage.py`, `core/downloads/queue.py`) do not import `core/remote`. The bridge mixins in `core/api_mixins/` and the download picker in `core/update_downloads.py` call it where a choice is made, each behind a check that costs nothing on a device without a worker (`set_up()`, read once and kept until the worker settings change, or the absence of `nas-installs.json`). The worker joins in three ways.
+wLib's modules that do the work (`core/archive_install.py`, `core/game_files.py`, `core/game_mods.py`, `core/recipe_apply.py`, `core/storage_usage.py`, `core/downloads/queue.py`) do not import `core/remote`. The bridge mixins in `core/api_mixins/` and the download picker in `core/update_downloads.py` call it where a choice is made, each behind a cheap check on a device without a worker (`set_up()`, which reads the settings, or the absence of `nas-installs.json`). The worker joins in three ways.
 
 **Hooks.** A few modules have a module-level hook that is `None` until `core/remote/hooks.py` `install()` fills it in from `ApiBase.__init__`. `hooks.py` lists them: `remote_trash_delete` in `core/archive_install.py`, `remote_measure` in `core/storage_usage.py`, `remote_move` and `remote_move_discard` in `core/game_files.py`, `remote_operations` in `core/mod_operations.py` (an object: the mod operations), and `fixed_roots` in `core/downloads/roots.py` (set only by the worker process, which has no settings database).
 
@@ -95,7 +95,7 @@ The route table is `ROUTES` in `worker/server.py`:
 | `POST /v1/locate` | Which served folder holds a marker file |
 | `POST /v1/jobs/place`, `GET /v1/jobs/<id>` | Start an install; its state, stage, bytes, result or error |
 | `POST /v1/jobs/<id>/cancel`, `/recording`, `/undo`, `/finish` | The steps of an install above |
-| `POST /v1/trash` | Delete one `.wlib-trash-<ns>` folder directly in a served folder |
+| `POST /v1/trash` | Delete one `.wlib-trash-<ns>` folder inside a served folder |
 | `POST /v1/measure`, `/v1/measure/cancel` | Disk use of one folder; stops after 9 minutes |
 | `POST /v1/moves`, `GET /v1/moves/<id>` | Copy (or, on one filesystem there, check) a game folder move |
 | `POST /v1/moves/<id>/commit`, `/revert`, `/cancel`; `POST /v1/moves/discard` | Finish, undo or drop a move; remove a copy a crash left |

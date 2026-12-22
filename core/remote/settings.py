@@ -168,6 +168,7 @@ def seen_from_here(
         "served_folders": view.served,
         "unavailable_folders": view.away,
         "other_folders": view.other,
+        "absent_folders": view.absent,
         "shares": [list(pair) for pair in client.shares],
         "downloads": shares.from_worker(info.get("downloads"), view.pairs),
     }

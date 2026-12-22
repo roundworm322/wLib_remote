@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """NAS installs that outlive the install dialog, and archives copied to the NAS."""
 
+import json
 import os
 import threading
 import time
 import zipfile
+
+from pathlib import Path
 
 import pytest
 
@@ -278,7 +281,7 @@ def test_an_install_the_nas_lost_is_reported(worker, monkeypatch):
     failed = []
     monkeypatch.setattr(resume, "on_failed", lambda e, m: failed.append(m))
     _step_until_done(_client(worker))
-    assert failed and "no longer has" in failed[0]
+    assert failed and "does not have this install" in failed[0]
 
 
 def test_an_unreachable_nas_keeps_the_install_for_later(worker):
@@ -418,6 +421,44 @@ def test_delete_archive_removes_the_original_after_success(tmp_path, lib, worker
     assert _wait_names(lib, ["Game"]) == ["Game"]
 
 
+def test_a_worker_keeps_every_saved_installs_copy(tmp_path, lib, monkeypatch):
+    """The first install that starts again sweeps the old copies in its folder."""
+    here = tmp_path / "here"
+    here.mkdir()
+    jobs = JobManager(WorkerConfig(folders=[str(lib)]))
+    records = Path(jobs._records(str(lib)))
+    records.mkdir(parents=True)
+    copies = []
+    old = time.time() - ai.STAGING_LIVE_SECONDS - 60
+    for name in ("a", "b", "c"):
+        copied = upload.copy_archive([_zip(here / f"{name}.zip")], str(lib))
+        copied.heartbeat._stop.set()
+        os.utime(copied.folder + ai.STAGING_ALIVE_SUFFIX, (old, old))
+        copies.append(copied.folder)
+        record = {"id": name * 32, "folder": str(lib), "upload": copied.folder}
+        (records / f"{name * 32}.json").write_text(json.dumps(record))
+    seen = []
+
+    def resume_one(record, _root):
+        _ = ai.cleanup_stale_staging(str(lib))
+        seen.append([os.path.isdir(copy) for copy in copies])
+
+    monkeypatch.setattr(jobs, "_resume", resume_one)
+    jobs.load()
+    assert seen == [[True, True, True]] * 3
+
+
+def test_a_crashed_copy_in_a_library_inside_the_served_folder_is_swept(tmp_path, lib):
+    inner = lib / "pc"
+    inner.mkdir()
+    copied = upload.copy_archive([_zip(tmp_path / "g.zip")], str(inner))
+    copied.heartbeat._stop.set()
+    old = time.time() - ai.STAGING_LIVE_SECONDS - 60
+    os.utime(copied.folder + ai.STAGING_ALIVE_SUFFIX, (old, old))
+    JobManager(WorkerConfig(folders=[str(lib)])).expire()
+    assert _names(inner) == []
+
+
 def test_crashed_copy_is_swept_once_it_is_not_live(tmp_path, lib, monkeypatch):
     here = tmp_path / "here"
     here.mkdir()
@@ -533,7 +574,7 @@ def test_the_app_names_the_job_and_journals_it_first(lib, inbox, worker, monkeyp
 
     def start(self, request):
         # The journal already holds the install when the worker is asked.
-        seen_entries.append([(e.job, e.sent) for e in pending.entries()])
+        seen_entries.append([e.job for e in pending.entries()])
         return real_start(self, request)
 
     monkeypatch.setattr(WorkerClient, "start_place", start)
@@ -547,8 +588,7 @@ def test_the_app_names_the_job_and_journals_it_first(lib, inbox, worker, monkeyp
     )
     assert result["success"] is True
     assert len(seen_entries) == 1 and len(seen_entries[0]) == 1
-    job_id, sent = seen_entries[0][0]
-    assert sent is False
+    job_id = seen_entries[0][0]
     assert worker.jobs.status(job_id)["state"] == protocol.STATE_DONE
     assert pending.entries() == []
 
@@ -578,12 +618,27 @@ def test_a_lost_start_answer_is_followed_later(lib, inbox, worker, monkeypatch):
     assert _games_at(lib / "Game" / "game.sh")
 
 
-def test_an_install_the_nas_never_got_is_reported(worker, monkeypatch):
-    pending.save(pending.PendingInstall(job="d" * 32, title="Game", sent=False))
-    failed = []
-    monkeypatch.setattr(resume, "on_failed", lambda e, m: failed.append(m))
-    _step_until_done(_client(worker))
-    assert failed and "did not get" in failed[0]
+def test_nothing_is_sent_while_the_share_is_not_mounted_here(
+    tmp_path, lib, inbox, worker, monkeypatch
+):
+    here = tmp_path / "mnt"  # The empty mount point of the library's share.
+    here.mkdir()
+    client = _client(worker)
+    client.shares = ((str(here), str(lib)),)
+    monkeypatch.setattr(
+        WorkerClient, "start_place", lambda *_: pytest.fail("asked the worker")
+    )
+    for archive in (_zip(tmp_path / "local.zip"), _zip(inbox / "g.zip")):
+        with pytest.raises(ArchiveInstallError, match="is not mounted on this device"):
+            _ = install_archive_remote(
+                client,
+                archive,
+                library_folder=str(here),
+                pattern="{title}",
+                title="Game",
+                sleep=_no_sleep,
+            )
+    assert _names(here) == [] and pending.entries() == []
 
 
 def test_the_worker_refuses_a_bad_or_reused_job_id(lib, inbox):

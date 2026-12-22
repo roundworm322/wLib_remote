@@ -213,6 +213,22 @@ def test_discard_removes_only_move_copies(libs, jobs):
     assert (two / "Game").is_dir()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="links need rights on Windows")
+def test_discard_through_a_link_cancels_the_running_move(tmp_path, libs, monkeypatch):
+    one, two = libs
+    link = tmp_path / "link"
+    link.symlink_to(two)
+    config = WorkerConfig(folders=[str(one), str(link)])
+    moves = Moves(config, JobManager(config))
+    _game_folder(one / "Game")
+    _copying(monkeypatch)
+    status = moves.start({"source": str(one / "Game"), "target": str(link)})
+    ready = _wait_state(moves, status["id"], {protocol.MOVE_READY})
+    name = os.path.basename(str(ready["temp"]))
+    _ = moves.discard({"temp": str(link / name)})
+    assert moves.status(status["id"])["state"] == protocol.MOVE_CANCELLED
+
+
 def test_uncommitted_copy_is_dropped_when_its_app_is_gone(libs, jobs, monkeypatch):
     one, two = libs
     _game_folder(one / "Game")

@@ -254,6 +254,7 @@ class Moves:
             or os.path.islink(temp)
         ):
             raise refused(f"{temp} is not a copy of a move.")
+        temp = os.path.join(protocol.real(parent), name)  # As start() names it.
         with self._lock:
             running = [m for m in self._moves.values() if m.temp == temp]
         for move in running:

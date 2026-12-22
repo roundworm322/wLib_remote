@@ -235,16 +235,7 @@ class JobManager:
         for wait in (0.0, 0.5):
             time.sleep(wait)
             for folder in self.config.served():
-                if os.path.lexists(os.path.join(folder, name)):
-                    return {"folder": folder}
-                try:
-                    with os.scandir(folder) as scan:
-                        inner = [
-                            e.path for e in scan if e.is_dir(follow_symlinks=False)
-                        ]
-                except OSError:
-                    continue
-                for path in inner:
+                for path in (folder, *_folders_in(folder)):
                     if os.path.lexists(os.path.join(path, name)):
                         return {"folder": path}
         return {"folder": ""}
@@ -410,7 +401,9 @@ class JobManager:
         ):
             self._staging_swept = now
             for folder in self.config.served():
-                _ = archive_install.cleanup_stale_staging(folder)
+                # A device's library folder can be one inside a served folder.
+                for path in (folder, *_folders_in(folder)):
+                    _ = archive_install.cleanup_stale_staging(path)
 
     # -- place ----------------------------------------------------------------
 
@@ -685,7 +678,9 @@ class JobManager:
         def run() -> None:
             state, error = protocol.STATE_UNDONE, _abandoned_error()
             try:
-                _ = undo_placement(placed, library_updated=False)
+                kept = undo_placement(placed, library_updated=False)
+                kept = kept or placed.destination
+                error["error"] = f"{error['error']} The new files are still in {kept}."
             except BaseException as exc:
                 _log.error("Undoing abandoned job %s failed: %s", job.id, exc)
                 state = protocol.STATE_FAILED
@@ -703,6 +698,7 @@ class JobManager:
                 job.state == protocol.STATE_PLACED
                 and job.placed is not None
                 and now - job.seen > PLACED_WAIT_SECONDS
+                and self.config.serves(job.folder)
             ):
                 self._close_abandoned_locked(job, job.placed)
             elif job.ended and now - job.ended > KEEP_ENDED_SECONDS:
@@ -739,6 +735,8 @@ class JobManager:
                 record["carry"] = carry and dataclasses.asdict(carry)
         path = os.path.join(job.records, f"{job.id}.json")
         try:
+            if not self.config.mounted(job.records):
+                raise OSError(f"{job.folder} is not mounted")
             os.makedirs(job.records, mode=0o700, exist_ok=True)
             temp = f"{path}.tmp"
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -772,6 +770,7 @@ class JobManager:
         except OSError:
             return True
         complete = True
+        saved: list[Mapping[str, object]] = []
         for name in names:
             if not name.endswith(".json"):
                 continue
@@ -783,12 +782,14 @@ class JobManager:
                 _log.error("Could not read the saved job %s: %s", path, exc)
                 continue
             if isinstance(record, Mapping):
-                saved = cast(Mapping[str, object], record)
-                if self._waits(saved):
-                    complete = False
-                    _keep_live(str(saved.get("upload") or ""))
-                else:
-                    self._resume(saved, real)
+                saved.append(cast(Mapping[str, object], record))
+                # Before any starts: an install sweeps old copies in the folder.
+                _keep_live(str(saved[-1].get("upload") or ""))
+        for record in saved:
+            if self._waits(record):
+                complete = False
+            else:
+                self._resume(record, real)
         return complete
 
     def _waits(self, record: Mapping[str, object]) -> bool:
@@ -965,10 +966,9 @@ def _interrupted_error(folder: str) -> dict[str, object]:
     }
 
 
-def configured_folders(raw: str) -> list[str]:
-    """Folders from an os.pathsep-separated list, as absolute paths."""
-    return [
-        os.path.abspath(os.path.expanduser(part.strip()))
-        for part in raw.split(os.pathsep)
-        if part.strip()
-    ]
+def _folders_in(folder: str) -> list[str]:
+    try:
+        with os.scandir(folder) as scan:
+            return [entry.path for entry in scan if entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []

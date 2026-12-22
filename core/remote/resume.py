@@ -119,17 +119,11 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
             _cleaned_up_or_not(entry)
         elif entry.cancelled:
             _log.info("%s was cancelled before the NAS got it", entry.title)
-        elif not entry.sent:
-            _failed(
-                entry,
-                "The NAS did not get this install (wLib or the network "
-                + "stopped as it was sent). Install it again.",
-            )
         else:
             _failed(
                 entry,
-                "The NAS no longer has this install (it was restarted"
-                + " without its records, or the install ended long ago).",
+                "The NAS does not have this install: it never got it, or it"
+                + " ended long ago. Install it again.",
             )
         return False
     state = str(status.get("state") or "")

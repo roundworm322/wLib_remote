@@ -103,7 +103,7 @@ def _number(name: str, default: int, low: int, high: int) -> int | None:
     return value if low <= value <= high else None
 
 
-def _torrent_engine(limit_kib: int) -> TorrentSupervisor | None:
+def _torrent_engine() -> TorrentSupervisor | None:
     """The app's torrent supervisor, running its helper from this package."""
     import importlib.util
 
@@ -119,10 +119,7 @@ def _torrent_engine(limit_kib: int) -> TorrentSupervisor | None:
             "PYTHONPATH": here,
         }
 
-    engine = torrents.TorrentSupervisor(
-        command,
-        options=lambda: {"download_kib": limit_kib, "upload_kib": 0},
-    )
+    engine = torrents.TorrentSupervisor(command, options=lambda: {"upload_kib": 0})
     # The install code asks this module-level engine what is seeding.
     torrents.supervisor = engine
     return engine
@@ -161,9 +158,14 @@ def main(argv: list[str] | None = None) -> int:
     log = logging.getLogger("wlib.worker")
 
     from core.archive_install import archive_support_gaps
-    from worker.common import UID_HINT, WorkerConfig, identity
+    from worker.common import (
+        UID_HINT,
+        WorkerConfig,
+        configured_folders,
+        identity,
+    )
     from worker.downloads import DEFAULT_ACTIVE, Downloads
-    from worker.jobs import JobManager, configured_folders
+    from worker.jobs import JobManager
     from worker.server import WorkerServer
     from core.remote.protocol import within
     from worker import pairing
@@ -247,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         mounts=mounts,
         downloads=downloads_folder,
     )
-    engine = _torrent_engine(limit)
+    engine = _torrent_engine()
     downloads = Downloads(
         config, torrents=engine, max_active=max_downloads, limit_kib=limit
     )

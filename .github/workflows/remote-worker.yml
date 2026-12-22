@@ -37,7 +37,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build
-        run: scripts/worker-image.sh build . "$GITHUB_SHA" local/wlib-worker:ci
+        run: scripts/worker-image.sh build local/wlib-worker:ci
 
       # With the compose file and env.example as a user fills them in.
       - name: Start with the compose file and check
@@ -57,12 +57,13 @@ jobs:
             if docker compose logs 2>&1 | grep -q "remote worker on"; then break; fi
             sleep 1
           done
-          docker compose logs
+          docker compose logs 2>&1 | tee log.txt
           # A library it can write, a downloads volume, and a code.
-          if docker compose logs 2>&1 | grep -q "ERROR"; then exit 1; fi
-          docker compose logs 2>&1 | grep -q "Downloads go into /downloads"
-          docker compose logs 2>&1 | grep -q "wlib-worker:"
-          docker compose exec -T wlib-worker python -m worker code | grep -q "^wlib-worker:"
+          if grep "ERROR" log.txt; then exit 1; fi
+          grep -q "Downloads go into /downloads" log.txt
+          grep -q "wlib-worker:" log.txt
+          docker compose exec -T wlib-worker python -m worker code > code.txt
+          grep -q "^wlib-worker:" code.txt
           # https with its own certificate; no token: 401.
           status=$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:7841/v1/hello)
           test "$status" = "401"

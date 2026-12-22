@@ -160,6 +160,7 @@ class Downloads:
         self._limit_kib: int = max(0, limit_kib)
         self._lock: threading.RLock = threading.RLock()
         self._jobs: dict[str, Download] = {}
+        self._open: set[str] = set()  # Archives an install reads now.
         self._loaded: bool = False
         self._closing: bool = False
 
@@ -283,7 +284,10 @@ class Downloads:
         job_id = _text(body, "id", 64)
         if not _ID_RE.fullmatch(job_id):
             raise bad_request("id is not a download id.")
-        root = self._root(create=True)
+        try:
+            root = self._root(create=True)
+        except OSError as exc:
+            raise _cannot_save() from exc
         if root is None:
             raise JobError(
                 "The worker's downloads folder is not available.",
@@ -307,8 +311,7 @@ class Downloads:
         job.url = _text(body, "url")
         job.share_url = _text(body, "share_url")
         job.user_agent = _text(body, "user_agent", 512)
-        job.pixeldrain_api_key = _text(body, "pixeldrain_api_key", 256)
-        job.mega_session = _text(body, "mega_session", 4096)
+        _set_account(job, body)
         if job.host not in HOSTS or _host_of(job.url) != job.host:
             raise bad_request(
                 "The worker downloads Pixeldrain, MEGA and Buzzheavier links only."
@@ -402,9 +405,10 @@ class Downloads:
                 if job.state in (PAUSED, FAILED, QUEUED):
                     job.state, job.error = QUEUED, ""
                     job.retries, job.retry_at = 0, 0.0
+                    _set_account(job, body)
                     _ = self._save(job)
             elif action == "remove":
-                self._remove_host(job)
+                self._remove_host(job, keep_partial=body.get("keep_partial") is True)
             else:
                 raise JobError("Unknown action.", protocol.CODE_NOT_FOUND, 404)
             self._pump()
@@ -440,14 +444,15 @@ class Downloads:
         else:
             raise JobError("Unknown action.", protocol.CODE_NOT_FOUND, 404)
 
-    def _remove_host(self, job: Download) -> None:
+    def _remove_host(self, job: Download, *, keep_partial: bool) -> None:
         busy = job.busy()
-        self._stop(job, pause=False)  # A cancelled run deletes its own file.
+        # A cancelled run deletes its own file, a paused one keeps it.
+        self._stop(job, pause=keep_partial)
         root = self._root()
         if root is not None:
-            if not busy:
+            if not busy and not keep_partial:
                 self._delete_part(job, root)
-            if job.archive:
+            if job.archive and protocol.real(str(root / job.archive)) not in self._open:
                 try:
                     (root / job.archive).unlink(missing_ok=True)
                 except OSError:
@@ -475,7 +480,10 @@ class Downloads:
         return self.torrents is not None and self.torrents.is_seeding_path(path)
 
     def install_started(self, path: str) -> None:
-        if self.torrents is not None and self.in_torrents(path):
+        if not self.in_torrents(path):
+            with self._lock:
+                self._open.add(protocol.real(path))
+        elif self.torrents is not None:
             self.torrents.mark_open(path)
 
     def install_ended(
@@ -488,6 +496,8 @@ class Downloads:
                 self.torrents.release(path, installed=installed)
             self.tick()
             return
+        with self._lock:
+            self._open.discard(protocol.real(path))
         if not installed:
             return
         gone = {protocol.real(part) for part in (path, *parts)}
@@ -792,6 +802,11 @@ def _text(body: Mapping[str, object], key: str, limit: int = 8192) -> str:
     return (
         value if _NAME_RE.fullmatch(value) else re.sub(r"[\x00-\x1f\x7f]", " ", value)
     )
+
+
+def _set_account(job: Download, body: Mapping[str, object]) -> None:
+    job.pixeldrain_api_key = _text(body, "pixeldrain_api_key", 256)
+    job.mega_session = _text(body, "mega_session", 4096)
 
 
 def _number(value: object) -> float | None:

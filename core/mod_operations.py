@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Iterable, Sequence
+from typing import Required, TypedDict, Unpack
 
 from core import game_mods, game_mods_staging
 from core.game_mods import (
@@ -21,6 +22,20 @@ from core.game_mods import (
     RecoveredChange,
     RootDetection,
 )
+
+
+class ModDetails(TypedDict, total=False):
+    """game_mods.add_staged_mod()'s keyword arguments."""
+
+    mod_root: Required[str]
+    target: Required[str]
+    name: Required[str]
+    made_for: Required[str]
+    source: Required[str]
+    added_at: Required[str]
+    source_size: int
+    source_sha256: str
+    recipe: RecipeRef | None
 
 
 class ModOperations:
@@ -100,36 +115,10 @@ class ModOperations:
         game_mods.discard_staged(root, staged_id)
 
     def add_staged_mod(
-        self,
-        root: str,
-        game_id: int,
-        staged_id: str,
-        *,
-        mod_root: str,
-        target: str,
-        name: str,
-        made_for: str,
-        source: str,
-        added_at: str,
-        source_size: int = 0,
-        source_sha256: str = "",
-        recipe: RecipeRef | None = None,
+        self, root: str, game_id: int, staged_id: str, **details: Unpack[ModDetails]
     ) -> Mod:
         """add_staged_mod(); the mod is added turned off."""
-        return game_mods.add_staged_mod(
-            root,
-            game_id,
-            staged_id,
-            mod_root=mod_root,
-            target=target,
-            name=name,
-            made_for=made_for,
-            source=source,
-            added_at=added_at,
-            source_size=source_size,
-            source_sha256=source_sha256,
-            recipe=recipe,
-        )
+        return game_mods.add_staged_mod(root, game_id, staged_id, **details)
 
     def set_enabled(
         self, root: str, game_id: int, mod_id: str, enabled: bool

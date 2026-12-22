@@ -30,6 +30,8 @@ import sys
 from collections.abc import Mapping
 from typing import override
 
+from worker.common import configured_folders
+
 
 _ELLIPSIS = "…"
 _CODE = re.compile(r"wlib-worker:[A-Za-z0-9_-]+")
@@ -38,6 +40,9 @@ _URL = re.compile(r"""\b((?:https?|wss?|ftp)://[^\s/"'<>?#]+)([^\s"'<>]*)""", re
 _QUOTED = re.compile(r"""(['"])(/(?:(?!\1)[^\n])*)\1""")
 # A file name or relative path among the arguments of a log call.
 _NAME = re.compile(r"[\\/]|\.[A-Za-z]\w{0,4}$")
+# The same inside a longer text, once its absolute paths became labels.
+_NAMED = re.compile(r"[\\/]|\.[A-Za-z]\w{0,4}\b")
+_LABEL = re.compile(r"<[^<>]*>(?:/[^\s'\"]*)?")
 _HOME = re.compile(r"(?<![\w./-])(/home|/Users)/[^/\s'\"]+")
 _IPV4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])")
 # The end of a path in an exception's text, where no quotes mark it.
@@ -53,15 +58,6 @@ def _ip(text: str) -> str:
     return text if address.is_loopback or address.is_unspecified else "<ip>"
 
 
-def _folders(value: str) -> list[str]:
-    folders: list[str] = []
-    for raw in value.split(os.pathsep):
-        folder = os.path.abspath(raw.strip()).rstrip("/") if raw.strip() else ""
-        if folder and folder not in folders:
-            folders.append(folder)
-    return folders
-
-
 def _numbered(label: str, folders: list[str]) -> list[tuple[str, str]]:
     return [
         (folder, f"<{label}>" if index == 0 else f"<{label} {index + 1}>")
@@ -74,13 +70,21 @@ class Redactor:
 
     def __init__(self, environ: Mapping[str, str]) -> None:
         data: list[tuple[str, str]] = []
-        data += _numbered("library", _folders(environ.get("WLIB_WORKER_FOLDERS", "")))
-        data += _numbered("inbox", _folders(environ.get("WLIB_WORKER_INBOX", "")))
+        data += _numbered(
+            "library", configured_folders(environ.get("WLIB_WORKER_FOLDERS", ""))
+        )
+        data += _numbered(
+            "inbox", configured_folders(environ.get("WLIB_WORKER_INBOX", ""))
+        )
         downloads = (environ.get("WLIB_WORKER_DOWNLOADS") or "").strip()
         if downloads.lower() != "off":
-            data += _numbered("downloads", _folders(downloads))
-        data += _numbered("state", _folders(environ.get("WLIB_WORKER_STATE", "")))
-        data += _numbered("mount", _folders(environ.get("WLIB_WORKER_MOUNTS", "")))
+            data += _numbered("downloads", configured_folders(downloads))
+        data += _numbered(
+            "state", configured_folders(environ.get("WLIB_WORKER_STATE", ""))
+        )
+        data += _numbered(
+            "mount", configured_folders(environ.get("WLIB_WORKER_MOUNTS", ""))
+        )
         seen: set[str] = set()
         self._data: list[tuple[str, str]] = []
         for folder, label in sorted(data, key=lambda pair: -len(pair[0])):
@@ -144,7 +148,9 @@ class Redactor:
             items: tuple[object, ...] = value  # pyright: ignore[reportUnknownVariableType]
             return tuple(self.arg(item, names) for item in items)
         if not isinstance(value, str):
-            return value
+            # A mod operation or an error can name files of a game in its text.
+            found = names and _NAMED.search(_LABEL.sub("", self.text(str(value))))
+            return f"<{type(value).__name__}>" if found else value
         if _ip(value) != value:
             return "<ip>"
         if not value.startswith("/") or "\n" in value:

@@ -72,11 +72,16 @@ class InstallContinues(ArchiveInstallError):
 
     error_code: str = "install_continues_on_worker"
 
-    def __init__(self, title: str) -> None:
+    def __init__(self, title: str, cancelled: bool = False) -> None:
         name = title.strip() or "The game"
         super().__init__(
-            "The NAS stopped answering. The install goes on there, and wLib "
-            + f"adds {name} to your library when it is done."
+            "The NAS stopped answering. "
+            + (
+                "wLib cancels the install there as soon as it answers again."
+                if cancelled
+                else f"The install goes on there, and wLib adds {name} to your "
+                + "library when it is done."
+            )
         )
 
 
@@ -228,6 +233,11 @@ def install_archive_remote(
     if copy_parts is None:
         _log.info("The remote worker does not serve these paths; installing here")
         return install_archive(archive_path, **args)
+    if lexically_within(library_folder, str_list(info.get("absent_folders"))):
+        raise ArchiveInstallError(
+            f"{library_folder} is not mounted on this device now. Connect to the "
+            + "NAS's share and try again."
+        )
 
     progress_cb = args.get("progress_cb")
     bytes_cb = args.get("bytes_cb")
@@ -319,7 +329,6 @@ def _run_remote(
         },
         after=dict(after or {}),
         originals=list(copied.originals) if delete_archive and copied else [],
-        sent=False,
         shares=[list(pair) for pair in client.shares],
     )
     # Remembered before it is asked for, so a crash right after the worker
@@ -342,10 +351,10 @@ def _run_remote(
         pending.release(job_id)
         if exc.code == protocol.CODE_UNREACHABLE:
             # The worker may have taken it before the answer was lost:
-            # resume.py follows the entry, or reports it was never started.
+            # resume.py follows the entry, or reports that the NAS lacks it.
             if copied is not None:
                 copied.hand_over()  # an unused copy is swept as a leftover
-            raise InstallContinues(title) from exc
+            raise InstallContinues(title, entry.cancelled) from exc
         pending.remove(job_id)
         if copied is not None:
             copied.discard()
@@ -356,8 +365,6 @@ def _run_remote(
     if copied is not None:
         # The worker keeps the copy alive now and removes it when the job ends.
         copied.hand_over()
-    entry.sent = True
-    pending.save(entry)
     try:
         try:
             status = _poll(
@@ -373,7 +380,7 @@ def _run_remote(
             if cancel is not None and cancel.is_set():
                 entry.cancelled = True
                 pending.save(entry)
-            raise InstallContinues(title) from exc
+            raise InstallContinues(title, entry.cancelled) from exc
         except BaseException:
             # Failed or cancelled on the worker: nothing is left to do.
             pending.remove(job_id)

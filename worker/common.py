@@ -96,6 +96,15 @@ def mapping(body: Mapping[str, object], key: str) -> Mapping[str, object]:
     return cast(Mapping[str, object], value)
 
 
+def configured_folders(raw: str) -> list[str]:
+    """Folders from an os.pathsep-separated list, as absolute paths."""
+    return [
+        os.path.abspath(os.path.expanduser(part.strip()))
+        for part in raw.split(os.pathsep)
+        if part.strip()
+    ]
+
+
 @dataclass
 class WorkerConfig:
     # Library folders the worker installs into (as the app names them).
@@ -227,8 +236,8 @@ def write_problem(folder: str) -> str:
 
 
 UID_HINT = (
-    "Set WLIB_WORKER_UID and WLIB_WORKER_GID (in .env) to the folder's owner,"
-    + " or give the worker's uid write access to it."
+    "Set WLIB_WORKER_UID and WLIB_WORKER_GID (in .env) to the library's owner,"
+    + " or give the worker's uid or group access to it."
 )
 
 
@@ -242,10 +251,12 @@ def permission_hint(exc: BaseException) -> str:
         if isinstance(seen, PermissionError) or (
             isinstance(seen, OSError) and seen.errno in (errno.EACCES, errno.EPERM)
         ):
-            return f"The worker runs as {identity()} and cannot write there. {UID_HINT}"
+            return (
+                f"The worker runs as {identity()} and has no access there. {UID_HINT}"
+            )
         seen = seen.__cause__ or seen.__context__
     if "[Errno 13]" in str(exc) or "[Errno 1]" in str(exc):
-        return f"The worker runs as {identity()} and cannot write there. {UID_HINT}"
+        return f"The worker runs as {identity()} and has no access there. {UID_HINT}"
     return ""
 
 
