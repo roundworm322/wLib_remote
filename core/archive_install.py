@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import ctypes
 import errno
 import importlib
@@ -30,7 +31,7 @@ from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from dataclasses import fields as dataclass_fields
-from typing import TYPE_CHECKING, Self, cast, override
+from typing import TYPE_CHECKING, ClassVar, Self, cast, override
 
 from core import unpack_memory
 from core.archive_formats import ARCHIVE_SUFFIXES, TAR_COMPRESSION_MODULES
@@ -615,7 +616,7 @@ def seven_zip_reads_rar(tool: str) -> bool:
     if known is not None:
         return known
     try:
-        completed = _run_tool(tool, ["i"], None)
+        completed = _run_tool(tool, ["i"], build_host_open_env())
         reads = completed.returncode == 0 and _codecs_list_rar5(completed.stdout or "")
     except OSError:
         reads = False
@@ -1986,32 +1987,16 @@ def _tool_failure(
     return ArchiveInstallError(f"{what} ({detail})")
 
 
-def _unpack_memory(
-    tool: str, archive_path: str, password: str, env: dict[str, str] | None
-) -> int:
-    """The memory this archive's largest dictionary takes; 0 when unknown
-    (another tool, another method, or the listing failed)."""
-    base = _tool_basename(tool)
-    if "unrar" in base or "bsdtar" in base or base == "tar":
-        return 0
-    try:
-        listing = _run_tool(tool, ["l", "-slt", f"-p{password}", archive_path], env)
-    except OSError:
-        return 0
-    return unpack_memory.dictionary_size(listing.stdout or "")
-
-
 def _killed_failure(
     completed: subprocess.CompletedProcess[str],
     what: str,
     tool: str,
-    archive_path: str,
-    password: str,
-    env: dict[str, str] | None,
+    need: int,
 ) -> ArchiveInstallError | None:
     """The tool was ended by a signal: it printed no error of its own, and
     its output so far is only 7-Zip's banner. SIGKILL almost always comes
-    from the kernel's out-of-memory killer (or a container's memory limit)."""
+    from the kernel's out-of-memory killer (or a container's memory limit).
+    `need` is the size of the archive's dictionary."""
     if completed.returncode >= 0:
         return None
     import signal
@@ -2028,7 +2013,6 @@ def _killed_failure(
         f"{what}: the system stopped {label} before it finished ({name}),"
         + " most likely because the machine ran out of memory."
     )
-    need = _unpack_memory(tool, archive_path, password, env)
     if need >= 64 * unpack_memory.MiB:
         message += (
             f" This archive needs about {unpack_memory.describe(need)}"
@@ -2588,7 +2572,7 @@ def extract_with_tool(
     window = unpack_memory.window_size(technical)
     version = unpack_memory.seven_zip_version(technical)
     threaded = is_seven_zip and unpack_memory.is_7z_archive(technical)
-    cpus = os.cpu_count() or 1
+    cpus = usable_cpu_count()
     try:
         with unpack_memory.GATE.budget(
             dictionary,
@@ -2625,7 +2609,7 @@ def extract_with_tool(
         ) from None
     if completed.returncode != 0:
         raise _killed_failure(
-            completed, "Extraction failed", tool, archive_path, password, env
+            completed, "Extraction failed", tool, dictionary
         ) or _tool_failure(completed, "Extraction failed", password=password)
     check_symlinks_inside_staging(staging_dir)
     return len(meaningful)
@@ -4340,29 +4324,47 @@ _UPDATE_GAME_FIELDS = (
 )
 
 
-def _json_value(value: object) -> object:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    return str(value)
+# The type of the fields below whose default is None.
+_NULLABLE: dict[str, type] = {
+    "game": dict,
+    "game_id": int,
+    "target_id": int,
+    "override_rel": str,
+    "new_default_error": str,
+}
 
 
-def _str_list(value: object) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [str(item) for item in cast(list[object], value) if item is not None]
+class _JsonData:
+    """A dataclass that goes to the machine doing the other steps as JSON."""
 
+    # Fields that never leave this process.
+    LOCAL: ClassVar[frozenset[str]] = frozenset()
 
-def _optional_int(value: object) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return int(str(value))
-    except (TypeError, ValueError):
-        return None
+    def to_json(self) -> dict[str, object]:
+        return {
+            name: copy.deepcopy(cast(object, getattr(self, name)))
+            for name in self._names()
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, object]) -> Self:
+        """Rebuild from to_json(); a value of another type leaves the default."""
+        made = cls()
+        for name in cls._names():
+            value = data.get(name)
+            default = cast(object, getattr(made, name))
+            if type(value) is (_NULLABLE.get(name) or default.__class__):
+                setattr(made, name, copy.deepcopy(value))
+        return made
+
+    @classmethod
+    def _names(cls) -> list[str]:
+        fields = dataclass_fields(cast(type[InstallContext], cls))
+        return [item.name for item in fields if item.name not in cls.LOCAL]
 
 
 @dataclass
-class InstallContext:
+class InstallContext(_JsonData):
     """What an install reads from the library database, as plain data.
 
     gather_install_context() reads it where the database is; place_files()
@@ -4379,42 +4381,12 @@ class InstallContext:
     # other_game_paths() for the updated game.
     other_paths: list[str] = dataclass_field(default_factory=list)
 
-    def to_json(self) -> dict[str, object]:
-        return {
-            "library_folders": list(self.library_folders),
-            "downloads_folder": self.downloads_folder,
-            "game": dict(self.game) if self.game is not None else None,
-            "targets": [dict(target) for target in self.targets],
-            "other_paths": list(self.other_paths),
-        }
-
-    @classmethod
-    def from_json(cls, data: Mapping[str, object]) -> InstallContext:
-        raw_game = data.get("game")
-        game: dict[str, object] | None = None
-        if isinstance(raw_game, Mapping):
-            row = cast(Mapping[str, object], raw_game)
-            game = {key: _json_value(row.get(key)) for key in _UPDATE_GAME_FIELDS}
-        raw_targets = data.get("targets")
-        targets: list[dict[str, object]] = []
-        if isinstance(raw_targets, list):
-            for item in cast(list[object], raw_targets):
-                if isinstance(item, Mapping):
-                    target = cast(Mapping[str, object], item)
-                    targets.append(
-                        {
-                            "id": _optional_int(target.get("id")),
-                            "label": str(target.get("label") or ""),
-                            "exe_path": str(target.get("exe_path") or ""),
-                        }
-                    )
-        return cls(
-            library_folders=_str_list(data.get("library_folders")),
-            downloads_folder=str(data.get("downloads_folder") or ""),
-            game=game,
-            targets=targets,
-            other_paths=_str_list(data.get("other_paths")),
-        )
+    @property
+    def exe_paths(self) -> list[str]:
+        """The launch files of the updated game and its targets."""
+        rows = [self.game or {}, *self.targets]
+        found = [str(row.get("exe_path") or "") for row in rows]
+        return [path for path in found if path.strip()]
 
 
 def gather_install_context(
@@ -4439,9 +4411,7 @@ def gather_install_context(
         for row in get_all_games():
             try:
                 if int(str(row.get("id"))) == int(game_id):
-                    game = {
-                        key: _json_value(row.get(key)) for key in _UPDATE_GAME_FIELDS
-                    }
+                    game = {key: row.get(key) for key in _UPDATE_GAME_FIELDS}
                     break
             except (TypeError, ValueError):
                 continue
@@ -4484,7 +4454,7 @@ def _checked_install_source(
     *,
     source_kind: str,
     library_folder: str,
-    library_folders: Sequence[str] | None,
+    library_folders: Sequence[str],
 ) -> tuple[str, VolumeSet | None, str]:
     """Check the archive (or torrent folder) to install.
 
@@ -4494,10 +4464,6 @@ def _checked_install_source(
     archive_path = os.path.expanduser(str(archive_path or "").strip())
     if source_kind == "folder":
         # An earlier failed install can still hold this download in staging.
-        if library_folders is None:
-            from core.database import get_library_folders as _library_folders
-
-            library_folders = _library_folders()[0]
         _ = recover_moved_download(archive_path, [library_folder, *library_folders])
         return _checked_torrent_folder(archive_path), None, "folder"
     if not archive_path or not os.path.isfile(archive_path):
@@ -4524,22 +4490,19 @@ def _check_install_names(title: str, library_folder: str) -> None:
         raise ArchiveInstallError("Choose a library folder first.")
 
 
-# PlacedInstall fields that only mean something in the process that placed
-# the files; to_json() leaves them out.
-_PLACED_LOCAL_FIELDS = frozenset(
-    {"mod_carry", "mods_handled", "mods_moved", "mods_turned_off"}
-)
-
-
 @dataclass
-class PlacedInstall:
+class PlacedInstall(_JsonData):
     """A new version moved into place, before the library database knows of it.
 
     place_files() returns it; record_install() writes the database from it;
     finish_install() and undo_placement() do the file work after (or instead
-    of) that. Everything but the _PLACED_LOCAL_FIELDS survives to_json(), so
+    of) that. Everything but LOCAL survives to_json(), so
     the database side can run on another machine than the file side.
     """
+
+    LOCAL: ClassVar[frozenset[str]] = frozenset(
+        {"mod_carry", "mods_handled", "mods_moved", "mods_turned_off"}
+    )
 
     archive_path: str = ""
     # Every part of a multi-part archive, for delete_archive.
@@ -4590,52 +4553,9 @@ class PlacedInstall:
     mods_moved: int = 0
     mods_turned_off: int = 0
 
-    def to_json(self) -> dict[str, object]:
-        out: dict[str, object] = {}
-        for item in dataclass_fields(self):
-            if item.name in _PLACED_LOCAL_FIELDS:
-                continue
-            value = cast(object, getattr(self, item.name))
-            if isinstance(value, list):
-                value = list(cast(list[object], value))
-            elif isinstance(value, dict):
-                value = dict(cast(dict[str, object], value))
-            out[item.name] = value
-        return out
-
-    @classmethod
-    def from_json(cls, data: Mapping[str, object]) -> PlacedInstall:
-        """Rebuild from to_json(); wrong types fall back to the defaults."""
-        placed = cls()
-        for item in dataclass_fields(cls):
-            if item.name in _PLACED_LOCAL_FIELDS or item.name not in data:
-                continue
-            default = cast(object, getattr(placed, item.name))
-            value = data[item.name]
-            if item.name in ("game_id", "target_id"):
-                setattr(placed, item.name, _optional_int(value))
-            elif item.name == "override_rel":
-                placed.override_rel = None if value is None else str(value)
-            elif isinstance(default, bool):
-                setattr(placed, item.name, value is True)
-            elif isinstance(default, str):
-                setattr(placed, item.name, "" if value is None else str(value))
-            elif isinstance(default, list):
-                setattr(placed, item.name, _str_list(value))
-            elif isinstance(default, dict) and isinstance(value, Mapping):
-                setattr(
-                    placed,
-                    item.name,
-                    {
-                        str(key): _json_value(val)
-                        for key, val in cast(Mapping[object, object], value).items()
-                    },
-                )
-        return placed
-
 
 @dataclass
-class RecordedInstall:
+class RecordedInstall(_JsonData):
     """What record_install() wrote, for finish_install()."""
 
     game_id: int | None = None
@@ -4646,46 +4566,6 @@ class RecordedInstall:
     new_default_exe: str = ""
     # Why the row could not be read back (None when it was).
     new_default_error: str | None = None
-
-    def to_json(self) -> dict[str, object]:
-        return {
-            "game_id": self.game_id,
-            "exe_path": self.exe_path,
-            "unmoved_targets": [dict(t) for t in self.unmoved_targets],
-            "guard": dict(self.guard),
-            "new_default_exe": self.new_default_exe,
-            "new_default_error": self.new_default_error,
-        }
-
-    @classmethod
-    def from_json(cls, data: Mapping[str, object]) -> RecordedInstall:
-        raw_unmoved = data.get("unmoved_targets")
-        unmoved: list[dict[str, object]] = []
-        if isinstance(raw_unmoved, list):
-            for item in cast(list[object], raw_unmoved):
-                if isinstance(item, Mapping):
-                    unmoved.append(
-                        {
-                            str(key): _json_value(val)
-                            for key, val in cast(Mapping[object, object], item).items()
-                        }
-                    )
-        raw_guard = data.get("guard")
-        guard: dict[str, object] = {}
-        if isinstance(raw_guard, Mapping):
-            guard = {
-                str(key): _json_value(val)
-                for key, val in cast(Mapping[object, object], raw_guard).items()
-            }
-        error = data.get("new_default_error")
-        return cls(
-            game_id=_optional_int(data.get("game_id")),
-            exe_path=str(data.get("exe_path") or ""),
-            unmoved_targets=unmoved,
-            guard=guard,
-            new_default_exe=str(data.get("new_default_exe") or ""),
-            new_default_error=None if error is None else str(error),
-        )
 
 
 def _quiet_progress(
@@ -5486,7 +5366,9 @@ def _carry_mods(
     if progress is not None:
         progress("moving mods")
     try:
-        move_mods_folder(old_mods_root, new_mods_root)
+        # Only once: a worker that restarted here finishes the install again.
+        if has_mod_state(old_mods_root) or not has_mod_state(new_mods_root):
+            move_mods_folder(old_mods_root, new_mods_root)
     except ModError as exc:
         _undo_mod_carry(mod_carry, old_mods_root)
         return (
@@ -5762,24 +5644,6 @@ def finish_install(
     "mods_turned_off"}.
     """
     _progress = _quiet_progress(progress_cb)
-    try:
-        return _finish_install(placed, recorded, remove_old, delete_archive, _progress)
-    except Exception:
-        # The library points at the new version: the mods go with it.
-        with contextlib.suppress(Exception):
-            _ = _carry_mods(
-                placed, recorded.new_default_exe, recorded.new_default_error, None
-            )
-        raise
-
-
-def _finish_install(
-    placed: PlacedInstall,
-    recorded: RecordedInstall,
-    remove_old: bool,
-    delete_archive: bool,
-    _progress: Callable[[str], None],
-) -> dict[str, object]:
     game_id = recorded.game_id
     old_root = placed.old_root
     old_install = placed.old_install
@@ -5937,17 +5801,6 @@ def install_archive(
     Raises ArchiveInstallError on failure; staging is always cleaned and the
     previous install is untouched until the new tree is in place.
     """
-    if source_kind != "folder":
-        # A bad archive is refused before the library database is read, as
-        # it was before the install split into steps; place_files() checks
-        # it again where it runs.
-        _ = _checked_install_source(
-            archive_path,
-            source_kind=source_kind,
-            library_folder=library_folder,
-            library_folders=(),
-        )
-        _check_install_names(title, library_folder)
     context = gather_install_context(game_id, target_id)
     placed = place_files(
         archive_path,

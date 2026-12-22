@@ -104,8 +104,12 @@ def test_mixed_case_parts_without_a_collision_still_form_one_set(folder):
     assert volumes.first == str(folder / "Game.part1.rar")
 
 
-def test_install_refuses_an_ambiguous_set_and_deletes_nothing(folder):
+def test_install_refuses_an_ambiguous_set_and_deletes_nothing(folder, monkeypatch):
+    import core.database as database
     from core.archive_install import install_archive
+
+    monkeypatch.setattr(database, "DB_PATH", str(folder / "db.sqlite"))
+    database.init_db()
 
     names = ["Game.part1.rar", "Game.part2.rar", "Game.PART2.RAR"]
     _write(folder, names)

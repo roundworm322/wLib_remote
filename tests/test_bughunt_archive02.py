@@ -292,7 +292,11 @@ def test_padding_variants_of_any_part_are_refused(tmp_path, names, chosen):
         check_volume_set(volumes)
 
 
-def test_install_refuses_padding_variants_and_deletes_nothing(tmp_path):
+def test_install_refuses_padding_variants_and_deletes_nothing(tmp_path, monkeypatch):
+    import core.database as database
+
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "db.sqlite"))
+    database.init_db()
     names = ["Game.part01.rar", "Game.part1.rar", "Game.part2.rar"]
     _write(tmp_path, names)
     library = tmp_path / "lib"

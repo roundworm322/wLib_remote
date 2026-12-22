@@ -437,6 +437,8 @@ class _Gate:
         self._changed: threading.Condition = threading.Condition()
         self._held: dict[int, int] = {}
         self._next: int = 0
+        # What was possible when no extraction held any.
+        self._alone: int = 0
 
     @contextlib.contextmanager
     def budget(
@@ -462,8 +464,10 @@ class _Gate:
                 if found is None:
                     budget, use = None, need
                     break
+                if not others:
+                    self._alone = found.possible
                 # Other extractions may not have taken all of theirs yet.
-                spare = found.possible - others
+                spare = min(found.possible, self._alone - others)
                 if need <= spare:
                     if others:
                         # Next to others, one thread: the least it needs.

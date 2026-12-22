@@ -10,6 +10,7 @@ import sys
 import pytest
 
 import core.archive_install as ai
+from core import unpack_memory
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="processes end by signals on POSIX only"
@@ -36,24 +37,9 @@ def _killed(returncode: int = -9) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(["7z", "x"], returncode, BANNER, "")
 
 
-@pytest.fixture
-def listing(monkeypatch):
-    """Answers `7z l -slt` with the given method."""
-    answer = {"method": "LZMA2:1536m"}
-
-    def run(tool, args, env):
-        assert args[:2] == ["l", "-slt"]
-        return subprocess.CompletedProcess(
-            [tool, *args], 0, _listing(answer["method"]), ""
-        )
-
-    monkeypatch.setattr(ai, "_run_tool", run)
-    return answer
-
-
-def test_a_killed_seven_zip_says_memory_and_how_much(listing):
+def test_a_killed_seven_zip_says_memory_and_how_much():
     error = ai._killed_failure(  # pyright: ignore[reportPrivateUsage]
-        _killed(), "Extraction failed", "/usr/bin/7z", "/a/game.7z", "", None
+        _killed(), "Extraction failed", "/usr/bin/7z", 1536 << 20
     )
     assert error is not None
     message = str(error)
@@ -71,10 +57,10 @@ def test_a_killed_seven_zip_says_memory_and_how_much(listing):
         ("Copy", ""),
     ],
 )
-def test_the_dictionary_sets_the_memory(listing, method, expected):
-    listing["method"] = method
+def test_the_dictionary_sets_the_memory(method, expected):
+    need = unpack_memory.dictionary_size(_listing(method))
     error = ai._killed_failure(  # pyright: ignore[reportPrivateUsage]
-        _killed(), "Extraction failed", "7z", "/a/game.7z", "", None
+        _killed(), "Extraction failed", "7z", need
     )
     assert error is not None
     if expected:
@@ -83,32 +69,34 @@ def test_the_dictionary_sets_the_memory(listing, method, expected):
         assert "needs about" not in str(error)
 
 
-def test_other_signals_and_exit_codes(listing):
+def test_other_signals_and_exit_codes():
     error = ai._killed_failure(  # pyright: ignore[reportPrivateUsage]
-        _killed(-15), "Extraction failed", "/usr/bin/7z", "/a/game.7z", "", None
+        _killed(-15), "Extraction failed", "/usr/bin/7z", 0
     )
     assert str(error) == "Extraction failed: 7z was stopped (SIGTERM)."
     assert (
         ai._killed_failure(  # pyright: ignore[reportPrivateUsage]
-            _killed(2), "Extraction failed", "7z", "/a/game.7z", "", None
+            _killed(2), "Extraction failed", "7z", 0
         )
         is None
     )
 
 
-def test_extraction_reports_the_kill(tmp_path, monkeypatch, listing):
+def test_extraction_reports_the_kill(tmp_path, monkeypatch):
     archive = tmp_path / "game.7z"
     _ = archive.write_bytes(b"7z")
 
     def run(tool, args, env):
-        if args[:2] == ["l", "-slt"]:
-            return subprocess.CompletedProcess(
-                [tool, *args], 0, _listing("LZMA2:2g"), ""
-            )
         return _killed()
 
     monkeypatch.setattr(ai, "_run_tool", run)
-    monkeypatch.setattr(ai, "list_tool_entries", lambda *a, **k: ["Game.exe"])
+
+    def entries(tool, path, links, *, password, listing):
+        listing.append(_listing("LZMA2:2g"))
+        return ["Game.exe"]
+
+    monkeypatch.setattr(ai, "list_tool_entries", entries)
+    monkeypatch.setattr(unpack_memory, "measure", lambda *_: None)
     with pytest.raises(ai.ArchiveInstallError) as caught:
         _ = ai.extract_with_tool("7z", str(archive), str(tmp_path / "out"))
     assert "about 2.0 GiB of memory" in str(caught.value)

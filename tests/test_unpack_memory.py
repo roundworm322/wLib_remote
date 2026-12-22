@@ -531,3 +531,15 @@ def test_real_seven_zip_unpacks_with_the_least_budget(
     assert ai.extract_with_tool(tool, str(archive), str(out)) >= 1
     assert (out / "Game" / "readme.txt").read_text() == "words " * 50_000
     assert seen[-1] == [f"-mmemuse={(um.OVERHEAD + dictionary) // MiB}m"]
+
+
+def test_memory_a_running_extraction_already_took_counts_once():
+    gate = um._Gate()  # pyright: ignore[reportPrivateUsage]
+    free = [4000 * MiB]
+    room = lambda: um.Room(free[0], free[0], container=False, kills=True)  # noqa: E731
+    with gate.budget(2000 * MiB, None, _Cancelled, room=room):
+        free[0] = 1900 * MiB  # It has its dictionary now.
+        cancel = threading.Event()
+        cancel.set()  # Waiting would raise.
+        with gate.budget(100 * MiB, cancel, _Cancelled, room=room) as budget:
+            assert budget is not None
