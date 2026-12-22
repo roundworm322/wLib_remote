@@ -348,7 +348,7 @@ def _run_remote(
     _ = pending.claim(job_id)
     pending.save(entry)
     try:
-        _ = client.start_place(
+        client.start_place(
             {
                 **place,
                 "id": job_id,

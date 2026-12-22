@@ -1188,8 +1188,10 @@ export interface BackgroundInstall {
   stage: string;
   done: number;
   total: number;
-  /** The NAS does not answer now; wLib asks again every minute. */
+  /** It cannot go on now; wLib tries again every minute. */
   waiting: boolean;
+  /** Why it waits; blank when the NAS does not answer. */
+  reason?: string;
 }
 
 export interface BackgroundInstallsResponse extends ApiBasicResponse {

@@ -29,7 +29,7 @@ Without a worker set up, nothing changes: everything works as in wLib.
 **Highlights**
 
 - **Installs at disk speed.** Archives extract on the NAS, the old version is removed there, and your saves and mods move across as usual. An archive on your device is copied to the share once, as one file.
-- **One library, many devices.** Every device uses the same worker and the same games. A game one device installs shows up as installed on the others, with its launch file.
+- **One library, many devices.** Every device uses the same worker and the same games. A game one device installs shows up as installed on the others, with its launch file (games with an F95Zone or LewdCorner thread).
 - **Downloads on the NAS.** Pixeldrain, MEGA, Buzzheavier and RPDL torrents can download straight onto the NAS, while your device sleeps or is off, and torrents seed there.
 - **Mods without the wait.** Turning a mod on or off renames its files on the NAS instead of over the network.
 - **Set up with one code.** Fill in four values, start the container, and paste the connection code it logs into wLib. The worker makes its own token and https certificate.

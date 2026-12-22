@@ -499,7 +499,7 @@ const nasArchives = ref<NasArchive[]>([]);
 const inspectedOnNas = ref("");
 const fromNas = computed(() => {
   const path = archive.value.trim();
-  return inspectedOnNas.value === path || nasArchives.value.some((item) => item.path === path);
+  return !!path && (inspectedOnNas.value === path || nasArchives.value.some((item) => item.path === path));
 });
 
 const checkWorker = async () => {

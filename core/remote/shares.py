@@ -88,13 +88,16 @@ def to_worker(value: object, pairs: Pairs, sep: str = os.sep) -> object:
     that reach its folders through a link (or a mapped drive's UNC path)."""
     if sep != "/" and all(here == there for here, there in pairs):
         return value  # Only a worker on Windows, as in the tests, has those.
-    resolved = [(os.path.realpath(here), there) for here, there in pairs]
-    known = _longest_first([*pairs, *resolved])
+    known = _longest_first(pairs)
 
     def rename(path: str) -> str | None:
         found = _renamed(path, known, sep + "/")
         if found is None and sep == os.sep and os.path.isabs(path):
-            found = _renamed(os.path.realpath(path), known, sep + "/")
+            # Only now: resolving can hang while the share's server is away.
+            resolved = [(os.path.realpath(here), there) for here, there in known]
+            found = _renamed(
+                os.path.realpath(path), _longest_first(resolved), sep + "/"
+            )
         return found
 
     return _translate(value, rename)

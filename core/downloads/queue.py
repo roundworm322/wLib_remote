@@ -1167,7 +1167,8 @@ class DownloadQueue:
                 self._evaluate_holds()
                 self._fill_slots(self._clock())
         for job in jobs:
-            self._remove_data(job)
+            if not job.source.get("adopted"):  # Another device's, on the NAS.
+                self._remove_data(job)
         if jobs:
             self.poke()
 

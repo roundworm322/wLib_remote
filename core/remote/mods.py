@@ -25,7 +25,6 @@ from typing import IO, Unpack, cast, override
 from core import game_mods
 from core.archive_install import (
     ArchiveInstallError,
-    InstallCancelled,
     ensure_free_space,
 )
 from core.archive_volumes import volume_set
@@ -44,6 +43,7 @@ from core.remote import settings as remote_settings
 from core.remote import protocol
 from core.remote.connection import WorkerClient
 from core.remote.share_cache import refresh_folders
+from core.remote.upload import on_own_disk
 from core.remote.protocol import WorkerError, str_list
 
 _log = logging.getLogger(__name__)
@@ -216,10 +216,15 @@ def _change(
 # --- handing a mod over -----------------------------------------------------
 
 
-def _readable(path: str) -> bool:
-    """Whether the worker can read `path` itself (its library or inbox)."""
+def _readable(root: str, path: str) -> bool:
+    """Whether the worker of the game in `root` can read `path` itself (its
+    library or inbox)."""
     known = remote_settings.known_folders()
-    return known is not None and remote_settings.lexically_within(path, known[1])
+    return (
+        known is not None
+        and remote_settings.lexically_within(path, known[1])
+        and not on_own_disk(path, root)
+    )
 
 
 def _stage(
@@ -290,7 +295,9 @@ class _Parcel:
 
         for current, dirs, files in os.walk(source, onerror=unreadable):
             paths = [os.path.join(current, name) for name in (*dirs, *files)]
-            if any(os.path.islink(path) or "\\" in path for path in paths):
+            if any("\\" in name for name in (*dirs, *files)) or any(
+                os.path.islink(path) for path in paths
+            ):
                 return None
             for path in paths[len(dirs) :]:
                 if not os.path.isfile(path):
@@ -420,7 +427,7 @@ class WorkerModOperations(ModOperations):
         cancel: threading.Event | None = None,
         bytes_cb: BytesCb | None = None,
     ) -> tuple[int, str]:
-        if _readable(path) and (client := _worker(root)) is not None:
+        if _readable(root, path) and (client := _worker(root)) is not None:
             result = _run(
                 client, root, "hash", {"path": path}, cancel=cancel, bytes_cb=bytes_cb
             )
@@ -443,7 +450,7 @@ class WorkerModOperations(ModOperations):
             return super().stage_archive(
                 root, archive_path, password=password, cancel=cancel, bytes_cb=bytes_cb
             )
-        if _readable(archive_path):
+        if _readable(root, archive_path):
             return _stage(client, root, archive_path, password, cancel, bytes_cb)
         # One large file crosses the network quickly; its many small ones do not.
         volumes = volume_set(archive_path)
@@ -469,7 +476,7 @@ class WorkerModOperations(ModOperations):
     ) -> str:
         client = _worker(root)
         source = os.path.abspath(os.path.expanduser(folder))
-        if client is not None and _readable(source):
+        if client is not None and _readable(root, source):
             return _stage(client, root, source, "", cancel, bytes_cb)
         if client is not None:
             _ = check_mod_folder(root, source)
@@ -478,8 +485,6 @@ class WorkerModOperations(ModOperations):
                 if packed is not None:
                     try:
                         return _stage(client, root, packed, "", cancel, bytes_cb)
-                    except InstallCancelled:
-                        raise
                     except ArchiveInstallError as exc:
                         # Names an archive may not have (`con`, or two that
                         # differ in case only) but a folder may.

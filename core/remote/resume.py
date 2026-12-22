@@ -173,8 +173,12 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
         result = remote_installs.complete_install(
             client, entry, status, background=True
         )
-    except remote_installs.RetryLater:
-        _note(entry.job, {**progress(entry.job), "waiting": True})
+    except remote_installs.RetryLater as exc:
+        _log.info("%s waits: %s", entry.title, exc)
+        _note(
+            entry.job,
+            {**progress(entry.job), "waiting": True, "reason": str(exc)},
+        )
         return False
     except ArchiveInstallError as exc:
         _failed(entry, str(exc))

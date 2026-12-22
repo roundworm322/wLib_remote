@@ -72,6 +72,16 @@ class CopiedArchive:
         cleanup_staging_dir(self.folder)
 
 
+def on_own_disk(path: str, library_folder: str) -> bool:
+    """Whether `path` is on this device's own disk and the library is not: then
+    it is not the worker's, though a folder there can have the same path."""
+    return (
+        is_network_filesystem(library_folder)
+        and os.path.exists(path)
+        and not is_network_filesystem(path)
+    )
+
+
 def parts_to_copy(
     info: Mapping[str, object],
     *,
@@ -94,14 +104,8 @@ def parts_to_copy(
         # The worker installs its own torrents' folders, not this device's.
         own = str((as_dict(info.get("downloads")) or {}).get("folder") or "")
         return [] if within(archive_path, [own]) else None
-    # A file on this device's own disk is not the worker's, though its path can
-    # be the same as an inbox folder there.
-    own_disk = (
-        is_network_filesystem(library_folder)
-        and os.path.exists(archive_path)
-        and not is_network_filesystem(archive_path)
-    )
-    if not own_disk and within(archive_path, [*served, *str_list(info.get("inbox"))]):
+    readable = [*served, *str_list(info.get("inbox"))]
+    if within(archive_path, readable) and not on_own_disk(archive_path, library_folder):
         return []
     if not os.path.isfile(archive_path):
         return None
@@ -160,9 +164,6 @@ def copy_archive(
                             bytes_cb(done, total)
                         except Exception:
                             pass
-    except InstallCancelled:
-        copied.discard()
-        raise
     except OSError as exc:
         copied.discard()
         raise ArchiveInstallError(

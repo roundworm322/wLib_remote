@@ -17,6 +17,7 @@ from core.api import Api
 from core.database import get_setting, update_setting
 from core.remote import settings as remote_settings
 from core.remote import mods as remote_mods
+from core.remote import upload
 from core.remote.connection import WorkerClient
 from core.remote.protocol import WorkerError
 
@@ -380,7 +381,7 @@ def test_a_worker_restarted_during_a_change_may_have_finished_it(
 def test_a_mod_folder_around_the_game_is_refused_before_it_is_sent(nas, monkeypatch):
     _api, library, _jobs = nas
     _game_id, root = _install(library)
-    monkeypatch.setattr(remote_mods, "_readable", lambda _path: False)
+    monkeypatch.setattr(remote_mods, "_readable", lambda *_: False)
     with pytest.raises(gm.ModError, match="outside the game folder"):
         _ = remote_mods.OPERATIONS.stage_folder(root, str(library.parent))
     assert not os.path.exists(os.path.join(root, ".wlib-mods", "staging"))
@@ -391,6 +392,29 @@ def test_a_windows_path_in_a_mod_list_leaves_the_folder(monkeypatch):
     assert [gm._leaves_folder(n) for n in names] == [os.name == "nt"] * 2 + [False]
     monkeypatch.setattr(os, "sep", "\\")
     assert [gm._leaves_folder(n) for n in names] == [True, True, False]
+
+
+def test_a_mod_on_this_devices_disk_is_sent_though_the_path_is_the_nas_s(
+    nas, tmp_path, monkeypatch
+):
+    api, library, jobs = nas
+    game_id, _root = _install(library)
+    # The worker's inbox folder and this device's own have the same path.
+    monkeypatch.setattr(
+        upload, "is_network_filesystem", lambda p: str(p).startswith(str(library))
+    )
+    monkeypatch.setattr(
+        remote_mods, "_stage", lambda _c, _r, path, *_: seen.append(path) or "x" * 32
+    )
+    seen = []
+    mod = tmp_path / "inbox" / "mod.zip"
+    with zipfile.ZipFile(mod, "w") as packed:
+        packed.writestr("game/x.rpy", "x")
+    root = str(library / "Game")
+    _ = remote_mods.OPERATIONS.stage_archive(root, str(mod))
+    assert seen and seen[0].startswith(str(library))
+    _ = remote_mods.OPERATIONS.hash_file(root, str(mod))
+    assert "hash" not in jobs.ops
 
 
 def test_a_change_of_a_game_that_is_gone_is_forgotten(nas):
@@ -444,6 +468,8 @@ def test_packing_a_mod_folder_stops_for_cancel_and_unreadable_folders(
             onerror(PermissionError(13, "Permission denied", top))
         return real(top, *args, onerror=onerror, **kwargs)
 
+    with remote_mods._Parcel(root, None, None) as parcel:
+        assert parcel.pack(str(mod)) is not None
     monkeypatch.setattr(remote_mods.os, "walk", walk)
     with (
         remote_mods._Parcel(root, None, None) as parcel,

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 import zipfile
 
 import pytest
@@ -127,6 +128,7 @@ def test_nas_installs_are_listed_with_what_is_known(api, monkeypatch):
             "done": 3,
             "total": 9,
             "waiting": False,
+            "reason": "",
         }
     ]
 
@@ -150,9 +152,27 @@ def test_a_nas_install_that_ends_tells_the_window(api, monkeypatch):
     monkeypatch.setattr(api, "_after_archive_install", lambda *_a: None)
     entry = pending.PendingInstall(job="c" * 32, title="Saga")
     api._nas_install_finished(entry, {})
+    result = {"mods_turned_off": 2, "kept_old_folder_reason": "It is in use."}
+    api._nas_install_finished(entry, result)
     api._nas_install_failed(entry, "The disk is full.")
     ended = [detail for name, detail in events if name == "wlib-background-install"]
     assert ended == [
         {"title": "Saga", "ok": True, "message": "The install on the NAS is done."},
+        {
+            "title": "Saga",
+            "ok": True,
+            "message": "The install on the NAS is done. Mods turned off: 2. Turn them"
+            + " on again in the Mods tab. Old folder kept: It is in use.",
+        },
         {"title": "Saga", "ok": False, "message": "The disk is full."},
     ]
+
+
+def test_waiting_nas_installs_go_on_once_there_is_a_window(api, monkeypatch):
+    """Before, how they ended could not be shown."""
+    started: list[int] = []
+    monkeypatch.setattr("core.remote.resume.start", lambda: started.append(1))
+    api.set_window(None)
+    assert started == []
+    api.set_window(SimpleNamespace())
+    assert started == [1]

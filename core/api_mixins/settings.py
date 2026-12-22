@@ -81,6 +81,8 @@ class SettingsMixin(ApiBase):
         self.window: Window | None = (
             hide_from_js(window) if window is not None else None
         )
+        if window is not None:
+            self._resume_nas_installs()  # Now their results can be shown.
 
     def get_platform_capabilities(self) -> PlatformCapabilities:
         return resolve_platform_capabilities()

@@ -216,6 +216,19 @@ def _links_of_game(game_id: int) -> dict[str, str]:
     return {key: str(game.get(key) or "") for key in ("f95_url", "lc_url")}
 
 
+def install_message(done: str, result: Mapping[str, object]) -> str:
+    """`done` and what else the user should know about a finished install."""
+    message = done
+    if result.get("needs_executable"):
+        message += " No launch file was found: choose it in the game's settings."
+    off = result.get("mods_turned_off")
+    if isinstance(off, int) and off:
+        message += f" Mods turned off: {off}. Turn them on again in the Mods tab."
+    if result.get("kept_old_folder_reason"):
+        message += f" Old folder kept: {result['kept_old_folder_reason']}"
+    return message
+
+
 def _game_by_links(game: Mapping[str, object]) -> int | None:
     """This device's game with the same thread, for a download from another one."""
     for key, find in (
@@ -546,7 +559,6 @@ class ApiBase:
             and not self.catalog.installed_sha256()
         )
         self._find_games_on_nas()
-        self._resume_nas_installs()
         if self._catalog_enabled():
             _ = self._start_catalog()
             if not self._sources_resolved_once():
@@ -1350,10 +1362,11 @@ class ApiBase:
 
         _ = self._after_archive_install(result, entry.after)
         title = entry.title or "A game"
-        send_notification(f"{title} is installed", "The install on the NAS is done.")
+        message = install_message("The install on the NAS is done.", result)
+        send_notification(f"{title} is installed", message)
         self._post_ui_event(
             "wlib-background-install",
-            {"title": title, "ok": True, "message": "The install on the NAS is done."},
+            {"title": title, "ok": True, "message": message},
         )
 
     def _nas_install_failed(self, entry: PendingInstall, message: str) -> None:

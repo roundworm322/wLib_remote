@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping
 from typing import cast
 
 from core import database
-from core.api_mixins.base import ApiBase, normalize_thread_url
+from core.api_mixins.base import ApiBase, install_message, normalize_thread_url
 from core.downloads.queue import BROWSER_KIND, READY, QueueError, QueueJob
 
 
@@ -937,7 +937,11 @@ class DownloadsMixin(ApiBase):
         # An archive only the remote worker sees (one of its inbox folders):
         # the worker reads the file, the rest comes from this database.
         on_worker: dict[str, object] | None = None
-        if archive_path and not os.path.lexists(archive_path):
+        # Or a torrent's folder there, which this device may see as well.
+        if archive_path and (
+            not os.path.lexists(archive_path)
+            or (folder_source and not in_torrent_area(archive_path))
+        ):
             from core.remote.installs import inspect_on_worker
 
             on_worker = inspect_on_worker(archive_path, library_folder or "")
@@ -1301,7 +1305,8 @@ class DownloadsMixin(ApiBase):
         was closed, and those the NAS goes on with (core/remote/resume.py).
 
         Each has `id`, `title`, `game_id`, `on_nas`, `stage`, `done`, `total`
-        and `waiting` (the NAS does not answer now)."""
+        `waiting` (it cannot go on now) and `reason` (why; blank when the NAS
+        does not answer)."""
         from core.remote import installs as remote_installs
         from core.remote import pending, resume
         from core.remote.settings import set_up as worker_set_up
@@ -1321,6 +1326,7 @@ class DownloadsMixin(ApiBase):
                         "done": status.get("done") or 0,
                         "total": status.get("total") or 0,
                         "waiting": False,
+                        "reason": "",
                     }
                 )
         try:
@@ -1345,6 +1351,7 @@ class DownloadsMixin(ApiBase):
                     "done": known.get("done") or 0,
                     "total": known.get("total") or 0,
                     "waiting": known.get("waiting") is True,
+                    "reason": str(known.get("reason") or ""),
                 }
             )
         return {"success": True, "installs": installs}
@@ -1354,7 +1361,10 @@ class DownloadsMixin(ApiBase):
         from core.desktop_notify import send_notification
 
         if response.get("success"):
-            send_notification(f"{title} is installed", "The install is done.")
+            send_notification(
+                f"{title} is installed",
+                install_message("The install is done.", response),
+            )
             return
         code = response.get("error_code")
         if code in ("install_continues_on_worker", "install_cancelled"):

@@ -176,6 +176,7 @@ class RemoteWorkerMixin(ApiBase):
         shares.forget()
         # Installs that waited while the worker was turned off go on.
         self._resume_nas_installs()
+        self._find_games_on_nas()
         return self.get_remote_worker()
 
     def test_remote_worker(self, options: object = None) -> dict[str, object]:

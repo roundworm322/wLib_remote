@@ -193,10 +193,6 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     inbox = configured_folders(os.environ.get("WLIB_WORKER_INBOX") or "")
     mounts = configured_folders(os.environ.get("WLIB_WORKER_MOUNTS") or "")
-    roots = [f for f in [*folders, *inbox] if os.path.realpath(f) == os.sep]
-    if roots:
-        log.error("Serving the whole filesystem (/) is refused.")
-        return 2
     depth = _number("WLIB_WORKER_INBOX_DEPTH", 2, 1, 8)
     if depth is None:
         log.error("WLIB_WORKER_INBOX_DEPTH must be a number from 1 to 8.")
@@ -211,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
     if raw_downloads.lower() == "off":
         downloads_folder = ""
     elif raw_downloads:
-        downloads_folder = os.path.abspath(raw_downloads)
+        downloads_folder = os.path.abspath(os.path.expanduser(raw_downloads))
         if any(within(downloads_folder, [f]) for f in folders):
             log.error("WLIB_WORKER_DOWNLOADS must not be inside a library folder.")
             return 2
@@ -220,6 +216,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         outside = (f for f in inbox if not within(f, folders))
         downloads_folder = next(outside, "")
+    if any(os.path.realpath(f) == os.sep for f in [*folders, *inbox]):
+        log.error("Serving the whole filesystem (/) is refused.")
+        return 2
     max_downloads = _number("WLIB_WORKER_MAX_DOWNLOADS", DEFAULT_ACTIVE, 1, 10)
     limit = _number("WLIB_WORKER_DOWNLOAD_LIMIT", 0, 0, 10**9)
     if max_downloads is None or limit is None:

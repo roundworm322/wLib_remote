@@ -24,7 +24,7 @@ export function backgroundInstallPercent(install: Pick<BackgroundInstall, 'stage
 /** "On the NAS · Extracting 42%", "On this device · Fixing permissions". */
 export function backgroundInstallText(install: BackgroundInstall): string {
   const where = install.on_nas ? 'On the NAS' : 'On this device';
-  if (install.waiting) return `${where} · Waiting for the NAS to answer`;
+  if (install.waiting) return `${where} · ${install.reason || 'Waiting for the NAS to answer'}`;
   if (!install.stage) return `${where} · Installing`;
   const percent = backgroundInstallPercent(install);
   const stage = install.stage.charAt(0).toUpperCase() + install.stage.slice(1);

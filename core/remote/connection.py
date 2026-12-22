@@ -30,7 +30,6 @@ REQUEST_TIMEOUT_SECONDS = 30.0
 class _CertificateMismatch(OSError):
     def __init__(self, presented: str) -> None:
         super().__init__(f"the certificate's fingerprint is {presented}")
-        self.presented: str = presented
 
 
 class _PinnedConnection(http.client.HTTPSConnection):
@@ -221,12 +220,8 @@ class WorkerClient:
             )
         return info
 
-    def start_place(self, request: Mapping[str, object]) -> str:
-        status = self._call("POST", "/v1/jobs/place", request)
-        job_id = str(status.get("id") or "")
-        if not job_id:
-            raise WorkerError("The remote worker did not start the job.")
-        return job_id
+    def start_place(self, request: Mapping[str, object]) -> None:
+        _ = self._call("POST", "/v1/jobs/place", request)
 
     def status(self, job_id: str) -> dict[str, object]:
         return self._call("GET", f"/v1/jobs/{urllib.parse.quote(job_id)}")

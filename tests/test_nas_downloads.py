@@ -11,6 +11,7 @@ import threading
 import time
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -274,6 +275,50 @@ def test_a_second_device_sees_and_removes_it(nas, tmp_path, monkeypatch):
     assert not list(nas.folder.glob("*.zip"))
     laptop.until(lambda: not laptop.rows())
     assert not other.rows()  # It does not come back from an older list.
+
+
+def test_a_game_removed_here_keeps_the_other_devices_download(nas):
+    laptop, other = Device(nas), Device(nas, game_id=77)
+    job = laptop.add()
+    laptop.until(lambda: job.state == READY)
+    other.until(lambda: len(other.rows()) == 1)
+    other.queue.forget_game(77)
+    assert other.rows() == [] and len(nas.all()) == 1
+    laptop.queue.forget_game(1)  # Its own goes with the game.
+    laptop.until(lambda: not nas.all())
+
+
+def test_a_failed_row_stays_failed_while_the_nas_is_away(nas):
+    nas.host.error = DownloadError("the file is invalid")
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == ATTENTION)
+    text = job.error_text
+    nas.stop()
+    device.nas._items.clear()  # As after a start of wLib.
+    device.nas._listed_at = 0.0
+    device.sync()
+    assert (job.state, job.error_text) == (ATTENTION, text)
+
+
+def test_a_torrent_that_never_started_is_kept_as_failed(tmp_path):
+    engine = SimpleNamespace(
+        load=lambda: None,
+        cleanup=lambda: None,
+        set_download_limit=lambda _kib: None,
+        status_for=lambda _id: None,
+        shutdown=lambda: None,
+    )
+    folder = tmp_path / "wLib downloads"
+    (folder / RECORDS).mkdir(parents=True)
+    record = {"id": "t1", "engine": "torrent", "game": {"title": "Some Game"}}
+    (folder / RECORDS / "t1.json").write_text(json.dumps(record))
+    downloads = Downloads(WorkerConfig([], downloads=str(tmp_path)), torrents=engine)
+    downloads.tick()
+    downloads.tick()
+    (row,) = downloads.listing()["downloads"]
+    assert (row["state"], row["can_continue"]) == ("failed", False)
+    assert "Try again" in row["error"]
 
 
 def test_a_game_this_device_does_not_have_is_not_shown(nas):

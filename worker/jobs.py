@@ -62,6 +62,8 @@ from core.remote import protocol
 from core.remote.protocol import within
 from worker import inbox
 from worker.common import (
+    INSTALLS_DIR,
+    STATE_DIR,
     Claims,
     JobError,
     WorkerConfig,
@@ -91,9 +93,6 @@ def _failure(exc: BaseException) -> dict[str, object]:
 _MARKER_RE = re.compile(re.escape(protocol.MARKER_PREFIX) + r"[0-9a-f]{32}")
 _JOB_ID_RE = re.compile(r"[0-9a-f]{32}")
 
-# Where each library folder keeps the worker's records of its installs.
-STATE_DIR = ".wlib-worker"
-INSTALLS_DIR = "installs"
 # A placed install whose app has not been back for this long is closed by the
 # worker: undone when the app never started its database write, else
 # finished without removing anything (the old version and archive stay, the
@@ -771,7 +770,8 @@ class JobManager:
             return True
         except OSError as exc:
             _log.error("Could not read the saved installs: %s", exc)
-            return False
+            # Asking again does not help against another uid's private folder.
+            return isinstance(exc, PermissionError)
         complete = True
         saved: list[Mapping[str, object]] = []
         for name in names:

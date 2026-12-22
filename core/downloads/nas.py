@@ -384,9 +384,11 @@ class NasWorker:
                 "ready": PHASE_DONE,
                 "running": PHASE_RUNNING,
                 "paused": PHASE_STOPPED,
+                "attention": PHASE_FAILED,
             }.get(job.state, PHASE_PREPARED)
             return WorkerState(
                 phase,
+                error=job.error_text,
                 bytes_done=job.bytes_done,
                 bytes_total=job.bytes_total,
                 can_continue=job.can_continue,

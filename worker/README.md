@@ -167,8 +167,12 @@ A certificate of your own (one a CA signed, say) also works: set
 `WLIB_WORKER_TLS_CERT` and `WLIB_WORKER_TLS_KEY`, and mount the files into the
 container. The code pins only a self-signed certificate; the devices check a
 CA-signed one against their trusted CAs, so also set `WLIB_WORKER_NAME` to a
-name in the certificate. Restart the worker after renewing it. Behind a reverse proxy, point the
-proxy at the worker's https address.
+name in the certificate. Restart the worker after renewing it.
+
+Behind a reverse proxy, point the proxy at the worker's https address and use
+*Enter by hand* on the devices, with the proxy's address and the token. Leave
+the fingerprint empty when a CA signed the proxy's certificate; the
+connection code holds the worker's own address and fingerprint.
 
 ## Troubleshooting
 
@@ -185,7 +189,7 @@ folders, addresses and links are taken out (see [Settings](#settings)).
 | `invalid IP address: nas.lan` | `WLIB_WORKER_ADDRESS` must be an IP address. To put a name in the connection code, set `WLIB_WORKER_NAME` as well. |
 | `denied` or `not found` when Docker pulls `ghcr.io/…/wlib-worker` | The image is not published, or not public, yet. [Build it yourself](#building-the-image). |
 | `ERROR … WLIB_WORKER_ADDRESS is 0.0.0.0` | Set `WLIB_WORKER_ADDRESS` to the NAS's IP address. The code is logged at the next start. |
-| `ERROR … Cannot create files in /library: Permission denied (owned by uid 0, gid 0; the worker runs as uid 1000, gid 1000)` | The worker runs as another user than the library's owner. Set `WLIB_WORKER_UID` and `WLIB_WORKER_GID` to the owner's numbers (`stat -c '%u %g' /path/to/library`), then `docker compose up -d`. The state volume belongs to the first user, so remove it as well (next row). If downloads already ran on the NAS, also remove the volume that ends in `wlib-worker-downloads`, or give the folder in `WLIB_DOWNLOADS_HOST_PATH` to the new user (`chown -R`). If the owner is root, give the library to the user your devices write as instead. |
+| `ERROR … Cannot create files in /library: Permission denied (owned by uid 0, gid 0; the worker runs as uid 1000, gid 1000)` | The worker runs as another user than the library's owner. Set `WLIB_WORKER_UID` and `WLIB_WORKER_GID` to the owner's numbers (`stat -c '%u %g' /path/to/library`), then `docker compose up -d`. The state volume belongs to the first user, so remove it as well (next row). If downloads already ran on the NAS, also remove the volume that ends in `wlib-worker-downloads`, or give the folder in `WLIB_DOWNLOADS_HOST_PATH` to the new user (`chown -R`). The worker's own `.wlib-worker` folder in each library folder belongs to the first user too: `chown -R` it, or delete it when no install is running. If the owner is root, give the library to the user your devices write as instead. |
 | `ERROR … No token or certificate: … Permission denied: '/state/token'` | `WLIB_WORKER_UID` was changed after the first start, and the token and certificate belong to the old one. Run `docker compose down`, remove the state volume (`docker volume ls` shows its name, which ends in `wlib-worker-state`; `docker volume rm <name>`) and start again. Each device then needs the new connection code. |
 | No connection code in the log | It is logged at the first start of each container, not at a restart, and never with `WLIB_WORKER_REDACT_LOGS=true`. Recreate the container (`docker compose up -d --force-recreate`, or recreate it in your container app), or run `docker exec wlib-worker python -m worker code` on the NAS. |
 | `no configuration file provided: not found` from `docker compose exec` | `docker compose` needs the folder that holds the stack's `compose.yaml`, which apps such as Dockhand keep to themselves. Use `docker exec wlib-worker python -m worker code` instead, from anywhere on the NAS. |
@@ -214,6 +218,8 @@ folders, addresses and links are taken out (see [Settings](#settings)).
   login (no squashing) cause this too.
 - A game another device installed does not show as installed: devices link
   such games at start and after a library sync. Open wLib again, or sync.
+  Only games with an F95Zone or LewdCorner thread can be linked; set the
+  launch file of others by hand.
 - A device shows a game or folder as it was before a change on the NAS: on a
   Linux SMB mount, see `closetimeo=0`; on Windows, wait a few seconds.
 - An install fails with *Not enough memory to unpack this archive: it needs
@@ -256,10 +262,33 @@ the compose file. Without Docker, see the last rows and
 | `WLIB_WORKER_INBOX_INSTALLED` | `wlib-installed` | The folder inside an inbox folder that installed archives move into, or `keep`. |
 | `WLIB_WORKER_LOG_CODE` | `true` | `false`: the connection code is never logged. |
 | `WLIB_WORKER_REDACT_LOGS` | `false` | `true`: a log you can post as it is. Folders and files show as `<library>/…`, `<downloads>/…` or `<path>`, IP addresses as `<ip>`, the NAS's name as `<host>`, and download links as their site alone. The connection code is never logged. Kept: times, job and download ids, error reasons and the certificate fingerprint, which is no secret. |
-| `WLIB_WORKER_MOUNTS` | none | Only for storage that can be absent while the worker runs (an encrypted dataset, an automount): mount points, `:`-separated, that must be mounted before folders at or below them are used, so nothing is written to the bare folder. |
+| `WLIB_WORKER_MOUNTS` | none | Only for storage that can be absent while the worker runs (an encrypted dataset, an automount): mount points, `:`-separated, that must be mounted before folders at or below them are used, so nothing is written to the bare folder. [How to set it up](#storage-that-is-unlocked-or-mounted-later). |
 | `WLIB_WORKER_TLS_CERT`, `WLIB_WORKER_TLS_KEY` | none | A certificate and its private key (PEM) of your own to serve https with; mount them too. |
 | `WLIB_WORKER_STATE` | `/state` in the compose file | Without Docker: the folder the worker keeps its token and certificate in, made on first start. Required. |
 | `WLIB_WORKER_BIND` | `0.0.0.0` in the image | Without Docker: the address to listen on (default `127.0.0.1`). Use one LAN address. |
+
+### Storage that is unlocked or mounted later
+
+A container sees only what was mounted when it started. For an encrypted
+dataset or a share that the NAS mounts afterwards, in `compose.yaml`:
+
+1. Bind the folder *above* its mount point, and let later mounts through:
+
+   ```yaml
+      - type: bind
+        source: /mnt/tank
+        target: /library
+        bind: { create_host_path: false, propagation: rslave }
+   ```
+
+2. In `.env`, name the mount point inside the container, and the library
+   folder in it: `WLIB_WORKER_MOUNTS=/library/games` and
+   `WLIB_WORKER_FOLDERS=/library/games`.
+
+A bound folder itself (`/library` here) always counts as mounted, so naming it
+in `WLIB_WORKER_MOUNTS` protects nothing. If Docker answers that the path is
+*not a shared or slave mount*, the NAS does not pass later mounts on: restart
+the container after unlocking the storage instead.
 
 ## Building the image
 
@@ -452,7 +481,8 @@ the same games:
 - **Installed games:** the worker keeps a small index in each library folder
   (`.wlib-installed.json`) of where games are. At start and after a library
   sync, a device links the games it knows but has no working launch file
-  for. A game that launches now is never changed.
+  for. A game that launches now is never changed. Games are recognised by
+  their F95Zone or LewdCorner thread, so one from another store is not linked.
 - **The game list itself** (titles, notes, play state) comes from wLib's own
   library sync.
 

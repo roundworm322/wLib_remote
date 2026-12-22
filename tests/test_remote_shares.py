@@ -248,3 +248,15 @@ def test_a_path_through_a_link_is_named_as_the_worker_does(tmp_path):
     # Also when both name the folder alike.
     pairs = ((str(share), str(share)),)
     assert shares.to_worker(str(linked / "Game"), pairs) == str(share / "Game")
+
+
+def test_a_request_without_paths_resolves_nothing(monkeypatch):
+    """A cancel must not touch a share whose server is away."""
+    monkeypatch.setattr(
+        shares.os.path, "realpath", lambda _p: pytest.fail("resolved a path")
+    )
+    pairs = (("/mnt/games", "/library"),)
+    assert shares.to_worker({}, pairs) == {}
+    sent = shares.to_worker({"path": "/mnt/games/A", "title": "A"}, pairs)
+    if os.sep == "/":
+        assert sent == {"path": "/library/A", "title": "A"}

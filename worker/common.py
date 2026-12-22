@@ -15,6 +15,10 @@ from typing import cast
 from core.downloads.roots import SUBFOLDER
 from core.remote import protocol
 
+# Where each library folder keeps the worker's records of its installs.
+STATE_DIR = ".wlib-worker"
+INSTALLS_DIR = "installs"
+
 
 class JobError(Exception):
     """A request the worker refuses; `code` is a protocol error code."""
@@ -173,9 +177,13 @@ class WorkerConfig:
             wanted.append(self.downloads)
         found: list[dict[str, str]] = []
         for folder in wanted:
-            reason = write_problem(folder)
-            if reason:
-                found.append({"folder": folder, "reason": reason})
+            # Also its own private folders there, made as an earlier uid.
+            own = os.path.join(folder, STATE_DIR)
+            for path in (folder, own, os.path.join(own, INSTALLS_DIR)):
+                reason = write_problem(path) if os.path.isdir(path) else ""
+                if reason:
+                    found.append({"folder": path, "reason": reason})
+                    break
         return found
 
     def archive_roots(self) -> list[str]:

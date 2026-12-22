@@ -28,6 +28,10 @@ test("the state names where the install runs and how far it is", () => {
   assert.equal(backgroundInstallText(install({ on_nas: true, stage: "moving into place" })), "On the NAS · Moving into place");
   assert.equal(backgroundInstallText(install({ on_nas: true })), "On the NAS · Installing");
   assert.equal(
+    backgroundInstallText(install({ on_nas: true, waiting: true, reason: "This device does not see /g." })),
+    "On the NAS · This device does not see /g.",
+  );
+  assert.equal(
     backgroundInstallText(install({ on_nas: true, stage: "extracting", waiting: true })),
     "On the NAS · Waiting for the NAS to answer",
   );

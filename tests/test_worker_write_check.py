@@ -6,6 +6,8 @@ from __future__ import annotations
 import errno
 import os
 
+import pytest
+
 from core.archive_install import ArchiveInstallError
 from worker import common
 from worker.common import WorkerConfig, permission_hint, write_problem
@@ -42,6 +44,33 @@ def test_unwritable_lists_library_and_downloads_folders(tmp_path, monkeypatch):
         {"folder": str(lib), "reason": "no"},
         {"folder": str(downloads), "reason": "no"},
     ]
+
+
+def test_records_of_an_earlier_uid_are_named(tmp_path, monkeypatch):
+    """After a change of WLIB_WORKER_UID the library is fine, they are not."""
+    lib = tmp_path / "lib"
+    records = lib / common.STATE_DIR / common.INSTALLS_DIR
+    records.mkdir(parents=True)
+    monkeypatch.setattr(
+        common, "write_problem", lambda p: "no" if common.STATE_DIR in p else ""
+    )
+    assert WorkerConfig(folders=[str(lib)]).unwritable() == [
+        {"folder": str(records.parent), "reason": "no"}
+    ]
+
+
+@pytest.mark.parametrize("name", ["FOLDERS", "INBOX", "DOWNLOADS"])
+def test_the_whole_disk_is_never_served(name, tmp_path, monkeypatch, caplog):
+    from worker import main
+
+    monkeypatch.setattr(main.sys, "argv", ["worker"])
+
+    monkeypatch.setenv("WLIB_WORKER_STATE", str(tmp_path / "state"))
+    (tmp_path / "state").mkdir()
+    monkeypatch.setenv("WLIB_WORKER_FOLDERS", str(tmp_path / "lib"))
+    monkeypatch.setenv(f"WLIB_WORKER_{name}", os.sep)
+    assert main.main() == 2
+    assert "whole filesystem" in caplog.text
 
 
 def test_a_permission_error_says_what_to_change():

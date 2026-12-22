@@ -68,6 +68,10 @@ HOSTS = ("pixeldrain", "mega", "buzzheavier")
 RESUMABLE_HOSTS = ("pixeldrain", "buzzheavier")
 DEFAULT_ACTIVE = 2
 PART_KEEP_SECONDS = 86400
+MSG_TORRENT_LOST = (
+    "The torrent had not started when the worker stopped, or its files are gone."
+    + " Try again."
+)
 RETRY_DELAYS = (30.0, 120.0, 600.0)
 SPEED_WINDOW_SECONDS = 3.0
 _ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -246,6 +250,8 @@ class Downloads:
             self._jobs[job.id] = job
             if job.engine == "torrent" and self.torrents is not None:
                 status = self.torrents.status_for(job.id)
+                if status is None:
+                    job.state, job.error = FAILED, MSG_TORRENT_LOST
                 # The engine restores every unfinished torrent paused.
                 if (
                     status is not None
@@ -551,10 +557,12 @@ class Downloads:
                     self._forget(job)  # Installed or deleted by someone else.
                 elif job.engine == "torrent" and self.torrents is not None:
                     status = self.torrents.status_for(job.id)
-                    if status is None or (
-                        (status.get("installed") or status.get("queue_removed"))
-                        and status.get("seed_state") in ("", "ended")
-                    ):
+                    if status is None:
+                        if job.state != FAILED:
+                            self._forget(job)
+                    elif (
+                        status.get("installed") or status.get("queue_removed")
+                    ) and status.get("seed_state") in ("", "ended"):
                         _ = self.torrents.discard(job.id)
                         self._forget(job)
             self._pump()
@@ -736,6 +744,8 @@ class Downloads:
         self, job: Download, base: dict[str, object]
     ) -> dict[str, object] | None:
         status = self.torrents.status_for(job.id) if self.torrents else None
+        if status is None and job.state == FAILED:
+            return {**base, "state": FAILED, "error": job.error, "can_continue": False}
         if status is None or status.get("stage") == "cancelled":
             return None
         stage = str(status.get("stage") or "")

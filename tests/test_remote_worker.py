@@ -1121,7 +1121,7 @@ def test_unreadable_saved_installs_are_asked_for_again(lib, monkeypatch):
 
     def refuse(path="."):
         if str(path).endswith("installs"):
-            raise PermissionError(13, "Permission denied", str(path))
+            raise OSError(5, "Input/output error", str(path))
         return real(path)
 
     monkeypatch.setattr(worker_jobs.os, "listdir", refuse)

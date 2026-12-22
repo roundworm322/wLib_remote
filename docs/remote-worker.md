@@ -112,7 +112,7 @@ The route table is `ROUTES` in `worker/server.py`:
 | | `remote_worker_folders` | What the worker served when last reached |
 | Device data folder | `nas-installs.json` (0600) | Installs handed to the worker and not finished here yet (`pending.py`) |
 | | `game-file-jobs.json` | Move records, with `copy: true` for a copy made on the worker |
-| Worker state folder (`WLIB_WORKER_STATE`) | `token`, `tls.pem` (0600) | The worker's token, and its self-signed certificate with the key. The worker reads `token` again when it changes, so `code --new` needs no restart |
+| Worker state folder (`WLIB_WORKER_STATE`) | `token`, `tls.pem`, `code-shown` (0600) | The worker's token, and its self-signed certificate with the key. The worker reads `token` again when it changes, so `code --new` needs no restart. `code-shown` names the container that logged the connection code, so it is logged once per container |
 | Library folder | `.wlib-worker/installs/<id>.json` (worker's user only) | The worker's install jobs; never the archive password |
 | | `.wlib-installed.json` | Where devices installed their games (`worker/installed.py`) |
 | | `.wlib-staging-*.alive` | A staging folder in use; `.wlib-staging-upload-*` holds a copied archive |

@@ -298,6 +298,7 @@ async function startExtra(build: UpdateBuild, mirror: UpdateMirror, browser: boo
   // The NAS as chosen, where it can take this file; else as the setting says.
   const modsOnNas = nas.value?.mods === true && nasCanDownload(nas.value, {torrent: false, host: mirror.host});
   const chosen = nasChoice.value === true && !modsOnNas ? null : nasChoice.value;
+  const waits = !(modsOnNas && (chosen ?? nas.value?.default === true));
   const status = await settleExtraStart(browser
     ? api.openModDownloadInBrowser(current.id, mirror.link_id)
     : api.startModDownload(current.id, mirror.link_id, null, chosen));
@@ -305,7 +306,7 @@ async function startExtra(build: UpdateBuild, mirror: UpdateMirror, browser: boo
     downloads.refresh();
     const message = browser
       ? `wLib will look for the mod ${build.label} for ${current.title} when you return.`
-      : addedNotice(current.title, !onNas.value && !!downloads.queue.value?.settings?.download_pause_while_playing && downloads.runningGames.value.includes(current.id));
+      : addedNotice(current.title, waits && !!downloads.queue.value?.settings?.download_pause_while_playing && downloads.runningGames.value.includes(current.id));
     notify(message, 'success', '', {label: 'Open Downloads', run: () => { void router.push('/downloads'); }});
   }
   if (session === pickerSession) setExtraStatus(build, status);
