@@ -16,7 +16,6 @@ from typing import cast
 
 from core import database, lewdcorner
 from core.f95zone import extract_thread_id
-from core.remote.connection import WorkerClient
 from core.remote.settings import configured_client, hello
 from core.remote.protocol import WorkerError, str_list, within
 
@@ -52,11 +51,11 @@ def share_game(game_id: int) -> None:
         _log.info("The worker was not told about an install: %s", exc)
 
 
-def sync_installed(client: WorkerClient | None = None) -> list[int]:
+def sync_installed() -> list[int]:
     """Take over what other devices installed and add what they cannot know.
 
     Returns the ids of the games that got a launch file."""
-    client = client or configured_client(timeout=10)
+    client = configured_client(timeout=10)
     if client is None:
         return []
     try:

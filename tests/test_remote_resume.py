@@ -14,6 +14,7 @@ import pytest
 import core.archive_install as ai
 import core.database as database
 from core.archive_install import ArchiveInstallError, InstallCancelled
+from core.remote import settings as remote_settings
 from core.remote import installs as remote_installs
 from core.remote import pending, protocol, resume, upload
 from core.remote.connection import WorkerClient
@@ -792,6 +793,35 @@ def test_a_cancelled_install_the_worker_never_got_is_no_failure(monkeypatch):
     entry = _pending(cancelled=True)
     gone = WorkerError("gone", protocol.CODE_NOT_FOUND)
     assert resume.step(_Answers(gone), entry) is False
+    assert pending.entries() == []
+
+
+def test_a_local_library_waits_only_briefly_for_the_worker(tmp_path, lib):
+    remote_settings.remember_folders({"served_folders": [str(lib)]})
+    local = tmp_path / "local"
+    local.mkdir()
+    waits = []
+
+    class Silent(WorkerClient):
+        def hello(self):
+            waits.append(self.timeout)
+            raise WorkerError("away", protocol.CODE_UNREACHABLE)
+
+    client = Silent("http://nas:1", TOKEN, timeout=30)
+    args = {"pattern": "{title}", "title": "Game", "sleep": _no_sleep}
+    archive = _zip(tmp_path / "g.zip")
+    with pytest.raises(ArchiveInstallError, match="away"):
+        _ = install_archive_remote(client, archive, library_folder=str(lib), **args)
+    _ = install_archive_remote(client, archive, library_folder=str(local), **args)
+    assert waits == [30, 5] and client.timeout == 30
+    assert _names(local) == ["Game"]
+
+
+def test_a_cancel_the_resume_delivered_is_no_failure(monkeypatch):
+    monkeypatch.setattr(resume, "on_failed", lambda *_: pytest.fail("reported"))
+    entry = _pending(cancelled=True)
+    ended = {"state": protocol.STATE_FAILED, "error_code": protocol.CODE_CANCELLED}
+    assert resume.step(_Answers(ended), entry) is False
     assert pending.entries() == []
 
 

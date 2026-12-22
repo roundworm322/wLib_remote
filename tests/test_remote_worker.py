@@ -1079,6 +1079,55 @@ def test_remembered_folders_match_as_written(tmp_path, lib):
     assert not served(str(tmp_path / "libx"))
 
 
+def test_a_request_line_cannot_write_to_the_terminal(worker, caplog):
+    import socket
+
+    with (
+        caplog.at_level("INFO", "wlib.worker"),
+        socket.create_connection(worker.server_address[:2], timeout=5) as sock,
+    ):
+        sock.sendall(b"POST /\x1b[2J HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+        assert b"401" in sock.recv(100)
+    assert "\\x1b[2J" in caplog.text and "\x1b" not in caplog.text
+
+
+def test_a_large_body_gets_more_time(lib, monkeypatch):
+    import socket
+
+    from worker import server as worker_server
+
+    monkeypatch.setattr(worker_server, "REQUEST_READ_SECONDS", 0.3)
+    monkeypatch.setattr(worker_server, "SLOWEST_BODY_BYTES", 10)
+    jobs = JobManager(WorkerConfig(folders=[str(lib)]))
+    server = WorkerServer(("127.0.0.1", 0), token=TOKEN, jobs=jobs)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with socket.create_connection(server.server_address[:2], timeout=5) as sock:
+            head = f"Authorization: Bearer {TOKEN}\r\nContent-Length: 50\r\n"
+            sock.sendall(f"POST /v1/locate HTTP/1.1\r\n{head}\r\n".encode())
+            for _ in range(5):
+                time.sleep(0.15)
+                sock.sendall(b" " * 10)
+            assert sock.recv(100).startswith(b"HTTP/1.1 4")  # Read, not JSON.
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_unreadable_saved_installs_are_asked_for_again(lib, monkeypatch):
+    jobs = JobManager(WorkerConfig(folders=[str(lib)]))
+    _record_dir(lib).mkdir(parents=True)
+    real = os.listdir
+
+    def refuse(path="."):
+        if str(path).endswith("installs"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(worker_jobs.os, "listdir", refuse)
+    assert jobs._load_folder(str(lib)) is False
+
+
 def test_slow_request_is_dropped(lib, inbox, monkeypatch):
     import socket
 

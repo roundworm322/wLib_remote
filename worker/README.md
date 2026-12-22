@@ -117,11 +117,9 @@ wLib's own network share detection decides.
 
 **Windows devices** work with a mapped drive (`Z:\`, `Z:\Games`) or a UNC
 path (`\\nas\games`) as the library folder; paths are matched without case,
-as Windows does. Use one form for a library: add the folder as `Z:\Games`
-and pick archives under `Z:\`, or use `\\nas\games` for both. An archive
-picked through *Network* while the library is a mapped drive is not
-recognised as the worker's, and its install fails with the worker's refusal;
-*From NAS* is not affected. Windows' SMB client remembers for 5 seconds that
+as Windows does. An archive picked through another name of the share that
+wLib cannot match (an IP address, for example) installs too, but is copied
+through the device first; *From NAS* is not affected. Windows' SMB client remembers for 5 seconds that
 a path was missing and lists a folder from a 10-second cache: wLib waits up
 to 12 seconds for each path the worker made, and a game another device or
 the worker added can take a few seconds to show. Windows devices are not
@@ -342,8 +340,8 @@ answered. When the worker cannot be used (it does not answer, speaks another
 protocol, refuses the token, or presents another certificate), work in those
 folders fails with the reason (it never falls back to moving the archive
 through the device), and work anywhere else runs on the device as if no
-worker were set up. A device that has never reached its worker waits for it
-everywhere.
+worker were set up. A device that has never reached its worker installs
+nothing until it does, or until the worker is turned off in its settings.
 
 ### Downloads
 
@@ -511,7 +509,7 @@ shares and deletes.
   deletes. Links inside archives are checked as in the app.
 - Connections are capped (64), idle ones closed after 30 seconds, and the
   TLS handshake and each request must arrive within 60 seconds however
-  slowly they trickle in. Keep the port on the LAN: the cap is shared by
+  slowly they trickle in (longer for a large body with a valid token). Keep the port on the LAN: the cap is shared by
   every client.
 - The container runs read-only, with no capabilities and no new privileges,
   as the library's user, never as root.
@@ -531,7 +529,6 @@ for RPDL, which without it stays on the devices; plus `7z`
 for 7z archives and split zips, and `unrar` or 7-Zip's RAR codec, such as
 Debian's `7zip-rar`, for rar archives), with the variables from
 [Settings](#settings) that are not marked *compose*: at least
-`WLIB_WORKER_STATE`, `WLIB_WORKER_FOLDERS`, `WLIB_WORKER_BIND` and
-`WLIB_WORKER_ADDRESS`. Run it as the library's user, never as root.
+`WLIB_WORKER_STATE`, `WLIB_WORKER_FOLDERS` and `WLIB_WORKER_BIND`. Run it as the library's user, never as root.
 `wlib-worker.service.example` is a systemd unit with restrictions close to
 the container's.

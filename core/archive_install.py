@@ -2926,26 +2926,10 @@ class StagingHeartbeat:
         that keeps the same folder alive (the remote worker's)."""
         self._stop.set()
         self._thread.join(5)
-        if not remove:
-            return
-        self._remove()
-        if self._thread.is_alive():
-            # A beat stuck on a slow share may write the file once more.
-            threading.Thread(
-                target=self._remove_after_beat,
-                name="staging-heartbeat-end",
-                daemon=True,
-            ).start()
-
-    def _remove(self) -> None:
-        try:
-            os.remove(self.path)
-        except OSError:
-            pass
-
-    def _remove_after_beat(self) -> None:
-        self._thread.join()
-        self._remove()
+        if remove:
+            # A beat stuck on a slow share may write it once more; the next
+            # install's cleanup_stale_staging() deletes that one.
+            _remove_quietly(self.path)
 
 
 def _share_now(folder: str) -> float:
@@ -4514,8 +4498,6 @@ class PlacedInstall(_JsonData):
     detected_engine: str = ""
     # The game row's executable before the update.
     default_exe: str = ""
-    # The executable being updated: the row's, or the chosen target's.
-    old_exe: str = ""
     # The chosen target's stored path, as stored, for a rollback.
     old_target_exe: str = ""
     old_root: str = ""
@@ -5203,7 +5185,6 @@ def place_files(
         destination=destination,
         dest_real=dest_real,
         default_exe=default_exe,
-        old_exe=old_exe,
         old_target_exe=old_target_exe,
         old_root=old_root,
         old_install=old_install,

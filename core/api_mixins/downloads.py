@@ -1677,6 +1677,9 @@ class DownloadsMixin(ApiBase):
 
         self._set_archive_install_status(running=False, stage="done")
         installed_id = self._after_archive_install(result, after)
+        from core.remote import resume
+
+        resume.start()  # When the NAS still has to remove the old version.
         response: dict[str, object] = {"success": True, **result}
         if isinstance(installed_id, int):
             # The installed (or new) game; a new game joins the list by id.

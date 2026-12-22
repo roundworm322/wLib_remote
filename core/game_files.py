@@ -975,7 +975,7 @@ def _settle_copy(record: RenameRecord) -> None:
     elif (
         real_exe
         and is_within_real(real_exe, real_path(record.src))
-        and _same_entries(record.src, record.dst)
+        and _is_copy(record.dst, record.src)
     ):
         extra = record.dst  # the copy the library never took
     else:
@@ -992,10 +992,10 @@ def _settle_copy(record: RenameRecord) -> None:
         _log.warning("%s", warning)
 
 
-def _same_entries(a: str, b: str) -> bool:
-    """Whether two folders hold the same names (a copy and its source)."""
+def _is_copy(copy: str, source: str) -> bool:
+    """Whether `copy` holds only names of `source`: a copy leaves junk out."""
     try:
-        return sorted(os.listdir(a)) == sorted(os.listdir(b))
+        return set(os.listdir(copy)) <= set(os.listdir(source))
     except OSError:
         return False
 

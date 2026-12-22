@@ -135,7 +135,7 @@ class WorkerClient:
         self._token: str = token.strip()
         # Tells two configured workers apart without holding the token.
         self.token_key: str = hashlib.sha256(self._token.encode()).hexdigest()
-        self._timeout: float = timeout
+        self.timeout: float = timeout
         self._opener: urllib.request.OpenerDirector = _opener(pin)
         # This device's library folders as the worker names them (shares.py).
         self.shares: shares.Pairs = ()
@@ -165,7 +165,7 @@ class WorkerClient:
         try:
             with cast(
                 http.client.HTTPResponse,
-                self._opener.open(request, timeout=self._timeout),
+                self._opener.open(request, timeout=self.timeout),
             ) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:

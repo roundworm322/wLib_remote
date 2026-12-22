@@ -238,6 +238,18 @@ def test_another_user_gets_no_new_token(tmp_path, capsys, monkeypatch):
     ]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no uids")
+def test_a_new_code_as_root_changes_nothing(tmp_path, capsys, monkeypatch):
+    """The worker's user could not read a token root made."""
+    environ = {"WLIB_WORKER_STATE": str(tmp_path), "WLIB_WORKER_BIND": "192.168.1.5"}
+    assert pairing.code_command([], environ) == 0
+    token = (tmp_path / pairing.TOKEN_NAME).read_text()
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(tmp_path).st_uid + 1)
+    assert pairing.code_command(["--new"], environ) == 2
+    assert "as the worker's user" in capsys.readouterr().out
+    assert (tmp_path / pairing.TOKEN_NAME).read_text() == token
+
+
 def test_the_code_is_logged_again_in_a_new_container(tmp_path, caplog, monkeypatch):
     """A restart keeps the container and its log: no code. A recreate (a new
     image, a changed setting) drops the old log: the code again."""

@@ -48,6 +48,7 @@ from core.downloads.transfer import (
     DownloadPaused,
     FileInfo,
     delete_part,
+    RESUME_PREFIX,
     resume_part_name,
     transfer,
 )
@@ -66,6 +67,7 @@ _log = logging.getLogger("wlib.worker")
 HOSTS = ("pixeldrain", "mega", "buzzheavier")
 RESUMABLE_HOSTS = ("pixeldrain", "buzzheavier")
 DEFAULT_ACTIVE = 2
+PART_KEEP_SECONDS = 86400
 RETRY_DELAYS = (30.0, 120.0, 600.0)
 SPEED_WINDOW_SECONDS = 3.0
 _ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -251,6 +253,7 @@ class Downloads:
                     and not status.get("loaded_paused")
                 ):
                     _ = self.torrents.resume(job.id)
+        self._delete_old_parts(records.parent)
         if self._jobs:
             _log.info("Continuing with %s saved downloads", len(self._jobs))
 
@@ -458,6 +461,19 @@ class Downloads:
                 except OSError:
                     pass
         self._forget(job)
+
+    def _delete_old_parts(self, root: Path) -> None:
+        """Delete partial files kept for a download that never came."""
+        used = {job.part_name for job in self._jobs.values()}
+        for part in root.glob(f"{RESUME_PREFIX}*.part"):
+            try:
+                if (
+                    part.name not in used
+                    and part.stat().st_mtime < time.time() - PART_KEEP_SECONDS
+                ):
+                    part.unlink()
+            except OSError:
+                pass
 
     def _delete_part(self, job: Download, root: Path) -> None:
         """Delete a removed download's partial file, unless another uses it."""

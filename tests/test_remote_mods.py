@@ -386,6 +386,20 @@ def test_a_mod_folder_around_the_game_is_refused_before_it_is_sent(nas, monkeypa
     assert not os.path.exists(os.path.join(root, ".wlib-mods", "staging"))
 
 
+def test_a_windows_path_in_a_mod_list_leaves_the_folder(monkeypatch):
+    names = ("..\\..\\x.bat", "C:/x.bat", "game/x.rpa")
+    assert [gm._leaves_folder(n) for n in names] == [os.name == "nt"] * 2 + [False]
+    monkeypatch.setattr(os, "sep", "\\")
+    assert [gm._leaves_folder(n) for n in names] == [True, True, False]
+
+
+def test_a_change_of_a_game_that_is_gone_is_forgotten(nas):
+    _api, library, jobs = nas
+    gm.add_pending_change(7, str(library / "Uninstalled"))
+    remote_mods.OPERATIONS._recover_on_worker()
+    assert gm.list_pending_changes() == [] and jobs.ops == []
+
+
 @pytest.mark.skipif(os.name == "nt", reason="names Windows cannot have")
 def test_a_mod_folder_no_archive_can_hold_is_copied(nas, tmp_path):
     _api, library, _jobs = nas

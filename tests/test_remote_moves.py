@@ -108,6 +108,28 @@ def _copying(monkeypatch):
 # ── The worker ──
 
 
+def test_cancel_stops_inside_a_large_file(libs, jobs, monkeypatch):
+    one, two = libs
+    (one / "Game").mkdir()
+    (one / "Game" / "big.rpa").write_bytes(b"x" * (8 << 20))
+    _copying(monkeypatch)
+    real, seen = worker_moves.copy_tree_parallel, []
+
+    def copy(src, dst, workers, cancel, on_bytes):
+        def counted(count):
+            seen.append(count)
+            cancel.set()
+            on_bytes(count)
+
+        return real(src, dst, workers, cancel, counted)
+
+    monkeypatch.setattr(worker_moves, "copy_tree_parallel", copy)
+    moves = Moves(jobs.config, jobs)
+    status = moves.start({"source": str(one / "Game"), "target": str(two)})
+    _ = _wait_state(moves, status["id"], {protocol.MOVE_CANCELLED})
+    assert len(seen) == 1
+
+
 def test_copy_waits_for_its_commit_then_can_be_undone(libs, jobs, monkeypatch):
     one, two = libs
     _game_folder(one / "Game")
@@ -601,6 +623,17 @@ def test_next_start_finishes_a_copy_the_library_took(libs, two_devices):
     _wait_gone(one / "Game")
     assert (two / "Game" / "Game.exe").is_file()
     assert gf.list_renames() == []
+
+
+def test_next_start_removes_a_copy_the_library_never_took(libs, two_devices):
+    one, two = libs
+    game_id = _game(one / "Game")
+    (one / "Game" / ".DS_Store").write_text("junk")  # Not in the copy.
+    _game_folder(two / "Game")
+    _ = gf.add_rename(game_id, str(one / "Game"), str(two / "Game"), copy=True)
+    _ = gf.finish_interrupted_renames()
+    _wait_gone(two / "Game")
+    assert (one / "Game" / "Game.exe").is_file()
 
 
 def test_next_start_keeps_folders_that_differ(libs, two_devices):

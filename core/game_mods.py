@@ -234,6 +234,8 @@ def _parse_mod(value: object) -> Mod | None:
 
 
 def _leaves_folder(rel: str) -> bool:
+    if os.sep == "\\" and ("\\" in rel or ":" in rel):
+        return True  # to_os() would read these as folders or a drive.
     return any(part in ("", ".", "..") for part in rel.split("/"))
 
 

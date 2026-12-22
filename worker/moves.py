@@ -297,6 +297,8 @@ class Moves:
 
     def _copy(self, move: Move) -> None:
         def on_bytes(count: int) -> None:
+            if move.cancel.is_set():
+                raise InstallCancelled()  # Also inside a large file.
             with self._lock:
                 move.done += count
 

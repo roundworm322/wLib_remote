@@ -72,15 +72,21 @@ class InstallContinues(ArchiveInstallError):
 
     error_code: str = "install_continues_on_worker"
 
-    def __init__(self, title: str, cancelled: bool = False) -> None:
+    def __init__(
+        self,
+        title: str,
+        *,
+        cancelled: bool = False,
+        reason: str = "The NAS stopped answering.",
+    ) -> None:
         name = title.strip() or "The game"
         super().__init__(
-            "The NAS stopped answering. "
+            f"{reason} "
             + (
                 "wLib cancels the install there as soon as it answers again."
                 if cancelled
-                else f"The install goes on there, and wLib adds {name} to your "
-                + "library when it is done."
+                else "The NAS goes on with the install, and wLib adds "
+                + f"{name} to your library when it is done."
             )
         )
 
@@ -212,6 +218,9 @@ def install_archive_remote(
     game_id = args.get("game_id")
     target_id = args.get("target_id")
     source_kind = args.get("source_kind", "archive")
+    timeout = client.timeout
+    if outside_worker(readable=(), served=[library_folder]):
+        client.timeout = 5  # Likely this device's own folder: no long wait.
     try:
         info = hello(client)
     except WorkerError as exc:
@@ -222,6 +231,8 @@ def install_archive_remote(
             _log.info("Installing here: %s", exc)
             return install_archive(archive_path, **args)
         raise ArchiveInstallError(str(exc)) from exc
+    finally:
+        client.timeout = timeout
     context = gather_install_context(game_id, target_id)
     copy_parts = upload.parts_to_copy(
         info,
@@ -354,7 +365,7 @@ def _run_remote(
             # resume.py follows the entry, or reports that the NAS lacks it.
             if copied is not None:
                 copied.hand_over()  # an unused copy is swept as a leftover
-            raise InstallContinues(title, entry.cancelled) from exc
+            raise InstallContinues(title, cancelled=entry.cancelled) from exc
         pending.remove(job_id)
         if copied is not None:
             copied.discard()
@@ -380,7 +391,7 @@ def _run_remote(
             if cancel is not None and cancel.is_set():
                 entry.cancelled = True
                 pending.save(entry)
-            raise InstallContinues(title, entry.cancelled) from exc
+            raise InstallContinues(title, cancelled=entry.cancelled) from exc
         except BaseException:
             # Failed or cancelled on the worker: nothing is left to do.
             pending.remove(job_id)
@@ -390,7 +401,7 @@ def _run_remote(
                 client, entry, status, progress_cb=progress_cb, sleep=sleep
             )
         except RetryLater as exc:
-            raise InstallContinues(title) from exc
+            raise InstallContinues(title, reason=str(exc)) from exc
     finally:
         pending.release(job_id)
 
@@ -446,7 +457,9 @@ def complete_install(
         if not _see_folders(placed.library_folder, placed.destination):
             # The share is not mounted here: record_install() could not check
             # the launch files, whose old folder the worker then deletes.
-            raise RetryLater(f"This device does not see {placed.destination} yet.")
+            raise RetryLater(
+                f"This device does not see {placed.destination}. Is the share mounted?"
+            )
         entry.placed = placed.to_json()
         recorded = (
             _already_recorded(placed)
@@ -637,9 +650,9 @@ def delete_trash_on_worker(trash: str) -> bool:
 # --- inbox -----------------------------------------------------------------
 
 
-def nas_archives(client: WorkerClient | None = None) -> dict[str, object]:
+def nas_archives() -> dict[str, object]:
     """Archives waiting in the worker's inbox folders, for "Install from NAS"."""
-    client = client or configured_client()
+    client = configured_client()
     if client is None:
         return {"success": False, "error": "No remote worker is set up."}
     try:
@@ -650,12 +663,10 @@ def nas_archives(client: WorkerClient | None = None) -> dict[str, object]:
     return {"success": True, **listing}
 
 
-def inspect_on_worker(
-    path: str, library_folder: str, client: WorkerClient | None = None
-) -> dict[str, object] | None:
+def inspect_on_worker(path: str, library_folder: str) -> dict[str, object] | None:
     """The worker's reading of an archive this device cannot see; None when
     no worker serves it (the dialog then reports it missing as before)."""
-    client = client or configured_client()
+    client = configured_client()
     if client is None:
         return None
     try:

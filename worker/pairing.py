@@ -178,7 +178,7 @@ class TokenFile:
     def __init__(self, path: str) -> None:
         self.path: str = path
         self._lock: threading.Lock = threading.Lock()
-        self._stamp: tuple[int, int, int] | None = None
+        self._stamp: tuple[int, ...] | None = None
         self._token: str = ""
 
     def __call__(self) -> str:
@@ -186,7 +186,8 @@ class TokenFile:
             info = os.stat(self.path)
         except OSError:
             return ""
-        stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+        # With the change time: a chown can make the file readable.
+        stamp = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
         with self._lock:
             if stamp != self._stamp:
                 try:
@@ -194,7 +195,7 @@ class TokenFile:
                 except (OSError, ValueError) as exc:
                     _log.error("Refusing every request: %s", exc)
                     token = ""
-                if self._stamp is not None and token:
+                if self._token and token and token != self._token:
                     _log.info(
                         "The token changed; the old connection code no longer works."
                     )
@@ -415,7 +416,7 @@ def _other_user(environ: Mapping[str, str]) -> str:
             break
     who = f"This shell runs as user {me}" if me else "This shell runs as another user"
     if me.startswith("0:"):
-        who += " (root, which in this container cannot read other users' files)"
+        who += " (root)"
     whose = f"belong to user {owner}" if owner else "belong to the worker's user"
     target = owner or "WLIB_WORKER_UID:WLIB_WORKER_GID"
     name = container_id() or "wlib-worker"
@@ -436,10 +437,14 @@ def code_command(args: list[str], environ: Mapping[str, str]) -> int:
     try:
         found = from_environment(environ)
         if args == ["--new"]:
+            getuid = getattr(os, "getuid", None)
+            if getuid and os.stat(found.token_path).st_uid != getuid():
+                # Root can replace the file, but the worker could not read it.
+                raise PermissionError
             _ = new_token(os.path.dirname(found.token_path))
         text = code(environ, found)
     except PermissionError:
-        print("Could not read the worker's token: permission denied.")
+        print("This user cannot use the worker's token: permission denied.")
         print(_other_user(environ))
         return 2
     except (SetupError, OSError, ValueError) as exc:

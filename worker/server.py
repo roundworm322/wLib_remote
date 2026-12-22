@@ -42,6 +42,11 @@ IDLE_TIMEOUT_SECONDS = 30.0
 # within this, however slowly the bytes trickle in: a client cannot hold a
 # connection slot by sending a byte now and then.
 REQUEST_READ_SECONDS = 60.0
+# With a valid token a body gets more time: a large .torrent over a slow uplink.
+SLOWEST_BODY_BYTES = 32 * 1024
+
+# Escaped in the log: a request line can hold terminal commands.
+_CONTROL_CHARACTERS = {n: f"\\x{n:02x}" for n in (*range(32), *range(127, 160))}
 
 
 class WorkerServer(ThreadingHTTPServer):
@@ -164,9 +169,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     _deadline: threading.Timer | None = None
 
-    def _arm(self) -> None:
+    def _arm(self, more: float = 0.0) -> None:
         self._disarm()
-        self._deadline = threading.Timer(REQUEST_READ_SECONDS, self._drop)
+        self._deadline = threading.Timer(REQUEST_READ_SECONDS + more, self._drop)
         self._deadline.daemon = True
         self._deadline.start()
 
@@ -211,7 +216,8 @@ class _Handler(BaseHTTPRequestHandler):
         # Method and path only (the default also logs nothing from the body).
         # The apps ask how far things are every second: not worth a line.
         level = logging.DEBUG if self.command == "GET" else logging.INFO
-        _log.log(level, "%s %s", self.address_string(), format % args)
+        line = (format % args).translate(_CONTROL_CHARACTERS)
+        _log.log(level, "%s %s", self.address_string(), line)
 
     def _send(self, status: int, payload: dict[str, object]) -> None:
         data = json.dumps(payload).encode("utf-8")
@@ -251,6 +257,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._fail(413, "The request body is too large.", protocol.CODE_BAD_REQUEST)
             self.close_connection = True
             return None
+        self._arm(length / SLOWEST_BODY_BYTES)
         raw = self.rfile.read(length) if length else b"{}"
         self._disarm()  # the request is in; handling it may take longer
         try:
@@ -284,13 +291,15 @@ class _Handler(BaseHTTPRequestHandler):
             return
         status, handler, args = found
         try:
-            self._send(status, handler(self._server, args, body))
+            answer = handler(self._server, args, body)
         except JobError as exc:
             self._fail(exc.status, str(exc), exc.code)
         except Exception as exc:
             # No traceback: its frames could quote a file-host address.
             _log.error("Request %s failed: %s", self.path, type(exc).__name__)
             self._fail(500, "The worker failed; see its log.", protocol.CODE_INTERNAL)
+        else:
+            self._send(status, answer)
 
 
 def _segments(path: str) -> list[str]:

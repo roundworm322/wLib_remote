@@ -6,6 +6,7 @@ import threading
 import pytest
 
 import core.database as database
+from core.remote import settings as remote_settings
 from core.remote.connection import WorkerClient
 from core.remote.installed import game_key, sync_installed
 from core.remote.protocol import WorkerError
@@ -32,7 +33,15 @@ def client(lib):
     )
     threading.Thread(target=server.serve_forever, daemon=True).start()
     host, port = server.server_address[:2]
-    yield WorkerClient(f"http://{host}:{port}", TOKEN, timeout=5)
+    url = f"http://{host}:{port}"
+    database.update_settings(
+        {
+            remote_settings.SETTING_ENABLED: "true",
+            remote_settings.SETTING_URL: url,
+            remote_settings.SETTING_TOKEN: TOKEN,
+        }
+    )
+    yield WorkerClient(url, TOKEN, timeout=5)
     server.shutdown()
     server.server_close()
 
@@ -55,23 +64,23 @@ def test_a_game_from_another_device_gets_its_launch_file(lib, client):
     entry = {"key": "f95:12345", "exe_path": exe, "version": "1.0"}
     assert client.add_installed([entry], replace=True) == {"added": 1}
     game_id = _game()
-    assert sync_installed(client) == [game_id]
+    assert sync_installed() == [game_id]
     game = database.get_game(game_id)
     assert (game["exe_path"], game["version"]) == (exe, "1.0")
-    assert sync_installed(client) == []
+    assert sync_installed() == []
 
 
 def test_an_update_elsewhere_replaces_a_version_that_is_gone(lib, client):
     old = _install(lib, "1.0")
     game_id = _game(old, "1.0")
-    assert sync_installed(client) == []  # Adds what this device has.
+    assert sync_installed() == []  # Adds what this device has.
     assert client.installed()["games"][0]["exe_path"] == old
     new = _install(lib, "2.0")
     entry = {"key": "f95:12345", "exe_path": new, "version": "2.0"}
     _ = client.add_installed([entry], replace=True)
-    assert sync_installed(client) == []  # The old version still launches here.
+    assert sync_installed() == []  # The old version still launches here.
     (lib / "Some Game 1.0" / "game.sh").unlink()
-    assert sync_installed(client) == [game_id]
+    assert sync_installed() == [game_id]
     assert database.get_game(game_id)["version"] == "2.0"
 
 
@@ -87,7 +96,7 @@ def test_a_game_on_an_absent_local_drive_is_left_alone(lib, client):
     exe = _install(lib, "1.0")
     _ = client.add_installed([{"key": "f95:12345", "exe_path": exe}], replace=True)
     game_id = _game("/media/usb/Some Game/game.sh", "0.9")
-    assert sync_installed(client) == []
+    assert sync_installed() == []
     assert database.get_game(game_id)["exe_path"] == "/media/usb/Some Game/game.sh"
 
 

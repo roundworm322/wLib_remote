@@ -374,6 +374,32 @@ def test_retry_sends_the_account_the_user_added(nas):
     assert nas.host.accounts == ["", "new-key"]
 
 
+def test_a_row_whose_hand_over_got_no_answer_follows_the_worker(nas, monkeypatch):
+    real = WorkerClient.submit_download
+
+    def lost(self, body):
+        _ = real(self, body)
+        raise WorkerError("timed out", "unreachable")
+
+    monkeypatch.setattr(WorkerClient, "submit_download", lost)
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == READY)
+
+
+def test_a_forgotten_partial_file_is_deleted_at_the_next_start(nas):
+    nas.stop()
+    nas.folder.mkdir(exist_ok=True)
+    (nas.folder / RECORDS).mkdir(exist_ok=True)
+    old, new = nas.folder / "resume-1.part", nas.folder / "resume-2.part"
+    for part in (old, new):
+        part.write_bytes(b"x")
+    os.utime(old, (1, 1))
+    _ = nas.start()
+    assert nas.all() == []
+    assert new.exists() and not old.exists()
+
+
 def test_the_same_mirror_again_continues_the_partial_file(nas):
     nas.host.hold_at = 150_000
     device = Device(nas)

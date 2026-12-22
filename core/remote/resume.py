@@ -75,18 +75,21 @@ def start() -> None:
 
 
 def _loop() -> None:
+    global _thread
     while True:
         _wake.clear()
         entries = pending.entries()
         with _lock:
             for job in set(_progress) - {entry.job for entry in entries}:
                 del _progress[job]
-        if not entries:
-            return
-        client = remote_settings.configured_client()
+        # Turned off: the installs wait until the worker is set up again.
+        client = remote_settings.configured_client() if entries else None
         if client is None:
-            # Turned off: the installs wait until the worker is set up again.
-            return
+            with _lock:
+                if _wake.is_set():
+                    continue  # start() was called after the list was read.
+                _thread = None
+                return
         busy = False
         for job in [entry.job for entry in entries]:
             if not pending.claim(job):
@@ -152,6 +155,8 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
                 status.get("error"),
             )
             _cleaned_up_or_not(entry)
+        elif entry.cancelled and status.get("error_code") == protocol.CODE_CANCELLED:
+            _log.info("%s was cancelled on the NAS", entry.title)
         else:
             _failed(entry, str(status.get("error") or "The install did not finish."))
         return False

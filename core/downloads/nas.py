@@ -419,6 +419,11 @@ class NasWorker:
         with self._lock:
             resolving = job.id in self._resolving
             sending = self._sending.get(job.id)
+            state = self._items.get(job.id, {}).get("state")
+            if sending and state in ("queued", "running", "done"):
+                # Only the answer to the hand-over was lost.
+                del self._sending[job.id]
+                sending = None
         if resolving:
             found = self._manager.snapshot(job.id) or {}
             outcome = found.get("outcome")

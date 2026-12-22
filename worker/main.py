@@ -19,6 +19,9 @@ line):
     WLIB_WORKER_FOLDERS     library folders to serve, os.pathsep-separated,
                             as this machine names them (required)
     WLIB_WORKER_INBOX       further folders to read archives from (optional)
+    WLIB_WORKER_INBOX_DEPTH     folder levels listed there (see README.md)
+    WLIB_WORKER_INBOX_INSTALLED the folder installed archives move to there
+                            (default "wlib-installed"; "keep": they stay)
     WLIB_WORKER_DOWNLOADS   the folder downloads on the worker go into
                             (default: the first inbox folder; "off" for none)
     WLIB_WORKER_MAX_DOWNLOADS   file-host downloads at the same time (default 2)

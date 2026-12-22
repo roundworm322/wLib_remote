@@ -767,8 +767,11 @@ class JobManager:
         records = self._records(real)
         try:
             names = sorted(os.listdir(records))
-        except OSError:
+        except FileNotFoundError:
             return True
+        except OSError as exc:
+            _log.error("Could not read the saved installs: %s", exc)
+            return False
         complete = True
         saved: list[Mapping[str, object]] = []
         for name in names:

@@ -12,6 +12,7 @@ import core.database as database
 from core.remote import installs as remote_installs
 from core.remote import settings as remote_settings
 from core.remote.connection import WorkerClient
+from core.remote.protocol import WorkerError
 from core.remote.installs import inspect_on_worker, nas_archives
 from worker import inbox as worker_inbox
 from worker.downloads import Downloads
@@ -144,15 +145,16 @@ def test_inspect_reads_the_archive_on_the_worker(config, inbox_dir, lib, tmp_pat
 
 def test_inbox_over_http_and_through_the_client(worker, inbox_dir, monkeypatch):
     archive = _zip(inbox_dir / "Alpha-1.0.zip")
-    client = _client(worker)
-    listing = nas_archives(client)
+    _use_worker(worker, inbox_dir.parent)
+    listing = nas_archives()
     assert listing["success"] is True
     assert _names(listing) == ["Alpha-1.0.zip"]
-    facts = inspect_on_worker(str(archive), "", client)
+    facts = inspect_on_worker(str(archive), "")
     assert facts is not None and facts["entry_path"] == str(archive)
     # A path the worker does not serve is not its business.
-    assert inspect_on_worker("/somewhere/else.zip", "", client) is None
+    assert inspect_on_worker("/somewhere/else.zip", "") is None
     # No worker set up on this device.
+    database.update_settings({remote_settings.SETTING_ENABLED: "false"})
     assert nas_archives()["success"] is False
     assert inspect_on_worker(str(archive), "") is None
 
@@ -225,6 +227,36 @@ def test_installed_inbox_archive_leaves_the_list(worker, inbox_dir, lib, monkeyp
         time.sleep(0.02)
     assert moved.is_file() and not archive.exists()
     assert api.list_nas_archives()["archives"] == []
+
+
+def test_a_clean_up_the_nas_missed_is_done_when_it_answers(
+    worker, inbox_dir, lib, monkeypatch
+):
+    from core.api import Api
+    from core.remote import pending, resume
+
+    monkeypatch.setattr(Api, "_fetch_added_game_metadata", lambda *_args: None)
+    monkeypatch.setattr(remote_installs, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(resume, "ACTIVE_SECONDS", 0.01)
+    real, calls = WorkerClient.start_finish, []
+
+    def lost_once(self, *args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise WorkerError("away", "unreachable")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(WorkerClient, "start_finish", lost_once)
+    _use_worker(worker, lib)
+    archive = _zip(inbox_dir / "Alpha-1.0.zip")
+    result = Api().install_archive(
+        {"archive_path": str(archive), "title": "Alpha", "version": "1.0"}
+    )
+    assert result["success"] is True, result
+    deadline = time.monotonic() + 10
+    while pending.entries() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert pending.entries() == [] and len(calls) == 2
 
 
 def test_move_keeps_a_multi_part_set_together(config, inbox_dir):

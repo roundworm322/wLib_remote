@@ -382,6 +382,11 @@ class WorkerModOperations(ModOperations):
         for pending in game_mods.list_pending_changes():
             if not self.on_worker(pending.root):
                 continue
+            if not os.path.isdir(pending.root) and os.path.isdir(
+                os.path.dirname(pending.root)
+            ):  # Uninstalled or moved since.
+                game_mods.remove_pending_change(pending.root)
+                continue
             try:
                 client = _worker(pending.root)
                 if client is None:  # The folder is not the worker's after all.
