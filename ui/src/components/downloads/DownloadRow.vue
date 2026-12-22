@@ -36,7 +36,7 @@ const emit = defineEmits<{
 
 const rememberSeed = ref(false);
 const percent = computed(() => percentOf(props.job));
-const failure = computed(() => props.job.state === 'attention' ? failureInfo(props.job, props.freeBytes) : null);
+const failure = computed(() => props.job.state === 'attention' ? failureInfo(props.job, props.job.on_nas ? null : props.freeBytes) : null);
 const needsAttention = computed(() => sectionOf(props.job) === 'needs');
 const seedQuestion = computed(() => awaitsSeedAnswer(props.job));
 const actions = computed(() => rowActions(props.job).filter((action) => {

@@ -69,14 +69,6 @@ ABANDONED_ERROR = (
 KEEP_ENDED_SECONDS = 24 * 3600.0
 # Files copied at the same time on the worker's own disks.
 COPY_WORKERS = 4
-_ENDED = frozenset(
-    {
-        protocol.MOVE_COMMITTED,
-        protocol.MOVE_REVERTED,
-        protocol.MOVE_FAILED,
-        protocol.MOVE_CANCELLED,
-    }
-)
 
 
 @dataclass
@@ -133,12 +125,11 @@ class Moves:
     def start(self, body: Mapping[str, object]) -> dict[str, object]:
         source = text(body, "source").rstrip(os.sep)
         target = text(body, "target").rstrip(os.sep)
-        served = self.config.served()
-        if not within(source, served, strictly=True):
+        if not self.config.serves(source, strictly=True):
             raise refused(
                 f"{source} is not inside a library folder this worker serves."
             )
-        if not within(target, served):
+        if not self.config.serves(target):
             raise refused(f"{target} is not in a library folder this worker serves.")
         if os.path.islink(source) or not os.path.isdir(source):
             raise refused(f"{source} is not a folder.")

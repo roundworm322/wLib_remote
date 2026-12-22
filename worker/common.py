@@ -117,11 +117,11 @@ class WorkerConfig:
     # "" turns downloads on the worker off.
     downloads: str = ""
 
-    def available(self, folder: str) -> bool:
-        """Whether a configured folder can be used now."""
+    def mounted(self, path: str) -> bool:
+        """Whether the mount points at or above `path` are mounted now."""
         try:
             for mount in self.mounts:
-                if _at_or_below(folder, mount):
+                if _at_or_below(path, mount):
                     # Walking into it first: a mount that appears inside a
                     # container's bind mount (or an automount) is only made
                     # when something enters it, not by a plain stat.
@@ -129,13 +129,24 @@ class WorkerConfig:
                         pass
                     if not os.path.ismount(mount):
                         return False
-            return os.path.isdir(folder)
         except OSError:
             return False
+        return True
+
+    def available(self, folder: str) -> bool:
+        """Whether a configured folder can be used now."""
+        return self.mounted(folder) and os.path.isdir(folder)
 
     def served(self) -> list[str]:
         """The library folders that are there now (checked on each call)."""
         return [f for f in self.folders if self.available(f)]
+
+    def serves(self, path: str, *, strictly: bool = False) -> bool:
+        """Whether files may be written at `path` now: in a served library
+        folder, and not under a mount point inside it that is not mounted."""
+        return protocol.within(path, self.served(), strictly=strictly) and self.mounted(
+            path
+        )
 
     def inboxes(self) -> list[str]:
         """The inbox folders that are there now."""

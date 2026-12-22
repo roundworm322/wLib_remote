@@ -172,7 +172,7 @@ class RemoteWorkerMixin(ApiBase):
         except OSError as exc:
             return {"success": False, "error": str(exc)}
         remote_storage.reset()
-        remote_settings.forget_set_up()
+        remote_settings.forget_hello()
         shares.forget()
         # Installs that waited while the worker was turned off go on.
         self._resume_nas_installs()

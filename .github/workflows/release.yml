@@ -635,8 +635,8 @@ jobs:
       - name: Build
         run: scripts/worker-image.sh build . "$GITHUB_SHA" wlib-worker:build
 
-      # x.y.z, and x.y and latest for stable tags. A failed push can be
-      # repeated for the same tag from the Remote Worker Image workflow.
+      # x.y.z, and x.y and latest for stable tags. After a failed
+      # push, run this job again: the release itself is not touched.
       - name: Push to ghcr.io
         if: startsWith(github.ref, 'refs/tags/')
         env:

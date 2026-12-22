@@ -554,7 +554,6 @@ class DownloadQueue:
 
     def _start_nas(self, job: QueueJob) -> None:
         """Ask the worker to go on with `job`. Call with the lock held."""
-        job.previous_error = job.error_code
         job.error_code = job.error_text = ""
         self._set_state(job, QUEUED)
         self._save(job, "error_code", "error_text")
@@ -562,7 +561,6 @@ class DownloadQueue:
             self._worker(job).start(job)
         except Exception as exc:
             self._fail(job, str(exc) or type(exc).__name__, self._clock())
-        job.previous_error = ""
 
     def _adopt_nas(self, now: float) -> None:
         """Add rows for downloads that other devices gave the worker."""
@@ -1738,6 +1736,7 @@ _PUBLIC_SOURCE_KEYS = (
     "rpdl_id",
     "archive_password",
     "purpose",
+    "adopted",
 )
 
 

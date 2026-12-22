@@ -22,7 +22,6 @@ from core import game_mods, game_mods_staging
 from core.archive_volumes import volume_set
 from core.game_mods import ModError, ModState, RecipeRef
 from core.remote import protocol
-from core.remote.protocol import within
 from worker.common import (
     Claims,
     JobError,
@@ -147,9 +146,7 @@ class ModJobs:
         run = self._run.get(name) or self._read.get(name)
         if run is None:
             raise bad_request("Unknown mod operation.")
-        if not within(root, self._config.served(), strictly=True) or not os.path.isdir(
-            root
-        ):
+        if not self._config.serves(root, strictly=True) or not os.path.isdir(root):
             raise refused(
                 "The game folder is not in a library folder this worker serves."
             )

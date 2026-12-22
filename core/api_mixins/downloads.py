@@ -501,7 +501,6 @@ class DownloadsMixin(ApiBase):
         """Add an RPDL torrent to the download queue (`replaces`: a failed job's id)."""
         from core.downloads import credentials
         from core.downloads.hosts import rpdl
-        from core.downloads.nas import NasContext
         from core.downloads.queue import NAS_KIND, QueueError
         from core.downloads.workers import TorrentContext
         from core.remote.settings import runs_on_worker
@@ -547,7 +546,7 @@ class DownloadsMixin(ApiBase):
                 str(game.get("title") or ""),
                 version.strip() if isinstance(version, str) else "",
                 {"rpdl_id": wanted_id, **({"engine": "torrent"} if nas else {})},
-                NasContext(fetch=fetch) if nas else TorrentContext(fetch),
+                TorrentContext(fetch),
                 replaces=replaces if isinstance(replaces, str) and replaces else None,
             )
         except QueueError as exc:

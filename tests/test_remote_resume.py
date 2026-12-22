@@ -732,6 +732,14 @@ def test_a_recorded_install_is_reported_however_the_cleanup_ended(monkeypatch, s
     assert (done, failed, pending.entries()) == ([4], [], [])
 
 
+def test_a_cancelled_install_the_worker_never_got_is_no_failure(monkeypatch):
+    monkeypatch.setattr(resume, "on_failed", lambda *_: pytest.fail("reported"))
+    entry = _pending(cancelled=True)
+    gone = WorkerError("gone", protocol.CODE_NOT_FOUND)
+    assert resume.step(_Answers(gone), entry) is False
+    assert pending.entries() == []
+
+
 def test_a_cancel_that_came_too_late_undoes_the_placed_install(monkeypatch):
     monkeypatch.setattr(
         resume.remote_installs,

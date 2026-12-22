@@ -516,7 +516,6 @@ class UpdateDownloads:
         `mod` makes a mod download (core/game_mods.py): it may run beside the
         game's own download and is added as a mod when it is ready.
         """
-        from core.downloads.nas import NasContext
         from core.downloads.workers import HostContext
         from core.remote.settings import runs_on_worker
         from core.remote.protocol import WorkerError
@@ -554,7 +553,7 @@ class UpdateDownloads:
             str(game.get("title") or ""),
             link.version,
             source,
-            NasContext(resolve=resolve) if nas else HostContext(resolve),
+            HostContext(resolve),
             replaces=replaces,
         )
 

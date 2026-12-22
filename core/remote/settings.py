@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import sqlite3
+import time
 from collections.abc import Mapping, Sequence
 from typing import cast
 
@@ -48,22 +49,13 @@ SETTING_DOWNLOADS = "remote_worker_downloads"
 SETTING_BACKGROUND_LOCAL = "background_local_installs"
 
 
-_set_up: bool | None = None
+# recent_hello() asks the worker for its folders again after this long.
+HELLO_SECONDS = 30.0
 
 
 def set_up() -> bool:
-    """Whether this device has a worker turned on. Read once and kept until
-    the settings change (forget_set_up()), so code every install or game
-    check runs costs nothing on a device without a worker."""
-    global _set_up
-    if _set_up is None:
-        _set_up = configured_client() is not None
-    return _set_up
-
-
-def forget_set_up() -> None:
-    global _set_up
-    _set_up = None
+    """Whether this device has a worker turned on."""
+    return configured_client() is not None
 
 
 def configured_client(
@@ -116,9 +108,32 @@ def _remembered() -> dict[str, object]:
 
 def hello(client: WorkerClient) -> dict[str, object]:
     """client.hello() in this device's paths, remembering the worker's folders."""
+    global _recent
     info = seen_from_here(client, client.hello())
     remember_folders(info)
+    _recent = ((client.base, client.token_key), time.monotonic(), info)
     return info
+
+
+# The last answer to hello(), and which worker gave it when.
+_recent: tuple[tuple[str, str], float, dict[str, object]] | None = None
+
+
+def recent_hello(client: WorkerClient) -> dict[str, object]:
+    """hello(), asked again only after HELLO_SECONDS."""
+    last = _recent
+    if (
+        last is not None
+        and last[0] == (client.base, client.token_key)
+        and time.monotonic() - last[1] < HELLO_SECONDS
+    ):
+        return last[2]
+    return hello(client)
+
+
+def forget_hello() -> None:
+    global _recent
+    _recent = None
 
 
 def seen_from_here(

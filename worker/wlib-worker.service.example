@@ -32,6 +32,8 @@ Environment=WLIB_WORKER_FOLDERS=<library folder>[:<another>]
 Environment=WLIB_WORKER_BIND=<LAN address>
 Environment=WLIB_WORKER_PORT=7841
 Restart=on-failure
+# A stop asks only the worker, which then ends 7-Zip and the torrents itself.
+KillMode=mixed
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=

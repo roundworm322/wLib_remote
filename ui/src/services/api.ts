@@ -979,7 +979,7 @@ export interface DownloadJobDetails {
   candidate?: string;
   detection_disabled?: boolean;
 }
-export interface DownloadJobSource { site?: DownloadSite; label?: string; section?: string; platform?: string; host?: string; part?: string; rpdl_id?: number; archive_password?: string; /** "mod": a mod download (Mods tab), added as a mod when it is ready. */ purpose?: "mod" }
+export interface DownloadJobSource { site?: DownloadSite; label?: string; section?: string; platform?: string; host?: string; part?: string; rpdl_id?: number; archive_password?: string; /** "mod": a mod download (Mods tab), added as a mod when it is ready. */ purpose?: "mod"; /** Another device started it on the NAS. */ adopted?: boolean }
 export interface DownloadQueueJob {
   job_id: string;
   kind: "host" | "torrent" | "browser";

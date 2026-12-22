@@ -423,7 +423,7 @@ class JobManager:
             raise bad_request("Unknown source_kind.")
         if source_kind == "folder" and not self.downloads.in_torrents(archive_path):
             raise refused("Only folders of the worker's own torrents can be installed.")
-        if not within(library_folder, self.config.served()):
+        if not self.config.serves(library_folder):
             raise refused(
                 f"{library_folder} is not a library folder this worker serves."
             )
@@ -683,12 +683,16 @@ class JobManager:
         self._save_locked(job)
 
         def run() -> None:
+            state, error = protocol.STATE_UNDONE, _abandoned_error()
             try:
                 _ = undo_placement(placed, library_updated=False)
             except BaseException as exc:
                 _log.error("Undoing abandoned job %s failed: %s", job.id, exc)
+                state = protocol.STATE_FAILED
+                error["error"] = f"{error['error']} Undoing it failed: {exc}"
+                error["error_code"] = protocol.CODE_UNDO_FAILED
             self.downloads.install_ended(placed.archive_path, installed=False)
-            self._end(job, protocol.STATE_UNDONE, error=_abandoned_error())
+            self._end(job, state, error=error)
 
         threading.Thread(target=run, name=f"undo-{job.id[:8]}", daemon=True).start()
 
@@ -791,9 +795,13 @@ class JobManager:
         """Whether a saved job needs a configured folder that is not there yet."""
         body = protocol.as_dict(record.get("body")) or {}
         context = InstallContext.from_json(protocol.as_dict(body.get("context")) or {})
-        needed = [str(body.get("archive_path") or ""), *context.exe_paths]
+        needed = [
+            str(body.get("archive_path") or ""),
+            str(body.get("library_folder") or ""),
+            *context.exe_paths,
+        ]
         away = self.config.unavailable()
-        return any(within(path, away) for path in needed)
+        return any(within(p, away) or not self.config.mounted(p) for p in needed if p)
 
     def _resume(self, record: Mapping[str, object], root: str) -> None:
         """Take a saved job up again after a worker restart."""

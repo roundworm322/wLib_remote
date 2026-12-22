@@ -115,14 +115,16 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
             _note(entry.job, {**progress(entry.job), "waiting": True})
             return False
         pending.remove(entry.job)
-        if not entry.sent:
+        if entry.phase == pending.PHASE_RECORDED:
+            _cleaned_up_or_not(entry)
+        elif entry.cancelled:
+            _log.info("%s was cancelled before the NAS got it", entry.title)
+        elif not entry.sent:
             _failed(
                 entry,
                 "The NAS did not get this install (wLib or the network "
                 + "stopped as it was sent). Install it again.",
             )
-        elif entry.phase == pending.PHASE_RECORDED:
-            _cleaned_up_or_not(entry)
         else:
             _failed(
                 entry,

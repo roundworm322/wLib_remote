@@ -703,6 +703,25 @@ def test_abandoned_placed_install_is_closed_by_the_worker(lib, inbox, recording)
     assert _wait(jobs, again.id, {protocol.STATE_PLACED})["state"] == "placed"
 
 
+def test_an_abandoned_install_that_cannot_be_undone_says_so(lib, inbox, monkeypatch):
+    now = [1000.0]
+    jobs = JobManager(
+        WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]), clock=lambda: now[0]
+    )
+    job, _status, _old = _update_job(jobs, lib, inbox, now)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("the old folder is locked")
+
+    monkeypatch.setattr(worker_jobs, "undo_placement", fail)
+    now[0] += worker_jobs.PLACED_WAIT_SECONDS + 1
+    jobs.expire()
+    end = _wait(jobs, job.id, {protocol.STATE_UNDONE, protocol.STATE_FAILED})
+    assert end["state"] == protocol.STATE_FAILED
+    assert end["error_code"] == protocol.CODE_UNDO_FAILED
+    assert "the old folder is locked" in str(end["error"])
+
+
 # -- deletes on the worker (stage 5) --------------------------------------
 
 
@@ -840,6 +859,21 @@ def test_worker_resumes_trash_left_from_before(lib, tmp_path, inbox):
     assert jobs.sweep_trash() == 1
     assert _wait_gone(left)
     assert keep.is_dir()
+
+
+def test_trash_of_another_folder_never_waits_for_the_worker(lib, monkeypatch):
+    asked = []
+    monkeypatch.setattr(remote_installs, "configured_client", object)
+    monkeypatch.setattr(remote_installs, "known_folders", lambda: (["/nas"], []))
+    monkeypatch.setattr(remote_installs, "hello", asked.append)
+    assert not remote_installs.delete_trash_on_worker(str(lib / ".wlib-trash-1"))
+    assert asked == []
+
+
+def test_a_token_no_request_can_carry_is_a_worker_error():
+    client = WorkerClient("http://127.0.0.1:9", "a\u2026b")
+    with pytest.raises(WorkerError):
+        _ = client.hello()
 
 
 def test_trash_is_deleted_here_when_the_worker_is_away(lib, monkeypatch):
@@ -1097,6 +1131,24 @@ def test_folder_below_an_unmounted_mount_point_is_not_used(tmp_path, monkeypatch
     assert config.served() == [] and config.unavailable() == [str(share)]
     mounted.add(str(mount))
     assert config.served() == [str(share)]
+
+
+def test_an_unmounted_folder_inside_a_library_is_not_written(tmp_path, monkeypatch):
+    lib, locked = tmp_path / "lib", tmp_path / "lib" / "enc"
+    locked.mkdir(parents=True)
+    config = WorkerConfig(folders=[str(lib)], mounts=[str(locked)])
+    mounted: set[str] = set()
+    monkeypatch.setattr(os.path, "ismount", lambda p: os.path.normpath(p) in mounted)
+    assert config.serves(str(lib)) and config.serves(str(lib / "Game"), strictly=True)
+    assert not config.serves(str(locked)) and not config.serves(str(locked / "Game"))
+    jobs = JobManager(config)
+    # An install into it waits when the worker starts.
+    assert jobs._waits({"body": {"library_folder": str(locked), "archive_path": ""}})
+    with pytest.raises(JobError) as caught:
+        _ = jobs.start_place(_place_body(lib / "g.zip", locked))
+    assert caught.value.code == protocol.CODE_PATH_REFUSED
+    mounted.add(str(locked))
+    assert config.serves(str(locked))
 
 
 def test_trash_is_swept_when_a_library_appears(tmp_path, monkeypatch):

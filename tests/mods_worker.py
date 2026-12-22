@@ -7,7 +7,6 @@ from contextlib import contextmanager
 
 from core.database import update_settings
 from core.remote import settings as remote_settings
-from core.remote import mods as remote_mods
 from worker.common import WorkerConfig
 from worker.jobs import JobManager
 from worker.server import WorkerServer
@@ -34,7 +33,7 @@ def serving(folders, inbox=(), monkeypatch=None):
     server = WorkerServer(("127.0.0.1", 0), token=TOKEN, jobs=jobs)
     thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
     thread.start()
-    remote_mods._forget_identity()
+    remote_settings.forget_hello()
     update_settings(
         {
             remote_settings.SETTING_ENABLED: "true",
@@ -45,7 +44,6 @@ def serving(folders, inbox=(), monkeypatch=None):
             ),
         }
     )
-    remote_settings.forget_set_up()
     jobs.server = server
     try:
         yield jobs
@@ -53,5 +51,4 @@ def serving(folders, inbox=(), monkeypatch=None):
         server.shutdown()
         server.server_close()
         thread.join(5)
-        remote_mods._forget_identity()
-        remote_settings.forget_set_up()
+        remote_settings.forget_hello()

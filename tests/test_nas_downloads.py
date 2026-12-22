@@ -18,7 +18,8 @@ import pytest
 import core.database as database
 from core.downloads import roots, torrents
 from core.downloads.manager import DownloadManager
-from core.downloads.nas import NasContext, NasWorker
+from core.downloads.nas import NasWorker
+from core.downloads.workers import HostContext, TorrentContext
 from core.downloads.queue import (
     ATTENTION,
     NAS_KIND,
@@ -170,7 +171,7 @@ class Device:
             "Some Game",
             "1.0",
             {"engine": "host", "host": "pixeldrain", **source},
-            NasContext(resolve=lambda *_: {"ok": True, "url": URL}),
+            HostContext(resolve=lambda *_: {"ok": True, "url": URL}),
         )
 
     def sync(self):
@@ -261,6 +262,9 @@ def test_a_second_device_sees_and_removes_it(nas, tmp_path, monkeypatch):
         "Some Game",
         "Win/Linux",
     )
+    # Only the device that started it opens its install dialog.
+    assert other.queue.status()["jobs"][0]["source"]["adopted"] is True
+    assert "adopted" not in laptop.queue.status()["jobs"][0]["source"]
     assert other.queue.remove(row.id)
     other.until(lambda: not nas.all())
     assert not list(nas.folder.glob("*.zip"))
@@ -319,6 +323,47 @@ def test_failures_reach_the_row_and_retry_hands_it_over_again(nas):
     assert device.queue.retry(job.id)
     device.until(lambda: job.state == READY)
     assert asked == [True]
+
+
+def test_an_expired_link_gets_a_new_one_and_keeps_the_partial_file(nas):
+    nas.host.hold_at = 150_000
+    device = Device(nas)
+    linked = []
+
+    def relink(job, user):
+        linked.append(user)
+        if len(linked) == 1:  # The first hand-over again fails here.
+            raise DownloadError("the NAS did not answer")
+        return lambda *_: {"ok": True, "url": URL}
+
+    device.nas._relink = relink
+    job = device.add(f95_handoff=True)
+    device.until(lambda: job.bytes_done >= 150_000)
+    assert device.queue.pause(job.id)
+    device.until(lambda: nas.all()[0]["state"] == "paused")
+    nas.host.release.set()
+    nas.host.hold_at = None
+    nas.host.error = DownloadError("link expired or removed")
+    assert device.queue.resume(job.id)
+    device.until(lambda: job.state == ATTENTION)
+    # "removed" would offer no way to go on.
+    assert job.error_code == "needs_browser"
+    nas.host.error = None
+    assert device.queue.retry(job.id)
+    device.until(lambda: job.state == ATTENTION)
+    assert device.queue.retry(job.id)
+    device.until(lambda: job.state == READY)
+    assert linked == [True, True]
+    assert nas.host.offsets[-1] >= 100_000
+
+
+def test_a_finished_download_whose_archive_is_gone_is_forgotten(nas):
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == READY)
+    (nas.folder / "Some Game v1.zip").unlink()
+    nas.downloads.tick()
+    assert nas.all() == []
 
 
 def test_nas_rows_use_no_slot_and_ignore_the_game_hold(nas):
@@ -391,6 +436,7 @@ def test_a_changed_record_cannot_point_outside_the_folder(nas, tmp_path):
     nas.stop()
     records = nas.folder / RECORDS
     records.mkdir(parents=True)
+    (nas.folder / "keep.zip").write_bytes(b"x")
     (records / "job-1.json").write_text(
         json.dumps(
             {
@@ -585,7 +631,7 @@ def _add_torrent(device, swarm):
         "Some Game",
         "1.0",
         {"engine": "torrent", "rpdl_id": 5},
-        NasContext(fetch=lambda: swarm.data),
+        TorrentContext(fetch=lambda: swarm.data),
     )
 
 

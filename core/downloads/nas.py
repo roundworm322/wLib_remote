@@ -16,7 +16,6 @@ import base64
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from typing import Protocol, cast, final
 
 from core.downloads import credentials, failures, roots, torrent_settings
@@ -33,7 +32,7 @@ from core.downloads.queue import (
     QueueJob,
     WorkerState,
 )
-from core.downloads.workers import LINK_FAILURES
+from core.downloads.workers import LINK_FAILURES, HostContext, TorrentContext
 from core.remote.protocol import as_int
 
 ACTIVE_POLL_SECONDS = 1.0
@@ -41,6 +40,7 @@ IDLE_POLL_SECONDS = 10.0
 # Nobody looked at the downloads for this long: stop asking the worker.
 IDLE_STOP_SECONDS = 30.0
 MSG_UNREACHABLE = "The NAS does not answer; the download goes on there"
+MSG_NOT_SENT = "wLib closed before the NAS had the torrent"
 MSG_OFF = "The remote worker is turned off in Settings"
 
 _PHASES = {
@@ -65,7 +65,7 @@ _DETAILS = (
     "restarting",
 )
 # This row's own bookkeeping, which other devices have no use for.
-_PRIVATE_SOURCE = ("engine", "sent")
+_PRIVATE_SOURCE = ("engine", "sent", "adopted")
 
 
 class NasClient(Protocol):
@@ -74,14 +74,6 @@ class NasClient(Protocol):
     def download_action(
         self, job_id: str, action: str, body: Mapping[str, object] | None = None
     ) -> dict[str, object]: ...
-
-
-@dataclass
-class NasContext:
-    """What a new download starts with: exactly one of the two."""
-
-    resolve: Resolve | None = None
-    fetch: Callable[[], bytes] | None = None
 
 
 def _text(value: object) -> str:
@@ -286,10 +278,9 @@ class NasWorker:
 
     def prepare(self, job: QueueJob, context: object) -> None:
         self._known.add(job.id)
-        given = context if isinstance(context, NasContext) else NasContext()
         user_action, job.user_action = job.user_action, False
         if job.source.get("engine") == "torrent":
-            fetch = given.fetch
+            fetch = context.fetch if isinstance(context, TorrentContext) else None
             if fetch is None and self._fetch_for is not None:
                 fetch = self._fetch_for(as_int(job.source.get("rpdl_id")))
             if fetch is None:
@@ -307,7 +298,7 @@ class NasWorker:
 
             self._in_background(job, send)
             return
-        resolve = given.resolve
+        resolve = context.resolve if isinstance(context, HostContext) else None
         if resolve is None:
             relink = self._relink
             if relink is None:
@@ -340,7 +331,7 @@ class NasWorker:
             held is not None
             and held.get("state") == "failed"
             and (
-                job.previous_error in LINK_FAILURES
+                failures.classify(_text(held.get("error"))) in LINK_FAILURES
                 # A torrent that failed before its folder was made.
                 or (held.get("engine") == "torrent" and not held.get("can_continue"))
             )
@@ -411,9 +402,15 @@ class NasWorker:
         if error and item.get("state") in ("queued", "running"):
             details["hint"] = MSG_UNREACHABLE
         total = as_int(item.get("total"))
+        failure = _text(item.get("error"))
+        if (
+            failures.classify(failure) == failures.REMOVED
+            and job.source.get("f95_handoff") is True
+        ):
+            failure = failures.MSG_NEEDS_BROWSER  # The link ran out, not the file.
         return WorkerState(
             _PHASES.get(pending or _text(item.get("state")), PHASE_PREPARED),
-            error=_text(item.get("error")),
+            error=failure,
             bytes_done=as_int(item.get("bytes")),
             bytes_total=total or None,
             speed=0.0 if error or pending else float(as_int(item.get("speed"))),
@@ -454,7 +451,11 @@ class NasWorker:
         if not job.source.get("sent"):
             # wLib closed before the hand-over: nothing runs anywhere.
             with self._lock:
-                self._sending[job.id] = failures.MSG_NEEDS_BROWSER
+                self._sending[job.id] = (
+                    MSG_NOT_SENT
+                    if job.source.get("engine") == "torrent"
+                    else failures.MSG_NEEDS_BROWSER
+                )
         return True
 
     def unclaimed(self, claimed: set[str]) -> list[QueueJob]:
@@ -494,6 +495,7 @@ class NasWorker:
                         "host": _text(item.get("host")),
                         "engine": _text(item.get("engine")),
                         "sent": True,
+                        "adopted": True,  # The other device shows its dialog.
                     },
                     created_at=float(as_int(item.get("created"))),
                 )

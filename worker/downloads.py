@@ -517,6 +517,12 @@ class Downloads:
                     else:
                         self._stop(job, pause=False)
                     _ = self._jobs.pop(job.id, None)
+                elif (
+                    job.engine != "torrent"
+                    and job.state == DONE
+                    and not (records.parent / job.archive).exists()
+                ):
+                    self._forget(job)  # Installed or deleted by someone else.
                 elif job.engine == "torrent" and self.torrents is not None:
                     status = self.torrents.status_for(job.id)
                     if status is None or (

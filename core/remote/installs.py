@@ -35,6 +35,7 @@ from core.remote.connection import WorkerClient
 from core.remote.settings import (
     configured_client,
     hello,
+    known_folders,
     lexically_within,
     outside_worker,
 )
@@ -335,6 +336,9 @@ def _run_remote(
             }
         )
     except WorkerError as exc:
+        if cancel is not None and cancel.is_set():
+            entry.cancelled = True
+            pending.save(entry)
         pending.release(job_id)
         if exc.code == protocol.CODE_UNREACHABLE:
             # The worker may have taken it before the answer was lost:
@@ -610,11 +614,9 @@ def delete_trash_on_worker(trash: str) -> bool:
 
     Runs on the background thread that would delete the folder.
     """
-    try:
-        client = configured_client()
-    except Exception:
-        return False
-    if client is None:
+    client = configured_client()
+    known = known_folders()
+    if client is None or (known and not lexically_within(trash, known[0])):
         return False
     try:
         _ = hello(client)

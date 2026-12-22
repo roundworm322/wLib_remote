@@ -28,7 +28,7 @@ import re
 import sys
 import threading
 from collections.abc import Callable, Generator, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import cast
 
 MiB = 1024**2
@@ -244,9 +244,11 @@ class Room:
     kills: bool = True
 
     def tighter(self, other: Room | None) -> Room:
-        if other is None or other.possible >= self.possible:
+        if other is None:
             return self
-        return other
+        tight = other if other.possible < self.possible else self
+        # A container with room left cannot use RAM the machine does not have.
+        return replace(tight, free=min(self.free, other.free))
 
 
 def _read(path: str) -> str | None:

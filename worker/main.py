@@ -213,7 +213,8 @@ def main(argv: list[str] | None = None) -> int:
         if downloads_folder not in inbox:
             inbox.append(downloads_folder)  # "From NAS" lists it too.
     else:
-        downloads_folder = inbox[0] if inbox else ""
+        outside = (f for f in inbox if not within(f, folders))
+        downloads_folder = next(outside, "")
     max_downloads = _number("WLIB_WORKER_MAX_DOWNLOADS", DEFAULT_ACTIVE, 1, 10)
     limit = _number("WLIB_WORKER_DOWNLOAD_LIMIT", 0, 0, 10**9)
     if max_downloads is None or limit is None:

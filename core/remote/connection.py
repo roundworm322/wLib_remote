@@ -179,7 +179,8 @@ class WorkerClient:
                 # A reverse proxy's answer while the worker behind it is away.
                 code = protocol.CODE_UNREACHABLE
             raise WorkerError(message, code) from exc
-        except (OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            # ValueError: a token or address that no request can carry.
             reason = cast(object, getattr(exc, "reason", exc))
             if isinstance(reason, _CertificateMismatch):
                 raise WorkerError(

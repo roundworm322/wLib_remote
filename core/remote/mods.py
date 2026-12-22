@@ -46,8 +46,6 @@ from core.remote.protocol import WorkerError, str_list
 
 _log = logging.getLogger(__name__)
 
-# The worker's identity and folders are asked for again after this long.
-HELLO_SECONDS = 30.0
 # A change whose worker stops answering is given up after this long.
 LOST_SECONDS = 60.0
 RETRY_SECONDS = 0.5
@@ -56,9 +54,6 @@ BytesCb = Callable[[int, int], None]
 
 # Tells this run of wLib from other devices, so the worker keeps their previews.
 _SESSION = uuid.uuid4().hex
-
-_hello_lock = threading.Lock()
-_hello: tuple[tuple[str, str], float, dict[str, object]] | None = None
 
 
 def _worker(root: str) -> WorkerClient | None:
@@ -75,7 +70,7 @@ def _worker(root: str) -> WorkerClient | None:
     ):
         return None
     try:
-        info = _identity(client)
+        info = remote_settings.recent_hello(client)
     except WorkerError as exc:
         if known is None:
             return None  # Never reached: it has never changed anything here.
@@ -84,35 +79,13 @@ def _worker(root: str) -> WorkerClient | None:
     folders = [str(f) for f in cast(list[object], served)] if served else []
     if protocol.within(root, folders, strictly=True):
         return client
-    _forget_identity()
+    remote_settings.forget_hello()
     away = info.get("unavailable_folders")
     if protocol.within(root, str_list(away)):
         raise ModError(
             "This game's library folder is not available on the NAS right now."
         )
     return None
-
-
-def _identity(client: WorkerClient) -> dict[str, object]:
-    global _hello
-    key = (client.base, client.token_key)
-    with _hello_lock:
-        if (
-            _hello is not None
-            and _hello[0] == key
-            and time.monotonic() - _hello[1] < HELLO_SECONDS
-        ):
-            return _hello[2]
-    info = remote_settings.hello(client)
-    with _hello_lock:
-        _hello = (key, time.monotonic(), info)
-    return info
-
-
-def _forget_identity() -> None:
-    global _hello
-    with _hello_lock:
-        _hello = None
 
 
 # --- one operation on the worker -------------------------------------------
@@ -145,12 +118,12 @@ def _run(
         except WorkerError as exc:
             restarted = started and exc.code == protocol.CODE_NOT_FOUND
             if exc.code != protocol.CODE_UNREACHABLE and not restarted:
-                _forget_identity()
+                remote_settings.forget_hello()
                 raise ModError(str(exc)) from exc
             now = time.monotonic()
             failing_since = failing_since or now
             if restarted or now - failing_since > LOST_SECONDS:
-                _forget_identity()
+                remote_settings.forget_hello()
                 raise LostWorker(
                     f"Lost the remote worker: {exc} An unfinished change is "
                     + "undone when the mods are next opened with the worker running."
@@ -404,7 +377,11 @@ class WorkerModOperations(ModOperations):
                 continue
             try:
                 client = _worker(pending.root)
-                if client is None:
+                if client is None:  # The folder is not the worker's after all.
+                    root = pending.root
+                    _ = game_mods.recover_pending_changes(
+                        on_repaired, skip=lambda other, root=root: other != root
+                    )
                     continue
                 result = _run(
                     client, pending.root, "tidy", {"keep": [], "session": _SESSION}
@@ -419,8 +396,6 @@ class WorkerModOperations(ModOperations):
                 game_mods.remove_pending_change(pending.root)
             if isinstance(recovered, bool) and on_repaired is not None:
                 on_repaired(RecoveredChange(pending.game_id, pending.root, recovered))
-        # Folders that turned out not to be the worker's.
-        _ = game_mods.recover_pending_changes(on_repaired, skip=self.on_worker)
 
     # -- adding a mod -----------------------------------------------------
 

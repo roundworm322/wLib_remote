@@ -139,8 +139,9 @@ async function poll() {
       for (const job of jobs.value) {
         if (job.state !== 'ready' || handled.has(job.job_id)) continue;
         handled.add(job.job_id);
-        // Finished in an earlier session: the page lists it; no dialog now.
-        if (!first) offerFinished(job, running);
+        // Finished in an earlier session, or started on another device: the
+        // page lists it; no dialog now.
+        if (!first && !job.source.adopted) offerFinished(job, running);
       }
     }
   } catch (error) { console.warn('Could not read the downloads', error); }

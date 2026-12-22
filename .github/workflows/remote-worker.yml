@@ -3,9 +3,6 @@
 # archive format (the build checks), starts, logs a connection code and
 # refuses a request without the token. The worker's tests run with the other
 # backend tests in python-checks.yml.
-#
-# Run by hand with a release tag, it builds that tag's image and publishes it,
-# as the release does: for a release whose image push failed.
 name: Remote Worker Image
 
 on:
@@ -26,11 +23,6 @@ on:
       - 'uv.lock'
       - 'scripts/worker-image.sh'
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: 'Publish the image of this release tag (e.g. v1.3.0); empty: only check master'
-        required: false
-        default: ''
 
 permissions:
   contents: read
@@ -38,7 +30,6 @@ permissions:
 jobs:
   image:
     name: Build and start the worker image
-    if: inputs.release_tag == '' || inputs.release_tag == null
     runs-on: ubuntu-24.04
 
     steps:
@@ -79,40 +70,3 @@ jobs:
       - name: Stop
         if: always()
         run: cd run && docker compose down -v || true
-
-  publish:
-    name: Publish the worker image of a release
-    if: inputs.release_tag != '' && inputs.release_tag != null
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-
-    steps:
-      # This workflow's scripts, and the release's code to build.
-      - name: Checkout the scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: ci
-
-      - name: Checkout the release
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: refs/tags/${{ inputs.release_tag }}
-          path: src
-
-      - name: Build
-        run: |
-          set -euo pipefail
-          COMMIT="$(git -C src rev-parse HEAD)"
-          ci/scripts/worker-image.sh build src "$COMMIT" wlib-worker:build
-
-      - name: Push to ghcr.io
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        # An older release must not take :latest back.
-        run: |
-          set -euo pipefail
-          newest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
-          ci/scripts/worker-image.sh publish wlib-worker:build "$RELEASE_TAG" "$newest"

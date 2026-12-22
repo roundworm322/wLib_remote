@@ -382,6 +382,16 @@ def test_parts_outside_the_served_folders_are_refused(config, inbox_dir, tmp_pat
     assert caught.value.code == "path_refused"
 
 
+def test_an_archive_in_nested_inbox_folders_is_listed_once(tmp_path):
+    inner = tmp_path / "wlib"
+    inner.mkdir()
+    with zipfile.ZipFile(inner / "a.zip", "w") as bundle:
+        bundle.writestr("x", "x")
+    config = WorkerConfig(folders=[], inbox=[str(tmp_path), str(inner)])
+    listed = worker_inbox.list_archives(config)["archives"]
+    assert [item["path"] for item in listed] == [str(inner / "a.zip")]
+
+
 def test_a_long_list_keeps_the_newest(tmp_path, monkeypatch):
     monkeypatch.setattr(worker_inbox, "LIST_LIMIT", 2)
     for age, name in enumerate(("a.zip", "b.zip", "c.zip")):

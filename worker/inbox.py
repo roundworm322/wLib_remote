@@ -44,6 +44,7 @@ LIST_LIMIT = 1000
 def list_archives(config: WorkerConfig) -> dict[str, object]:
     """Archives in the inbox folders, one entry per archive (first part only)."""
     archives: list[dict[str, object]] = []
+    listed: set[str] = set()  # One inbox folder may lie inside another.
     for folder in config.inboxes():
         for path, volumes in _archive_files(folder, config):
             # Listed once: under its first part, or its lowest part present
@@ -51,6 +52,9 @@ def list_archives(config: WorkerConfig) -> dict[str, object]:
             lead = volumes and (volumes.first or (volumes.parts or ("",))[0])
             if volumes is not None and real(lead or "") != real(path):
                 continue
+            if real(path) in listed:
+                continue
+            listed.add(real(path))
             parts = list(volumes.parts) if volumes is not None else [path]
             try:
                 size = sum(os.path.getsize(part) for part in parts)

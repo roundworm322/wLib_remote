@@ -86,6 +86,8 @@ def _longest_first(pairs: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
 def to_worker(value: object, pairs: Pairs, sep: str = os.sep) -> object:
     """This device's paths in `value` as the worker names them, also those
     that reach its folders through a link (or a mapped drive's UNC path)."""
+    if sep != "/" and all(here == there for here, there in pairs):
+        return value  # Only a worker on Windows, as in the tests, has those.
     resolved = [(os.path.realpath(here), there) for here, there in pairs]
     known = _longest_first([*pairs, *resolved])
 
@@ -191,13 +193,20 @@ def look(
     not mounted here, or locked there, at the moment."""
     pairs: dict[str, str] = {}
     other: list[str] = []
+    known = dict(before)
+
+    def locate(folder: str) -> str | None:
+        found = _locate(client, folder, served)
+        # No marker now (a full disk): what was found before still holds.
+        return known.get(folder) if found is None else found
+
     for folder in dict.fromkeys([*library, *served]):
-        found = _locate(client, folder, served) if os.path.isdir(folder) else None
+        found = locate(folder) if os.path.isdir(folder) else None
         if found:
             pairs[folder] = found
         elif folder not in served and (mount := _share_root(folder)):
             # A folder deep inside the share: the whole share may be served.
-            if above := _locate(client, mount, served):
+            if above := locate(mount):
                 pairs[mount] = above
         elif folder in served and _holds_files(folder):
             # Its own files, at a path the worker also uses. Where no marker

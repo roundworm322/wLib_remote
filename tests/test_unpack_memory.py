@@ -292,6 +292,12 @@ def test_cgroup_v1(tmp_path):
     assert room == um.Room(524 * MiB, 1036 * MiB, container=True)
 
 
+def test_a_container_cannot_use_ram_the_machine_lacks():
+    machine = um.Room(100 * MiB, 10 * 1024 * MiB, container=False)
+    limit = um.Room(1024 * MiB, 1024 * MiB, container=True)
+    assert machine.tighter(limit) == um.Room(100 * MiB, 1024 * MiB, container=True)
+
+
 def test_no_limit_means_no_cgroup_room(tmp_path):
     proc = tmp_path / "cgroup"
     _write(proc, "4:memory:/\n")

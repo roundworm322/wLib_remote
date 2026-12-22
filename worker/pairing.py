@@ -245,7 +245,7 @@ def address(environ: Mapping[str, str]) -> str:
     if host in _UNSPECIFIED:
         return ""
     if not host:
-        bind = (environ.get("WLIB_WORKER_BIND") or "").strip()
+        bind = (environ.get("WLIB_WORKER_BIND") or "").strip().strip("[]")
         if bind in ("", "0.0.0.0", "::", "127.0.0.1", "::1", "localhost"):
             return ""
         host = f"[{bind}]" if ":" in bind else bind

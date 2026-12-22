@@ -9,7 +9,7 @@ Without a worker set up nothing changes: every hook below answers "not mine" and
 - **Device** or **app**: one wLib app, with its own library database.
 - **Worker**: the `python -m worker` process (`worker/`), usually in a container on the NAS. It never opens a library database (`worker/main.py` makes `get_connection` raise).
 - **NAS**: the word the interface uses for wherever the worker runs. Names that face the bridge or the user say `nas` (`on_nas`, `NAS_KIND`, `nas-installs.json`, `NasWorker`); the code behind them says `worker` or `remote`. Both mean the same thing.
-- **Served folder**: a library folder the worker was given in `WLIB_WORKER_FOLDERS` and that is there now. The worker only writes inside served folders.
+- **Served folder**: a library folder the worker was given in `WLIB_WORKER_FOLDERS` and that is there now. Besides these, the worker only writes in its inbox, downloads and state folders.
 - **Inbox folder**: a folder on the worker's machine that archives arrive in (`WLIB_WORKER_INBOX`); the worker reads archives from it and need not be mounted on any device.
 - **Share pairs**: a served folder can have another path on each device. `core/remote/shares.py` finds out which of this device's folders are the worker's by putting an empty `.wlib-marker-*` file there and asking the worker where it sees it; `WorkerClient` then translates every path in requests and answers.
 

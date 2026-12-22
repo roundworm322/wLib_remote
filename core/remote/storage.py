@@ -30,36 +30,26 @@ MEASURE_TIMEOUT_SECONDS = 600.0
 HELLO_TIMEOUT_SECONDS = 5.0
 # How often a measure on the worker looks whether the scan was cancelled.
 CANCEL_POLL_SECONDS = 0.2
-# A worker that answered is not asked again for this long...
-HELLO_FRESH_SECONDS = 60.0
-# ...and one that did not is left alone for this long: folders are measured
-# here meanwhile.
+# A worker that did not answer is left alone for this long: folders are
+# measured here meanwhile.
 AWAY_SECONDS = 300.0
 
-_lock = threading.Lock()
-_checked: float = 0.0
 _away_until: float = 0.0
 
 
 def _reachable(clock: float) -> bool:
-    global _checked, _away_until
-    with _lock:
-        if clock < _away_until:
-            return False
-        if clock - _checked < HELLO_FRESH_SECONDS:
-            return True
+    global _away_until
+    if clock < _away_until:
+        return False
     client = remote_settings.configured_client(timeout=HELLO_TIMEOUT_SECONDS)
     if client is None:
         return False
     try:
-        _ = remote_settings.hello(client)
+        _ = remote_settings.recent_hello(client)
     except WorkerError as exc:
         _log.warning("Measuring folders here, which is slower: %s", exc)
-        with _lock:
-            _away_until = clock + AWAY_SECONDS
+        _away_until = clock + AWAY_SECONDS
         return False
-    with _lock:
-        _checked = clock
     return True
 
 
@@ -125,8 +115,6 @@ def _stop(measure_id: str) -> None:
 
 
 def reset() -> None:
-    """Forget whether the worker answered (tests, settings changes)."""
-    global _checked, _away_until
-    with _lock:
-        _checked = 0.0
-        _away_until = 0.0
+    """Ask a worker that did not answer again (tests, settings changes)."""
+    global _away_until
+    _away_until = 0.0

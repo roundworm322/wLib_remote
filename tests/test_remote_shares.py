@@ -201,6 +201,19 @@ def test_an_unanswered_question_changes_nothing(tmp_path):
     assert os.listdir(here) == ["Game"]
 
 
+def test_a_full_disk_keeps_what_was_found_before(tmp_path, monkeypatch):
+    here = _games(tmp_path / "Games")
+    monkeypatch.setattr(shares, "MARKER_PREFIX", "no/such/folder/")
+    view = shares.look(
+        _Finder({"/library": here}),
+        served=["/library"],
+        away=[],
+        library=[str(here)],
+        before=((str(here), "/library"),),
+    )
+    assert view.served == [str(here)] and view.pairs == ((str(here), "/library"),)
+
+
 def test_a_folder_that_could_not_be_written_is_tried_again(tmp_path, monkeypatch):
     here = _games(tmp_path / "Games")
     finder = _Finder({"/library": here})

@@ -4,7 +4,7 @@
 # release and remote-worker workflows.
 #
 #   worker-image.sh build <source dir> <commit> <local tag>
-#   worker-image.sh publish <local tag> <release tag, e.g. v1.3.0> [newest release tag]
+#   worker-image.sh publish <local tag> <release tag, e.g. v1.3.0>
 #
 # build pulls the base image first: Docker Hub refuses pulls from shared
 # runner addresses now and then (401, "too many failed login attempts"), so
@@ -12,8 +12,8 @@
 # of Docker Hub, and the build uses the local copy.
 #
 # publish pushes ghcr.io/<owner>/wlib-worker:<x.y.z>, and for a tag without
-# a suffix also :<x.y> and :latest, unless a newer release is named. It logs
-# in with GH_TOKEN as GITHUB_ACTOR and reads GITHUB_REPOSITORY_OWNER.
+# a suffix also :<x.y> and :latest. It logs in
+# with GH_TOKEN as GITHUB_ACTOR and reads GITHUB_REPOSITORY_OWNER.
 set -euo pipefail
 
 pull_base() {
@@ -51,7 +51,7 @@ build() {
 }
 
 publish() {
-    local local_tag="$1" release_tag="$2" newest="${3:-$2}" image version tag
+    local local_tag="$1" release_tag="$2" image version tag
     if [[ ! "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
         echo "Not a release tag: $release_tag" >&2
         return 1
@@ -59,7 +59,7 @@ publish() {
     image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/wlib-worker"
     version="${release_tag#v}"
     local tags=("$version")
-    if [[ "$version" != *-* && "$release_tag" == "$newest" ]]; then tags+=("${version%.*}" latest); fi
+    if [[ "$version" != *-* ]]; then tags+=("${version%.*}" latest); fi
     printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
     for tag in "${tags[@]}"; do
         docker tag "$local_tag" "$image:$tag"
@@ -71,7 +71,7 @@ case "${1:-}" in
     build) shift; build "$@" ;;
     publish) shift; publish "$@" ;;
     *)
-        echo "usage: $0 build <source dir> <commit> <local tag> | publish <local tag> <release tag> [newest release tag]" >&2
+        echo "usage: $0 build <source dir> <commit> <local tag> | publish <local tag> <release tag>" >&2
         exit 2
         ;;
 esac
