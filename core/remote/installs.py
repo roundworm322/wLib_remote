@@ -113,13 +113,17 @@ def _poll(
             status = client.status(job_id)
             failing_since = None
         except WorkerError as exc:
-            now = time.monotonic()
-            failing_since = failing_since or now
-            if exc.code != protocol.CODE_UNREACHABLE:
+            if exc.code == protocol.CODE_NOT_FOUND:
                 raise ArchiveInstallError(
                     f"Lost the remote worker: {exc} The install may not be complete."
                 ) from exc
-            if now - failing_since > LOST_WORKER_SECONDS:
+            now = time.monotonic()
+            failing_since = failing_since or now
+            if (
+                exc.code != protocol.CODE_UNREACHABLE
+                or now - failing_since > LOST_WORKER_SECONDS
+            ):
+                # The job goes on there; resume.py asks for it again.
                 raise WorkerLost(str(exc)) from exc
             sleep(POLL_SECONDS)
             continue
@@ -313,6 +317,7 @@ def _run_remote(
         originals=list(copied.originals) if copied is not None else [],
         delete_originals=delete_archive and copied is not None,
         sent=False,
+        shares=[list(pair) for pair in client.shares],
     )
     # Remembered before it is asked for, so a crash right after the worker
     # took it leaves a job this device still follows; taken first, so the

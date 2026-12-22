@@ -24,6 +24,8 @@ from core.host_platform import get_data_subdir
 FOLDER_SETTING = "in_app_download_folder"
 ROOTS_SETTING = "download_roots"
 SUBFOLDER = "wLib downloads"
+# The remote worker's download records in its own such subfolder.
+WORKER_RECORDS = ".wlib-jobs"
 MSG_ROOT_MISSING = "Download folder not available"
 
 _roots_lock = threading.Lock()
@@ -107,9 +109,15 @@ def is_available(root: Path | str) -> bool:
     if is_default_root(root):
         return True
     try:
-        return Path(root).is_dir()
+        return Path(root).is_dir() and not is_the_workers(root)
     except OSError:
         return False
+
+
+def is_the_workers(root: Path | str) -> bool:
+    """Whether a remote worker keeps its own downloads in `root`: this device's
+    clean-up would delete their partial files, and take up their torrents."""
+    return fixed_roots is None and os.path.isdir(os.path.join(root, WORKER_RECORDS))
 
 
 def remembered_roots() -> list[Path]:
@@ -312,6 +320,12 @@ def validate_folder_for_save(
                 None,
                 f"In-app download folder cannot be inside your library folder ({lib_clean})",
             )
+    if is_the_workers(root_for_folder(text)):
+        return (
+            "",
+            None,
+            "The remote worker keeps its own downloads in this folder. Choose another.",
+        )
     return text, root_for_folder(text), ""
 
 

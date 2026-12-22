@@ -183,8 +183,8 @@ function mockScreenshotUrls(url: string): { thumb: string; full: string } {
 }
 
 
-function readMockWorker(): { enabled: boolean; downloads: boolean; mods: boolean; background_local: boolean; url: string; token_set: boolean; cert_sha256: string } {
-  const fallback = { enabled: true, downloads: true, mods: true, background_local: false, url: "http://nas.lan:7841", token_set: true, cert_sha256: "" };
+function readMockWorker(): { enabled: boolean; downloads: boolean; background_local: boolean; url: string; token_set: boolean; cert_sha256: string } {
+  const fallback = { enabled: true, downloads: true, background_local: false, url: "http://nas.lan:7841", token_set: true, cert_sha256: "" };
   try {
     const saved = JSON.parse(localStorage.getItem("wlib-mock-worker") || "null") as Partial<typeof fallback> | null;
     return { ...fallback, ...(saved ?? {}) };
@@ -2101,7 +2101,7 @@ export class MockBackend {
           saved.cert_sha256 = typeof fields.cert === "string" ? (fields.cert.match(/../g) ?? []).join(":") : "";
           saved.token_set = true;
         }
-        for (const key of ["enabled", "downloads", "mods", "background_local"] as const) {
+        for (const key of ["enabled", "downloads", "background_local"] as const) {
           if (typeof input[key] === "boolean") saved[key] = input[key];
         }
         if (typeof input.url === "string") saved.url = input.url.trim();
@@ -2116,7 +2116,7 @@ export class MockBackend {
           return { success: false, error: "The remote worker did not answer at http://nas.lan:7841.", error_code: "unreachable" };
         }
         return {
-          success: true, version: "1.3.0", commit: "de533fa942c84ba6f0b17ba3", served_folders: ["/srv/games"],
+          success: true, version: "1.3.0", served_folders: ["/srv/games"],
           library_folders_served: ["/mnt/nas/games"], library_folders_local: ["/home/user/Games"],
           downloads: { folder: "/srv/downloads/wLib downloads", hosts: ["pixeldrain", "mega", "buzzheavier"], torrents: true },
           archive_gaps: new URLSearchParams(globalThis.location?.search ?? "").get("mock-worker") === "no-rar"

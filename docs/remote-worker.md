@@ -63,7 +63,7 @@ wLib's modules that do the work (`core/archive_install.py`, `core/game_files.py`
 - `core/storage_usage.py`: `MeasureBudget.remote_scan` names a scan so the worker counts a hard-linked file once per scan.
 - `core/game_mods.py`: `recover_pending_changes(skip=...)` leaves the worker's games to it; `core/game_scan.py` skips `.wlib-worker` folders.
 
-Two changes in the fork do not need a worker and work on any device: *Continue in background* in the install dialog (`background_archive_install()`, `get_background_installs()`), and the RAR codec check (`seven_zip_reads_rar()`, `archive_support_gaps()`, `_short_tool_detail()`).
+Three changes in the fork do not need a worker and work on any device: *Continue in background* in the install dialog (`background_archive_install()`, `get_background_installs()`), the memory budget for 7-Zip (`core/unpack_memory.py`, used by `extract_with_tool()`: it limits 7-Zip to the memory that is free and refuses an archive that needs more), and the RAR codec check (`seven_zip_reads_rar()`, `archive_support_gaps()`, `_short_tool_detail()`).
 
 ## Where work runs
 
@@ -71,13 +71,13 @@ Every piece of work asks the same question: does the worker serve every folder t
 
 1. `settings.hello()` calls `GET /v1/hello`, refuses a worker of another `PROTOCOL_VERSION` (another wLib version is only noted: `build_note()`), and translates its folders into this device's paths (`seen_from_here()`). What it said is remembered in the `remote_worker_folders` setting.
 2. If the worker serves every folder involved (for an install: the library folder, the archive or an inbox, and the previous version's launch files), the work goes to the worker. If it serves the library folder but the archive is a file on this device, `upload.py` copies the archive into a `.wlib-staging-upload-*` folder in the library folder first. Otherwise the work runs on the device.
-3. If the worker cannot be used (it does not answer, speaks another protocol, refuses the token, or presents another certificate), `outside_worker()` compares the paths with the folders it served when it was last reached, without touching them (`lexically_within()`: an NFS mount can hang while its server is away). Paths outside those folders run on the device; paths inside fail with the reason. A device that never reached its worker waits for it everywhere.
+3. If the worker cannot be used (it does not answer, speaks another protocol, refuses the token, or presents another certificate), `outside_worker()` compares the paths with the folders it served when it was last reached, without touching them (`lexically_within()`: an NFS mount can hang while its server is away). Paths outside those folders run on the device; installs and mod changes inside them fail with the reason, while deletes and Storage measures run on the device, and moves too, with a warning that it is slower. A device that never reached its worker waits for it everywhere.
 
 ## An install, step by step
 
 1. The app reads `gather_install_context()` and calls `hello`.
 2. It writes the job to its own list (`pending.save()`, phase `placing`) before it asks, so a crash or a lost answer never leaves a job it does not know, then posts `POST /v1/jobs/place` with a job id it made, and its own `sys.platform`: the worker picks the launch file for the device's system (a Ren'Py game's `.exe` for a Windows device, its `.sh` for a Linux one), not for its own.
-3. The worker claims the game's folders (`worker.common.Claims`: a second install or move of the same game gets `409 busy`), saves the job in `<library folder>/.wlib-worker/installs/<id>.json`, and runs `place_files()`. The app polls `GET /v1/jobs/<id>` into the dialog's progress; cancel is `POST /v1/jobs/<id>/cancel`.
+3. The worker claims the game's folders (`worker.common.Claims`: a second install or move of the same game gets `409 busy`), saves the job in `.wlib-worker/installs/<id>.json` in the served folder, and runs `place_files()`. The app polls `GET /v1/jobs/<id>` into the dialog's progress; cancel is `POST /v1/jobs/<id>/cancel`.
 4. When the job is `placed`, the app posts `/recording` (phase `recording`), runs `record_install()`, and on failure has the worker undo the placement (`/undo`).
 5. Phase `recorded`: the app posts `/finish`. The worker runs `finish_install()`: mods into the new version, the old version removed, the archive deleted when asked.
 
@@ -108,7 +108,7 @@ The route table is `ROUTES` in `worker/server.py`:
 
 | Where | File | What |
 |-------|------|------|
-| Device settings (device-local, never synced) | `remote_worker_enabled`, `_url`, `_token`, `_cert_sha256`, `_downloads`, `_mods` | The worker's address, token and switches |
+| Device settings (device-local, never synced) | `remote_worker_enabled`, `_url`, `_token`, `_cert_sha256`, `_downloads` | The worker's address, token and switches |
 | | `remote_worker_folders` | What the worker served when last reached |
 | Device data folder | `nas-installs.json` (0600) | Installs handed to the worker and not finished here yet (`pending.py`) |
 | | `game-file-jobs.json` | Move records, with `copy: true` for a copy made on the worker |

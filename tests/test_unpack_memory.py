@@ -404,7 +404,6 @@ def test_a_waiting_extraction_can_be_cancelled():
 def seven_zip(monkeypatch):
     calls: list[list[str]] = []
     state = {
-        "extract_code": 0,
         "listing": _seven_zip_listing(("Game.exe", 1024 * MiB, "LZMA2:192m", "0")),
     }
 
@@ -412,9 +411,6 @@ def seven_zip(monkeypatch):
         calls.append(list(args))
         if args[:2] == ["l", "-slt"]:
             return subprocess.CompletedProcess([tool, *args], 0, state["listing"], "")
-        code = state["extract_code"]
-        if code and any(arg.startswith("-mmemuse") for arg in args):
-            return subprocess.CompletedProcess([tool, *args], code, "", "bad switch")
         return subprocess.CompletedProcess([tool, *args], 0, "", "")
 
     monkeypatch.setattr(ai, "_run_tool", run)
@@ -436,15 +432,6 @@ def test_seven_zip_gets_a_memory_budget(tmp_path, seven_zip, monkeypatch):
     _ = ai.extract_with_tool("7z", str(tmp_path / "game.7z"), str(tmp_path / "out"))
     (args,) = _extract_args(calls)
     assert "-mmemuse=672m" in args
-
-
-def test_a_seven_zip_without_the_switch_runs_as_before(tmp_path, seven_zip):
-    calls, state = seven_zip
-    state["extract_code"] = 7
-    _ = ai.extract_with_tool("7z", str(tmp_path / "game.7z"), str(tmp_path / "out"))
-    first, second = _extract_args(calls)
-    assert "-mmemuse=672m" in first
-    assert not any(arg.startswith("-mmemuse") for arg in second)
 
 
 def test_an_archive_too_big_is_refused_with_a_message(tmp_path, seven_zip):

@@ -627,6 +627,8 @@ def test_a_cancel_the_worker_did_not_hear_is_sent_later():
     cancelled = []
 
     class Client:
+        shares = ()
+
         def status(self, _job):
             return {"state": protocol.STATE_PLACING, "stage": "extracting"}
 
@@ -651,6 +653,8 @@ def test_the_original_is_deleted_when_only_the_cleanup_was_followed(tmp_path):
     )
 
     class Client:
+        shares = ()
+
         def status(self, _job):
             return {
                 "state": protocol.STATE_DONE,
@@ -689,3 +693,105 @@ def test_only_the_workers_own_torrent_folders_install_there(tmp_path, lib, own):
         source_kind="folder",
     )
     assert parts == ([] if own else None)
+
+
+# -- edges of the background resume --------------------------------------------
+
+
+class _Answers:
+    """A worker that answers each status with `status` (or raises it)."""
+
+    def __init__(self, status):
+        self._status = status
+        self.shares = ()
+        self.undone = []
+
+    def status(self, _job):
+        if isinstance(self._status, WorkerError):
+            raise self._status
+        return self._status
+
+    def undo(self, job, *_args):
+        self.undone.append(job)
+        return ""
+
+
+@pytest.mark.parametrize(
+    "status",
+    [WorkerError("gone", protocol.CODE_NOT_FOUND), {"state": protocol.STATE_FAILED}],
+)
+def test_a_recorded_install_is_reported_however_the_cleanup_ended(monkeypatch, status):
+    done, failed = [], []
+    monkeypatch.setattr(resume, "on_installed", lambda e, r: done.append(r["game_id"]))
+    monkeypatch.setattr(resume, "on_failed", lambda e, m: failed.append(m))
+    entry = _pending(
+        phase=pending.PHASE_RECORDED,
+        placed={},
+        recorded={"game_id": 4, "exe_path": "/lib/Game/game.sh"},
+    )
+    assert resume.step(_Answers(status), entry) is False
+    assert (done, failed, pending.entries()) == ([4], [], [])
+
+
+def test_a_cancel_that_came_too_late_undoes_the_placed_install(monkeypatch):
+    monkeypatch.setattr(
+        resume.remote_installs,
+        "complete_install",
+        lambda *_a, **_k: pytest.fail("installed a cancelled game"),
+    )
+    entry = _pending(cancelled=True)
+    client = _Answers({"state": protocol.STATE_PLACED})
+    assert resume.step(client, entry) is False
+    assert client.undone == [entry.job] and pending.entries() == []
+
+
+def test_a_followed_install_keeps_the_folders_it_started_with():
+    """The remembered pairs are gone after the worker's address changed."""
+    _ = _pending(shares=[["/mnt/games", "/library"]])
+    (entry,) = pending.entries()
+    client = _Answers({"state": protocol.STATE_PLACING})
+    assert resume.step(client, entry) is True
+    assert client.shares == (("/mnt/games", "/library"),)
+
+
+def test_a_refused_status_leaves_the_install_to_the_resume(
+    lib, inbox, worker, monkeypatch
+):
+    def refused(self, _job):
+        raise WorkerError("wrong token", "worker_unauthorized")
+
+    client = _client(worker)
+    real = WorkerClient.status
+    monkeypatch.setattr(WorkerClient, "status", refused)
+    with pytest.raises(InstallContinues):
+        _ = install_archive_remote(
+            client,
+            _zip(inbox / "g.zip"),
+            library_folder=str(lib),
+            pattern="{title}",
+            title="Game",
+            sleep=_no_sleep,
+        )
+    assert len(pending.entries()) == 1
+    monkeypatch.setattr(WorkerClient, "status", real)
+    _step_until_done(client)
+    assert len(_games_at(lib / "Game" / "game.sh")) == 1
+
+
+def test_an_archive_on_this_disk_is_not_the_workers(tmp_path, lib, monkeypatch):
+    """Without Docker the worker's inbox can have the path of a folder here."""
+    archive = _zip(tmp_path / "g.zip")
+    info = {"served_folders": [str(lib)], "inbox": [str(tmp_path)]}
+
+    def parts():
+        return upload.parts_to_copy(
+            info,
+            archive_path=archive,
+            library_folder=str(lib),
+            context=ai.InstallContext(),
+            source_kind="archive",
+        )
+
+    assert parts() == []  # The worker runs on this very device.
+    monkeypatch.setattr(upload, "is_network_filesystem", lambda path: path == str(lib))
+    assert parts() == [archive]

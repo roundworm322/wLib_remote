@@ -67,6 +67,9 @@ class PendingInstall:
     sent: bool = True
     # The user cancelled it while the worker did not answer.
     cancelled: bool = False
+    # How this device's folders and the worker's matched when it started
+    # (client.shares): the job's paths are read with these.
+    shares: list[list[str]] = field(default_factory=list)
 
     @classmethod
     def from_json(cls, data: Mapping[str, object]) -> PendingInstall | None:
@@ -91,6 +94,11 @@ class PendingInstall:
             reported=data.get("reported") is True,
             sent=data.get("sent") is not False,
             cancelled=data.get("cancelled") is True,
+            shares=[
+                pair
+                for item in cast(list[object], data.get("shares") or [])
+                if len(pair := str_list(item)) == 2
+            ],
         )
 
 

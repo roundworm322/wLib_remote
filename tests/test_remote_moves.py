@@ -443,6 +443,7 @@ def test_lost_worker_during_copy_keeps_the_record(
         raise WorkerError("gone", protocol.CODE_UNREACHABLE)
 
     monkeypatch.setattr(WorkerClient, "move_status", lost)
+    monkeypatch.setattr(WorkerClient, "discard_move", lost)
     outcome = _move(game_id, two, _ctx(libs))
     assert outcome.status == "failed" and "stopped answering" in outcome.reason
     assert len(gf.list_jobs("move")) == 1
@@ -643,3 +644,44 @@ def test_folders_that_refuse_a_rename_are_copied(libs, jobs, monkeypatch):
     assert status["mode"] == "copy"
     _ = _wait_state(moves, status["id"], {protocol.MOVE_READY})
     assert [p.name for p in one.iterdir()] == ["Game"]
+
+
+@pytest.mark.parametrize("code", [protocol.CODE_UNREACHABLE, protocol.CODE_NOT_FOUND])
+def test_a_cancel_the_worker_missed_leaves_no_copy(
+    libs, worker, two_devices, monkeypatch, code
+):
+    """The worker is away, or restarted and forgot the move, when it is cancelled."""
+    one, two = libs
+    _copying(monkeypatch)
+    _configure(_url(worker), [str(one), str(two)])
+    game_id = _game(one / "Game")
+    cancel = threading.Event()
+    discard = WorkerClient.discard_move
+    away = [code == protocol.CODE_UNREACHABLE]
+
+    def fails(self, move_id, *_args):
+        worker.jobs.claims.release(move_id)
+        worker.moves._moves.pop(move_id, None)
+        cancel.set()
+        raise WorkerError("x", code)
+
+    def discarded(self, temp):
+        if away[0]:
+            raise WorkerError("away", code)
+        discard(self, temp)
+
+    monkeypatch.setattr(WorkerClient, "move_status", fails)
+    monkeypatch.setattr(WorkerClient, "move_action", fails)
+    monkeypatch.setattr(WorkerClient, "discard_move", discarded)
+    assert _move(game_id, two, _ctx(libs), cancel=cancel).status != "moved"
+    if away[0]:
+        # Its record is kept, so the next start has the copy removed.
+        (record,) = gf.list_jobs("move")
+        away[0] = False
+        assert remote_moves.discard_on_worker(record) is True
+    else:
+        assert gf.list_jobs("move") == []
+    deadline = time.monotonic() + 10
+    while [p.name for p in two.iterdir() if p.name.startswith(".wlib-move")]:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)

@@ -87,11 +87,11 @@ def configured_client(
     except WorkerError as exc:
         _log.error("%s", exc)
         return None
-    client.shares = _known_shares()
+    client.shares = known_shares()
     return client
 
 
-def _known_shares() -> shares.Pairs:
+def known_shares() -> shares.Pairs:
     pairs = _remembered().get("shares")
     if not isinstance(pairs, list):
         return ()

@@ -156,6 +156,8 @@ def inspect(
         "source_kind": "archive",
         "entry_path": entry_path,
         "tool_error": tool_error or "",
+        "downloaded": not torrent["torrent_source"]
+        and within(path, [str(root) for root in downloads.roots()]),
         **torrent,
     }
 

@@ -1136,8 +1136,6 @@ export interface NasDownloads extends ApiBasicResponse {
 /** Remote worker settings (this device only); the token itself never comes back. */
 export interface RemoteWorkerSettings extends ApiBasicResponse {
   downloads?: boolean;
-  /** Mods of games on the NAS are changed there. */
-  mods?: boolean;
   /** The install dialog offers Continue in background for installs on this device too. */
   background_local?: boolean;
   enabled?: boolean;
@@ -1149,8 +1147,6 @@ export interface RemoteWorkerSettings extends ApiBasicResponse {
 
 export interface RemoteWorkerSettingsInput {
   downloads?: boolean;
-  /** Mods of games on the NAS are changed there. */
-  mods?: boolean;
   /** The install dialog offers Continue in background for installs on this device too. */
   background_local?: boolean;
   enabled?: boolean;
@@ -1172,7 +1168,6 @@ export interface RemoteWorkerTestResult extends ApiBasicResponse {
   version?: string;
   /** The worker runs another wLib version (it still works): "wLib 1.3.0, this app is 1.3.1". */
   build_note?: string;
-  commit?: string;
   served_folders?: string[];
   /** Configured on the worker but not there now (a locked or unmounted share). */
   unavailable_folders?: string[];

@@ -145,9 +145,8 @@ def _run(
             client, move_id, cancel, on_bytes, set_total, sleep, clock
         )
         if outcome is not None:
-            keep_record = outcome.reason == _LOST or (
-                outcome.reason == _GONE and temp != "" and not _discard(client, temp)
-            )
+            # The copy goes now, or at a next start by its record.
+            keep_record = temp != "" and not _discard(client, temp)
             return outcome
         # Recorded first: the next start finishes (or undoes) a move whose
         # library update this device did not get to.
@@ -162,10 +161,10 @@ def _run(
                 keep_record = True
                 return MoveOutcome("failed", _LOST)
             game_files.remove_rename(record)
-            if error.code == protocol.CODE_NOT_FOUND:
-                keep_record = temp != "" and not _discard(client, temp)
-                return MoveOutcome("failed", _GONE)
             _cancel(client, move_id)
+            keep_record = temp != "" and not _discard(client, temp)
+            if error.code == protocol.CODE_NOT_FOUND:
+                return MoveOutcome("failed", _GONE)
             if error.code == protocol.CODE_WRONG_STATE:
                 return MoveOutcome("skipped", game_files.TARGET_EXISTS)
             return MoveOutcome("failed", f"The NAS could not move the game: {error}")

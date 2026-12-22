@@ -110,6 +110,7 @@ def test_inspect_reads_the_archive_on_the_worker(config, inbox_dir, lib, tmp_pat
         "source_kind": "archive",
         "entry_path": str(archive),
         "tool_error": "",
+        "downloaded": False,
         "torrent_source": False,
         "torrent_seeding": False,
     }

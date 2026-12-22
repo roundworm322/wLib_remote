@@ -506,7 +506,7 @@ def test_install_keeps_its_staging_marked_live(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ai, "STAGING_BEAT_SECONDS", 0.05)
     staging = create_staging_dir(str(tmp_path))
-    beat = ai._StagingHeartbeat(staging)
+    beat = ai.StagingHeartbeat(staging)
     marker = staging + ai.STAGING_ALIVE_SUFFIX
     old = time.time() - ai.STAGING_LIVE_SECONDS - 60
     os.utime(marker, (old, old))

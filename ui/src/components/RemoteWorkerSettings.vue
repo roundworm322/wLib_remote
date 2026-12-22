@@ -27,17 +27,12 @@ const testing = ref(false);
 const testResult = ref<RemoteWorkerTestResult | null>(null);
 
 const enabledSave = useSaveStatus();
-type SwitchKey = "downloads" | "mods" | "background_local";
+type SwitchKey = "downloads" | "background_local";
 const switches = [
   {
     key: "downloads" as SwitchKey, row: "remote-worker-downloads", on: ref(true), save: reactive(useSaveStatus()),
     label: "Let the NAS download by default", keywords: "remote worker nas download pixeldrain mega buzzheavier rpdl torrent",
     help: "The NAS downloads new Pixeldrain, MEGA, Buzzheavier and RPDL downloads into its own downloads folder and finishes them even when wLib is closed here; torrents seed there. The download dialog still lets you pick this device each time.",
-  },
-  {
-    key: "mods" as SwitchKey, row: "remote-worker-mods", on: ref(true), save: reactive(useSaveStatus()),
-    label: "Change mods on the NAS", keywords: "remote worker nas mods mod remote",
-    help: "Adding, turning on or off and removing mods runs on the NAS for games in a library folder the worker serves. Mods of games on this device are always changed here.",
   },
   {
     key: "background_local" as SwitchKey, row: "remote-worker-background-local", on: ref(false), save: reactive(useSaveStatus()),
@@ -146,7 +141,7 @@ onMounted(() => onWebviewReady(() => { void load(); }));
 
     <SettingRow data-settings-row="remote-worker-enabled" data-keywords="remote worker nas server remote extract network share" data-settings-bound v-show="settingsRowVisible('remote-worker-enabled')"
       label="Use the remote worker" control-id="remote-worker-enabled"
-      help="Installs, updates and clean-up of games in a library folder the worker serves run on the NAS, so the game files never cross this device's network; the switches below send downloads and mods there too. Off: everything runs on this device, as in wLib without a worker. Turns on when a pasted connection code connects. This device only."
+      help="Installs, updates and clean-up of games in a library folder the worker serves run on the NAS, so the game files never cross this device's network. Mods of those games are changed there as well, and the switch below sends downloads there too. Off: everything runs on this device, as in wLib without a worker. Turns on when a pasted connection code connects. This device only."
       :save-state="enabledState" :save-error="enabledError">
       <label class="relative inline-flex items-center cursor-pointer shrink-0">
         <input id="remote-worker-enabled" type="checkbox" role="switch" :checked="enabled" :disabled="!loaded" class="sr-only peer" aria-label="Use the remote worker" @change="saveEnabled" />
@@ -175,11 +170,11 @@ onMounted(() => onWebviewReady(() => { void load(); }));
       layout="stacked" label="Worker address" control-id="remote-worker-url" help="Filled in by the connection code. The worker's address on your network, with its port (7841 unless you changed it)."
       :save-state="urlState" :save-error="urlError">
       <input id="remote-worker-url" :value="url" class="settings-input w-full" placeholder="https://nas.lan:7841" spellcheck="false" autocomplete="off" :disabled="!loaded" @input="onUrlInput" @change="commitUrl" />
-      <p v-if="plainHttp" class="text-xs mt-1" style="color:var(--warning-text)" data-testid="remote-worker-plain-http">Plain http: the token and archive passwords cross your network unencrypted. Use it only on a network you trust, or let the worker serve https (set WLIB_WORKER_STATE on it, then paste its new connection code).</p>
+      <p v-if="plainHttp" class="text-xs mt-1" style="color:var(--warning-text)" data-testid="remote-worker-plain-http">Plain http: the token and archive passwords cross your network unencrypted. Paste the worker's connection code to use https.</p>
     </SettingRow>
 
     <SettingRow data-settings-row="remote-worker-certificate" data-keywords="remote worker certificate fingerprint https tls ssl self-signed" data-settings-bound v-show="manualRowVisible('remote-worker-certificate')"
-      layout="stacked" label="Certificate fingerprint" control-id="remote-worker-cert" help="Filled in by the connection code. By hand: the SHA-256 fingerprint of the worker's self-signed certificate, which it logs at startup. Empty for plain http, or for a certificate this device already trusts."
+      layout="stacked" label="Certificate fingerprint" control-id="remote-worker-cert" help="Filled in by the connection code. By hand: the SHA-256 fingerprint of the worker's self-signed certificate, which it logs at startup. Empty for a certificate this device already trusts."
       :save-state="certState" :save-error="certError">
       <input id="remote-worker-cert" :value="cert" class="settings-input w-full font-mono" placeholder="AB:CD:…" spellcheck="false" autocomplete="off" :disabled="!loaded" @input="onCertInput" @change="commitCert" />
     </SettingRow>
@@ -199,7 +194,7 @@ onMounted(() => onWebviewReady(() => { void load(); }));
         <button class="ui-card-btn" :disabled="!canTest" data-testid="remote-worker-test" @click="test">{{ testing ? "Testing…" : "Test connection" }}</button>
         <div v-if="testResult" class="text-xs space-y-1" role="status" data-testid="remote-worker-result">
           <template v-if="testResult.success">
-            <p style="color:var(--text-primary)">Connected to wLib {{ testResult.version }}{{ testResult.commit ? ` (${testResult.commit.slice(0, 12)})` : "" }}.</p>
+            <p style="color:var(--text-primary)">Connected to wLib {{ testResult.version }}.</p>
             <p v-if="testResult.build_note" style="color:var(--text-muted)" data-testid="remote-worker-build-note">The worker runs {{ testResult.build_note }}. They work together; update the worker when you can.</p>
             <p v-if="!enabled" style="color:var(--warning-text)" data-testid="remote-worker-off">Use the remote worker is off: installs, downloads and mods still run on this device. Turn it on above to use the worker.</p>
             <p v-if="testResult.library_folders_served?.length" style="color:var(--text-muted)">Installs on the NAS: {{ testResult.library_folders_served.join(", ") }}</p>

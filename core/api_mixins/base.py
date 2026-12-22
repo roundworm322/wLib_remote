@@ -1251,7 +1251,6 @@ class ApiBase:
         f95_url = str(after.get("f95_url") or "")
         lc_url = str(after.get("lc_url") or "")
         incoming_links = coerce_store_links(after.get("incoming_links"))
-        payload = after
         if after.get("torrent_source") is True:
             torrent_supervisor.release(archive_path, installed=True)
         # An installed download leaves "Ready to install".
@@ -1267,15 +1266,15 @@ class ApiBase:
         if game_id is None and lc_url and isinstance(installed_id, int):
             from core.database import update_game as update_game_row
 
-            completed = payload.get("thread_completed")
+            completed = after.get("thread_completed")
             if isinstance(completed, bool):
                 _ = update_game_row(installed_id, {"thread_completed": completed})
             from core.database import THREAD_STATES_AT_COLUMN, caller_thread_states
 
             states = caller_thread_states(
-                payload.get("thread_onhold"),
-                payload.get("thread_abandoned"),
-                payload.get("thread_states_seen_at"),
+                after.get("thread_onhold"),
+                after.get("thread_abandoned"),
+                after.get("thread_states_seen_at"),
                 has_f95=bool(f95_url),
             )
             if states is not None:
@@ -1350,7 +1349,6 @@ class ApiBase:
         from core.desktop_notify import send_notification
 
         _ = self._after_archive_install(result, entry.after)
-        self._refresh_synced_library()
         title = entry.title or "A game"
         send_notification(f"{title} is installed", "The install on the NAS is done.")
         self._post_ui_event(
@@ -2622,7 +2620,7 @@ class ApiBase:
     def _game_files_busy_reason(
         self, game_id: int, *, ignore_move: bool = False
     ) -> str | None:
-        """The uninstall or move that changes the game's folder, or None.
+        """The uninstall, move or NAS install that changes the game's folder, or None.
 
         Caller holds _status_lock. Takes no other Api lock, so the mod tool and
         save checks can call it while they hold their own locks.
@@ -2643,6 +2641,10 @@ class ApiBase:
             from core.game_mods import MODS_BUSY
 
             return MODS_BUSY
+        if self._nas_install_running(game_id):
+            return (
+                "This game is being updated on the NAS. Wait for the install to finish."
+            )
         return None
 
     def _mods_on_nas(self, game_id: object) -> bool:
@@ -2718,10 +2720,6 @@ class ApiBase:
             and self._archive_install_game_id == game_id
         ):
             return "This game is being updated. Wait for the install to finish."
-        if self._nas_install_running(game_id):
-            return (
-                "This game is being updated on the NAS. Wait for the install to finish."
-            )
         return None
 
     @staticmethod

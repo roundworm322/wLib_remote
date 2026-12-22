@@ -2584,24 +2584,17 @@ def extract_with_tool(
             memory_args: list[str] = []
             if budget is not None and threaded:
                 memory_args = unpack_memory.seven_zip_switches(version, budget)
-
-            def run(memory_args: list[str]) -> subprocess.CompletedProcess[str]:
-                return _run_extraction(
-                    tool,
-                    archive_path,
-                    staging_dir,
-                    cancel,
-                    env,
-                    meaningful=meaningful,
-                    entries=entries,
-                    password=password,
-                    memory_args=memory_args,
-                )
-
-            completed = run(memory_args)
-            if memory_args and completed.returncode == _SEVEN_ZIP_COMMAND_LINE_ERROR:
-                # A 7-Zip that does not know the memory switch: as before.
-                completed = run([])
+            completed = _run_extraction(
+                tool,
+                archive_path,
+                staging_dir,
+                cancel,
+                env,
+                meaningful=meaningful,
+                entries=entries,
+                password=password,
+                memory_args=memory_args,
+            )
     except unpack_memory.NotEnoughMemory as exc:
         raise ArchiveInstallError(
             f"Not enough memory to unpack this archive: {exc}. Free some memory,"
@@ -2902,7 +2895,7 @@ def _windows_long_path_error(exc: BaseException) -> str:
     )
 
 
-class _StagingHeartbeat:
+class StagingHeartbeat:
     """Keeps `<staging>.alive` fresh while an install uses the staging folder."""
 
     def __init__(self, staging: str) -> None:
@@ -2953,11 +2946,6 @@ class _StagingHeartbeat:
     def _remove_after_beat(self) -> None:
         self._thread.join()
         self._remove()
-
-
-# For the remote worker and core/remote/upload.py, which keep their own
-# staging folders alive.
-StagingHeartbeat = _StagingHeartbeat
 
 
 def _share_now(folder: str) -> float:
@@ -4459,7 +4447,6 @@ def _checked_install_source(
     """Check the archive (or torrent folder) to install.
 
     Returns the path to extract from, its volume set and its format.
-    `library_folders` None reads them from the database when needed.
     """
     archive_path = os.path.expanduser(str(archive_path or "").strip())
     if source_kind == "folder":
@@ -4782,7 +4769,7 @@ def place_files(
     workers = NETWORK_IO_WORKERS if network else 1
     _check_cancel(cancel)
     staging = create_staging_dir(library_folder)
-    heartbeat = _StagingHeartbeat(staging)
+    heartbeat = StagingHeartbeat(staging)
     staging_path = staging
     moved_from = ""
     # The wrapper folder that flattening removed, put back if a moved
@@ -5834,9 +5821,7 @@ def install_archive(
         placed,
         recorded,
         remove_old=remove_old,
-        delete_archive=delete_archive
-        and placed.source_kind != "folder"
-        and not in_torrent_area(placed.archive_path),
+        delete_archive=delete_archive and not in_torrent_area(placed.archive_path),
         progress_cb=progress_cb,
     )
     return install_result(placed, recorded, finished)

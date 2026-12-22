@@ -95,7 +95,7 @@ The Recipes section of the Mods tab applies, makes, imports, exports and deletes
 
 ## Games on a NAS
 
-`core/remote/mods.py` has the functions of `core/game_mods.py` and `core/game_mods_staging.py` under the same names. The bridge and the install recipes call those: each runs on the remote worker when it serves the game's folder, and is the local function otherwise (`on_worker(root)`). `worker/mods.py` runs them there. See [Remote Worker](remote-worker.md) and "Mods" in [worker/README.md](../worker/README.md). `get_game_mods()` returns `on_nas`.
+The bridge and the install recipes call every mod operation through `mod_operations()` (`core/mod_operations.py`). With a remote worker set up that is `WorkerModOperations` (`core/remote/mods.py`): each operation runs on the worker when it serves the game's folder, and is the local function otherwise (`on_worker(root)`). `worker/mods.py` runs them there. See [Remote Worker](remote-worker.md) and "Mods" in [worker/README.md](../worker/README.md). `get_game_mods()` returns `on_nas`.
 
 `hash_file()`, `detect_mod_root()` and `preview_folders()` take the game folder first, which decides where they run. `tidy()` is the repair and the deletion of left-over previews in one. At start, `recover_pending_changes()` leaves the worker's games to a background thread; its notices arrive with the `wlib-mod-notices` event.
 

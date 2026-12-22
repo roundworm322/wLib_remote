@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import errno
 import hashlib
 import json
 import logging
@@ -36,7 +35,13 @@ from urllib.parse import urlsplit
 
 from core.downloads import failures, seeding
 from core.downloads.hosts import buzzheavier, mega, pixeldrain
+from core.downloads.manager import (
+    MEGA_HOSTS,
+    _failure_text,  # pyright: ignore[reportPrivateUsage]
+    _Signals,  # pyright: ignore[reportPrivateUsage]
+)
 from core.downloads.pacing import SpeedLimiter
+from core.downloads.roots import WORKER_RECORDS
 from core.downloads.torrents import SeedPolicy, TorrentSupervisor
 from core.downloads.transfer import (
     DownloadError,
@@ -54,8 +59,6 @@ _log = logging.getLogger("wlib.worker")
 
 HOSTS = ("pixeldrain", "mega", "buzzheavier")
 RESUMABLE_HOSTS = ("pixeldrain", "buzzheavier")
-MEGA_HOSTS = ("mega.nz", "www.mega.nz", "mega.co.nz", "www.mega.co.nz")
-RECORDS = ".wlib-jobs"
 DEFAULT_ACTIVE = 2
 RETRY_DELAYS = (30.0, 120.0, 600.0)
 SPEED_WINDOW_SECONDS = 3.0
@@ -69,13 +72,6 @@ RUNNING = "running"
 PAUSED = "paused"
 DONE = "done"
 FAILED = "failed"
-
-
-@dataclass
-class _Signals:
-    cancel: threading.Event = field(default_factory=threading.Event)
-    pause: threading.Event = field(default_factory=threading.Event)
-    interrupt: threading.Event = field(default_factory=threading.Event)
 
 
 @dataclass
@@ -183,7 +179,7 @@ class Downloads:
         root = self._root(create=create)
         if root is None:
             return None
-        records = root / RECORDS
+        records = root / WORKER_RECORDS
         if create:
             records.mkdir(mode=0o700, exist_ok=True)
         return records
@@ -266,6 +262,13 @@ class Downloads:
 
     def listing(self) -> dict[str, object]:
         self.tick()
+        if self.config.downloads and self._root() is None:
+            # Not an empty list: the apps would drop their downloads.
+            raise JobError(
+                "The downloads folder is not available on the NAS.",
+                protocol.CODE_UNREACHABLE,
+                503,
+            )
         with self._lock:
             statuses = [self._status(job) for job in self._jobs.values()]
         return {"downloads": [s for s in statuses if s]}
@@ -518,7 +521,7 @@ class Downloads:
                 elif job.engine == "torrent" and self.torrents is not None:
                     status = self.torrents.status_for(job.id)
                     if status is None or (
-                        status.get("installed")
+                        (status.get("installed") or status.get("queue_removed"))
                         and status.get("seed_state") in ("", "ended")
                     ):
                         _ = self.torrents.discard(job.id)
@@ -654,14 +657,7 @@ class Downloads:
                 if job.state == RUNNING and not self._closing:
                     job.state = QUEUED
                 return
-            job.error = (
-                str(exc)
-                if isinstance(exc, DownloadError)
-                else "Not enough disk space for the download"
-                if isinstance(exc, OSError)
-                and exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1))
-                else "network error"
-            )
+            job.error = _failure_text(exc)
             if not isinstance(exc, DownloadError):
                 # The type only: a message could quote the file-host address.
                 _log.warning("Download %s failed: %s", job.id, type(exc).__name__)
@@ -728,6 +724,7 @@ class Downloads:
             "hint",
             "restarting",
             "installed",
+            "queue_removed",
             "payload_kind",
             "archive_path",
             "folder_path",
@@ -742,7 +739,8 @@ class Downloads:
             "state": state,
             "stage": stage,
             "retry_in": None,
-            "can_continue": True,
+            # Without it the .torrent never arrived whole: it is sent again.
+            "can_continue": stage != "failed" or bool(status.get("info_hash")),
         }
 
 

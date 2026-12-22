@@ -16,7 +16,6 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import sqlite3
 import threading
 import time
 import uuid
@@ -25,7 +24,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import cast, override
 
 from core import game_mods
-from core.archive_install import ArchiveInstallError
+from core.archive_install import ArchiveInstallError, ensure_free_space
 from core.archive_volumes import volume_set
 from core.game_mods import (
     Mod,
@@ -37,6 +36,7 @@ from core.game_mods import (
     RootCandidate,
     RootDetection,
 )
+from core.game_mods_staging import check_mod_folder
 from core.mod_operations import ModOperations
 from core.remote import settings as remote_settings
 from core.remote import protocol
@@ -45,8 +45,6 @@ from core.remote.share_cache import refresh_folders
 from core.remote.protocol import WorkerError, str_list
 
 _log = logging.getLogger(__name__)
-
-SETTING_MODS = "remote_worker_mods"
 
 # The worker's identity and folders are asked for again after this long.
 HELLO_SECONDS = 30.0
@@ -63,42 +61,25 @@ _hello_lock = threading.Lock()
 _hello: tuple[tuple[str, str], float, dict[str, object]] | None = None
 
 
-def enabled() -> bool:
-    """Whether this device has a worker set up and lets it change mods."""
-    from core.database import get_setting
-
-    try:
-        if (get_setting(SETTING_MODS) or "true") != "true":
-            return False
-    except (OSError, sqlite3.Error):
-        return False
-    return remote_settings.configured_client() is not None
-
-
 def _worker(root: str) -> WorkerClient | None:
     """The worker that changes the mods in `root`; None for this device.
 
     Raises ModError when the worker serves the folder but cannot be used now:
     changing the files from here could interleave with a change it runs."""
-    if not enabled():
+    client = remote_settings.configured_client()
+    if client is None:
         return None
     known = remote_settings.library_roots()
     if known is not None and not remote_settings.lexically_within(
         root, [*known, *remote_settings.folders_to_compare()]
     ):
         return None
-    client = remote_settings.configured_client()
-    if client is None:
-        return None
     try:
         info = _identity(client)
     except WorkerError as exc:
         if known is None:
             return None  # Never reached: it has never changed anything here.
-        raise ModError(
-            f"{exc} Mods of games on the NAS are changed there; "
-            + "you can turn that off in Settings, Remote worker."
-        ) from exc
+        raise ModError(f"Mods of games on the NAS are changed there: {exc}") from exc
     served = info.get("served_folders")
     folders = [str(f) for f in cast(list[object], served)] if served else []
     if protocol.within(root, folders, strictly=True):
@@ -366,7 +347,7 @@ class WorkerModOperations(ModOperations):
         known = remote_settings.library_roots()
         return (
             known is not None and remote_settings.lexically_within(root, known)
-        ) and enabled()
+        ) and remote_settings.set_up()
 
     # -- reading ----------------------------------------------------------
 
@@ -482,9 +463,11 @@ class WorkerModOperations(ModOperations):
         parts = (
             [str(p) for p in volumes.parts] if volumes is not None else [archive_path]
         )
+        total = sum(os.path.getsize(part) for part in parts)
+        ensure_free_space(root, total)
         with _Parcel(root, cancel, bytes_cb) as parcel:
             for part in parts:
-                parcel.copy(part, sum(os.path.getsize(p) for p in parts))
+                parcel.copy(part, total)
             sent = os.path.join(parcel.folder, os.path.basename(archive_path))
             return _stage(client, root, sent, password, cancel, bytes_cb)
 
@@ -501,7 +484,8 @@ class WorkerModOperations(ModOperations):
         source = os.path.abspath(os.path.expanduser(folder))
         if client is not None and _readable(source):
             return _stage(client, root, source, "", cancel, bytes_cb)
-        if client is not None and os.path.isdir(source):
+        if client is not None:
+            _ = check_mod_folder(root, source)
             with _Parcel(root, cancel, bytes_cb) as parcel:
                 packed = parcel.pack(source)
                 if packed is not None:

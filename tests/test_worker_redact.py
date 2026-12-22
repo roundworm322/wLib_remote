@@ -67,6 +67,20 @@ def test_arguments_are_redacted_whole(lines, message, args, expected):
     assert expected in text()
 
 
+def test_names_the_apps_code_logs_are_left_out():
+    formatter = redact.RedactingFormatter("%(message)s", redact.Redactor(ENV))
+
+    def text(name, message, *args):
+        record = logging.LogRecord(name, 20, "", 0, message, args, None)
+        return formatter.format(record)
+
+    line = text("wlib.archive", "Renamed %d in %s: %s", 2, "Game.zip", "G/a:b -> G/a_b")
+    assert line == "Renamed 2 in <name>: <name>"
+    assert text("core.game_mods", "%s with 7-Zip %s", "x.rpy", "21.06") == (
+        "<name> with 7-Zip 21.06"
+    )
+
+
 def test_free_text_is_searched_too(lines):
     logger, text = lines
     logger.error(

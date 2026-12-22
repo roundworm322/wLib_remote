@@ -389,7 +389,7 @@ class TorrentWorker:
 
 
 # A failure that says the held address is no good: the next start reads the thread again.
-_LINK_FAILURES = frozenset(
+LINK_FAILURES = frozenset(
     {
         failures.REMOVED,
         failures.CHECK_TIMEOUT,
@@ -493,7 +493,7 @@ class HostWorker:
         if not roots.is_available(self._root(job)):
             raise DownloadError(roots.MSG_ROOT_MISSING)
         self._ensure(job)
-        if job.previous_error in _LINK_FAILURES:
+        if job.previous_error in LINK_FAILURES:
             self._manager.drop_address(job.id)
             _ = job.source.pop("address", None)
         elif not self._manager.has_address(job.id):
@@ -579,7 +579,7 @@ class HostWorker:
         error = str(snapshot.get("error") or "")
         if (
             phase == PHASE_FAILED
-            and (code := failures.classify(error)) in _LINK_FAILURES
+            and (code := failures.classify(error)) in LINK_FAILURES
         ):
             had_address = bool(address or job.source.get("address"))
             _ = job.source.pop("address", None)

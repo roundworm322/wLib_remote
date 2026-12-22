@@ -30,6 +30,7 @@ from core.remote.connection import WorkerClient
 from core.remote.installs import install_archive_remote
 from core.remote.protocol import WorkerError
 from worker import jobs as worker_jobs
+from worker import pairing
 from worker.common import JobError, WorkerConfig
 from worker.jobs import JobManager
 from worker.server import WorkerServer
@@ -752,12 +753,13 @@ def worker_process(tmp_path, lib, inbox):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    token_file = tmp_path / "token"
-    token_file.write_text(TOKEN)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "token").write_text(TOKEN)
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = {
         "PATH": os.environ.get("PATH", ""),
-        "WLIB_WORKER_TOKEN_FILE": str(token_file),
+        "WLIB_WORKER_STATE": str(state),
         "WLIB_WORKER_FOLDERS": str(lib),
         "WLIB_WORKER_INBOX": str(inbox),
         "WLIB_WORKER_PORT": str(port),
@@ -776,12 +778,14 @@ def worker_process(tmp_path, lib, inbox):
         stderr=subprocess.STDOUT,
         text=True,
     )
-    url = f"http://127.0.0.1:{port}"
-    client = WorkerClient(url, TOKEN, timeout=2)
+    url = f"https://127.0.0.1:{port}"
+    cert = ""
     deadline = time.monotonic() + 15
     while True:
         try:
-            _ = client.hello()
+            if not cert and (state / "tls.pem").exists():
+                cert = pairing.pin(str(state / "tls.pem"))
+            _ = WorkerClient(url, TOKEN, timeout=2, cert_sha256=cert).hello()
             break
         except WorkerError:
             if proc.poll() is not None or time.monotonic() > deadline:
@@ -789,7 +793,7 @@ def worker_process(tmp_path, lib, inbox):
                 out = proc.communicate()[0]
                 raise AssertionError(f"the worker did not start:\n{out}") from None
             time.sleep(0.05)
-    yield url
+    yield url, cert
     proc.terminate()
     _ = proc.communicate(timeout=10)
 
@@ -798,7 +802,8 @@ def test_old_versions_are_deleted_on_the_worker(lib, worker_process, monkeypatch
     database.update_settings(
         {
             remote_settings.SETTING_ENABLED: "true",
-            remote_settings.SETTING_URL: worker_process,
+            remote_settings.SETTING_URL: worker_process[0],
+            remote_settings.SETTING_CERT: worker_process[1],
             remote_settings.SETTING_TOKEN: TOKEN,
         }
     )
@@ -1282,3 +1287,98 @@ def test_a_proxy_without_its_worker_counts_as_unreachable(answer):
         with pytest.raises(WorkerError) as caught:
             _ = client.hello()
     assert caught.value.code == protocol.CODE_UNREACHABLE
+
+
+# -- saved installs and the folders they need ---------------------------------
+
+
+def test_an_install_below_a_served_folder_survives_a_restart(tmp_path):
+    """The worker may serve a share whose library is a folder inside it."""
+    share = tmp_path / "share"
+    library, inbox = share / "games", tmp_path / "inbox"
+    library.mkdir(parents=True)
+    inbox.mkdir()
+    config = WorkerConfig(folders=[str(share)], inbox=[str(inbox)])
+    jobs = JobManager(config)
+    job = jobs.start_place(_place_body(_zip(inbox / "g.zip", ENTRIES), library))
+    _ = _wait(jobs, job.id, {protocol.STATE_PLACED})
+    restarted = JobManager(config)
+    restarted.load()
+    assert restarted.status(job.id)["state"] == protocol.STATE_PLACED
+    assert restarted._jobs[job.id].folder == os.path.realpath(library)
+
+
+def test_a_saved_install_waits_for_the_folder_of_its_archive(lib, inbox):
+    body = _place_body(_zip(inbox / "g.zip", ENTRIES), lib, password="")
+    record = {"id": "c" * 32, "folder": os.path.realpath(lib), "state": "placing"}
+    _write_record(lib, {**record, "stage": "extracting", "body": body})
+    away = inbox.with_name("away")
+    inbox.rename(away)
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    jobs.load()
+    with pytest.raises(JobError) as caught:
+        _ = jobs.status("c" * 32)
+    assert caught.value.code == protocol.CODE_UNREACHABLE
+    away.rename(inbox)
+    jobs.expire()
+    _ = _wait(jobs, "c" * 32, {protocol.STATE_PLACED})
+
+
+def test_torrents_are_loaded_before_saved_installs(lib, inbox, monkeypatch):
+    body = _place_body(_zip(inbox / "g.zip", ENTRIES), lib, password="")
+    record = {"id": "d" * 32, "folder": os.path.realpath(lib), "state": "placing"}
+    _write_record(lib, {**record, "stage": "extracting", "body": body})
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    order = []
+    started = jobs.downloads.install_started
+    monkeypatch.setattr(jobs.downloads, "tick", lambda: order.append("tick"))
+    monkeypatch.setattr(
+        jobs.downloads,
+        "install_started",
+        lambda path: (order.append("install"), started(path)),
+    )
+    jobs.load()
+    assert order[:2] == ["tick", "install"]
+    _ = _wait(jobs, "d" * 32, {protocol.STATE_PLACED})
+
+
+def test_a_failed_handshake_leaves_no_timer(lib, tmp_path):
+    import socket
+
+    from worker.main import tls_context
+
+    found = pairing.from_environment({"WLIB_WORKER_STATE": str(tmp_path / "state")})
+    context, _pin = tls_context(found.cert, found.key)
+    jobs = JobManager(WorkerConfig(folders=[str(lib)]))
+    server = WorkerServer(("127.0.0.1", 0), token=TOKEN, jobs=jobs, tls=context)
+    thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+    thread.start()
+    try:
+        before = threading.active_count()
+        for _ in range(5):
+            with socket.create_connection(server.server_address[:2], 5) as conn:
+                conn.sendall(b"GET / HTTP/1.1\r\n\r\n")
+                while conn.recv(100):
+                    pass
+        deadline = time.monotonic() + 5
+        while threading.active_count() > before and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert threading.active_count() <= before
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
+def test_the_worker_listens_on_ipv6(lib):
+    import socket
+
+    if not socket.has_ipv6:
+        pytest.skip("no IPv6")
+    jobs = JobManager(WorkerConfig(folders=[str(lib)]))
+    try:
+        server = WorkerServer(("::1", 0), token=TOKEN, jobs=jobs)
+    except OSError as exc:
+        pytest.skip(f"no IPv6 loopback: {exc}")
+    server.server_close()
+    assert server.address_family == socket.AF_INET6

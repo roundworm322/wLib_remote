@@ -73,6 +73,8 @@ class WorkerServer(ThreadingHTTPServer):
         self._slots: threading.BoundedSemaphore = threading.BoundedSemaphore(
             MAX_CONNECTIONS
         )
+        if ":" in address[0]:
+            self.address_family: int = socket.AF_INET6
         super().__init__(address, _Handler)
         self.tls: bool = tls is not None
         if tls is not None:
@@ -181,8 +183,10 @@ class _Handler(BaseHTTPRequestHandler):
         if isinstance(connection, ssl.SSLSocket):
             connection.settimeout(self.timeout)
             self._arm()
-            connection.do_handshake()
-            self._disarm()
+            try:
+                connection.do_handshake()
+            finally:
+                self._disarm()
         super().setup()
 
     @override

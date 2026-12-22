@@ -37,7 +37,7 @@ class Finder(Protocol):
 
 _lock = threading.Lock()
 # What the worker answered, for as long as the folder is the same mount.
-_found: dict[tuple[object, ...], str | None] = {}
+_found: dict[tuple[object, ...], str] = {}
 
 
 # --- translating -------------------------------------------------------------
@@ -107,6 +107,12 @@ class View:
     pairs: Pairs
 
 
+def forget() -> None:
+    """Compare every folder again: the settings or the worker's changed."""
+    with _lock:
+        _found.clear()
+
+
 def _locate(client: Finder, folder: str, served: Sequence[str]) -> str | None:
     """What the worker calls `folder`; "" when it does not have it, None when
     this device cannot put a marker there (a read-only share)."""
@@ -124,18 +130,17 @@ def _locate(client: Finder, folder: str, served: Sequence[str]) -> str | None:
         with open(marker, "x"):
             pass
     except OSError:
-        found = None
-    else:
+        return None
+    try:
+        found = client.locate(name)
+    except WorkerError as exc:
+        _log.info("The worker did not look for a library folder: %s", exc)
+        return None
+    finally:
         try:
-            found = client.locate(name)
-        except WorkerError as exc:
-            _log.info("The worker did not look for a library folder: %s", exc)
-            return None
-        finally:
-            try:
-                os.remove(marker)
-            except OSError as exc:
-                _log.warning("Could not delete a marker file: %s", exc.strerror)
+            os.remove(marker)
+        except OSError as exc:
+            _log.warning("Could not delete a marker file: %s", exc.strerror)
     with _lock:
         _found[key] = found
     return found

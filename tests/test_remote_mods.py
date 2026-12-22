@@ -83,16 +83,6 @@ def test_a_game_on_this_device_never_goes_to_the_worker(nas, tmp_path):
     assert jobs.ops == []
 
 
-def test_the_setting_keeps_mods_on_this_device(nas, tmp_path):
-    api, library, jobs = nas
-    assert api.save_remote_worker({"mods": False})["mods"] is False
-    game_id, root = _install(library)
-    _ = _add(api, game_id, tmp_path, {"game/script.rpy": "mod"}, enable=True)
-    assert _read(root, "game/script.rpy") == "mod"
-    assert api.get_game_mods(game_id)["on_nas"] is False
-    assert jobs.ops == []
-
-
 def test_an_archive_in_the_inbox_is_read_where_it_is(nas, tmp_path, monkeypatch):
     api, library, jobs = nas
     game_id, root = _install(library)
@@ -123,7 +113,7 @@ def test_a_worker_that_is_away_changes_nothing_here(env, tmp_path, monkeypatch):
     assert api.set_game_mod_enabled(game_id, mod_id, True)["success"]
     result = _wait(api, game_id)
     assert result["success"] is False
-    assert "Settings" in result["error"]
+    assert "are changed there" in result["error"]
     assert _read(root, "game/script.rpy") == "game script"
     # The list still opens, and a change in progress there is left alone.
     gm.write_journal(root, gm.Journal("abc", [gm.Op("mkdir", "", "game/new")]))
@@ -385,3 +375,12 @@ def test_a_worker_restarted_during_a_change_may_have_finished_it(
     monkeypatch.setattr(WorkerClient, "mods_status", restarted)
     with pytest.raises(remote_mods.LostWorker):
         _ = remote_mods.OPERATIONS.set_enabled(root, game_id, mod_id, True)
+
+
+def test_a_mod_folder_around_the_game_is_refused_before_it_is_sent(nas, monkeypatch):
+    _api, library, _jobs = nas
+    _game_id, root = _install(library)
+    monkeypatch.setattr(remote_mods, "_readable", lambda _path: False)
+    with pytest.raises(gm.ModError, match="outside the game folder"):
+        _ = remote_mods.OPERATIONS.stage_folder(root, str(library.parent))
+    assert not os.path.exists(os.path.join(root, ".wlib-mods", "staging"))

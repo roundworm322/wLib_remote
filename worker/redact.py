@@ -36,6 +36,8 @@ _CODE = re.compile(r"wlib-worker:[A-Za-z0-9_-]+")
 _MAGNET = re.compile(r"""magnet:\?[^\s"'<>]*""", re.IGNORECASE)
 _URL = re.compile(r"""\b((?:https?|wss?|ftp)://[^\s/"'<>?#]+)([^\s"'<>]*)""", re.I)
 _QUOTED = re.compile(r"""(['"])(/(?:(?!\1)[^\n])*)\1""")
+# A file name or relative path among the arguments of a log call.
+_NAME = re.compile(r"[\\/]|\.[A-Za-z]\w{0,4}$")
 _HOME = re.compile(r"(?<![\w./-])(/home|/Users)/[^/\s'\"]+")
 _IPV4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])")
 # The end of a path in an exception's text, where no quotes mark it.
@@ -133,19 +135,20 @@ class Redactor:
                 return f"{label}/{_ELLIPSIS}"
         return "<path>"
 
-    def arg(self, value: object) -> object:
-        """One argument of a log call, redacted before it goes into the message."""
+    def arg(self, value: object, names: bool = False) -> object:
+        """One argument of a log call, redacted before it goes into the message;
+        with `names` also file names and relative paths."""
         if isinstance(value, os.PathLike):
             value = os.fspath(value)
         if isinstance(value, tuple):
             items: tuple[object, ...] = value  # pyright: ignore[reportUnknownVariableType]
-            return tuple(self.arg(item) for item in items)
+            return tuple(self.arg(item, names) for item in items)
         if not isinstance(value, str):
             return value
         if _ip(value) != value:
             return "<ip>"
         if not value.startswith("/") or "\n" in value:
-            return value
+            return "<name>" if names and _NAME.search(value) else value
         # A list of folders (", ".join), unless one folder's name has ", /".
         parts = value.split(", ")
         if len(parts) > 1 and all(p.startswith("/") for p in parts):
@@ -185,10 +188,12 @@ class RedactingFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         copy = logging.makeLogRecord(record.__dict__)
         args = copy.args
+        # The app's own code logs archive entries and mod files by name.
+        names = record.name.startswith(("core.", "wlib.archive"))
         if isinstance(args, tuple):
-            copy.args = tuple(self._redactor.arg(a) for a in args)
+            copy.args = tuple(self._redactor.arg(a, names) for a in args)
         elif isinstance(args, Mapping):
-            copy.args = {k: self._redactor.arg(v) for k, v in args.items()}
+            copy.args = {k: self._redactor.arg(v, names) for k, v in args.items()}
         # Another handler may have cached the traceback unredacted.
         copy.exc_text = None
         return self._redactor.text(super().format(copy))

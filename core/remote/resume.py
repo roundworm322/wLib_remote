@@ -16,7 +16,12 @@ import logging
 import threading
 from collections.abc import Callable
 
-from core.archive_install import ArchiveInstallError
+from core.archive_install import (
+    ArchiveInstallError,
+    PlacedInstall,
+    RecordedInstall,
+    install_result,
+)
 from core.remote import connection as remote_connection
 from core.remote import installs as remote_installs
 from core.remote import settings as remote_settings
@@ -101,6 +106,8 @@ def _loop() -> None:
 
 def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) -> bool:
     """Move one install on as far as it goes now; True while it is running."""
+    if entry.shares:
+        client.shares = tuple((here, there) for here, there in entry.shares)
     try:
         status = client.status(entry.job)
     except WorkerError as exc:
@@ -114,6 +121,8 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
                     "The NAS did not get this install (wLib or the network "
                     + "stopped as it was sent). Install it again.",
                 )
+            elif entry.phase == pending.PHASE_RECORDED:
+                _cleaned_up_or_not(entry)
             elif not entry.reported:
                 _failed(
                     entry,
@@ -146,8 +155,18 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
                 entry.title,
                 status.get("error"),
             )
+            _cleaned_up_or_not(entry)
         else:
             _failed(entry, str(status.get("error") or "The install did not finish."))
+        return False
+    if entry.cancelled and entry.phase == pending.PHASE_PLACING:
+        # The cancel came too late to stop it; nothing is recorded yet.
+        try:
+            _ = client.undo(entry.job, False, "", None)
+        except WorkerError as exc:
+            _log.info("Could not undo %s yet: %s", entry.title, exc)
+        else:
+            pending.remove(entry.job)
         return False
     try:
         result = remote_installs.complete_install(
@@ -162,12 +181,28 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
         # The database write failed; record_install() undid the files.
         _failed(entry, str(exc) or type(exc).__name__)
         return False
+    _installed(entry, result)
+    return False
+
+
+def _cleaned_up_or_not(entry: pending.PendingInstall) -> None:
+    """The game is in the library, however the worker's clean-up ended."""
+    _installed(
+        entry,
+        install_result(
+            PlacedInstall.from_json(entry.placed or {}),
+            RecordedInstall.from_json(entry.recorded or {}),
+            {},
+        ),
+    )
+
+
+def _installed(entry: pending.PendingInstall, result: dict[str, object]) -> None:
     if on_installed is not None and not entry.reported:
         try:
             on_installed(entry, result)
         except Exception:
             _log.exception("After-install steps for %s failed", entry.title)
-    return False
 
 
 def _failed(entry: pending.PendingInstall, message: str) -> None:

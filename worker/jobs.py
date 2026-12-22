@@ -108,7 +108,10 @@ _LATE_STAGES = frozenset({"moving into place", "updating library"})
 @dataclass
 class Job:
     id: str
+    # The library folder it installs into, and where its record is kept: in
+    # the served folder that holds it, which load() reads.
     folder: str
+    records: str
     state: str = protocol.STATE_PLACING
     stage: str = ""
     done: int = 0
@@ -247,7 +250,7 @@ class JobManager:
         job_id = optional_text(body, "id") or uuid.uuid4().hex
         if not _JOB_ID_RE.fullmatch(job_id):
             raise JobError("The install id is not valid.", protocol.CODE_BAD_REQUEST)
-        job = Job(id=job_id, folder=folder, body=dict(body))
+        job = Job(job_id, folder, self._records(folder), body=dict(body))
         job.upload = request.upload
         with self._lock:
             if job_id in self._jobs:
@@ -741,10 +744,9 @@ class JobManager:
                 record["placed"] = job.placed.to_json()
                 carry = job.placed.mod_carry
                 record["carry"] = carry and dataclasses.asdict(carry)
-        folder = os.path.join(job.folder, STATE_DIR, INSTALLS_DIR)
-        path = os.path.join(folder, f"{job.id}.json")
+        path = os.path.join(job.records, f"{job.id}.json")
         try:
-            os.makedirs(folder, mode=0o700, exist_ok=True)
+            os.makedirs(job.records, mode=0o700, exist_ok=True)
             temp = f"{path}.tmp"
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -754,22 +756,29 @@ class JobManager:
             # The install itself goes on; only a restart would lose it.
             _log.error("Could not save job %s: %s", job.id, exc)
 
+    def _records(self, folder: str) -> str:
+        root = next((f for f in self.config.folders if within(folder, [f])), folder)
+        return os.path.join(protocol.real(root), STATE_DIR, INSTALLS_DIR)
+
     def load(self) -> None:
         """Take up the saved jobs of each library folder once it is there. First
         called when the worker has its port: no other worker runs them then."""
-        for folder in self.config.served():
-            real = protocol.real(folder)
-            if real in self._loaded:
-                continue
-            self._load_folder(real)
-            self._loaded.add(real)
+        fresh = {protocol.real(f) for f in self.config.served()} - self._loaded
+        if fresh:
+            # An install that starts again asks which files a torrent seeds.
+            self.downloads.tick()
+        for real in sorted(fresh):
+            if self._load_folder(real):
+                self._loaded.add(real)
 
-    def _load_folder(self, real: str) -> None:
-        records = os.path.join(real, STATE_DIR, INSTALLS_DIR)
+    def _load_folder(self, real: str) -> bool:
+        """False when a saved job has to wait for another folder."""
+        records = self._records(real)
         try:
             names = sorted(os.listdir(records))
         except OSError:
-            return
+            return True
+        complete = True
         for name in names:
             if not name.endswith(".json"):
                 continue
@@ -781,14 +790,30 @@ class JobManager:
                 _log.error("Could not read the saved job %s: %s", path, exc)
                 continue
             if isinstance(record, Mapping):
-                self._resume(cast(Mapping[str, object], record), real)
+                saved = cast(Mapping[str, object], record)
+                if self._waits(saved):
+                    complete = False
+                else:
+                    self._resume(saved, real)
+        return complete
 
-    def _resume(self, record: Mapping[str, object], folder: str) -> None:
+    def _waits(self, record: Mapping[str, object]) -> bool:
+        """Whether a saved job needs a configured folder that is not there yet."""
+        body = protocol.as_dict(record.get("body")) or {}
+        context = InstallContext.from_json(protocol.as_dict(body.get("context")) or {})
+        needed = [str(body.get("archive_path") or ""), *context.exe_paths]
+        away = self.config.unavailable()
+        return any(within(path, away) for path in needed)
+
+    def _resume(self, record: Mapping[str, object], root: str) -> None:
         """Take a saved job up again after a worker restart."""
         job_id = str(record.get("id") or "")
         if not job_id or job_id in self._jobs:
             return
-        job = Job(id=job_id, folder=folder)
+        folder = str(record.get("folder") or "")
+        if not within(folder, [root]):
+            folder = root
+        job = Job(job_id, folder, self._records(root))
         job.state = str(record.get("state") or "")
         job.stage = str(record.get("stage") or "")
         job.recording = record.get("recording") is True
@@ -905,9 +930,8 @@ def _upload_name_ok(upload: str, real_folder: str) -> bool:
 
 
 def _remove_record(job: Job) -> None:
-    path = os.path.join(job.folder, STATE_DIR, INSTALLS_DIR, f"{job.id}.json")
     try:
-        os.remove(path)
+        os.remove(os.path.join(job.records, f"{job.id}.json"))
     except OSError:
         pass
 

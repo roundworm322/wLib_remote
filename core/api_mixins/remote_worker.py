@@ -14,7 +14,7 @@ from core.api_mixins.base import ApiBase
 from core.remote import connection as remote_connection
 from core.remote import installs as remote_installs
 from core.remote import settings as remote_settings
-from core.remote import mods as remote_mods
+from core.remote import shares
 from core.remote import storage as remote_storage
 from core.remote.share_cache import slow_close_mounts
 from core.remote.protocol import (
@@ -59,7 +59,6 @@ class RemoteWorkerMixin(ApiBase):
             token = get_setting(remote_settings.SETTING_TOKEN) or ""
             cert = get_setting(remote_settings.SETTING_CERT) or ""
             downloads = get_setting(remote_settings.SETTING_DOWNLOADS) or "true"
-            mods = get_setting(remote_mods.SETTING_MODS) or "true"
             background_local = (
                 get_setting(remote_settings.SETTING_BACKGROUND_LOCAL) or "false"
             )
@@ -69,7 +68,6 @@ class RemoteWorkerMixin(ApiBase):
             "success": True,
             "enabled": enabled,
             "downloads": downloads == "true",
-            "mods": mods == "true",
             "background_local": background_local == "true",
             "url": url,
             "token_set": bool(token),
@@ -77,7 +75,7 @@ class RemoteWorkerMixin(ApiBase):
         }
 
     def save_remote_worker(self, options: object = None) -> dict[str, object]:
-        """Save {"enabled"?, "downloads"?, "mods"?, "background_local"?, "url"?, "token"?,
+        """Save {"enabled"?, "downloads"?, "background_local"?, "url"?, "token"?,
         "clear_token"?, "cert_sha256"?, "code"?}; others stay as they are.
 
         "code": a connection code (worker/pairing.py), which sets the token,
@@ -155,7 +153,6 @@ class RemoteWorkerMixin(ApiBase):
             }
         for name, key in (
             ("downloads", remote_settings.SETTING_DOWNLOADS),
-            ("mods", remote_mods.SETTING_MODS),
             ("background_local", remote_settings.SETTING_BACKGROUND_LOCAL),
         ):
             if name in payload:
@@ -176,6 +173,7 @@ class RemoteWorkerMixin(ApiBase):
             return {"success": False, "error": str(exc)}
         remote_storage.reset()
         remote_settings.forget_set_up()
+        shares.forget()
         # Installs that waited while the worker was turned off go on.
         self._resume_nas_installs()
         return self.get_remote_worker()
@@ -219,6 +217,12 @@ class RemoteWorkerMixin(ApiBase):
             client = remote_connection.WorkerClient(
                 url, token, timeout=10, cert_sha256=cert
             )
+            same = url == saved_url and clean_fingerprint(cert) == (
+                get_setting(remote_settings.SETTING_CERT) or ""
+            )
+            if same:
+                client.shares = remote_settings.known_shares()
+            shares.forget()
             info = remote_settings.seen_from_here(client, client.hello())
         except WorkerError as exc:
             result: dict[str, object] = {
@@ -231,9 +235,7 @@ class RemoteWorkerMixin(ApiBase):
                 # never trusted without the user entering it.
                 result["fingerprint"] = remote_connection.presented_fingerprint(url)
             return result
-        if url == saved_url and clean_fingerprint(cert) == (
-            get_setting(remote_settings.SETTING_CERT) or ""
-        ):
+        if same:
             # Only what the saved settings reach is remembered.
             remote_settings.remember_folders(info)
         served = str_list(info.get("served_folders"))
@@ -263,7 +265,6 @@ class RemoteWorkerMixin(ApiBase):
             "version": str(info.get("version") or ""),
             # Another wLib version: it works, the user may update.
             "build_note": build_note(info),
-            "commit": str(info.get("commit") or ""),
             "served_folders": served,
             "unavailable_folders": unavailable,
             # Folders the worker cannot create files in (it runs as another uid).

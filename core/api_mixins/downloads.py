@@ -1157,7 +1157,8 @@ class DownloadsMixin(ApiBase):
                 in_torrents and torrent_supervisor.is_seeding_path(archive_path)
             )
             or (on_worker or {}).get("torrent_seeding") is True,
-            "downloaded_by_wlib": downloaded_by_wlib,
+            "downloaded_by_wlib": downloaded_by_wlib
+            or (on_worker or {}).get("downloaded") is True,
             "browser_file": browser_file,
             # Read by the remote worker: this device does not see the file.
             "on_nas": on_worker is not None,

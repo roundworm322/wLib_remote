@@ -129,6 +129,7 @@ const continueInBackground = async () => {
   phase.value = "ready";
   installStage.value = "";
   installCancellable.value = false;
+  emit("installed", archive.value.trim());
   isOpen.value = false;
   try {
     // The backend adds a desktop notification when the install ends; an

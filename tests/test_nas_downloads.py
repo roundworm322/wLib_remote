@@ -33,7 +33,8 @@ from core.remote.connection import WorkerClient
 from core.remote.installs import install_archive_remote
 from core.remote.protocol import WorkerError
 from worker.common import JobError, WorkerConfig
-from worker.downloads import RECORDS, Downloads
+from core.downloads.roots import WORKER_RECORDS as RECORDS
+from worker.downloads import Downloads
 from worker.jobs import JobManager
 from worker.server import WorkerServer
 
@@ -754,3 +755,78 @@ def test_removing_a_download_while_its_link_is_read_leaves_nothing(nas):
     assert nas.all() == []
     assert [p.name for p in nas.folder.iterdir() if not p.name.startswith(".")] == []
     assert list((nas.folder / RECORDS).glob("*.json")) == []
+
+
+def test_a_worker_whose_downloads_folder_is_away_keeps_the_rows(nas):
+    """After a restart with a share not mounted yet, the list is not empty but
+    unknown: an empty one would drop every row of the open apps."""
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == READY)
+    nas.stop()
+    away = nas.temp.with_name("away")
+    nas.temp.rename(away)
+    nas.start()
+    device.sync()
+    assert device.rows() == [job]
+    away.rename(nas.temp)
+    device.until(lambda: job.state == READY and not device.nas._error)
+
+
+def test_a_removal_the_worker_did_not_hear_brings_the_row_back(nas, monkeypatch):
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == READY)
+    act = WorkerClient.download_action
+
+    def away(*_args):
+        raise WorkerError("away", "worker_unreachable")
+
+    monkeypatch.setattr(WorkerClient, "download_action", away)
+    assert device.queue.remove(job.id)
+    device.until(device.rows)
+    monkeypatch.setattr(WorkerClient, "download_action", act)
+    assert device.queue.remove(device.rows()[0].id)
+    device.until(lambda: not nas.all() and not device.rows())
+
+
+def test_a_device_leaves_a_workers_downloads_folder_alone(nas, tmp_path):
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == READY)
+    assert not roots.is_available(nas.folder)
+    error = roots.validate_folder_for_save(str(nas.temp), [])[2]
+    assert "remote worker" in error
+    assert nas.client().inspect_archive(str(job.details["archive_path"]), "")[
+        "downloaded"
+    ]
+
+
+def test_a_torrent_that_never_arrived_is_sent_again(nas, monkeypatch):
+    device = Device(nas)
+    fetched = []
+    monkeypatch.setattr(device.nas, "prepare", lambda job, _: fetched.append(job.id))
+    monkeypatch.setattr(
+        device.nas, "_act", lambda job_id, action, **_: fetched.append(action)
+    )
+    job = device.add(engine="torrent")
+    fetched.clear()
+    for can_continue in (False, True):
+        device.nas._items[job.id] = {
+            "engine": "torrent",
+            "state": "failed",
+            "can_continue": can_continue,
+        }
+        device.nas.start(job)
+    assert fetched == [job.id, "resume"]
+
+
+@pytest.mark.parametrize("mark", ["installed", "queue_removed"])
+def test_a_torrent_that_only_seeds_leaves_the_lists(nas, mark, monkeypatch):
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == READY)
+    item = {**nas.all()[0], mark: True, "seed_state": "seeding"}
+    listed = {"downloads": [item, {**item, "id": "other"}]}
+    monkeypatch.setattr(WorkerClient, "downloads", lambda _self: listed)
+    device.until(lambda: not device.rows())

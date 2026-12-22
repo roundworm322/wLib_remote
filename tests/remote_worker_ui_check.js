@@ -51,14 +51,11 @@ async page => {
     await page.getByTestId('remote-worker-result').waitFor();
     check(await page.getByTestId('remote-worker-off').count() === 0, 'the note goes once the worker is on');
 
-    for (const [id, key] of [['remote-worker-downloads', 'downloads'], ['remote-worker-mods', 'mods']]) {
-      await page.waitForFunction(id => !document.getElementById(id).disabled, id);
-      await track(id).click();
-      await waitSaved(key, false);
-      check(!await page.locator(`#${id}`).isChecked(), `a click on the ${key} track turns it off`);
-      await track(id).click();
-      await waitSaved(key, true);
-    }
+    await track('remote-worker-downloads').click();
+    await waitSaved('downloads', false);
+    check(!await page.locator('#remote-worker-downloads').isChecked(), 'a click on the downloads track turns it off');
+    await track('remote-worker-downloads').click();
+    await waitSaved('downloads', true);
     check((await saved()).enabled === true, 'the settings end as they began');
     check(await page.getByTestId('remote-worker-archive-gap').count() === 0, 'a worker with every tool shows no gap');
 

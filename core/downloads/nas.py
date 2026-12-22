@@ -34,6 +34,7 @@ from core.downloads.queue import (
     QueueJob,
     WorkerState,
 )
+from core.downloads.workers import LINK_FAILURES
 from core.remote.protocol import as_int
 
 ACTIVE_POLL_SECONDS = 1.0
@@ -43,20 +44,6 @@ IDLE_STOP_SECONDS = 30.0
 MSG_UNREACHABLE = "The NAS does not answer; the download goes on there"
 MSG_OFF = "The remote worker is turned off in Settings"
 
-# Failures that a new link can fix; retrying them reads the thread again.
-_LINK_FAILURES = frozenset(
-    {
-        failures.REMOVED,
-        failures.CHECK_TIMEOUT,
-        failures.EXTENSION,
-        failures.NEEDS_BROWSER,
-        failures.PERMISSION,
-        failures.MIRROR_GONE,
-        failures.CHALLENGE,
-        failures.INVALID,
-        failures.SIGN_IN,
-    }
-)
 _PHASES = {
     "queued": PHASE_PREPARED,
     "running": PHASE_RUNNING,
@@ -111,6 +98,11 @@ def _items(value: object) -> dict[str, dict[str, object]]:
         for item in cast(list[object], value)
         if isinstance(item, dict)
     }
+
+
+def _left(item: Mapping[str, object]) -> bool:
+    """Whether a torrent is only listed until it stops seeding."""
+    return bool(item.get("installed") or item.get("queue_removed"))
 
 
 @final
@@ -220,6 +212,9 @@ class NasWorker:
                 _ = self._pending.pop(job_id, None)
                 if failed:
                     self._error = failed
+                    if action == "remove":
+                        # Still there: its row comes back, to remove it again.
+                        self._known.discard(job_id)
                 elif status.get("state") == "removed":
                     _ = self._items.pop(job_id, None)
                 elif status:
@@ -347,7 +342,11 @@ class NasWorker:
         if (held is None and not job.source.get("sent")) or (
             held is not None
             and held.get("state") == "failed"
-            and job.previous_error in _LINK_FAILURES
+            and (
+                job.previous_error in LINK_FAILURES
+                # A torrent that failed before its folder was made.
+                or (held.get("engine") == "torrent" and not held.get("can_continue"))
+            )
         ):
             self.prepare(job, None)
             return
@@ -384,6 +383,8 @@ class NasWorker:
             return local
         with self._lock:
             item = self._items.get(job.id)
+            if item is not None and _left(item):
+                item = None
             pending = self._pending.get(job.id, "")
             # A list asked for before the hand-over cannot hold the download.
             listed = self._listed_at > self._sent_at.get(job.id, 0.0)
@@ -468,7 +469,7 @@ class NasWorker:
                 for job_id, item in self._items.items()
                 if job_id not in claimed
                 and job_id not in self._known
-                and not item.get("installed")
+                and not _left(item)
             ]
         found: list[QueueJob] = []
         for item in items:

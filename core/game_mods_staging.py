@@ -87,14 +87,8 @@ def stage_archive(
     return staged_id
 
 
-def stage_folder(
-    root: str,
-    folder: str,
-    *,
-    cancel: threading.Event | None = None,
-    bytes_cb: Callable[[int, int], None] | None = None,
-) -> str:
-    """Copy a mod folder into `.wlib-mods/staging/<id>/`. The source is not changed."""
+def check_mod_folder(root: str, folder: str) -> tuple[str, int]:
+    """The mod folder's full path and its size, when it can be added to `root`."""
     folder = os.path.abspath(os.path.expanduser(folder))
     if not os.path.isdir(folder):
         raise ModError("The mod folder was not found.")
@@ -104,6 +98,18 @@ def stage_folder(
         raise ModError("Choose a mod folder outside the game folder.")
     total = tree_bytes(folder)
     ensure_free_space(root, total)
+    return folder, total
+
+
+def stage_folder(
+    root: str,
+    folder: str,
+    *,
+    cancel: threading.Event | None = None,
+    bytes_cb: Callable[[int, int], None] | None = None,
+) -> str:
+    """Copy a mod folder into `.wlib-mods/staging/<id>/`. The source is not changed."""
+    folder, total = check_mod_folder(root, folder)
     staged_id = new_mod_id()
     staging = staging_dir(root, staged_id)
     os.makedirs(staging)

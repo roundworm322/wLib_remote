@@ -199,3 +199,20 @@ def test_an_unanswered_question_changes_nothing(tmp_path):
     assert with_network.other == [str(here)]
     assert shares._found == {}
     assert os.listdir(here) == ["Game"]
+
+
+def test_a_folder_that_could_not_be_written_is_tried_again(tmp_path, monkeypatch):
+    here = _games(tmp_path / "Games")
+    finder = _Finder({"/library": here})
+
+    def look():
+        return shares.look(finder, served=["/library"], away=[], library=[str(here)])
+
+    monkeypatch.setattr(shares, "MARKER_PREFIX", "no/such/folder/")
+    assert look().pairs == ()
+    monkeypatch.undo()
+    assert look().served == [str(here)]
+    # After a change in Settings, or a new test, every folder is asked again.
+    shares.forget()
+    _ = look()
+    assert finder.asked == 2

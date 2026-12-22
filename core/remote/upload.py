@@ -40,6 +40,7 @@ from core.archive_install import (
     cleanup_staging_dir,
     create_staging_dir,
     ensure_free_space,
+    is_network_filesystem,
 )
 from core.archive_volumes import volume_set
 from core.remote.protocol import as_dict, str_list, within
@@ -93,7 +94,14 @@ def parts_to_copy(
         # The worker installs its own torrents' folders, not this device's.
         own = str((as_dict(info.get("downloads")) or {}).get("folder") or "")
         return [] if within(archive_path, [own]) else None
-    if within(archive_path, [*served, *str_list(info.get("inbox"))]):
+    # A file on this device's own disk is not the worker's, though its path can
+    # be the same as an inbox folder there.
+    own_disk = (
+        is_network_filesystem(library_folder)
+        and os.path.exists(archive_path)
+        and not is_network_filesystem(archive_path)
+    )
+    if not own_disk and within(archive_path, [*served, *str_list(info.get("inbox"))]):
         return []
     if not os.path.isfile(archive_path):
         return None
