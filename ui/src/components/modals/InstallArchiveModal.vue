@@ -506,8 +506,9 @@ const checkWorker = async () => {
   try {
     const settings = await api.getRemoteWorker();
     workerEnabled.value = Boolean(settings?.success && settings.enabled);
+    backgroundLocal.value = settings?.background_local === true;
   } catch {
-    workerEnabled.value = false;
+    workerEnabled.value = backgroundLocal.value = false;
   }
 };
 
@@ -673,10 +674,6 @@ const install = async (exeRelpath = "") => {
   launchCandidates.value = [];
   installStage.value = "starting";
   installOnWorker.value = false;
-  void api.getRemoteWorker().then(
-    (settings) => { backgroundLocal.value = settings?.background_local === true; },
-    () => { backgroundLocal.value = false; },
-  );
   installDone.value = installTotal.value = 0;
   installCancellable.value = true;
   cancelRequested.value = false;

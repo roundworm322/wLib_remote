@@ -18,9 +18,11 @@ import threading
 from collections.abc import Mapping
 from typing import cast
 
-from core.remote import protocol
 from core.remote.protocol import within
-from worker.common import JobError, WorkerConfig
+from worker.common import (
+    WorkerConfig,
+    bad_request,
+)
 
 _log = logging.getLogger("wlib.worker")
 
@@ -58,7 +60,7 @@ class Installed:
         stays as it is: an older copy on another device never wins."""
         raw = body.get("games")
         if not isinstance(raw, list) or len(cast(list[object], raw)) > MAX_GAMES:
-            raise JobError("games must be a list.", protocol.CODE_BAD_REQUEST)
+            raise bad_request("games must be a list.")
         replace = body.get("replace") is True
         added = 0
         with self._lock:

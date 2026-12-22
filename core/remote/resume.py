@@ -113,22 +113,22 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
     except WorkerError as exc:
         if exc.code != protocol.CODE_NOT_FOUND:
             _note(entry.job, {**progress(entry.job), "waiting": True})
-        if exc.code == protocol.CODE_NOT_FOUND:
-            pending.remove(entry.job)
-            if not entry.sent:
-                _failed(
-                    entry,
-                    "The NAS did not get this install (wLib or the network "
-                    + "stopped as it was sent). Install it again.",
-                )
-            elif entry.phase == pending.PHASE_RECORDED:
-                _cleaned_up_or_not(entry)
-            elif not entry.reported:
-                _failed(
-                    entry,
-                    "The NAS no longer has this install (it was restarted"
-                    + " without its records, or the install ended long ago).",
-                )
+            return False
+        pending.remove(entry.job)
+        if not entry.sent:
+            _failed(
+                entry,
+                "The NAS did not get this install (wLib or the network "
+                + "stopped as it was sent). Install it again.",
+            )
+        elif entry.phase == pending.PHASE_RECORDED:
+            _cleaned_up_or_not(entry)
+        else:
+            _failed(
+                entry,
+                "The NAS no longer has this install (it was restarted"
+                + " without its records, or the install ended long ago).",
+            )
         return False
     state = str(status.get("state") or "")
     _note(
@@ -149,7 +149,7 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
         return True
     if state in (protocol.STATE_FAILED, protocol.STATE_UNDONE):
         pending.remove(entry.job)
-        if entry.phase == pending.PHASE_RECORDED or entry.reported:
+        if entry.phase == pending.PHASE_RECORDED:
             _log.warning(
                 "The NAS could not clean up after %s: %s",
                 entry.title,
@@ -173,6 +173,7 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
             client, entry, status, background=True
         )
     except remote_installs.RetryLater:
+        _note(entry.job, {**progress(entry.job), "waiting": True})
         return False
     except ArchiveInstallError as exc:
         _failed(entry, str(exc))

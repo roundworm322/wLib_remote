@@ -33,6 +33,11 @@ def bad_request(message: str) -> JobError:
     return JobError(message, protocol.CODE_BAD_REQUEST)
 
 
+def refused(message: str) -> JobError:
+    """A path outside the folders this worker serves."""
+    return JobError(message, protocol.CODE_PATH_REFUSED, 403)
+
+
 def text(body: Mapping[str, object], key: str) -> str:
     """A required string."""
     value = body.get(key)

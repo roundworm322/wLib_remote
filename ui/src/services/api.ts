@@ -971,8 +971,6 @@ export interface DownloadJobDetails {
   /** "", "awaiting_answer", "seeding" or "ended". */
   seed_state?: string;
   archive_path?: string;
-  /** The device that handed a NAS download over. */
-  device?: string;
   folder_path?: string;
   payload_kind?: "archive" | "folder" | "";
   installed?: boolean;

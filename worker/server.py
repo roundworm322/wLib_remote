@@ -76,16 +76,20 @@ class WorkerServer(ThreadingHTTPServer):
         if ":" in address[0]:
             self.address_family: int = socket.AF_INET6
         super().__init__(address, _Handler)
-        self.tls: bool = tls is not None
         if tls is not None:
             # The handshake runs in the connection's own thread (see
             # _Handler.setup), so a slow client cannot hold up accept().
             self.socket: socket.socket = tls.wrap_socket(
                 self.socket, server_side=True, do_handshake_on_connect=False
             )
+
+    @override
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        # Not before: main() takes up the saved installs first.
         threading.Thread(
             target=self._expire_loop, name="expire-jobs", daemon=True
         ).start()
+        super().serve_forever(poll_interval)
 
     def _expire_loop(self) -> None:
         while not self._stop_expiry.wait(EXPIRE_EVERY_SECONDS):
@@ -205,9 +209,8 @@ class _Handler(BaseHTTPRequestHandler):
     @override
     def log_message(self, format: str, *args: object) -> None:
         # Method and path only (the default also logs nothing from the body).
-        # The apps read the download list every second: not worth a line.
-        polling = self.command == "GET" and self.path == "/v1/downloads"
-        level = logging.DEBUG if polling else logging.INFO
+        # The apps ask how far things are every second: not worth a line.
+        level = logging.DEBUG if self.command == "GET" else logging.INFO
         _log.log(level, "%s %s", self.address_string(), format % args)
 
     def _send(self, status: int, payload: dict[str, object]) -> None:
@@ -239,12 +242,12 @@ class _Handler(BaseHTTPRequestHandler):
             )
         return ok
 
-    def _body(self, limit: int) -> dict[str, object] | None:
+    def _body(self) -> dict[str, object] | None:
         try:
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
             length = -1
-        if length < 0 or length > limit:
+        if length < 0 or length > protocol.MAX_BODY_BYTES:
             self._fail(413, "The request body is too large.", protocol.CODE_BAD_REQUEST)
             self.close_connection = True
             return None
@@ -270,10 +273,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._authorized():
             return
-        downloads = _segments(self.path) == ["v1", "downloads"]
-        body = self._body(
-            protocol.MAX_TORRENT_BODY_BYTES if downloads else protocol.MAX_BODY_BYTES
-        )
+        body = self._body()
         if body is not None:
             self._dispatch("POST", body)
 

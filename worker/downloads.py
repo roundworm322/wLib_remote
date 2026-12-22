@@ -53,7 +53,13 @@ from core.downloads.transfer import (
 )
 from core.remote import protocol
 from core.remote.protocol import within
-from worker.common import JobError, WorkerConfig, bad_request, mapping, optional_text
+from worker.common import (
+    JobError,
+    WorkerConfig,
+    bad_request,
+    mapping,
+    optional_text,
+)
 
 _log = logging.getLogger("wlib.worker")
 
@@ -85,7 +91,6 @@ class Download:
     game: dict[str, str] = field(default_factory=dict)
     # The app's own description of the download (build, mirror, password).
     source: dict[str, object] = field(default_factory=dict)
-    device: str = ""
     created: float = 0.0
     # File hosts only, from here on. The address is kept in the private record.
     url: str = ""
@@ -115,7 +120,6 @@ class Download:
         "host",
         "game",
         "source",
-        "device",
         "created",
         "url",
         "share_url",
@@ -278,7 +282,7 @@ class Downloads:
         newer link when one is given."""
         job_id = _text(body, "id", 64)
         if not _ID_RE.fullmatch(job_id):
-            raise JobError("id is not a download id.", protocol.CODE_BAD_REQUEST)
+            raise bad_request("id is not a download id.")
         root = self._root(create=True)
         if root is None:
             raise JobError(
@@ -294,27 +298,23 @@ class Downloads:
             host=_text(body, "host", 32),
             game=game,
             source=dict(mapping(body, "source")),
-            device=_text(body, "device", 128),
             created=time.time(),
         )
         if job.engine == "torrent":
             return self._submit_torrent(job, body, root)
         if job.engine != "host":
-            raise JobError("Unknown download kind.", protocol.CODE_BAD_REQUEST)
+            raise bad_request("Unknown download kind.")
         job.url = _text(body, "url")
         job.share_url = _text(body, "share_url")
         job.user_agent = _text(body, "user_agent", 512)
         job.pixeldrain_api_key = _text(body, "pixeldrain_api_key", 256)
         job.mega_session = _text(body, "mega_session", 4096)
         if job.host not in HOSTS or _host_of(job.url) != job.host:
-            raise JobError(
-                "The worker downloads Pixeldrain, MEGA and Buzzheavier links only.",
-                protocol.CODE_BAD_REQUEST,
+            raise bad_request(
+                "The worker downloads Pixeldrain, MEGA and Buzzheavier links only."
             )
         if job.host == "buzzheavier" and not buzzheavier.matches(job.share_url):
-            raise JobError(
-                "share_url must be the Buzzheavier page.", protocol.CODE_BAD_REQUEST
-            )
+            raise bad_request("share_url must be the Buzzheavier page.")
         with self._lock:
             old = self._jobs.get(job_id)
             if old is not None:
@@ -339,18 +339,15 @@ class Downloads:
         self, job: Download, body: Mapping[str, object], root: Path
     ) -> dict[str, object]:
         if self.torrents is None:
-            raise JobError(
-                "Torrent downloads are unavailable on this worker.",
-                protocol.CODE_BAD_REQUEST,
-            )
+            raise bad_request("Torrent downloads are unavailable on this worker.")
         try:
             data = base64.b64decode(
-                _text(body, "torrent", protocol.MAX_TORRENT_BODY_BYTES), validate=True
+                _text(body, "torrent", protocol.MAX_BODY_BYTES), validate=True
             )
         except (binascii.Error, ValueError):
             data = b""
         if not data.startswith(b"d"):
-            raise JobError("torrent is not a torrent.", protocol.CODE_BAD_REQUEST)
+            raise bad_request("torrent is not a torrent.")
         seed = mapping(body, "seed")
         mode = str(seed.get("mode") or "")
         policy = SeedPolicy(
@@ -382,7 +379,7 @@ class Downloads:
                 )
             except DownloadError as exc:
                 self._forget(job)
-                raise JobError(str(exc), protocol.CODE_BAD_REQUEST) from exc
+                raise bad_request(str(exc)) from exc
             self._jobs[job.id] = job
             _log.info("Download %s added (torrent)", job.id)
             return self._status(job) or {}
@@ -430,6 +427,8 @@ class Downloads:
                     409,
                 )
         elif action == "remove":
+            # An open question about seeding would keep the files for good.
+            _ = engine.answer_seed(job.id, False)
             _ = engine.remove(job.id)
             status = engine.status_for(job.id)
             if status is None or not status.get("queue_removed"):
@@ -682,7 +681,6 @@ class Downloads:
             "host": job.host,
             "game": job.game,
             "source": job.source,
-            "device": job.device,
             "created": job.created,
             "archive_path": "",
             "folder_path": "",
@@ -698,9 +696,6 @@ class Downloads:
             "total": job.total,
             "speed": job.speed if job.state == RUNNING else 0.0,
             "error": job.error,
-            "retry_in": max(0, int(job.retry_at - self._clock()))
-            if job.state == QUEUED and job.retry_at
-            else None,
             "can_continue": job.host in RESUMABLE_HOSTS,
             "archive_path": str(root / job.archive) if root and job.archive else "",
         }
@@ -713,8 +708,8 @@ class Downloads:
             return None
         stage = str(status.get("stage") or "")
         state = {"paused": PAUSED, "done": DONE, "failed": FAILED}.get(stage, RUNNING)
-        if status.get("auto_paused"):
-            state = FAILED
+        if status.get("auto_paused") or (stage == "paused" and status.get("error")):
+            state = FAILED  # no room to go on
         keep = (
             "peers",
             "upload_speed",
@@ -738,7 +733,6 @@ class Downloads:
             **{key: status.get(key) for key in keep},
             "state": state,
             "stage": stage,
-            "retry_in": None,
             # Without it the .torrent never arrived whole: it is sent again.
             "can_continue": stage != "failed" or bool(status.get("info_hash")),
         }

@@ -45,6 +45,7 @@ def serving(folders, inbox=(), monkeypatch=None):
             ),
         }
     )
+    remote_settings.forget_set_up()
     jobs.server = server
     try:
         yield jobs
@@ -53,3 +54,4 @@ def serving(folders, inbox=(), monkeypatch=None):
         server.server_close()
         thread.join(5)
         remote_mods._forget_identity()
+        remote_settings.forget_set_up()

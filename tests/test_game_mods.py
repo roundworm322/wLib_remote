@@ -4,6 +4,7 @@
 import json
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -607,3 +608,18 @@ def test_changes_file_is_in_the_data_folder():
         os.path.join(get_data_dir(), gm.CHANGES_FILE), encoding="utf-8"
     ) as handle:
         assert json.load(handle) == {"changes": [{"game_id": 1, "root": "/x"}]}
+
+
+@pytest.mark.parametrize("path", ["../../out.txt", "/etc/x", "a//b", "a/./b"])
+def test_a_list_or_record_that_leaves_the_game_folder_is_refused(tmp_path, path):
+    root = str(tmp_path)
+    folder = tmp_path / gm.MODS_DIR
+    folder.mkdir()
+    listed = {"format": 1, "deployed": [{"path": path, "mod": "m", "rel": "x"}]}
+    (folder / gm.STATE_FILE).write_text(json.dumps(listed))
+    with pytest.raises(gm.ModStateDamaged):
+        gm.read_state(root)
+    record = {"change": "c", "ops": [{"kind": "move", "src": path, "dst": "x"}]}
+    Path(gm.journal_path(root)).write_text(json.dumps(record))
+    with pytest.raises(gm.ModStateDamaged):
+        gm.read_journal(root)

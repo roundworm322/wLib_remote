@@ -512,22 +512,13 @@ class WorkerModOperations(ModOperations):
 
     @override
     def build_preview(
-        self,
-        game_root: str,
-        staged_id: str,
-        mod_root: str,
-        target: str,
-        state: ModState,
+        self, root: str, staged_id: str, mod_root: str, target: str
     ) -> Preview:
-        client = _worker(game_root)
+        client = _worker(root)
         if client is None:
-            return super().build_preview(game_root, staged_id, mod_root, target, state)
-        result = _run(
-            client,
-            game_root,
-            "preview",
-            {"staged_id": staged_id, "mod_root": mod_root, "target": target},
-        )
+            return super().build_preview(root, staged_id, mod_root, target)
+        args = {"staged_id": staged_id, "mod_root": mod_root, "target": target}
+        result = _run(client, root, "preview", args)
         preview = cast(dict[str, object], result.get("preview"))
         return Preview(**preview)  # pyright: ignore[reportArgumentType]
 

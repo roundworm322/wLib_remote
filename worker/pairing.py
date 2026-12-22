@@ -381,14 +381,14 @@ def log_code(environ: Mapping[str, str], found: Secrets) -> None:
         _log.info(
             "Connection code: logged once the address is fixed; or %s.", print_hint()
         )
-    elif allowed and shown is not None and container:
+    elif allowed:
         _log.info(
-            "Connection code: logged at the first start of this container;"
-            + " %s. Recreating the container logs it again.",
+            "Connection code: logged at the first start%s; %s.",
+            " of this container (recreating it logs the code again)"
+            if container
+            else "",
             print_hint(),
         )
-    elif allowed and shown is not None:
-        _log.info("Connection code: logged at the first start; %s.", print_hint())
     else:
         _log.info("Connection code: %s.", print_hint())
 

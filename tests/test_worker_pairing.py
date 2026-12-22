@@ -248,7 +248,7 @@ def test_the_code_is_logged_again_in_a_new_container(tmp_path, caplog, monkeypat
     caplog.clear()
     pairing.log_code(environ, pairing.from_environment(environ))
     assert "wlib-worker:" not in caplog.text
-    assert "Recreating the container logs it again" in caplog.text
+    assert "recreating it logs the code again" in caplog.text
     caplog.clear()
     second = "/var/lib/docker/containers/bbb/hostname"
     monkeypatch.setattr(pairing, "container_identity", lambda: second)

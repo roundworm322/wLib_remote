@@ -297,12 +297,12 @@ async function startExtra(build: UpdateBuild, mirror: UpdateMirror, browser: boo
   setExtraStatus(build, {state: 'busy'});
   const status = await settleExtraStart(browser
     ? api.openModDownloadInBrowser(current.id, mirror.link_id)
-    : api.startModDownload(current.id, mirror.link_id));
+    : api.startModDownload(current.id, mirror.link_id, null, nasChoice.value === false ? false : null));
   if (status.state === 'added') {
     downloads.refresh();
     const message = browser
       ? `wLib will look for the mod ${build.label} for ${current.title} when you return.`
-      : addedNotice(current.title, !!downloads.queue.value?.settings?.download_pause_while_playing && downloads.runningGames.value.includes(current.id));
+      : addedNotice(current.title, !onNas.value && !!downloads.queue.value?.settings?.download_pause_while_playing && downloads.runningGames.value.includes(current.id));
     notify(message, 'success', '', {label: 'Open Downloads', run: () => { void router.push('/downloads'); }});
   }
   if (session === pickerSession) setExtraStatus(build, status);
@@ -652,7 +652,7 @@ async function copyArchivePassword() {
         <button type="button" class="mirror site-option" :class="{ selected: onNas }" :aria-pressed="onNas" :disabled="busy || exporting" @click="nasChoice = true">The NAS</button>
         <button type="button" class="mirror site-option" :class="{ selected: !onNas }" :aria-pressed="!onNas" :disabled="busy || exporting" @click="nasChoice = false">This device</button>
         <span class="basis-full text-xs" style="color: var(--text-muted)" data-testid="download-place-help">{{ onNas
-          ? "The NAS downloads it into its downloads folder, also while this device is off, and a torrent seeds there. Install it with From NAS."
+          ? "The NAS downloads it into its downloads folder, also while this device is off, and a torrent seeds there. Install it from Downloads when it is ready."
           : "This device downloads it into its own download folder, and a torrent seeds here while wLib runs." }}</span>
       </div>
       <div v-else-if="nasUnavailable && !loading && primaryAction === 'download'" class="px-6 py-3 text-sm" style="border-top: 1px solid var(--border); color: var(--text-secondary)" role="status" data-testid="download-place-unavailable">

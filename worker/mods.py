@@ -30,6 +30,7 @@ from worker.common import (
     bad_request,
     flag,
     integer,
+    refused,
     text,
     texts,
 )
@@ -78,27 +79,6 @@ class _Op:
         if self.error is not None:
             status.update(self.error)
         return status
-
-
-def _inside(rel: str) -> bool:
-    return bool(rel) and all(part not in ("", ".", "..") for part in rel.split("/"))
-
-
-def check_state(state: ModState) -> None:
-    """Refuse a mod list whose paths leave the game folder. wLib never writes
-    one, but a program on any device can write to the share."""
-    paths = [*state.originals.values(), *state.created_dirs]
-    for mod in state.mods:
-        paths.extend(mod.files)
-        if mod.target:
-            paths.append(mod.target)
-    for item in state.deployed.values():
-        paths.extend((item.path, item.rel, item.mod))
-    if not all(_inside(path) for path in paths):
-        raise game_mods.ModStateDamaged(
-            "The mod list of this game names files outside the game folder. "
-            + "It was not changed."
-        )
 
 
 def changed_folders(before: ModState, after: ModState) -> list[str]:
@@ -170,10 +150,8 @@ class ModJobs:
         if not within(root, self._config.served(), strictly=True) or not os.path.isdir(
             root
         ):
-            raise JobError(
-                "The game folder is not in a library folder this worker serves.",
-                protocol.CODE_PATH_REFUSED,
-                403,
+            raise refused(
+                "The game folder is not in a library folder this worker serves."
             )
         real = protocol.real(root)
         with self._lock:
@@ -294,11 +272,7 @@ class ModJobs:
             if volumes is not None:
                 parts = [str(part) for part in volumes.parts]
         if not self._config.readable(parts):
-            raise JobError(
-                "The mod is not in a folder this worker can read.",
-                protocol.CODE_PATH_REFUSED,
-                403,
-            )
+            raise refused("The mod is not in a folder this worker can read.")
         return path
 
     def _hash(self, op: _Op) -> dict[str, object]:
@@ -360,7 +334,7 @@ class ModJobs:
         return {"folders": []}
 
     def _tidy(self, op: _Op) -> dict[str, object]:
-        recovered = self._recover(op.root)
+        recovered = game_mods.recover_root(op.root)
         keep, asking = set(texts(op.args, "keep")), text(op.args, "session")
         with self._lock:
             made = dict(self._staged)
@@ -404,26 +378,10 @@ class ModJobs:
 
     # -- changing mods ----------------------------------------------------
 
-    def _recover(self, root: str) -> bool | None:
-        """game_mods.recover_root() for a journal whose paths stay inside."""
-        journal = game_mods.read_journal(root)
-        if journal is None:
-            return None
-        if not re.fullmatch(r"[0-9a-f]*", journal.change) or not all(
-            _inside(op.dst) and (op.kind == "mkdir" or _inside(op.src))
-            for op in journal.ops
-        ):
-            raise game_mods.ModStateDamaged(
-                "The mod change record of this game is damaged. It was not used."
-            )
-        return game_mods.recover_root(root)
-
     def _ready(self, op: _Op) -> ModState:
         """The mod list before a change, after repairing an unfinished one."""
-        _ = self._recover(op.root)
-        state = game_mods.read_state(op.root)
-        check_state(state)
-        return state
+        _ = game_mods.recover_root(op.root)
+        return game_mods.read_state(op.root)
 
     def _changed(
         self, op: _Op, change: Callable[[ModState], object]

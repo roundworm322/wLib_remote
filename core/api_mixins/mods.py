@@ -347,9 +347,7 @@ class ModsMixin(ApiBase):
             best = detection.best
             preview = (
                 preview_payload(
-                    ops.build_preview(
-                        root, staged_id, best.root, best.target, ops.read_state(root)
-                    )
+                    ops.build_preview(root, staged_id, best.root, best.target)
                 )
                 if best is not None
                 else None
@@ -414,9 +412,7 @@ class ModsMixin(ApiBase):
                 "error": "Choose the mod folder and the target folder.",
             }
         try:
-            preview = ops.build_preview(
-                root, staged[0], mod_root, target, ops.read_state(root)
-            )
+            preview = ops.build_preview(root, staged[0], mod_root, target)
         except (ModError, OSError) as exc:
             return self._mod_error(exc)
         return {"success": True, "preview": preview_payload(preview)}

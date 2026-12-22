@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -1382,3 +1383,101 @@ def test_the_worker_listens_on_ipv6(lib):
         pytest.skip(f"no IPv6 loopback: {exc}")
     server.server_close()
     assert server.address_family == socket.AF_INET6
+
+
+def test_the_copied_archive_of_a_waiting_install_is_kept(tmp_path):
+    """An update that waits for the locked folder of the old version."""
+    one, two = tmp_path / "one", tmp_path / "two"
+    one.mkdir()
+    upload = one / (ai.UPLOAD_PREFIX + "a" * 12)
+    upload.mkdir()
+    body = {
+        **_place_body(_zip(upload / "g.zip", ENTRIES), one, password=""),
+        "upload": str(upload),
+    }
+    body["context"] = {
+        "library_folders": [str(one)],
+        "game": {"exe_path": str(two / "G/g.sh")},
+    }
+    alive = str(upload) + ai.STAGING_ALIVE_SUFFIX
+    Path(alive).touch()
+    os.utime(alive, (1, 1))
+    _write_record(
+        one,
+        {
+            "id": "e" * 32,
+            "folder": os.path.realpath(one),
+            "state": "placing",
+            "stage": "extracting",
+            "upload": str(upload),
+            "body": body,
+        },
+    )
+    jobs = JobManager(WorkerConfig(folders=[str(one), str(two)], inbox=[]))
+    jobs.load()
+    jobs.expire()
+    assert (upload / "g.zip").is_file()
+
+
+def test_a_restarted_install_removes_what_it_unpacked_before(lib, inbox, monkeypatch):
+    job_id = "f" * 32
+    own, other = (
+        Path(ai.create_staging_dir(str(lib), ai.STAGING_PREFIX + name))
+        for name in (job_id, "")
+    )
+    (own / "half.bin").write_bytes(b"x")
+    body = _place_body(_zip(inbox / "g.zip", ENTRIES), lib, password="")
+    record = {"id": job_id, "folder": os.path.realpath(lib), "state": "placing"}
+    _write_record(lib, {**record, "stage": "extracting", "body": body})
+    room = []
+    monkeypatch.setattr(
+        ai, "ensure_free_space", lambda *_a: room.append((own.exists(), other.exists()))
+    )
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    jobs.load()
+    _ = _wait(jobs, job_id, {protocol.STATE_PLACED})
+    assert room[0] == (False, True)  # Another live install's folder stays.
+
+
+def test_a_protected_install_stopped_while_moving_says_to_look(lib, inbox):
+    body = _place_body(_zip(inbox / "g.zip", ENTRIES), lib, password="")
+    record = {"id": "a" * 32, "folder": os.path.realpath(lib), "state": "placing"}
+    record.update(stage="moving into place", protected=True, body=body)
+    _write_record(lib, record)
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    jobs.load()
+    assert "Check" in str(jobs.status("a" * 32)["error"])
+
+
+def test_nothing_is_expired_before_the_worker_serves(lib, monkeypatch):
+    """main() takes up the saved installs between the two."""
+    monkeypatch.setattr("worker.server.EXPIRE_EVERY_SECONDS", 0.01)
+    jobs = JobManager(WorkerConfig(folders=[str(lib)]))
+    ran = threading.Event()
+    monkeypatch.setattr(jobs, "expire", ran.set)
+    server = WorkerServer(("127.0.0.1", 0), token=TOKEN, jobs=jobs)
+    try:
+        assert not ran.wait(0.1)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        assert ran.wait(5)
+        server.shutdown()
+    finally:
+        server.server_close()
+
+
+def test_a_library_of_thousands_of_games_fits_in_a_request(lib, inbox):
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    server = WorkerServer(("127.0.0.1", 0), token=TOKEN, jobs=jobs)
+    threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+    try:
+        host, port = server.server_address[:2]
+        body = _place_body(_zip(inbox / "g.zip", ENTRIES), lib)
+        body["id"] = "b" * 32
+        body["context"]["other_paths"] = [
+            "/x/" + "\u3042" * 200 + str(n) for n in range(2000)
+        ]
+        _ = WorkerClient(f"http://{host}:{port}", TOKEN).start_place(body)
+        _ = _wait(jobs, "b" * 32, {protocol.STATE_PLACED})
+    finally:
+        server.shutdown()
+        server.server_close()

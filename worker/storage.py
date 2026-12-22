@@ -19,7 +19,12 @@ from collections.abc import Callable, Mapping
 
 from core.remote import protocol
 from core.remote.protocol import within
-from worker.common import JobError, WorkerConfig
+from worker.common import (
+    JobError,
+    WorkerConfig,
+    bad_request,
+    refused,
+)
 
 # The app waits up to 600 seconds for an answer (core/remote/storage.py).
 LIMIT_SECONDS = 540.0
@@ -52,11 +57,7 @@ class Measures:
 
         path = body.get("path")
         if not isinstance(path, str) or not within(path, self._config.archive_roots()):
-            raise JobError(
-                f"{path} is not in a folder this worker serves.",
-                protocol.CODE_PATH_REFUSED,
-                403,
-            )
+            raise refused(f"{path} is not in a folder this worker serves.")
         measure_id = _id(body, "id")
         scan_id = _id(body, "scan")
         cancel = threading.Event()
@@ -123,5 +124,5 @@ def _id(body: Mapping[str, object], key: str) -> str:
     if value is None or value == "":
         return ""
     if not isinstance(value, str) or not _ID_RE.fullmatch(value):
-        raise JobError(f"{key} is not valid.", protocol.CODE_BAD_REQUEST)
+        raise bad_request(f"{key} is not valid.")
     return value

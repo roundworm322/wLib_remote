@@ -14,7 +14,7 @@ import logging
 import os
 import threading
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol, cast
 
@@ -58,19 +58,24 @@ def _tail(path: str, folder: str, sep: str) -> str | None:
     return None
 
 
-def _translate(value: object, pairs: Sequence[tuple[str, str]], seps: str) -> object:
+def _renamed(path: str, pairs: Sequence[tuple[str, str]], seps: str) -> str | None:
+    for old, new in pairs:
+        tail = _tail(path, old, seps[0])
+        if tail is not None:
+            tail = tail.replace(seps[0], seps[1])
+            return new.rstrip(seps[1]) + seps[1] + tail if tail else new
+    return None
+
+
+def _translate(value: object, rename: Callable[[str], str | None]) -> object:
     if isinstance(value, str):
-        for old, new in pairs:
-            tail = _tail(value, old, seps[0])
-            if tail is not None:
-                tail = tail.replace(seps[0], seps[1])
-                return new.rstrip(seps[1]) + seps[1] + tail if tail else new
-        return value
+        found = rename(value)
+        return value if found is None else found
     if isinstance(value, Mapping):
         items = cast(Mapping[object, object], value).items()
-        return {key: _translate(item, pairs, seps) for key, item in items}
+        return {key: _translate(item, rename) for key, item in items}
     if isinstance(value, list | tuple):
-        return [_translate(i, pairs, seps) for i in cast(Sequence[object], value)]
+        return [_translate(item, rename) for item in cast(Sequence[object], value)]
     return value
 
 
@@ -79,18 +84,26 @@ def _longest_first(pairs: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
 
 
 def to_worker(value: object, pairs: Pairs, sep: str = os.sep) -> object:
-    """This device's paths in `value` as the worker names them."""
-    if all(here == there for here, there in pairs):
-        return value
-    return _translate(value, _longest_first(pairs), sep + "/")
+    """This device's paths in `value` as the worker names them, also those
+    that reach its folders through a link (or a mapped drive's UNC path)."""
+    resolved = [(os.path.realpath(here), there) for here, there in pairs]
+    known = _longest_first([*pairs, *resolved])
+
+    def rename(path: str) -> str | None:
+        found = _renamed(path, known, sep + "/")
+        if found is None and sep == os.sep and os.path.isabs(path):
+            found = _renamed(os.path.realpath(path), known, sep + "/")
+        return found
+
+    return _translate(value, rename)
 
 
 def from_worker(value: object, pairs: Pairs, sep: str = os.sep) -> object:
     """The worker's paths in `value` as this device names them."""
     if all(here == there for here, there in pairs):
         return value
-    back = [(there, here) for here, there in pairs]
-    return _translate(value, _longest_first(back), "/" + sep)
+    back = _longest_first((there, here) for here, there in pairs)
+    return _translate(value, lambda path: _renamed(path, back, "/" + sep))
 
 
 # --- finding out -------------------------------------------------------------

@@ -106,10 +106,14 @@ def test_a_background_install_is_listed_while_it_runs(api, tmp_path, monkeypatch
     assert api.get_background_installs()["installs"] == []
 
 
-def test_nas_installs_are_listed_with_what_is_known(api):
+def test_nas_installs_are_listed_with_what_is_known(api, monkeypatch):
     pending.save(pending.PendingInstall(job="a" * 32, title="Saga", game_id=7))
     resume._note("a" * 32, {"stage": "extracting", "done": 3, "total": 9})
     try:
+        # Nothing follows them once the worker is turned off.
+        monkeypatch.setattr("core.remote.settings.set_up", lambda: False)
+        assert api.get_background_installs()["installs"] == []
+        monkeypatch.setattr("core.remote.settings.set_up", lambda: True)
         installs = api.get_background_installs()["installs"]
     finally:
         pending.remove("a" * 32)
@@ -127,7 +131,8 @@ def test_nas_installs_are_listed_with_what_is_known(api):
     ]
 
 
-def test_the_dialogs_own_nas_install_is_not_listed_twice(api):
+def test_the_dialogs_own_nas_install_is_not_listed_twice(api, monkeypatch):
+    monkeypatch.setattr("core.remote.settings.set_up", lambda: True)
     pending.save(pending.PendingInstall(job="b" * 32, title="Saga"))
     assert pending.claim("b" * 32)
     api._archive_install_thread = threading.get_ident()

@@ -216,3 +216,22 @@ def test_a_folder_that_could_not_be_written_is_tried_again(tmp_path, monkeypatch
     shares.forget()
     _ = look()
     assert finder.asked == 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need rights on Windows")
+def test_a_path_through_a_link_is_named_as_the_worker_does(tmp_path):
+    share = tmp_path / "mnt" / "games"
+    (share / "Game").mkdir(parents=True)
+    (tmp_path / "nas").symlink_to(tmp_path / "mnt")
+    linked = tmp_path / "nas" / "games"
+    pairs = ((str(share), "/volume1"),)
+    assert (
+        shares.to_worker(str(linked / "Game" / "g.sh"), pairs) == "/volume1/Game/g.sh"
+    )
+    # The library folder itself set up through the link, the game's resolved.
+    pairs = ((str(linked), "/volume1"),)
+    assert shares.to_worker(str(share / "Game"), pairs) == "/volume1/Game"
+    assert shares.to_worker(str(tmp_path / "other"), pairs) == str(tmp_path / "other")
+    # Also when both name the folder alike.
+    pairs = ((str(share), str(share)),)
+    assert shares.to_worker(str(linked / "Game"), pairs) == str(share / "Game")

@@ -60,7 +60,6 @@ class PendingInstall:
     # An archive on this device that was copied to the NAS for the install:
     # its parts, deleted here after a successful install when asked.
     originals: list[str] = field(default_factory=list)
-    delete_originals: bool = False
     reported: bool = False
     # False until the worker answered the request: an entry is saved before
     # it, so a crash never leaves a job this device does not know.
@@ -89,8 +88,10 @@ class PendingInstall:
             after=as_dict(data.get("after")) or {},
             placed=as_dict(data.get("placed")),
             recorded=as_dict(data.get("recorded")),
-            originals=str_list(data.get("originals"), keep_empty=True),
-            delete_originals=data.get("delete_originals") is True,
+            # 1.3.2 and older also listed the ones to keep, with False here.
+            originals=str_list(data.get("originals"))
+            if data.get("delete_originals") is not False
+            else [],
             reported=data.get("reported") is True,
             sent=data.get("sent") is not False,
             cancelled=data.get("cancelled") is True,

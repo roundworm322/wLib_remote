@@ -139,13 +139,21 @@ def seen_from_here(
         library=library,
         before=client.shares,
     )
-    client.shares = view.pairs
+    client.shares = (
+        *view.pairs,
+        # An inbox has one path everywhere, but a link can lead there too.
+        *(
+            (folder, folder)
+            for folder in str_list(info.get("inbox"))
+            if not lexically_within(folder, [there for _, there in view.pairs])
+        ),
+    )
     return {
         **info,
         "served_folders": view.served,
         "unavailable_folders": view.away,
         "other_folders": view.other,
-        "shares": [list(pair) for pair in view.pairs],
+        "shares": [list(pair) for pair in client.shares],
         "downloads": shares.from_worker(info.get("downloads"), view.pairs),
     }
 

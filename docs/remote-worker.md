@@ -85,7 +85,7 @@ If the dialog stops waiting (the app closes, or the worker does not answer for 6
 
 ## Protocol
 
-JSON over HTTP or HTTPS with `Authorization: Bearer <token>` on every request. A device gets the address, the token and the certificate fingerprint to pin from one connection code: `wlib-worker:` and base64url JSON `{"v": 1, "url", "token", "cert"}` (`connection_code()` and `read_connection_code()` in `protocol.py`). Request bodies are at most 1 MiB, or 20 MiB for `POST /v1/downloads`, which can carry a `.torrent`. Errors are `{"error", "error_code"}`; the install errors keep the codes the install dialog already handles (`install_cancelled`, `no_launcher_chosen`, `archive_password_required`, `archive_password_wrong`). `PROTOCOL_VERSION` in `core/remote/protocol.py` goes up with every change that an older worker or app would misread.
+JSON over HTTPS (the app also accepts an `http://` address, for older workers) with `Authorization: Bearer <token>` on every request. A device gets the address, the token and the certificate fingerprint to pin from one connection code: `wlib-worker:` and base64url JSON `{"v": 1, "url", "token", "cert"}` (`connection_code()` and `read_connection_code()` in `protocol.py`). Request bodies are at most 20 MiB: a new download can carry a `.torrent`. Errors are `{"error", "error_code"}`; the install errors keep the codes the install dialog already handles (`install_cancelled`, `no_launcher_chosen`, `archive_password_required`, `archive_password_wrong`). `PROTOCOL_VERSION` in `core/remote/protocol.py` goes up with every change that an older worker or app would misread.
 
 The route table is `ROUTES` in `worker/server.py`:
 
@@ -157,7 +157,7 @@ The worker tests start a real worker on `127.0.0.1` against temporary folders.
 - `tests/test_remote_shares.py`, `tests/test_remote_tls.py`: path translation; https and certificate pinning.
 - `tests/test_remote_moves.py`, `tests/test_remote_storage.py`, `tests/test_remote_inbox.py`, `tests/test_nas_installed.py`, `tests/test_nas_downloads.py`: one each for moves, the Storage page, inbox folders, install locations and downloads.
 - `tests/test_remote_mods.py`; `tests/test_remote_mods_same.py` and `tests/test_remote_recipes_same.py` run the Mods tab and recipe tests again with the library served by a worker (`tests/mods_worker.py`).
-- `tests/test_worker_routes.py`: the route table. `tests/test_api_remote_worker.py`: the settings bridge. `tests/test_worker_pairing.py`: the token, certificate, connection code and the http refusal. `tests/test_worker_redact.py`: the redacted log. `tests/test_worker_requirements.py`: `worker/requirements.txt` matches `uv.lock`.
+- `tests/test_worker_routes.py`: the route table. `tests/test_api_remote_worker.py`: the settings bridge. `tests/test_worker_pairing.py`: the token, certificate and connection code. `tests/test_worker_redact.py`: the redacted log. `tests/test_worker_requirements.py`: `worker/requirements.txt` matches `uv.lock`.
 - CI: `.github/workflows/remote-worker.yml` builds the image, starts it, and checks the connection code and the token refusal.
 - `tests/test_archive_install_split.py`, `tests/test_archive_rar_codec.py`, `tests/test_install_background.py`: the install split, the RAR codec check, *Continue in background*.
 - UI: `tests/remote_worker_ui_check.js` and `tests/background_installs_ui_check.js` (browser mocks `?mock-worker` and `?mock-installs`, see [Frontend](frontend.md)).

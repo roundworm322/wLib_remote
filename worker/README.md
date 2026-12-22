@@ -295,7 +295,7 @@ and `cryptography` for x86_64 and Windows only.
 | Measuring game folders for the Storage page | for folders the worker serves |
 | Pixeldrain, MEGA and Buzzheavier downloads | when the user picks *The NAS* (per download; the default is a setting) |
 | RPDL torrents, with their seeding | the same |
-| Adding, turning on or off, ordering and removing mods, and install recipes | for games in a library folder the worker serves (a setting turns it off) |
+| Adding, turning on or off, ordering and removing mods, and install recipes | for games in a library folder the worker serves |
 | Archives any other program puts on the NAS | *From NAS* in the install dialog |
 | Deleting old versions and removed games | always, for library folders the worker serves |
 
@@ -462,7 +462,12 @@ the same games:
 The worker and the apps must speak the same protocol (`PROTOCOL_VERSION`).
 It changes only when what they send each other changes, and a release that
 changes it says so: update the worker with the apps then. Another wLib
-version is fine otherwise; *Test connection* names it.
+version is fine otherwise; *Test connection* names it. To update the worker,
+in the folder of `compose.yaml` (`up` alone keeps the image it has):
+
+```bash
+docker compose pull && docker compose up -d
+```
 
 Tested over NFS, and over SMB 3.1.1 from a Linux device (kernel 6.8, Samba
 4.19): pairing, installs from the device and the NAS, updates, moves between
@@ -519,8 +524,8 @@ shares and deletes.
 ## Without Docker
 
 `python -m worker` from a checkout of this repository (Python 3.12 or later;
-besides the standard library it needs `cryptography` for MEGA and
-`libtorrent` 2.x for RPDL, which without it stays on the devices; plus `7z`
+besides the standard library it needs `cryptography`, and `libtorrent` 2.x
+for RPDL, which without it stays on the devices; plus `7z`
 for 7z archives and split zips, and `unrar` or 7-Zip's RAR codec, such as
 Debian's `7zip-rar`, for rar archives), with the variables from
 [Settings](#settings) that are not marked *compose*: at least

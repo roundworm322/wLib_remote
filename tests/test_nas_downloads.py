@@ -34,7 +34,7 @@ from core.remote.installs import install_archive_remote
 from core.remote.protocol import WorkerError
 from worker.common import JobError, WorkerConfig
 from core.downloads.roots import WORKER_RECORDS as RECORDS
-from worker.downloads import Downloads
+from worker.downloads import Download, Downloads
 from worker.jobs import JobManager
 from worker.server import WorkerServer
 
@@ -338,7 +338,7 @@ def test_the_worker_retries_a_network_error_itself(tmp_path, monkeypatch):
         nas.host.error = DownloadError("network error")
         _ = nas.client().submit_download(_body())
         for _ in range(100):
-            if nas.all()[0]["retry_in"]:
+            if nas.all()[0]["error"]:
                 break
             time.sleep(0.02)
         assert nas.all()[0]["state"] == "queued"
@@ -830,3 +830,55 @@ def test_a_torrent_that_only_seeds_leaves_the_lists(nas, mark, monkeypatch):
     listed = {"downloads": [item, {**item, "id": "other"}]}
     monkeypatch.setattr(WorkerClient, "downloads", lambda _self: listed)
     device.until(lambda: not device.rows())
+
+
+def test_a_removed_torrent_nobody_answered_for_goes_with_its_files(
+    torrent_nas, tmp_path
+):
+    """Its game was removed while "Seed it?" was still open."""
+    nas = torrent_nas
+    database.update_settings({"torrent_seed_mode": "ask"})
+    swarm = Swarm(_game_folder(tmp_path, archive=False))
+    try:
+        device = Device(nas)
+        job = _add_torrent(device, swarm)
+        device.until(lambda: job.state == READY, 40)
+        assert nas.all()[0]["seed_state"] == "awaiting_answer"
+        path = Path(str(job.details["folder_path"]))
+        assert device.queue.remove(job.id)
+        device.until(lambda: not nas.all() and not path.exists())
+    finally:
+        swarm.close()
+
+
+def test_a_row_removed_right_after_its_hand_over_does_not_stay_there(nas):
+    nas.host.hold_at = 100_000
+    device = Device(nas)
+    job = device.add()
+    end = time.monotonic() + 10
+    while job.id not in device.nas._items:  # No tick: the queue has not seen it.
+        assert time.monotonic() < end
+        if not nas.host.jobs:
+            device.queue.tick()
+        time.sleep(0.005)
+    job.source.pop("sent", None)
+    assert device.queue.remove(job.id)
+    while nas.all():
+        assert time.monotonic() < end
+        time.sleep(0.02)
+
+
+def test_a_torrent_paused_for_a_reason_shows_it(nas):
+    status = {"stage": "paused", "error": "Free disk space, then resume"}
+
+    class Engine:
+        def status_for(self, _job_id):
+            return status
+
+    downloads = Downloads(WorkerConfig(folders=[str(nas.lib)]), torrents=Engine())
+    job = Download("a" * 32, "torrent")
+    downloads._jobs[job.id] = job
+    shown = downloads._status(job)
+    assert (shown["state"], shown["error"]) == ("failed", status["error"])
+    status["error"] = ""
+    assert downloads._status(job)["state"] == "paused"

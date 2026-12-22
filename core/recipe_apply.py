@@ -142,12 +142,11 @@ def recipe_preview(
     root: str, recipe: Recipe, staged: Sequence[StagedPiece]
 ) -> dict[str, object]:
     """One preview row per piece and the recipe's launch options."""
-    state = mod_operations().read_state(root)
     rows: list[dict[str, object]] = []
     for item in staged:
         piece = recipe.pieces[item.index]
         preview = mod_operations().build_preview(
-            root, item.staged_id, item.mod_root, item.target, state
+            root, item.staged_id, item.mod_root, item.target
         )
         rows.append(
             {

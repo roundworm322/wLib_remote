@@ -25,7 +25,9 @@ of one leaves the others alone.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import glob
 import json
 import logging
 import os
@@ -39,6 +41,8 @@ from typing import cast
 
 from core import archive_install
 from core.archive_install import (
+    STAGING_ALIVE_SUFFIX,
+    STAGING_PREFIX,
     UPLOAD_PREFIX,
     ArchiveInstallError,
     InstallContext,
@@ -61,10 +65,12 @@ from worker.common import (
     Claims,
     JobError,
     WorkerConfig,
+    bad_request,
     mapping,
     optional_integer,
     optional_text,
     permission_hint,
+    refused,
 )
 from worker.downloads import Downloads
 from worker.mods import ModJobs
@@ -225,7 +231,7 @@ class JobManager:
         in it. Looks twice, since a share can show a new file a moment late."""
         name = optional_text(body, "name")
         if not _MARKER_RE.fullmatch(name):
-            raise JobError("Not a marker file.", protocol.CODE_BAD_REQUEST)
+            raise bad_request("Not a marker file.")
         for wait in (0.0, 0.5):
             time.sleep(wait)
             for folder in self.config.served():
@@ -249,7 +255,7 @@ class JobManager:
         # The app names the job, so it can remember it before asking.
         job_id = optional_text(body, "id") or uuid.uuid4().hex
         if not _JOB_ID_RE.fullmatch(job_id):
-            raise JobError("The install id is not valid.", protocol.CODE_BAD_REQUEST)
+            raise bad_request("The install id is not valid.")
         job = Job(job_id, folder, self._records(folder), body=dict(body))
         job.upload = request.upload
         with self._lock:
@@ -374,10 +380,8 @@ class JobManager:
             or not within(parent, self.config.served())
             or protocol.real(path) != os.path.join(protocol.real(parent), name)
         ):
-            raise JobError(
-                f"{path} is not a wLib trash folder in a served library folder.",
-                protocol.CODE_PATH_REFUSED,
-                403,
+            raise refused(
+                f"{path} is not a wLib trash folder in a served library folder."
             )
         resolved = os.path.join(protocol.real(parent), name)
         if not os.path.isdir(resolved) or os.path.islink(resolved):
@@ -416,31 +420,19 @@ class JobManager:
         source_kind = optional_text(body, "source_kind") or "archive"
         upload = optional_text(body, "upload")
         if source_kind not in ("archive", "folder"):
-            raise JobError("Unknown source_kind.", protocol.CODE_BAD_REQUEST)
+            raise bad_request("Unknown source_kind.")
         if source_kind == "folder" and not self.downloads.in_torrents(archive_path):
-            raise JobError(
-                "Only folders of the worker's own torrents can be installed.",
-                protocol.CODE_PATH_REFUSED,
-                403,
-            )
+            raise refused("Only folders of the worker's own torrents can be installed.")
         if not within(library_folder, self.config.served()):
-            raise JobError(
-                f"{library_folder} is not a library folder this worker serves.",
-                protocol.CODE_PATH_REFUSED,
-                403,
+            raise refused(
+                f"{library_folder} is not a library folder this worker serves."
             )
         if not within(archive_path, self.config.archive_roots()):
-            raise JobError(
-                f"{archive_path} is not in a folder this worker can read.",
-                protocol.CODE_PATH_REFUSED,
-                403,
-            )
+            raise refused(f"{archive_path} is not in a folder this worker can read.")
         volumes = volume_set(archive_path) if source_kind == "archive" else None
         if volumes is not None and not self.config.readable(volumes.parts):
-            raise JobError(
-                "A part of this archive is not in a folder this worker can read.",
-                protocol.CODE_PATH_REFUSED,
-                403,
+            raise refused(
+                "A part of this archive is not in a folder this worker can read."
             )
         if upload:
             parts = volumes.parts if volumes is not None else [archive_path]
@@ -492,6 +484,7 @@ class JobManager:
                     password=optional_text(body, "password"),
                     # Older apps send none: then the worker's own system.
                     platform=optional_text(body, "platform") or None,
+                    owner=job.id,
                 )
             except BaseException as exc:
                 if not isinstance(exc, ArchiveInstallError):
@@ -557,11 +550,7 @@ class JobManager:
         folders = self.config.served()
         for path in context.exe_paths:
             if not within(path, folders, strictly=True):
-                raise JobError(
-                    f"{path} is not in a library folder this worker serves.",
-                    protocol.CODE_PATH_REFUSED,
-                    403,
-                )
+                raise refused(f"{path} is not in a library folder this worker serves.")
         # Other library folders mean nothing here; the ones the worker sees
         # still decide where the previous install and the trash are.
         context.library_folders = [
@@ -793,6 +782,7 @@ class JobManager:
                 saved = cast(Mapping[str, object], record)
                 if self._waits(saved):
                     complete = False
+                    _keep_live(str(saved.get("upload") or ""))
                 else:
                     self._resume(saved, real)
         return complete
@@ -837,19 +827,7 @@ class JobManager:
             self._drop_upload(job)
             return
         if job.state == protocol.STATE_PLACING:
-            if record.get("protected") is True:
-                # Its password was not saved: the app asks again.
-                self._end(
-                    job,
-                    protocol.STATE_FAILED,
-                    error={
-                        "error": "The remote worker restarted during the install "
-                        + "of a password-protected archive. Install it again.",
-                        "error_code": protocol.CODE_INTERRUPTED,
-                    },
-                )
-                return
-            self._resume_placing(job)
+            self._resume_placing(job, record)
         elif job.state == protocol.STATE_PLACED:
             self._resume_placed(job, record)
         elif job.state == protocol.STATE_FINISHING:
@@ -857,10 +835,22 @@ class JobManager:
         else:
             self._end(job, protocol.STATE_FAILED, error=_interrupted_error(folder))
 
-    def _resume_placing(self, job: Job) -> None:
+    def _resume_placing(self, job: Job, record: Mapping[str, object]) -> None:
         if job.stage in _LATE_STAGES:
             _log.error("Job %s stopped while it moved files into place", job.id)
             self._end(job, protocol.STATE_FAILED, error=_interrupted_error(job.folder))
+            return
+        if record.get("protected") is True:
+            # Its password was not saved: the app asks again.
+            self._end(
+                job,
+                protocol.STATE_FAILED,
+                error={
+                    "error": "The remote worker restarted during the install "
+                    + "of a password-protected archive. Install it again.",
+                    "error_code": protocol.CODE_INTERRUPTED,
+                },
+            )
             return
         try:
             request = self._parse_place(job.body)
@@ -873,6 +863,11 @@ class JobManager:
             )
             return
         _log.info("Starting install job %s again after a restart", job.id)
+        # What it unpacked before looks live for a while, and takes the room.
+        left = os.path.join(glob.escape(job.folder), f"{STAGING_PREFIX}{job.id}*")
+        for marker in glob.glob(left + STAGING_ALIVE_SUFFIX, include_hidden=True):
+            with contextlib.suppress(OSError):
+                os.remove(marker)
         job.stage = ""
         self._launch_place(job, request)
 
@@ -914,11 +909,15 @@ def _check_upload(
         or os.path.islink(upload)
         or not all(within(part, [upload], strictly=True) for part in parts)
     ):
-        raise JobError(
-            f"{upload} is not a folder an archive was copied into.",
-            protocol.CODE_PATH_REFUSED,
-            403,
-        )
+        raise refused(f"{upload} is not a folder an archive was copied into.")
+
+
+def _keep_live(upload: str) -> None:
+    """Keep the archive copy of an install that waits from being cleaned up."""
+    try:
+        os.utime(upload + STAGING_ALIVE_SUFFIX)
+    except OSError:
+        pass
 
 
 def _upload_name_ok(upload: str, real_folder: str) -> bool:

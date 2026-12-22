@@ -84,14 +84,11 @@ class ModOperations:
         return game_mods.detect_mod_root(game_mods.staging_dir(root, staged_id), root)
 
     def build_preview(
-        self,
-        game_root: str,
-        staged_id: str,
-        mod_root: str,
-        target: str,
-        state: ModState,
+        self, root: str, staged_id: str, mod_root: str, target: str
     ) -> Preview:
-        return game_mods.build_preview(game_root, staged_id, mod_root, target, state)
+        return game_mods.build_preview(
+            root, staged_id, mod_root, target, game_mods.read_state(root)
+        )
 
     def preview_folders(self, root: str, staged_id: str) -> tuple[list[str], list[str]]:
         """The mod's folders and the game's folders that the preview offers."""

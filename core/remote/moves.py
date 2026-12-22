@@ -55,19 +55,9 @@ _LOST = (
 )
 
 
-def _named(path: str) -> str | None:
-    """`path` under this device's name for the worker's library folder that
-    holds it, None when none does. A game's folder comes resolved: on a mapped
-    drive as its UNC path, below a link as the link's target."""
+def _on_worker(path: str) -> bool:
     known = remote_settings.known_folders()
-    folders = known[0] if known is not None else []
-    if remote_settings.lexically_within(path, folders):
-        return path
-    for folder in folders:
-        if protocol.within(path, [folder]):
-            rel = os.path.relpath(protocol.real(path), protocol.real(folder))
-            return os.path.normpath(os.path.join(folder, rel))
-    return None
+    return known is not None and protocol.within(path, known[0])
 
 
 def move_on_worker(
@@ -83,15 +73,14 @@ def move_on_worker(
     clock: Callable[[], float] = time.monotonic,
 ) -> MoveOutcome | None:
     """Move `root` into `dest` on the worker; None to move it here."""
-    source, target = _named(root), _named(dest)
-    if source is None or target is None:
+    if not _on_worker(root) or not _on_worker(dest):
         return None
     client = remote_settings.configured_client()
     if client is None:
         return None
     try:
         _ = remote_settings.hello(client)
-        status = client.start_move(source, target)
+        status = client.start_move(root, dest)
     except WorkerError as exc:
         if exc.code == protocol.CODE_WRONG_STATE:
             return MoveOutcome("skipped", game_files.TARGET_EXISTS)
@@ -107,7 +96,7 @@ def move_on_worker(
             return None
         return MoveOutcome("failed", f"The NAS could not move the game: {exc}")
     outcome = _run(
-        client, job, root, target, status, cancel, on_bytes, set_total, sleep, clock
+        client, job, root, dest, status, cancel, on_bytes, set_total, sleep, clock
     )
     if outcome.status == "moved" and status.get("mode") != "rename":
         # The old folder: to the trash, which the worker deletes as well.
@@ -316,7 +305,7 @@ def _discard(client: remote_connection.WorkerClient, temp: str) -> bool:
 def discard_on_worker(temp: str) -> bool | None:
     """Have the worker remove a move's copy that a crash left: True when it
     did, False to remove it here, None to keep the record (worker away)."""
-    if _named(temp) is None:
+    if not _on_worker(temp):
         return False
     client = remote_settings.configured_client()
     if client is None:

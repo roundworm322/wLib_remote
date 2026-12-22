@@ -233,6 +233,27 @@ def _parse_mod(value: object) -> Mod | None:
     )
 
 
+def _leaves_folder(rel: str) -> bool:
+    return any(part in ("", ".", "..") for part in rel.split("/"))
+
+
+def _check_state(state: ModState) -> None:
+    """Refuse a mod list whose paths leave the game folder. wLib never writes
+    one, but any program can write to a library on a share."""
+    paths = [*state.originals.values(), *state.created_dirs]
+    for mod in state.mods:
+        paths.extend(mod.files)
+        if mod.target:
+            paths.append(mod.target)
+    for item in state.deployed.values():
+        paths.extend((item.path, item.rel, item.mod))
+    if any(_leaves_folder(path) for path in paths):
+        raise ModStateDamaged(
+            "The mod list of this game names files outside the game folder. "
+            + "It was not changed."
+        )
+
+
 def state_from_json(raw: object) -> ModState:
     if not isinstance(raw, dict):
         raise ValueError("not an object")
@@ -272,6 +293,7 @@ def state_from_json(raw: object) -> ModState:
     state.restore_set = _str_list(data.get("restore_set"))
     state.badge = data.get("badge") is True
     state.change = _str(data.get("change"))
+    _check_state(state)
     return state
 
 
@@ -427,7 +449,15 @@ def read_journal(root: str) -> Journal | None:
                 f"The mod change record cannot be read ({path}).", path
             )
         ops.append(Op(kind, _str(entry.get("src")), _str(entry.get("dst"))))
-    return Journal(_str(data.get("change")), ops)
+    change = _str(data.get("change"))
+    if _leaves_folder(change or "none") or any(
+        _leaves_folder(op.dst) or (op.kind == "move" and _leaves_folder(op.src))
+        for op in ops
+    ):
+        raise ModStateDamaged(
+            "The mod change record of this game is damaged. It was not used.", path
+        )
+    return Journal(change, ops)
 
 
 def remove_journal(root: str) -> None:

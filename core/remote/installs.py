@@ -148,7 +148,7 @@ def _poll(
             except Exception:
                 pass
         state = str(status.get("state") or "")
-        if state == protocol.STATE_FAILED:
+        if state in (protocol.STATE_FAILED, protocol.STATE_UNDONE):
             protocol.raise_job_error(status)
         if state in until:
             return status
@@ -209,7 +209,10 @@ def install_archive_remote(
     try:
         info = hello(client)
     except WorkerError as exc:
-        if outside_worker(readable=[archive_path], served=[library_folder]):
+        # An archive would be copied to the worker; a torrent's folder is
+        # installed where it is.
+        needed = [archive_path] if source_kind == "folder" else []
+        if outside_worker(readable=needed, served=[library_folder]):
             _log.info("Installing here: %s", exc)
             return install_archive(archive_path, **args)
         raise ArchiveInstallError(str(exc)) from exc
@@ -314,8 +317,7 @@ def _run_remote(
             and not in_torrent_area(str(place["archive_path"])),
         },
         after=dict(after or {}),
-        originals=list(copied.originals) if copied is not None else [],
-        delete_originals=delete_archive and copied is not None,
+        originals=list(copied.originals) if delete_archive and copied else [],
         sent=False,
         shares=[list(pair) for pair in client.shares],
     )
@@ -430,7 +432,10 @@ def complete_install(
                 "The NAS closed this install while wLib was away. Install it again."
             )
         placed = PlacedInstall.from_json(as_dict(status.get("result")) or {})
-        _see_folders(placed.library_folder, placed.destination)
+        if not _see_folders(placed.library_folder, placed.destination):
+            # The share is not mounted here: record_install() could not check
+            # the launch files, whose old folder the worker then deletes.
+            raise RetryLater(f"This device does not see {placed.destination} yet.")
         entry.placed = placed.to_json()
         recorded = (
             _already_recorded(placed)
@@ -484,7 +489,7 @@ def complete_install(
         finished = as_dict(status.get("result")) or {}
         kept_reason = str(finished.get("kept_old_folder_reason") or "")
         pending.remove(job_id)
-        _see_folders(
+        _ = _see_folders(
             placed.library_folder,
             os.path.dirname(recorded.exe_path),
             recorded.exe_path,
@@ -510,7 +515,7 @@ def complete_install(
                 f"The remote worker could not clean up after the install: {exc}"
             )
             pending.remove(job_id)
-    if entry.delete_originals and finished:
+    if finished:
         _delete_originals(entry.originals)
     return install_result(
         placed, recorded, {**finished, "kept_old_folder_reason": kept_reason}
@@ -570,16 +575,16 @@ def _delete_originals(parts: Sequence[str]) -> None:
 InstallFn = Callable[..., dict[str, object]]
 
 
-def _see_folders(library_folder: str, folder: str, *made: str) -> None:
+def _see_folders(library_folder: str, folder: str, *made: str) -> bool:
     """Let this device see what the worker put at `folder` (and above it),
-    and wait until it sees `folder` and the files in `made`."""
+    and wait until it sees `folder` and the files in `made`; False if not."""
     paths = [library_folder]
     current = folder
     while lexically_within(current, [library_folder]) and current not in paths:
         paths.append(current)
         current = os.path.dirname(current)
     refresh_folders(paths)
-    _ = wait_until_seen([folder, *made])
+    return wait_until_seen([folder, *made])
 
 
 def installer(local: InstallFn) -> InstallFn:

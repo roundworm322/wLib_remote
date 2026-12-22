@@ -46,7 +46,13 @@ from core.game_files import (
 from core.game_scan import MOVE_PREFIX
 from core.remote import protocol
 from core.remote.protocol import within
-from worker.common import Claims, JobError, WorkerConfig, text
+from worker.common import (
+    Claims,
+    JobError,
+    WorkerConfig,
+    refused,
+    text,
+)
 from worker.jobs import JobManager
 
 _log = logging.getLogger("wlib.worker")
@@ -110,10 +116,6 @@ class Move:
         return status
 
 
-def _refused(message: str) -> JobError:
-    return JobError(message, protocol.CODE_PATH_REFUSED, 403)
-
-
 class Moves:
     def __init__(
         self,
@@ -133,21 +135,21 @@ class Moves:
         target = text(body, "target").rstrip(os.sep)
         served = self.config.served()
         if not within(source, served, strictly=True):
-            raise _refused(
+            raise refused(
                 f"{source} is not inside a library folder this worker serves."
             )
         if not within(target, served):
-            raise _refused(f"{target} is not in a library folder this worker serves.")
+            raise refused(f"{target} is not in a library folder this worker serves.")
         if os.path.islink(source) or not os.path.isdir(source):
-            raise _refused(f"{source} is not a folder.")
+            raise refused(f"{source} is not a folder.")
         if os.path.basename(source).startswith(".wlib-"):
-            raise _refused(f"{source} is a folder of wLib's own.")
+            raise refused(f"{source} is a folder of wLib's own.")
         source = protocol.real(source)
         target = protocol.real(target)
         if not os.path.isdir(target):
             raise JobError(f"{target} was not found.", protocol.CODE_NOT_FOUND, 404)
         if within(target, [source]):
-            raise _refused("The destination is inside the game's folder.")
+            raise refused("The destination is inside the game's folder.")
         final = os.path.join(target, os.path.basename(source))
         if os.path.lexists(final):
             raise JobError(
@@ -260,7 +262,7 @@ class Moves:
             or not within(parent, self.config.served())
             or os.path.islink(temp)
         ):
-            raise _refused(f"{temp} is not a copy of a move.")
+            raise refused(f"{temp} is not a copy of a move.")
         with self._lock:
             running = [m for m in self._moves.values() if m.temp == temp]
         for move in running:

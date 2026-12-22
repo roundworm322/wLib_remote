@@ -28,9 +28,12 @@ from core.archive_install import (
 )
 from core.archive_volumes import VolumeSet, volume_set
 from core.downloads.roots import SUBFOLDER
-from core.remote import protocol
 from core.remote.protocol import real, within
-from worker.common import JobError, WorkerConfig
+from worker.common import (
+    WorkerConfig,
+    bad_request,
+    refused,
+)
 from worker.downloads import Downloads
 
 _log = logging.getLogger("wlib.worker")
@@ -65,10 +68,8 @@ def list_archives(config: WorkerConfig) -> dict[str, object]:
                     "complete": volumes is None or volumes.complete,
                 }
             )
-            if len(archives) >= LIST_LIMIT:
-                break
     archives.sort(key=lambda entry: float(str(entry["modified"])), reverse=True)
-    return {"folders": list(config.inboxes()), "archives": archives}
+    return {"folders": list(config.inboxes()), "archives": archives[:LIST_LIMIT]}
 
 
 def _archive_files(
@@ -110,15 +111,11 @@ def inspect(
     path = body.get("path")
     library_folder = body.get("library_folder") or ""
     if not isinstance(path, str) or not os.path.isabs(path):
-        raise JobError("path must be an absolute path.", protocol.CODE_BAD_REQUEST)
+        raise bad_request("path must be an absolute path.")
     if not isinstance(library_folder, str):
-        raise JobError("library_folder must be a string.", protocol.CODE_BAD_REQUEST)
+        raise bad_request("library_folder must be a string.")
     if not within(path, config.archive_roots()):
-        raise JobError(
-            f"{path} is not in a folder this worker serves.",
-            protocol.CODE_PATH_REFUSED,
-            403,
-        )
+        raise refused(f"{path} is not in a folder this worker serves.")
     torrent = {
         "torrent_source": downloads.in_torrents(path),
         "torrent_seeding": downloads.seeding(path),
@@ -136,11 +133,7 @@ def inspect(
     entry_path = path
     volumes = volume_set(path)
     if volumes is not None and not config.readable(volumes.parts):
-        raise JobError(
-            "A part of this archive is not in a folder this worker serves.",
-            protocol.CODE_PATH_REFUSED,
-            403,
-        )
+        raise refused("A part of this archive is not in a folder this worker serves.")
     if volumes is not None:
         try:
             check_volume_set(volumes)

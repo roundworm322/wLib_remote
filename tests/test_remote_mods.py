@@ -384,3 +384,20 @@ def test_a_mod_folder_around_the_game_is_refused_before_it_is_sent(nas, monkeypa
     with pytest.raises(gm.ModError, match="outside the game folder"):
         _ = remote_mods.OPERATIONS.stage_folder(root, str(library.parent))
     assert not os.path.exists(os.path.join(root, ".wlib-mods", "staging"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need rights on Windows")
+def test_a_game_and_a_mod_reached_through_a_link_go_to_the_nas(nas, tmp_path):
+    _api, library, jobs = nas
+    _game_id, root = _install(library)
+    (tmp_path / "link").symlink_to(tmp_path)
+    linked = str(tmp_path / "link" / os.path.relpath(root, tmp_path))
+    with zipfile.ZipFile(tmp_path / "inbox" / "mod.zip", "w") as bundle:
+        bundle.writestr("game/script.rpy", "mod")
+    archive = str(tmp_path / "link" / "inbox" / "mod.zip")
+    ops = remote_mods.OPERATIONS
+    _size, digest = ops.hash_file(linked, archive)
+    assert digest
+    staged = ops.stage_archive(linked, archive)
+    assert ops.detect_mod_root(linked, staged).best is not None
+    assert jobs.ops == ["hash", "stage", "detect"]

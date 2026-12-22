@@ -31,10 +31,9 @@ from core.archive_install import (
 PROTOCOL_VERSION = 1
 # An empty file an app puts in a library folder to ask the worker where it is.
 MARKER_PREFIX = ".wlib-marker-"
-# The largest request body either side accepts.
-MAX_BODY_BYTES = 1024 * 1024
-# A new download can carry a .torrent (RPDL's reach 14 MiB), as base64.
-MAX_TORRENT_BODY_BYTES = 20 * 1024 * 1024
+# The largest request body the worker accepts: a new download can carry a
+# .torrent (RPDL's reach 14 MiB) as base64.
+MAX_BODY_BYTES = 20 * 1024 * 1024
 
 # Job states (GET /v1/jobs/<id>).
 STATE_PLACING = "placing"

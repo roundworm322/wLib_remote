@@ -13,7 +13,6 @@ queue's lock, so a worker that does not answer cannot freeze the app.
 from __future__ import annotations
 
 import base64
-import socket
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -64,7 +63,6 @@ _DETAILS = (
     "payload_kind",
     "installed",
     "restarting",
-    "device",
 )
 # This row's own bookkeeping, which other devices have no use for.
 _PRIVATE_SOURCE = ("engine", "sent")
@@ -249,7 +247,6 @@ class NasWorker:
                 for key, value in job.source.items()
                 if key not in _PRIVATE_SOURCE
             },
-            "device": socket.gethostname(),
             **extra,
         }
         status = client.submit_download(body)
@@ -364,11 +361,12 @@ class NasWorker:
     def remove(self, job: QueueJob, *, keep_partial: bool = False) -> None:
         del keep_partial  # The worker keys partial files by the host's file.
         with self._lock:
-            # A hand-over that failed here may still have reached the worker.
-            failed = self._sending.pop(job.id, "")
+            # A hand-over that failed here may still have reached the worker,
+            # and snapshot() may not have marked a new one as sent yet.
+            tried = self._sending.pop(job.id, "") or job.id in self._items
             self._resolving.discard(job.id)
         self._manager.forget(job.id)
-        if job.source.get("sent") or failed:
+        if job.source.get("sent") or tried:
             _ = self._act(job.id, "remove")
 
     def forget(self, job: QueueJob) -> None:

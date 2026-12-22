@@ -647,7 +647,6 @@ def test_the_original_is_deleted_when_only_the_cleanup_was_followed(tmp_path):
         phase=pending.PHASE_RECORDED,
         reported=True,
         originals=[str(original)],
-        delete_originals=True,
         placed={},
         recorded={"game_id": 1, "exe_path": str(tmp_path / "Game.sh")},
     )
@@ -795,3 +794,50 @@ def test_an_archive_on_this_disk_is_not_the_workers(tmp_path, lib, monkeypatch):
     assert parts() == []  # The worker runs on this very device.
     monkeypatch.setattr(upload, "is_network_filesystem", lambda path: path == str(lib))
     assert parts() == [archive]
+
+
+def test_nothing_is_recorded_while_this_device_does_not_see_the_game(
+    lib, inbox, worker, monkeypatch
+):
+    """An unmounted share: the extra launch targets could not be checked, and
+    the worker would delete the old version they point to."""
+    seen = remote_installs.wait_until_seen
+    monkeypatch.setattr(remote_installs, "wait_until_seen", lambda _paths: False)
+    with pytest.raises(InstallContinues):
+        _ = install_archive_remote(
+            _client(worker),
+            _zip(inbox / "g.zip"),
+            library_folder=str(lib),
+            pattern="{title}",
+            title="Game",
+            sleep=_no_sleep,
+        )
+    (entry,) = pending.entries()
+    assert resume.step(_client(worker), entry) is False
+    assert resume.progress(entry.job)["waiting"] is True
+    assert pending.entries()[0].phase == pending.PHASE_PLACING
+    assert database.get_all_games() == []
+    monkeypatch.setattr(remote_installs, "wait_until_seen", seen)
+    _step_until_done(_client(worker))
+    assert len(_games_at(lib / "Game" / "game.sh")) == 1
+
+
+def test_an_install_the_worker_undid_meanwhile_ends_the_dialog():
+    client = _Answers({"state": protocol.STATE_UNDONE, "error": "away too long"})
+    with pytest.raises(ArchiveInstallError, match="away too long"):
+        _ = remote_installs._poll(
+            client,
+            "a" * 32,
+            until=(protocol.STATE_PLACED,),
+            progress_cb=None,
+            bytes_cb=None,
+            cancel=None,
+            sleep=_no_sleep,
+        )
+
+
+def test_an_older_list_keeps_the_originals_it_did_not_delete():
+    old = {"job": "a" * 32, "originals": ["/x/g.zip"], "delete_originals": False}
+    kept = pending.PendingInstall.from_json(old)
+    deleted = pending.PendingInstall.from_json({**old, "delete_originals": True})
+    assert kept.originals == [] and deleted.originals == ["/x/g.zip"]

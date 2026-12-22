@@ -4587,6 +4587,7 @@ def place_files(
     exe_relpath: str = "",
     password: str = "",
     platform: str | None = None,
+    owner: str = "",
 ) -> PlacedInstall:
     """The file half of install_archive(): extract and move into place.
 
@@ -4604,7 +4605,8 @@ def place_files(
 
     `platform` is the system the game will run on (`sys.platform` form) when
     that is not this one: a remote worker picks the launch file for the
-    device that asked.
+    device that asked. `owner` starts the staging folder's random name, so that a
+    worker started again knows which one its install left.
     """
     _progress = _quiet_progress(progress_cb)
 
@@ -4768,7 +4770,11 @@ def place_files(
     network = is_network_filesystem(library_folder)
     workers = NETWORK_IO_WORKERS if network else 1
     _check_cancel(cancel)
-    staging = create_staging_dir(library_folder)
+    staging = (
+        create_staging_dir(library_folder, STAGING_PREFIX + owner)
+        if owner
+        else create_staging_dir(library_folder)
+    )
     heartbeat = StagingHeartbeat(staging)
     staging_path = staging
     moved_from = ""

@@ -1305,6 +1305,7 @@ class DownloadsMixin(ApiBase):
         and `waiting` (the NAS does not answer now)."""
         from core.remote import installs as remote_installs
         from core.remote import pending, resume
+        from core.remote.settings import set_up as worker_set_up
 
         installs: list[dict[str, object]] = []
         with self._status_lock:
@@ -1324,7 +1325,8 @@ class DownloadsMixin(ApiBase):
                     }
                 )
         try:
-            waiting_on_nas = pending.entries()
+            # With the worker turned off nothing follows them.
+            waiting_on_nas = pending.entries() if worker_set_up() else []
         except Exception:
             waiting_on_nas = []
         for entry in waiting_on_nas:
