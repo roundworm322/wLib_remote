@@ -86,15 +86,16 @@ Every device in the house does step 3 with the same code. The [worker guide](wor
 
 ### Also without a worker
 
-Two changes help on any device, with or without a NAS:
+Three changes help on any device, with or without a NAS:
 
 - **Continue in background** in the install dialog: the install goes on while you use the rest of wLib, the game being updated stays locked, and a notification says how it ended. Installs on the NAS always offer it; for installs on the device, turn on **Continue in background for installs on this device** in **Settings > Remote worker**.
 - **RAR check:** wLib uses a 7-Zip for `.rar` only when it has the RAR codec, and unrar otherwise, so a 7-Zip without it no longer fails every compressed RAR file.
+- **Low memory:** wLib gives 7-Zip only the memory that is free (or that the container may use), and says so before it starts when an archive needs more, instead of the system killing the install.
 
 ### Security
 
 - Every request needs the worker's token (256 random bits); the connection code carries it with the address and the certificate's fingerprint, which the app pins.
-- The worker serves https with its own certificate, and refuses plain http off loopback.
+- The worker serves https only, with its own certificate.
 - It only writes inside the folders it serves, never opens a library database, and never logs a request body, so archive passwords and accounts stay out of its logs.
 - The token is the key to the whole library for anyone who can also reach the worker on your network. The worker listens only on your LAN (never forward its port), so a leaked code is not a way in from the internet; still keep it like a password, and make a new one with `docker exec wlib-worker python -m worker code --new` if it got anywhere else. The [privacy policy](PRIVACY.md) lists what goes to the worker and what it keeps.
 

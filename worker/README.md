@@ -165,11 +165,11 @@ These settings stay on the device: backups and library sync do not include
 them. *Enter by hand* in the app takes the address, token and fingerprint one
 by one.
 
-A token or certificate of your own (one a CA signed, say) also works: set
-`WLIB_WORKER_TOKEN_FILE`, or `WLIB_WORKER_TLS_CERT` and
-`WLIB_WORKER_TLS_KEY`, and mount the files into the container. The code pins
-only a self-signed certificate; the devices check a CA-signed one against
-their trusted CAs.
+A certificate of your own (one a CA signed, say) also works: set
+`WLIB_WORKER_TLS_CERT` and `WLIB_WORKER_TLS_KEY`, and mount the files into the
+container. The code pins only a self-signed certificate; the devices check a
+CA-signed one against their trusted CAs. Behind a reverse proxy, point the
+proxy at the worker's https address.
 
 ## Troubleshooting
 
@@ -258,10 +258,8 @@ the compose file. Without Docker, see the last rows and
 | `WLIB_WORKER_LOG_CODE` | `true` | `false`: the connection code is never logged. |
 | `WLIB_WORKER_REDACT_LOGS` | `false` | `true`: a log you can post as it is. Folders and files show as `<library>/…`, `<downloads>/…` or `<path>`, IP addresses as `<ip>`, the NAS's name as `<host>`, and download links as their site alone. The connection code is never logged. Kept: times, job and download ids, error reasons and the certificate fingerprint, which is no secret. |
 | `WLIB_WORKER_MOUNTS` | none | Only for storage that can be absent while the worker runs (an encrypted dataset, an automount): mount points, `:`-separated, that must be mounted before folders at or below them are used, so nothing is written to the bare folder. |
-| `WLIB_WORKER_TOKEN_FILE` | none | A token file of your own instead (at least 32 characters; mount it too). The worker reads it again when it changes. |
 | `WLIB_WORKER_TLS_CERT`, `WLIB_WORKER_TLS_KEY` | none | A certificate and its private key (PEM) of your own to serve https with; mount them too. |
-| `WLIB_WORKER_ALLOW_HTTP` | `false` | `true`: serve plain http on a LAN address all the same, when a reverse proxy in front of the worker does TLS. |
-| `WLIB_WORKER_STATE` | `/state` in the compose file | Without Docker: the folder the worker keeps its token and certificate in, made on first start. Without it, `WLIB_WORKER_TOKEN_FILE` is required, and plain http is refused anywhere but loopback. |
+| `WLIB_WORKER_STATE` | `/state` in the compose file | Without Docker: the folder the worker keeps its token and certificate in, made on first start. Required. |
 | `WLIB_WORKER_BIND` | `0.0.0.0` in the image | Without Docker: the address to listen on (default `127.0.0.1`). Use one LAN address. |
 
 ## Building the image
@@ -272,7 +270,7 @@ version as the apps is best; any version that speaks the same protocol
 works):
 
 ```bash
-docker build -f worker/Dockerfile --build-arg WLIB_BUILD_COMMIT="$(git rev-parse HEAD)" -t local/wlib-worker:dev .
+docker build -f worker/Dockerfile -t local/wlib-worker:dev .
 ```
 
 Then set `WLIB_WORKER_IMAGE=local/wlib-worker:dev` in `.env` and run
@@ -318,8 +316,9 @@ the worker restarts:
 
 - The worker never stops an install because nobody asks about it. An install
   whose files are placed waits 7 days for its app to write the library
-  entry, then the worker closes it: the new version stays, the old one is
-  kept.
+  entry, then the worker undoes it: an update's previous version goes back in
+  place, and the new one stays beside it. If the app had begun to write that
+  entry, the new version stays in place and the old one is kept too.
 - After a worker restart, an install that was extracting starts over (one
   with an archive password is reported instead, as the password is never
   saved); one that was moving files into place is reported as interrupted,
@@ -386,7 +385,7 @@ and 1 to 2 seconds on the worker.
 
 - The game's folder decides. Mods of a game in a library folder the worker
   serves are changed there; mods of a game on the device's own drive never
-  are. *Change mods on the NAS* in Settings turns it off.
+  are.
 - A mod file or folder on the device crosses the network as one file and is
   unpacked on the worker. One in an inbox folder is read where it is. "Get
   mod from thread" offers the NAS for these games.
@@ -493,10 +492,8 @@ shares and deletes.
   file-host links: both are readable by the worker's user only. Links are
   dropped from a record when the file is there. Accounts (a Pixeldrain key,
   a MEGA session) are used from memory and never written.
-- With a certificate (its own or yours) the worker serves https only
-  (TLS 1.2 or later). Without one it refuses to listen on anything but
-  loopback, unless `WLIB_WORKER_ALLOW_HTTP=true` says TLS is done in front
-  of it. The app checks the certificate against the fingerprint from the
+- The worker serves https only (TLS 1.2 or later), with its own certificate
+  or yours. The app checks the certificate against the fingerprint from the
   connection code (or, with none, against the device's trusted CAs and the
   host name), never follows redirects, and refuses a fingerprint with an
   `http://` address. *Test connection* shows the fingerprint a worker

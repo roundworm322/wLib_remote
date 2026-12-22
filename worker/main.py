@@ -9,14 +9,13 @@ Configuration comes from the environment (the token never from the command
 line):
 
     WLIB_WORKER_STATE       folder the worker keeps its own token and
-                            certificate in (worker/pairing.py)
+                            certificate in (worker/pairing.py; required)
     WLIB_WORKER_ADDRESS     the address devices reach the worker at, for the
                             connection code (host or host:port)
     WLIB_WORKER_LOG_CODE    "false": do not log the code at the first start of
                             each container
     WLIB_WORKER_REDACT_LOGS "true": no paths, addresses, host names, links or
                             code in the log, so it can be shared (worker/redact.py)
-    WLIB_WORKER_TOKEN_FILE  a token of one's own instead (no state needed)
     WLIB_WORKER_FOLDERS     library folders to serve, os.pathsep-separated,
                             as this machine names them (required)
     WLIB_WORKER_INBOX       further folders to read archives from (optional)
@@ -30,12 +29,7 @@ line):
     WLIB_WORKER_BIND        address to listen on (default 127.0.0.1)
     WLIB_WORKER_PORT        port (default 7841)
     WLIB_WORKER_TLS_CERT    a certificate (PEM) of one's own to serve https
-    WLIB_WORKER_TLS_KEY     with, and its private key; both or neither.
-                            Without them and without a state folder: http,
-                            which is refused on any address but loopback
-    WLIB_WORKER_ALLOW_HTTP  "true": serve http on any address all the same,
-                            for TLS done in front of the worker (a reverse
-                            proxy) or a network that is trusted
+    WLIB_WORKER_TLS_KEY     with, and its private key; both or neither
 
 The worker never opens a library database: every app keeps its own and
 sends what an install needs with the request.
@@ -43,7 +37,6 @@ sends what an install needs with the request.
 
 from __future__ import annotations
 
-import ipaddress
 import logging
 import os
 import signal
@@ -108,20 +101,6 @@ def _number(name: str, default: int, low: int, high: int) -> int | None:
     except ValueError:
         return None
     return value if low <= value <= high else None
-
-
-def _yes(name: str) -> bool:
-    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
-
-
-def _loopback(bind: str) -> bool:
-    """Whether only this machine can reach `bind`."""
-    if bind.lower() == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(bind.strip("[]")).is_loopback
-    except ValueError:
-        return False
 
 
 def _torrent_engine(limit_kib: int) -> TorrentSupervisor | None:
@@ -243,34 +222,18 @@ def main(argv: list[str] | None = None) -> int:
             + " WLIB_WORKER_DOWNLOAD_LIMIT a number of KiB/s."
         )
         return 2
-    bind = (os.environ.get("WLIB_WORKER_BIND") or "127.0.0.1").strip()
+    bind = (os.environ.get("WLIB_WORKER_BIND") or "127.0.0.1").strip().strip("[]")
     port = _number("WLIB_WORKER_PORT", DEFAULT_PORT, 1, 65535)
     if port is None:
         log.error("WLIB_WORKER_PORT must be a number from 1 to 65535.")
         return 2
 
-    tls: ssl.SSLContext | None = None
-    if found.cert:
-        try:
-            tls, cert_fingerprint = tls_context(found.cert, found.key)
-        except (OSError, ssl.SSLError, ValueError) as exc:
-            log.error("Could not load the TLS certificate and key: %s", exc)
-            return 2
-        log.info("Serving https; certificate SHA-256 fingerprint: %s", cert_fingerprint)
-    elif not _loopback(bind) and not _yes("WLIB_WORKER_ALLOW_HTTP"):
-        log.error(
-            "Refusing plain http on %s: the token, which can change the whole"
-            + " library, would cross the network readable. Set WLIB_WORKER_STATE"
-            + " to serve https, or WLIB_WORKER_ALLOW_HTTP=true when TLS is done"
-            + " in front of the worker.",
-            bind,
-        )
+    try:
+        tls, cert_fingerprint = tls_context(found.cert, found.key)
+    except (OSError, ssl.SSLError, ValueError) as exc:
+        log.error("Could not load the TLS certificate and key: %s", exc)
         return 2
-    else:
-        log.warning(
-            "Serving plain http: the token and archive passwords cross the"
-            + " network readable. Set WLIB_WORKER_STATE to serve https."
-        )
+    log.info("Serving https; certificate SHA-256 fingerprint: %s", cert_fingerprint)
 
     _guard_database()
     from core.downloads import roots

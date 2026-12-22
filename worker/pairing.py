@@ -2,8 +2,8 @@
 """The worker's token and certificate, and the connection code that carries
 them to the apps.
 
-With WLIB_WORKER_STATE set, the worker makes both itself on first start and
-keeps them there:
+The worker makes both itself on first start and keeps them in
+WLIB_WORKER_STATE:
 
     token     the bearer token (0600)
     tls.pem   a self-signed certificate and its private key (0600)
@@ -17,9 +17,7 @@ WLIB_WORKER_REDACT_LOGS is true. `python -m worker code` prints
 it again; `python -m worker code --new` replaces the token, and with it the
 code: the running worker picks the new token up at the next request.
 
-WLIB_WORKER_TOKEN_FILE and WLIB_WORKER_TLS_CERT / WLIB_WORKER_TLS_KEY still
-bring a token or a certificate of one's own. Without a state folder and a
-certificate the worker serves plain http, as before.
+WLIB_WORKER_TLS_CERT and WLIB_WORKER_TLS_KEY bring a certificate of one's own.
 """
 
 from __future__ import annotations
@@ -59,14 +57,10 @@ class SetupError(Exception):
 @dataclass(frozen=True)
 class Secrets:
     token_path: str
-    # Both "" for plain http.
     cert: str
     key: str
     # The token was made just now (first start, or `code --new`).
     created: bool = False
-    # The token is the worker's own, in its state folder: `code --new` may
-    # replace it.
-    own_token: bool = False
 
 
 def _write_private(path: str, data: bytes) -> None:
@@ -139,39 +133,32 @@ def from_environment(environ: Mapping[str, str]) -> Secrets:
     keeps in WLIB_WORKER_STATE when they are missing. Raises SetupError or
     OSError."""
     state = (environ.get("WLIB_WORKER_STATE") or "").strip()
-    token_file = (environ.get("WLIB_WORKER_TOKEN_FILE") or "").strip()
     cert = (environ.get("WLIB_WORKER_TLS_CERT") or "").strip()
     key = (environ.get("WLIB_WORKER_TLS_KEY") or "").strip()
     if bool(cert) != bool(key):
         raise SetupError(
             "Set both WLIB_WORKER_TLS_CERT and WLIB_WORKER_TLS_KEY, or neither."
         )
-    if not state and not token_file:
+    if (environ.get("WLIB_WORKER_TOKEN_FILE") or "").strip():
+        raise SetupError(
+            "WLIB_WORKER_TOKEN_FILE is no longer read. Remove it, and to keep the"
+            + f" token, copy that file to {os.path.join(state or '/state', TOKEN_NAME)}."
+        )
+    if not state:
         raise SetupError(
             "Set WLIB_WORKER_STATE to a folder the worker can write"
             + " (it keeps its token and certificate there)."
         )
-    if state:
-        os.makedirs(state, mode=0o700, exist_ok=True)
-    created = False
-    if token_file:
-        token_path = token_file
-    else:
-        token_path = os.path.join(state, TOKEN_NAME)
-        if not _present(token_path):
-            _ = new_token(state)
-            created = True
-    if not cert and state:
+    os.makedirs(state, mode=0o700, exist_ok=True)
+    token_path = os.path.join(state, TOKEN_NAME)
+    created = not _present(token_path)
+    if created:
+        _ = new_token(state)
+    if not cert:
         cert = key = os.path.join(state, TLS_NAME)
         if not _present(cert):
             _write_private(cert, _self_signed())
-    return Secrets(
-        token_path=token_path,
-        cert=cert,
-        key=key,
-        created=created,
-        own_token=not token_file,
-    )
+    return Secrets(token_path=token_path, cert=cert, key=key, created=created)
 
 
 def read_token(path: str) -> str:
@@ -236,7 +223,7 @@ def address_problem(environ: Mapping[str, str]) -> str:
             + " .env) to this machine's LAN IP address, such as 192.168.1.20"
             + " (`hostname -I` lists them)."
         )
-    if not address(environ, https=True):
+    if not address(environ):
         return (
             "WLIB_WORKER_ADDRESS is not set, so the connection code has no"
             + " address. Set it (in .env) to this machine's LAN IP address, or"
@@ -250,7 +237,7 @@ def address_problem(environ: Mapping[str, str]) -> str:
     return ""
 
 
-def address(environ: Mapping[str, str], https: bool) -> str:
+def address(environ: Mapping[str, str]) -> str:
     """The address devices reach the worker at, for the connection code:
     WLIB_WORKER_ADDRESS, else the address it listens on when that is one
     LAN address; "" when unknown or when it is 0.0.0.0."""
@@ -263,7 +250,7 @@ def address(environ: Mapping[str, str], https: bool) -> str:
             return ""
         host = f"[{bind}]" if ":" in bind else bind
     port = port or (environ.get("WLIB_WORKER_PORT") or "").strip() or "7841"
-    return f"{'https' if https else 'http'}://{host}:{port}"
+    return f"https://{host}:{port}"
 
 
 def first_certificate(path: str) -> str:
@@ -281,8 +268,6 @@ def first_certificate(path: str) -> str:
 def pin(cert_path: str) -> str:
     """The fingerprint the apps pin: a self-signed certificate's; "" for one a
     CA signed, which the device's CAs check (and which renews)."""
-    if not cert_path:
-        return ""
     from cryptography import x509
     from cryptography.hazmat.primitives import serialization
 
@@ -295,7 +280,7 @@ def pin(cert_path: str) -> str:
 def code(environ: Mapping[str, str], found: Secrets) -> str:
     """The connection code for this worker."""
     return protocol.connection_code(
-        address(environ, https=bool(found.cert)),
+        address(environ),
         read_token(found.token_path),
         pin(found.cert),
     )
@@ -363,10 +348,10 @@ def log_code(environ: Mapping[str, str], found: Secrets) -> None:
     marker = os.path.join(os.path.dirname(found.token_path), SHOWN_NAME)
     identity = container_identity()
     container = identity.startswith("/")
-    shown = _shown_for(marker) if found.own_token else None
-    due = found.created or (found.own_token and shown != identity)
+    shown = _shown_for(marker)
+    due = found.created or shown != identity
     problem = address_problem(environ)
-    usable = bool(address(environ, https=bool(found.cert)))
+    usable = bool(address(environ))
     if problem and not usable:
         _log.error("%s", problem)
     elif problem:
@@ -388,11 +373,10 @@ def log_code(environ: Mapping[str, str], found: Secrets) -> None:
             print_hint(),
         )
         _log.info("%s", code(environ, found))
-        if found.own_token:
-            try:
-                _write_private(marker, (identity + "\n").encode())
-            except OSError:
-                pass
+        try:
+            _write_private(marker, (identity + "\n").encode())
+        except OSError:
+            pass
     elif allowed and due:
         _log.info(
             "Connection code: logged once the address is fixed; or %s.", print_hint()
@@ -452,12 +436,6 @@ def code_command(args: list[str], environ: Mapping[str, str]) -> int:
     try:
         found = from_environment(environ)
         if args == ["--new"]:
-            if not found.own_token:
-                print(
-                    "The token comes from WLIB_WORKER_TOKEN_FILE: put a new one"
-                    + " in that file instead."
-                )
-                return 2
             _ = new_token(os.path.dirname(found.token_path))
         text = code(environ, found)
     except PermissionError:

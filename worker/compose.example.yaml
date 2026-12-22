@@ -41,12 +41,9 @@ services:
       WLIB_WORKER_INBOX_DEPTH: ${WLIB_WORKER_INBOX_DEPTH:-2}
       WLIB_WORKER_INBOX_INSTALLED: ${WLIB_WORKER_INBOX_INSTALLED:-wlib-installed}
       WLIB_WORKER_MOUNTS: ${WLIB_WORKER_MOUNTS:-}
-      # Advanced: a token or certificate of your own (mount the files too),
-      # or plain http behind a reverse proxy. Empty: not used.
-      WLIB_WORKER_TOKEN_FILE: ${WLIB_WORKER_TOKEN_FILE:-}
+      # Advanced: a certificate of your own (mount the files too).
       WLIB_WORKER_TLS_CERT: ${WLIB_WORKER_TLS_CERT:-}
       WLIB_WORKER_TLS_KEY: ${WLIB_WORKER_TLS_KEY:-}
-      WLIB_WORKER_ALLOW_HTTP: ${WLIB_WORKER_ALLOW_HTTP:-false}
     volumes:
       # The token and certificate. Removing the volume makes new ones, and
       # each device then needs the new connection code.

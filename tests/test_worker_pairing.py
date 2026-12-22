@@ -75,7 +75,7 @@ def test_other_text_is_not_a_code(text):
 def test_the_worker_makes_its_token_and_certificate_once(tmp_path):
     state = tmp_path / "state"
     first = pairing.from_environment({"WLIB_WORKER_STATE": str(state)})
-    assert first.created and first.own_token
+    assert first.created
     assert first.cert == first.key == str(state / pairing.TLS_NAME)
     token = pairing.read_token(first.token_path)
     assert len(token) >= pairing.MIN_TOKEN_LENGTH
@@ -91,24 +91,15 @@ def test_the_worker_makes_its_token_and_certificate_once(tmp_path):
     assert pairing.pin(again.cert) == fingerprint
 
 
-def test_a_token_or_certificate_of_ones_own(tmp_path):
-    token_file = tmp_path / "token"
-    token_file.write_text("o" * 40 + "\n")
-    found = pairing.from_environment({"WLIB_WORKER_TOKEN_FILE": str(token_file)})
-    # No state folder: plain http, as before.
-    assert (found.token_path, found.cert, found.own_token) == (
-        str(token_file),
-        "",
-        False,
-    )
-    with_state = pairing.from_environment(
-        {
-            "WLIB_WORKER_TOKEN_FILE": str(token_file),
-            "WLIB_WORKER_STATE": str(tmp_path / "s"),
-        }
-    )
-    assert with_state.token_path == str(token_file) and with_state.cert
-    assert not (tmp_path / "s" / pairing.TOKEN_NAME).exists()
+def test_a_token_file_from_before_is_refused_with_where_to_put_it(tmp_path):
+    environ = {
+        "WLIB_WORKER_TOKEN_FILE": str(tmp_path / "token"),
+        "WLIB_WORKER_STATE": str(tmp_path / "s"),
+    }
+    with pytest.raises(pairing.SetupError, match="no longer read") as caught:
+        _ = pairing.from_environment(environ)
+    assert str(tmp_path / "s" / pairing.TOKEN_NAME) in str(caught.value)
+    assert not (tmp_path / "s").exists()
 
 
 @pytest.mark.parametrize(
@@ -149,33 +140,31 @@ def _ca_signed(folder):
 
 def test_a_ca_signed_certificate_is_not_pinned(tmp_path):
     assert pairing.pin(_ca_signed(tmp_path)) == ""
-    assert pairing.pin("") == ""
 
 
 @pytest.mark.parametrize(
-    ("environ", "https", "expected"),
+    ("environ", "expected"),
     [
-        ({"WLIB_WORKER_ADDRESS": "192.168.1.5:7841"}, True, "https://192.168.1.5:7841"),
+        ({"WLIB_WORKER_ADDRESS": "192.168.1.5:7841"}, "https://192.168.1.5:7841"),
         (
             {"WLIB_WORKER_ADDRESS": "nas.lan", "WLIB_WORKER_PORT": "9000"},
-            True,
             "https://nas.lan:9000",
         ),
-        ({"WLIB_WORKER_ADDRESS": "http://nas.lan:7841/"}, False, "http://nas.lan:7841"),
-        ({"WLIB_WORKER_BIND": "192.168.1.5"}, True, "https://192.168.1.5:7841"),
-        ({"WLIB_WORKER_BIND": "fd00::5"}, True, "https://[fd00::5]:7841"),
-        ({"WLIB_WORKER_BIND": "0.0.0.0"}, True, ""),
-        ({"WLIB_WORKER_ADDRESS": "fd00::5"}, True, "https://[fd00::5]:7841"),
-        ({"WLIB_WORKER_ADDRESS": "https://nas.lan/wlib"}, True, "https://nas.lan:7841"),
-        ({"WLIB_WORKER_ADDRESS": "0.0.0.0"}, True, ""),
-        ({"WLIB_WORKER_ADDRESS": "0.0.0.0:7841"}, True, ""),
-        ({"WLIB_WORKER_ADDRESS": "[::]:7841"}, True, ""),
-        ({"WLIB_WORKER_BIND": "127.0.0.1"}, True, ""),
-        ({}, True, ""),
+        ({"WLIB_WORKER_ADDRESS": "http://nas.lan:7841/"}, "https://nas.lan:7841"),
+        ({"WLIB_WORKER_BIND": "192.168.1.5"}, "https://192.168.1.5:7841"),
+        ({"WLIB_WORKER_BIND": "fd00::5"}, "https://[fd00::5]:7841"),
+        ({"WLIB_WORKER_BIND": "0.0.0.0"}, ""),
+        ({"WLIB_WORKER_ADDRESS": "fd00::5"}, "https://[fd00::5]:7841"),
+        ({"WLIB_WORKER_ADDRESS": "https://nas.lan/wlib"}, "https://nas.lan:7841"),
+        ({"WLIB_WORKER_ADDRESS": "0.0.0.0"}, ""),
+        ({"WLIB_WORKER_ADDRESS": "0.0.0.0:7841"}, ""),
+        ({"WLIB_WORKER_ADDRESS": "[::]:7841"}, ""),
+        ({"WLIB_WORKER_BIND": "127.0.0.1"}, ""),
+        ({}, ""),
     ],
 )
-def test_the_address_in_the_code(environ, https, expected):
-    assert pairing.address(environ, https) == expected
+def test_the_address_in_the_code(environ, expected):
+    assert pairing.address(environ) == expected
 
 
 def test_a_changed_token_file_is_read_again(tmp_path):
@@ -209,15 +198,6 @@ def test_the_code_command(tmp_path, capsys):
     assert second["cert_sha256"] == first["cert_sha256"]
 
     assert pairing.code_command(["--other"], environ) == 2
-
-
-def test_the_code_command_leaves_a_token_file_of_ones_own(tmp_path, capsys):
-    token_file = tmp_path / "token"
-    token_file.write_text("o" * 40)
-    environ = {"WLIB_WORKER_TOKEN_FILE": str(token_file)}
-    assert pairing.code_command(["--new"], environ) == 2
-    assert "WLIB_WORKER_TOKEN_FILE" in capsys.readouterr().out
-    assert token_file.read_text() == "o" * 40
 
 
 def _hidden_inside(monkeypatch, folder):
@@ -455,53 +435,3 @@ def test_a_code_without_address_keeps_the_one_entered():
     # The worker has a certificate to pin, so https.
     assert saved["url"] == "https://nas.lan:7841"
     assert saved["cert_sha256"] == PIN
-
-
-@pytest.mark.parametrize(
-    ("bind", "allow", "refused"),
-    [
-        ("0.0.0.0", "", True),
-        ("192.168.1.5", "", True),
-        ("::", "", True),
-        ("0.0.0.0", "true", False),
-        ("127.0.0.1", "", False),
-        ("::1", "", False),
-        ("localhost", "", False),
-    ],
-)
-def test_plain_http_is_refused_off_loopback(
-    tmp_path, monkeypatch, caplog, bind, allow, refused
-):
-    from worker import main as worker_main
-
-    token = tmp_path / "token"
-    token.write_text("t" * 40)
-    library = tmp_path / "library"
-    library.mkdir()
-    for name in ("WLIB_WORKER_STATE", "WLIB_WORKER_TLS_CERT", "WLIB_WORKER_TLS_KEY"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("WLIB_WORKER_TOKEN_FILE", str(token))
-    monkeypatch.setenv("WLIB_WORKER_FOLDERS", str(library))
-    monkeypatch.setenv("WLIB_WORKER_DOWNLOADS", "off")
-    monkeypatch.setenv("WLIB_WORKER_BIND", bind)
-    monkeypatch.setenv("WLIB_WORKER_ALLOW_HTTP", allow)
-    monkeypatch.setattr(worker_main, "_stop_on_signals", lambda: None)
-    # Stop right after the check: the server is not wanted here.
-    monkeypatch.setattr(worker_main, "_guard_database", _stop_here)
-
-    caplog.set_level(logging.INFO)
-    if refused:
-        assert worker_main.main([]) == 2
-        assert "Refusing plain http" in caplog.text
-    else:
-        with pytest.raises(_Stopped):
-            _ = worker_main.main([])
-        assert "Serving plain http" in caplog.text
-
-
-class _Stopped(Exception):
-    pass
-
-
-def _stop_here() -> None:
-    raise _Stopped
