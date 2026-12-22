@@ -14,6 +14,7 @@ import { notify, notifyError } from "../../utils/toast";
 import { turnedOffText, updateModLines } from "../../utils/gameMods";
 import { useOpenGameMods } from "../../composables/useOpenGameMods";
 import { useBackgroundInstalls } from "../../composables/useBackgroundInstalls";
+import { backgroundInstallPercent } from "../../utils/backgroundInstalls";
 import { useModalKeyboard } from "../../utils/modalKeyboard";
 import { choicesAfterInspect, createInstallPreview, formatInstallError, knownInstallVersion, mergeArchiveFields, nasArchiveFacts, openInstallArchive, preselectLibraryFolder, formatLibraryFreeSpace, type InstallArchiveSeed } from "../../utils/installArchive";
 import { defaultTargetLabel, isWishlisted } from "../../utils/libraryGames";
@@ -94,21 +95,13 @@ const installDone = ref(0);
 const installTotal = ref(0);
 const installCancellable = ref(false);
 const cancelRequested = ref(false);
-// Stages that report bytes: extracting, and copying an archive on this
-// device to the NAS before the remote worker extracts it there.
-const BYTE_STAGES = new Set(["extracting", "copying to the NAS"]);
-// Whole percent of the stage's bytes, or null while the size is unknown.
 const installPercent = computed(() =>
-  BYTE_STAGES.has(installStage.value) && installTotal.value > 0
-    ? Math.min(99, Math.floor((installDone.value / installTotal.value) * 100))
-    : null,
+  backgroundInstallPercent({ stage: installStage.value, done: installDone.value, total: installTotal.value }),
 );
 // Installs whose dialog was closed with "Continue in background": they end
 // in a toast (and a desktop notification from the backend), not in the form,
 // which may hold another archive by then.
-let installRun = 0;
-let currentRun = 0;
-const detachedRuns = new Set<number>();
+let currentRun = { detached: false };
 // An install on the NAS goes on without wLib, so it can always continue in
 // the background; one on this device only when the user turned that on.
 const backgroundLocal = ref(false);
@@ -123,7 +116,8 @@ const continueInBackground = async () => {
   if (!canBackground.value) return;
   // Detached before the backend is told: an install that ends meanwhile is
   // reported once, as a toast, and never also in the dialog.
-  detachedRuns.add(currentRun);
+  currentRun.detached = true;
+  heldArchive = ""; // The install holds the archive now, not the dialog.
   stopPolling();
   notify(
     installOnWorker.value
@@ -160,11 +154,12 @@ const reportDetached = (res: ArchiveInstallResponse | null, name: string, archiv
     }
     return;
   }
-  if (res?.error_code === "install_cancelled") return;
   if (res?.error_code === "install_continues_on_worker") {
     notify(res.error || "The install goes on on the NAS.", "info", name);
     return;
   }
+  void api.releaseDownloadArchive(archivePath);
+  if (res?.error_code === "install_cancelled") return;
   notifyError(res ? formatInstallError(res) : "The install failed.", `${name} was not installed`);
 };
 const cancelInstall = async () => {
@@ -685,7 +680,7 @@ const install = async (exeRelpath = "") => {
   installCancellable.value = true;
   cancelRequested.value = false;
   duplicateGameId.value = null;
-  const run = (currentRun = ++installRun);
+  const run = (currentRun = { detached: false });
   const name = title.value.trim() || "A game";
   const archivePath = archive.value.trim();
   pollStatus();
@@ -717,7 +712,7 @@ const install = async (exeRelpath = "") => {
       exe_relpath: exeRelpath || undefined,
       archive_password: sourceKind.value === "archive" && archivePassword.value ? archivePassword.value : undefined,
     });
-    if (detachedRuns.has(run)) {
+    if (run.detached) {
       reportDetached(res, name, archivePath);
       return;
     }
@@ -751,14 +746,15 @@ const install = async (exeRelpath = "") => {
     }
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
-    if (detachedRuns.has(run)) {
+    if (run.detached) {
+      void api.releaseDownloadArchive(archivePath);
       notifyError(message, `${name} was not installed`);
       return;
     }
     installError.value = message;
     phase.value = "ready";
   } finally {
-    if (!detachedRuns.delete(run)) finishInstallState();
+    if (!run.detached) finishInstallState();
   }
 };
 

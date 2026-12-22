@@ -16,7 +16,7 @@ export function backgroundPollMs(count: number): number {
 }
 
 /** Whole percent of the stage's bytes, or null while it is not known. */
-export function backgroundInstallPercent(install: BackgroundInstall): number | null {
+export function backgroundInstallPercent(install: Pick<BackgroundInstall, 'stage' | 'done' | 'total'>): number | null {
   if (!BYTE_STAGES.has(install.stage) || !(install.total > 0)) return null;
   return Math.min(99, Math.floor((install.done / install.total) * 100));
 }

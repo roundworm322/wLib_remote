@@ -268,12 +268,14 @@ async function start(inApp = false) {
   const replaces = downloads.replacing.value;
   const session = pickerSession;
   const stillOpen = () => session === pickerSession;
+  // Until the worker answered, the backend applies the saved default.
+  const place = nas.value ? onNas.value : null;
   try {
     const request = chosenTorrent.value
-      ? api.startRpdlDownload(current.id,chosenTorrent.value.id,updateVersion.value,replaces,onNas.value)
+      ? api.startRpdlDownload(current.id,chosenTorrent.value.id,updateVersion.value,replaces,place)
       : modMode.value
-        ? api.startModDownload(current.id,chosenMirror.value!.link_id,replaces,onNas.value)
-        : api.startUpdateDownload(current.id,chosenMirror.value!.link_id,replaces,onNas.value);
+        ? api.startModDownload(current.id,chosenMirror.value!.link_id,replaces,place)
+        : api.startUpdateDownload(current.id,chosenMirror.value!.link_id,replaces,place);
     await settlePickerStart(request, {
       stillOpen,
       refresh: () => { downloads.refresh(); },

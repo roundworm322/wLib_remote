@@ -2,8 +2,8 @@
 <!-- Remote worker on the NAS (core/remote): extraction and clean-up run next to
      the library instead of over this device's network. This device only. -->
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
-import { api, onWebviewReady, type RemoteWorkerSettingsInput, type RemoteWorkerTestResult } from "../services/api";
+import { computed, onMounted, reactive, ref } from "vue";
+import { api, onWebviewReady, type RemoteWorkerSettings, type RemoteWorkerSettingsInput, type RemoteWorkerTestResult } from "../services/api";
 import { useSettingsRowVisibility } from "../utils/settingsVisibility";
 import { useSaveStatus } from "../composables/useSaveStatus";
 import SettingRow from "./settings/SettingRow.vue";
@@ -13,15 +13,11 @@ const settingsRowVisible = useSettingsRowVisibility();
 // The token and fingerprint rows: filled in by the connection code, so shown
 // only on request, or when a Settings search narrows this group to them.
 const manual = ref(false);
-const groupRows = ["remote-worker-enabled", "remote-worker-downloads", "remote-worker-mods", "remote-worker-background-local", "remote-worker-code", "remote-worker-address", "remote-worker-test"];
-const searchNarrows = computed(() => groupRows.some(id => !settingsRowVisible(id)));
+const searchNarrows = computed(() => ["remote-worker-enabled", ...switches.map(item => item.row), "remote-worker-code", "remote-worker-address", "remote-worker-test"].some(id => !settingsRowVisible(id)));
 const manualRowVisible = (id: string) => settingsRowVisible(id) && (manual.value || searchNarrows.value);
 
 const loaded = ref(false);
 const enabled = ref(false);
-const downloads = ref(true);
-const mods = ref(true);
-const backgroundLocal = ref(false);
 const url = ref("");
 const tokenSet = ref(false);
 const tokenText = ref("");
@@ -31,12 +27,26 @@ const testing = ref(false);
 const testResult = ref<RemoteWorkerTestResult | null>(null);
 
 const enabledSave = useSaveStatus();
-const downloadsSave = useSaveStatus();
-const { state: downloadsState, error: downloadsError } = downloadsSave;
-const modsSave = useSaveStatus();
-const { state: modsState, error: modsError } = modsSave;
-const backgroundLocalSave = useSaveStatus();
-const { state: backgroundLocalState, error: backgroundLocalError } = backgroundLocalSave;
+type SwitchKey = "downloads" | "mods" | "background_local";
+const switches = [
+  {
+    key: "downloads" as SwitchKey, row: "remote-worker-downloads", on: ref(true), save: reactive(useSaveStatus()),
+    label: "Let the NAS download by default", keywords: "remote worker nas download pixeldrain mega buzzheavier rpdl torrent",
+    help: "The NAS downloads new Pixeldrain, MEGA, Buzzheavier and RPDL downloads into its own downloads folder and finishes them even when wLib is closed here; torrents seed there. The download dialog still lets you pick this device each time.",
+  },
+  {
+    key: "mods" as SwitchKey, row: "remote-worker-mods", on: ref(true), save: reactive(useSaveStatus()),
+    label: "Change mods on the NAS", keywords: "remote worker nas mods mod remote",
+    help: "Adding, turning on or off and removing mods runs on the NAS for games in a library folder the worker serves. Mods of games on this device are always changed here.",
+  },
+  {
+    key: "background_local" as SwitchKey, row: "remote-worker-background-local", on: ref(false), save: reactive(useSaveStatus()),
+    // Also of use without a worker.
+    alone: true,
+    label: "Continue in background for installs on this device", keywords: "continue in background install this device local background installs",
+    help: "The install dialog always offers Continue in background for an install on the NAS, which goes on also if wLib is closed. With this on, it offers it for installs on this device too; keep wLib open until such an install is done. This device only.",
+  },
+];
 const urlSave = useSaveStatus();
 const tokenSave = useSaveStatus();
 const certSave = useSaveStatus();
@@ -47,33 +57,29 @@ const { state: enabledState, error: enabledError } = enabledSave;
 const { state: urlState, error: urlError } = urlSave;
 const { state: tokenState, error: tokenError } = tokenSave;
 
+const apply = (data: RemoteWorkerSettings) => {
+  enabled.value = Boolean(data.enabled);
+  for (const item of switches) item.on.value = data[item.key] ?? item.on.value;
+  url.value = data.url || "";
+  tokenSet.value = Boolean(data.token_set);
+  cert.value = data.cert_sha256 || "";
+};
+
 const load = async () => {
   try {
     const data = await api.getRemoteWorker();
     if (!data.success) return;
-    enabled.value = Boolean(data.enabled);
-    downloads.value = data.downloads !== false;
-    mods.value = data.mods !== false;
-    backgroundLocal.value = data.background_local === true;
-    url.value = data.url || "";
-    tokenSet.value = Boolean(data.token_set);
-    cert.value = data.cert_sha256 || "";
+    apply(data);
     loaded.value = true;
   } catch (error) {
     console.error("Could not load remote worker settings", error);
   }
 };
 
-const save = (rowStatus: ReturnType<typeof useSaveStatus>, payload: RemoteWorkerSettingsInput): Promise<boolean> => rowStatus.run(async () => {
+const save = (rowStatus: Pick<ReturnType<typeof useSaveStatus>, "run">, payload: RemoteWorkerSettingsInput): Promise<boolean> => rowStatus.run(async () => {
   const result = await api.saveRemoteWorker(payload);
   if (!result.success) throw new Error(result.error || "Unknown error");
-  enabled.value = Boolean(result.enabled);
-  downloads.value = result.downloads !== false;
-  mods.value = result.mods !== false;
-  backgroundLocal.value = result.background_local === true;
-  url.value = result.url || "";
-  tokenSet.value = Boolean(result.token_set);
-  cert.value = result.cert_sha256 || "";
+  apply(result);
 });
 
 const saveEnabled = async (event: Event) => {
@@ -81,19 +87,9 @@ const saveEnabled = async (event: Event) => {
   if (!(await save(enabledSave, { enabled: input.checked }))) input.checked = enabled.value;
 };
 
-const saveDownloads = async (event: Event) => {
+const saveSwitch = async (item: (typeof switches)[number], event: Event) => {
   const input = event.target as HTMLInputElement;
-  if (!(await save(downloadsSave, { downloads: input.checked }))) input.checked = downloads.value;
-};
-
-const saveMods = async (event: Event) => {
-  const input = event.target as HTMLInputElement;
-  if (!(await save(modsSave, { mods: input.checked }))) input.checked = mods.value;
-};
-
-const saveBackgroundLocal = async (event: Event) => {
-  const input = event.target as HTMLInputElement;
-  if (!(await save(backgroundLocalSave, { background_local: input.checked }))) input.checked = backgroundLocal.value;
+  if (!(await save(item.save, { [item.key]: input.checked }))) input.checked = item.on.value;
 };
 
 const onUrlInput = (event: Event) => { url.value = (event.target as HTMLInputElement).value; };
@@ -158,32 +154,10 @@ onMounted(() => onWebviewReady(() => { void load(); }));
       </label>
     </SettingRow>
 
-    <SettingRow data-settings-row="remote-worker-downloads" data-keywords="remote worker nas download pixeldrain mega buzzheavier rpdl torrent" data-settings-bound v-show="settingsRowVisible('remote-worker-downloads')"
-      label="Let the NAS download by default" control-id="remote-worker-downloads"
-      help="The NAS downloads new Pixeldrain, MEGA, Buzzheavier and RPDL downloads into its own downloads folder and finishes them even when wLib is closed here; torrents seed there. The download dialog still lets you pick this device each time."
-      :save-state="downloadsState" :save-error="downloadsError">
+    <SettingRow v-for="item in switches" :key="item.key" :data-settings-row="item.row" :data-keywords="item.keywords" data-settings-bound v-show="settingsRowVisible(item.row)"
+      :label="item.label" :control-id="item.row" :help="item.help" :save-state="item.save.state" :save-error="item.save.error">
       <label class="relative inline-flex items-center cursor-pointer shrink-0">
-        <input id="remote-worker-downloads" type="checkbox" role="switch" :checked="downloads" :disabled="!loaded || !enabled" class="sr-only peer" aria-label="Let the NAS download by default" @change="saveDownloads" />
-        <span class="ui-toggle"></span>
-      </label>
-    </SettingRow>
-
-    <SettingRow data-settings-row="remote-worker-mods" data-keywords="remote worker nas mods mod remote" data-settings-bound v-show="settingsRowVisible('remote-worker-mods')"
-      label="Change mods on the NAS" control-id="remote-worker-mods"
-      help="Adding, turning on or off and removing mods runs on the NAS for games in a library folder the worker serves. Mods of games on this device are always changed here."
-      :save-state="modsState" :save-error="modsError">
-      <label class="relative inline-flex items-center cursor-pointer shrink-0">
-        <input id="remote-worker-mods" type="checkbox" role="switch" :checked="mods" :disabled="!loaded || !enabled" class="sr-only peer" aria-label="Change mods on the NAS" @change="saveMods" />
-        <span class="ui-toggle"></span>
-      </label>
-    </SettingRow>
-
-    <SettingRow data-settings-row="remote-worker-background-local" data-keywords="continue in background install this device local background installs" data-settings-bound v-show="settingsRowVisible('remote-worker-background-local')"
-      label="Continue in background for installs on this device" control-id="remote-worker-background-local"
-      help="The install dialog always offers Continue in background for an install on the NAS, which goes on also if wLib is closed. With this on, it offers it for installs on this device too; keep wLib open until such an install is done. This device only."
-      :save-state="backgroundLocalState" :save-error="backgroundLocalError">
-      <label class="relative inline-flex items-center cursor-pointer shrink-0">
-        <input id="remote-worker-background-local" type="checkbox" role="switch" :checked="backgroundLocal" :disabled="!loaded" class="sr-only peer" aria-label="Continue in background for installs on this device" @change="saveBackgroundLocal" />
+        <input :id="item.row" type="checkbox" role="switch" :checked="item.on.value" :disabled="!loaded || !(enabled || item.alone)" class="sr-only peer" :aria-label="item.label" @change="saveSwitch(item, $event)" />
         <span class="ui-toggle"></span>
       </label>
     </SettingRow>
@@ -220,7 +194,7 @@ onMounted(() => onWebviewReady(() => { void load(); }));
     </SettingRow>
 
     <SettingRow data-settings-row="remote-worker-test" data-keywords="remote worker test connection check version" data-settings-bound v-show="settingsRowVisible('remote-worker-test')"
-      layout="stacked" label="Connection" help="Checks the address and token, that the worker runs the same wLib build, and which of your library folders it serves.">
+      layout="stacked" label="Connection" help="Checks the address and token, which wLib version the worker runs, and which of your library folders it serves.">
       <div class="space-y-2">
         <button class="ui-card-btn" :disabled="!canTest" data-testid="remote-worker-test" @click="test">{{ testing ? "Testing…" : "Test connection" }}</button>
         <div v-if="testResult" class="text-xs space-y-1" role="status" data-testid="remote-worker-result">

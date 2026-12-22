@@ -1169,9 +1169,8 @@ export interface RemoteWorkerTestResult extends ApiBasicResponse {
   error_code?: string;
   /** On a certificate error: the fingerprint the address presented, to compare with the worker's log. */
   fingerprint?: string;
-  https?: boolean;
   version?: string;
-  /** The worker runs another wLib version or build (it still works): "wLib 1.3.0, this app is 1.3.1". */
+  /** The worker runs another wLib version (it still works): "wLib 1.3.0, this app is 1.3.1". */
   build_note?: string;
   commit?: string;
   served_folders?: string[];
@@ -1183,7 +1182,6 @@ export interface RemoteWorkerTestResult extends ApiBasicResponse {
   /** Library folders on a Linux SMB mount without closetimeo=0. */
   slow_close_folders?: string[];
   library_folders_local?: string[];
-  tools?: Record<string, string>;
   /** Archives the worker cannot extract, one sentence each (a tool missing from its image). */
   archive_gaps?: string[];
 }
