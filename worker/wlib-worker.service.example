@@ -9,7 +9,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-# The uid:gid that owns the library files (see Requirements in the README).
+# The uid:gid that owns the library files (see Storage and permissions in the README).
 User=<user>
 Group=<group>
 # The group of an inbox folder another program writes, if any.
@@ -45,7 +45,6 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictSUIDSGID=yes
 LockPersonality=yes
 # AF_NETLINK: libtorrent lists the network interfaces with it.
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK

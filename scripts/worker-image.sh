@@ -43,7 +43,6 @@ build() {
     local src="$1" commit="$2" tag="$3"
     pull_base "$src/worker/Dockerfile"
     docker build -f "$src/worker/Dockerfile" \
-        --build-arg WLIB_BUILD_COMMIT="$commit" \
         --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY:-}" \
         --label "org.opencontainers.image.description=wLib remote worker" \
         --label "org.opencontainers.image.licenses=GPL-3.0-or-later" \

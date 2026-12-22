@@ -35,7 +35,6 @@ MARKER_PREFIX = ".wlib-marker-"
 MAX_BODY_BYTES = 1024 * 1024
 # A new download can carry a .torrent (RPDL's reach 14 MiB), as base64.
 MAX_TORRENT_BODY_BYTES = 20 * 1024 * 1024
-COMMIT_ENV = "WLIB_BUILD_COMMIT"
 
 # Job states (GET /v1/jobs/<id>).
 STATE_PLACING = "placing"
@@ -147,28 +146,10 @@ def read_connection_code(text: str) -> dict[str, str] | None:
     return {"url": url.strip(), "token": token.strip(), "cert_sha256": cert}
 
 
-def build_commit() -> str:
-    """The commit this build was made from ("" when unknown).
-
-    WLIB_BUILD_COMMIT, else core/remote/BUILD_COMMIT (written into the
-    worker image).
-    """
-    value = (os.environ.get(COMMIT_ENV) or "").strip()
-    if value:
-        return value
-    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "BUILD_COMMIT")
-    try:
-        with open(here, encoding="utf-8") as handle:
-            return handle.read().strip()
-    except OSError:
-        return ""
-
-
 def identity() -> dict[str, object]:
     return {
         "protocol": PROTOCOL_VERSION,
         "version": APP_VERSION,
-        "commit": build_commit(),
     }
 
 

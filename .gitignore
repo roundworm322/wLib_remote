@@ -93,6 +93,3 @@ AGENTS.md
 
 # Private: catalog server operation notes
 docs/catalog.md
-
-# Written by the worker image build.
-core/remote/BUILD_COMMIT
