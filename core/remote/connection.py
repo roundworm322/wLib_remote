@@ -19,25 +19,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
-from typing import Protocol, cast, override
+from typing import cast, override
 
 from core.remote import protocol, shares
 from core.remote.protocol import WorkerError
 
 REQUEST_TIMEOUT_SECONDS = 30.0
-
-
-class _Opener(Protocol):
-    def __call__(
-        self, request: urllib.request.Request, timeout: float
-    ) -> _Response: ...
-
-
-class _Response(Protocol):
-    status: int
-
-    def read(self) -> bytes: ...
-    def close(self) -> None: ...
 
 
 class _CertificateMismatch(OSError):
@@ -93,7 +80,7 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _opener(pin: str) -> _Opener:
+def _opener(pin: str) -> urllib.request.OpenerDirector:
     handlers: list[urllib.request.BaseHandler] = [
         # No proxies: the worker is on the LAN or the VPN.
         urllib.request.ProxyHandler({}),
@@ -101,12 +88,7 @@ def _opener(pin: str) -> _Opener:
     ]
     if pin:
         handlers.append(_PinnedHandler(pin))
-    opener = urllib.request.build_opener(*handlers)
-
-    def open_url(request: urllib.request.Request, timeout: float) -> _Response:
-        return cast(_Response, opener.open(request, timeout=timeout))
-
-    return open_url
+    return urllib.request.build_opener(*handlers)
 
 
 def presented_fingerprint(url: str, timeout: float = 10.0) -> str:
@@ -136,7 +118,6 @@ class WorkerClient:
         *,
         timeout: float = REQUEST_TIMEOUT_SECONDS,
         cert_sha256: str = "",
-        open_url: _Opener | None = None,
     ) -> None:
         parsed = urllib.parse.urlsplit(url.strip())
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -151,12 +132,11 @@ class WorkerClient:
                 "A certificate fingerprint is set: the worker address must start with https://."
             )
         self.base: str = f"{parsed.scheme}://{parsed.netloc}"
-        self.https: bool = parsed.scheme == "https"
         self._token: str = token.strip()
         # Tells two configured workers apart without holding the token.
         self.token_key: str = hashlib.sha256(self._token.encode()).hexdigest()
         self._timeout: float = timeout
-        self._open: _Opener = open_url or _opener(pin)
+        self._opener: urllib.request.OpenerDirector = _opener(pin)
         # This device's library folders as the worker names them (shares.py).
         self.shares: shares.Pairs = ()
 
@@ -183,17 +163,23 @@ class WorkerClient:
             },
         )
         try:
-            response = self._open(request, self._timeout)
-            try:
+            with cast(
+                http.client.HTTPResponse,
+                self._opener.open(request, timeout=self._timeout),
+            ) as response:
                 raw = response.read()
-            finally:
-                response.close()
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
-            payload = _json_object(raw)
+            try:
+                payload = _json_object(exc.read())
+            except (OSError, http.client.HTTPException):
+                payload = {}
             message = str(payload.get("error") or f"HTTP {exc.code}")
-            raise WorkerError(message, str(payload.get("error_code") or "")) from exc
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            code = str(payload.get("error_code") or "")
+            if not code and exc.code in (502, 503, 504):
+                # A reverse proxy's answer while the worker behind it is away.
+                code = protocol.CODE_UNREACHABLE
+            raise WorkerError(message, code) from exc
+        except (OSError, http.client.HTTPException) as exc:
             reason = cast(object, getattr(exc, "reason", exc))
             if isinstance(reason, _CertificateMismatch):
                 raise WorkerError(
@@ -322,7 +308,7 @@ class WorkerClient:
         return self._call("POST", "/v1/installed", body)
 
     def downloads(self) -> dict[str, object]:
-        """Every download the worker has, and what it can download."""
+        """Every download the worker has."""
         return self._call("GET", "/v1/downloads")
 
     def submit_download(self, body: Mapping[str, object]) -> dict[str, object]:

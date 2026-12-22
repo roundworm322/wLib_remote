@@ -115,3 +115,9 @@ def test_the_code_is_not_logged(tmp_path, caplog):
 )
 def test_the_setting(value, on):
     assert redact.enabled({"WLIB_WORKER_REDACT_LOGS": value}) is on
+
+
+def test_a_path_with_an_apostrophe_is_covered(lines):
+    logger, text = lines
+    logger.warning("Could not read %r", "/library/Eve's Secret/game.sh")
+    assert "Secret" not in text()

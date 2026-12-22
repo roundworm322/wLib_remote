@@ -42,7 +42,7 @@ from core.archive_install import (
     ensure_free_space,
 )
 from core.archive_volumes import volume_set
-from core.remote.protocol import str_list, within
+from core.remote.protocol import as_dict, str_list, within
 
 COPY_STAGE = "copying to the NAS"
 _CHUNK = 4 * 1024 * 1024
@@ -78,28 +78,29 @@ def parts_to_copy(
     library_folder: str,
     context: InstallContext,
     source_kind: str,
-) -> list[str]:
-    """The archive's parts to copy for a worker install; [] to install here.
+) -> list[str] | None:
+    """The archive's parts to copy for an install on the worker that sent
+    `info`; [] when it can read the archive itself, None to install here.
 
-    Copies when the worker serves the library folder (and the previous
-    version) but cannot read the archive, which is a file on this device.
+    The worker must serve the library folder and the previous version.
     """
-    if source_kind != "archive":
-        return []  # A torrent folder here installs here.
     served = str_list(info.get("served_folders"))
-    if not within(library_folder, served):
-        return []
-    game = context.game or {}
-    paths = [str(game.get("exe_path") or "")]
-    paths.extend(str(t.get("exe_path") or "") for t in context.targets)
-    if not all(not p.strip() or within(p, served, strictly=True) for p in paths):
+    if not within(library_folder, served) or not all(
+        within(path, served, strictly=True) for path in context.exe_paths
+    ):
+        return None
+    if source_kind != "archive":
+        # The worker installs its own torrents' folders, not this device's.
+        own = str((as_dict(info.get("downloads")) or {}).get("folder") or "")
+        return [] if within(archive_path, [own]) else None
+    if within(archive_path, [*served, *str_list(info.get("inbox"))]):
         return []
     if not os.path.isfile(archive_path):
-        return []
+        return None
     volumes = volume_set(archive_path)
     parts = list(volumes.parts) if volumes is not None else [archive_path]
     if not all(os.path.isfile(part) for part in parts):
-        return []  # A missing part: the install reports it as it would here.
+        return None  # A missing part: the install reports it as it would here.
     # The chosen part first: its name is the archive the worker installs.
     return [archive_path, *[p for p in parts if p != archive_path]]
 

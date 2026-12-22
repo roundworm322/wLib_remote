@@ -19,4 +19,4 @@ def env(tmp_path, monkeypatch):
     local = _local_env.__wrapped__(tmp_path, monkeypatch)
     with serving([local[1]]) as jobs:
         yield local
-        assert jobs.mods._busy == {}
+        assert jobs.claims._held == {}

@@ -2728,11 +2728,13 @@ class ApiBase:
     def _nas_install_running(game_id: int) -> bool:
         """Whether an install the NAS goes on with (core/remote/resume.py)
         replaces this game's files."""
-        from core.remote import pending
+        from core.remote import pending, settings
 
-        # Without a worker there is no nas-installs.json: one failed open.
+        # With the worker turned off nothing follows them, or ends the wait.
         try:
-            return any(entry.game_id == game_id for entry in pending.entries())
+            return settings.set_up() and any(
+                entry.game_id == game_id for entry in pending.entries()
+            )
         except Exception:
             return False
 

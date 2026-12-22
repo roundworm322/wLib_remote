@@ -83,16 +83,19 @@ def _loop() -> None:
             # Turned off: the installs wait until the worker is set up again.
             return
         busy = False
-        for entry in entries:
-            if not pending.claim(entry.job):
+        for job in [entry.job for entry in entries]:
+            if not pending.claim(job):
                 busy = True  # the dialog follows it
                 continue
             try:
-                busy = step(client, entry) or busy
+                # Read again: the dialog may have finished it meanwhile.
+                for entry in pending.entries():
+                    if entry.job == job:
+                        busy = step(client, entry) or busy
             except Exception:
-                _log.exception("Could not resume the NAS install %s", entry.job)
+                _log.exception("Could not resume the NAS install %s", job)
             finally:
-                pending.release(entry.job)
+                pending.release(job)
         _ = _wake.wait(ACTIVE_SECONDS if busy else RETRY_SECONDS)
 
 
@@ -128,6 +131,11 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
             "waiting": False,
         },
     )
+    if state == protocol.STATE_PLACING and entry.cancelled:
+        try:
+            _ = client.cancel(entry.job)
+        except WorkerError as exc:
+            _log.info("Could not cancel %s yet: %s", entry.title, exc)
     if state in (protocol.STATE_PLACING, protocol.STATE_FINISHING):
         return True
     if state in (protocol.STATE_FAILED, protocol.STATE_UNDONE):
@@ -141,10 +149,6 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
         else:
             _failed(entry, str(status.get("error") or "The install did not finish."))
         return False
-    if entry.reported:
-        if state == protocol.STATE_DONE:
-            pending.remove(entry.job)
-            return False
     try:
         result = remote_installs.complete_install(
             client, entry, status, background=True

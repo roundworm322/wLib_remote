@@ -687,3 +687,70 @@ def test_without_a_worker_nothing_asks_for_its_downloads():
     assert nas.unclaimed(set()) == []
     assert asked == ["settings"]
     assert nas._thread is None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_download_another_device_adds_later_is_shown(nas):
+    device = Device(nas)
+    device.sync()
+    assert device.rows() == []
+    asked = []
+    device.nas._want_list = lambda: asked.append(1)
+    _ = device.nas.unclaimed(set())
+    assert asked  # Also with an empty list: the reader stops when nobody looks.
+
+
+def test_a_row_removed_while_it_is_handed_over_does_not_stay_there(nas, monkeypatch):
+    device = Device(nas)
+    entered, go = threading.Event(), threading.Event()
+    real = WorkerClient.submit_download
+
+    def slow(self, body):
+        entered.set()
+        assert go.wait(5)
+        return real(self, body)
+
+    monkeypatch.setattr(WorkerClient, "submit_download", slow)
+    job = device.add()
+    device.until(entered.is_set)
+    assert device.queue.remove(job.id)
+    go.set()
+    end = time.monotonic() + 10
+    while nas.all() or not nas.host.jobs:
+        assert time.monotonic() < end
+        time.sleep(0.02)
+    assert device.rows() == []
+
+
+def test_retry_after_a_failed_hand_over_of_a_sent_row_goes_on(nas):
+    nas.host.hold_at = 100_000
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.bytes_done >= 100_000)
+    assert device.queue.pause(job.id)
+    device.until(lambda: nas.all()[0]["state"] == "paused")
+    device.nas._sending[job.id] = "The NAS did not answer."
+    device.until(lambda: job.state == ATTENTION)
+    nas.host.hold_at = None
+    nas.host.release.set()
+    assert device.queue.retry(job.id)
+    device.until(lambda: job.state == READY)
+
+
+def test_removing_a_download_while_its_link_is_read_leaves_nothing(nas):
+    entered, go = threading.Event(), threading.Event()
+    probe = nas.host.probe
+
+    def slow(job, cancel):
+        entered.set()
+        assert go.wait(5)
+        return probe(job, cancel)
+
+    nas.downloads._probe = slow
+    _ = nas.client().submit_download(_body())
+    assert entered.wait(5)
+    _ = nas.client().download_action(nas.all()[0]["id"], "remove")
+    go.set()
+    time.sleep(0.3)
+    assert nas.all() == []
+    assert [p.name for p in nas.folder.iterdir() if not p.name.startswith(".")] == []
+    assert list((nas.folder / RECORDS).glob("*.json")) == []

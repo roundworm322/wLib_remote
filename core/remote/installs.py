@@ -21,7 +21,6 @@ from typing import Required, TypedDict, Unpack, cast
 
 from core.archive_install import (
     ArchiveInstallError,
-    InstallContext,
     PlacedInstall,
     RecordedInstall,
     absolute_game_path,
@@ -49,24 +48,6 @@ _active_lock = threading.Lock()
 _active_jobs = 0
 # How long polling may fail in a row before the install gives up on the worker.
 LOST_WORKER_SECONDS = 60.0
-
-
-def served_by(
-    info: Mapping[str, object],
-    *,
-    archive_path: str,
-    library_folder: str,
-    context: InstallContext,
-) -> bool:
-    """Whether the worker that sent `info` can do this install."""
-    folders = str_list(info.get("served_folders"))
-    readable = [*folders, *str_list(info.get("inbox"))]
-    if not within(library_folder, folders) or not within(archive_path, readable):
-        return False
-    game = context.game or {}
-    paths = [str(game.get("exe_path") or "")]
-    paths.extend(str(t.get("exe_path") or "") for t in context.targets)
-    return all(not p.strip() or within(p, folders, strictly=True) for p in paths)
 
 
 def active() -> bool:
@@ -134,7 +115,7 @@ def _poll(
         except WorkerError as exc:
             now = time.monotonic()
             failing_since = failing_since or now
-            if exc.code != "unreachable":
+            if exc.code != protocol.CODE_UNREACHABLE:
                 raise ArchiveInstallError(
                     f"Lost the remote worker: {exc} The install may not be complete."
                 ) from exc
@@ -229,23 +210,16 @@ def install_archive_remote(
             return install_archive(archive_path, **args)
         raise ArchiveInstallError(str(exc)) from exc
     context = gather_install_context(game_id, target_id)
-    copy_parts: list[str] = []
-    if not served_by(
+    copy_parts = upload.parts_to_copy(
         info,
         archive_path=archive_path,
         library_folder=library_folder,
         context=context,
-    ):
-        copy_parts = upload.parts_to_copy(
-            info,
-            archive_path=archive_path,
-            library_folder=library_folder,
-            context=context,
-            source_kind=source_kind,
-        )
-        if not copy_parts:
-            _log.info("The remote worker does not serve these paths; installing here")
-            return install_archive(archive_path, **args)
+        source_kind=source_kind,
+    )
+    if copy_parts is None:
+        _log.info("The remote worker does not serve these paths; installing here")
+        return install_archive(archive_path, **args)
 
     progress_cb = args.get("progress_cb")
     bytes_cb = args.get("bytes_cb")
@@ -385,6 +359,9 @@ def _run_remote(
                 sleep=sleep,
             )
         except WorkerLost as exc:
+            if cancel is not None and cancel.is_set():
+                entry.cancelled = True
+                pending.save(entry)
             raise InstallContinues(title) from exc
         except BaseException:
             # Failed or cancelled on the worker: nothing is left to do.

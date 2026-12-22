@@ -55,9 +55,19 @@ _LOST = (
 )
 
 
-def _ours(path: str) -> bool:
+def _named(path: str) -> str | None:
+    """`path` under this device's name for the worker's library folder that
+    holds it, None when none does. A game's folder comes resolved: on a mapped
+    drive as its UNC path, below a link as the link's target."""
     known = remote_settings.known_folders()
-    return known is not None and remote_settings.lexically_within(path, known[0])
+    folders = known[0] if known is not None else []
+    if remote_settings.lexically_within(path, folders):
+        return path
+    for folder in folders:
+        if protocol.within(path, [folder]):
+            rel = os.path.relpath(protocol.real(path), protocol.real(folder))
+            return os.path.normpath(os.path.join(folder, rel))
+    return None
 
 
 def move_on_worker(
@@ -73,14 +83,15 @@ def move_on_worker(
     clock: Callable[[], float] = time.monotonic,
 ) -> MoveOutcome | None:
     """Move `root` into `dest` on the worker; None to move it here."""
-    if not _ours(root) or not _ours(dest):
+    source, target = _named(root), _named(dest)
+    if source is None or target is None:
         return None
     client = remote_settings.configured_client()
     if client is None:
         return None
     try:
         _ = remote_settings.hello(client)
-        status = client.start_move(root, dest)
+        status = client.start_move(source, target)
     except WorkerError as exc:
         if exc.code == protocol.CODE_WRONG_STATE:
             return MoveOutcome("skipped", game_files.TARGET_EXISTS)
@@ -95,7 +106,9 @@ def move_on_worker(
             _log.info("Moving %s here: %s", root, exc)
             return None
         return MoveOutcome("failed", f"The NAS could not move the game: {exc}")
-    outcome = _run(client, job, root, status, cancel, on_bytes, set_total, sleep, clock)
+    outcome = _run(
+        client, job, root, target, status, cancel, on_bytes, set_total, sleep, clock
+    )
     if outcome.status == "moved" and status.get("mode") != "rename":
         # The old folder: to the trash, which the worker deletes as well.
         outcome.warning = game_files.trash_moved_root(root, ctx)
@@ -106,6 +119,7 @@ def _run(
     client: remote_connection.WorkerClient,
     job: MoveJob,
     root: str,
+    dest: str,
     status: dict[str, object],
     cancel: threading.Event,
     on_bytes: Callable[[int], None],
@@ -116,8 +130,10 @@ def _run(
     from core.database import repoint_game_paths
 
     move_id = str(status.get("id") or "")
-    temp = str(status.get("temp") or "")
-    final = str(status.get("final") or "")
+    # This device's own names: the worker answers with its resolved ones.
+    temp = os.path.basename(str(status.get("temp") or ""))
+    temp = temp and os.path.join(dest, temp)
+    final = os.path.join(dest, os.path.basename(root))
     rename = status.get("mode") == "rename"
     if temp:
         with game_files._record_lock:  # pyright: ignore[reportPrivateUsage]
@@ -301,7 +317,7 @@ def _discard(client: remote_connection.WorkerClient, temp: str) -> bool:
 def discard_on_worker(temp: str) -> bool | None:
     """Have the worker remove a move's copy that a crash left: True when it
     did, False to remove it here, None to keep the record (worker away)."""
-    if not _ours(temp):
+    if _named(temp) is None:
         return False
     client = remote_settings.configured_client()
     if client is None:

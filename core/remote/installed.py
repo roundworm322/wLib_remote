@@ -18,7 +18,7 @@ from core import database, lewdcorner
 from core.f95zone import extract_thread_id
 from core.remote.connection import WorkerClient
 from core.remote.settings import configured_client, hello
-from core.remote.protocol import WorkerError, within
+from core.remote.protocol import WorkerError, str_list, within
 
 _log = logging.getLogger("wlib.remote")
 
@@ -61,7 +61,7 @@ def sync_installed(client: WorkerClient | None = None) -> list[int]:
         return []
     try:
         info = hello(client)
-        served = [str(f) for f in cast(list[object], info.get("served_folders") or [])]
+        served = str_list(info.get("served_folders"))
         listed = {
             str(item.get("key")): item
             for item in cast(

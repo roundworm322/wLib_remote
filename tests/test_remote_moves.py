@@ -102,7 +102,7 @@ def _wait_gone(path, seconds=10):
 
 
 def _copying(monkeypatch):
-    monkeypatch.setattr(worker_moves, "_same_filesystem", lambda _s, _t: False)
+    monkeypatch.setattr(worker_moves, "_can_rename", lambda _s, _t: False)
 
 
 # ── The worker ──
@@ -170,10 +170,10 @@ def test_move_holds_the_game_against_installs(libs, jobs):
     moves = Moves(jobs.config, jobs)
     status = moves.start({"source": str(one / "Game"), "target": str(two)})
     with pytest.raises(JobError) as caught:
-        jobs.claim("install", [str(one / "Game" / "data")], [])
+        jobs.claims.claim("install", [str(one / "Game" / "data")])
     assert caught.value.code == protocol.CODE_BUSY
     _ = moves.commit(status["id"])
-    jobs.claim("install", [str(one / "Game" / "data")], [])
+    jobs.claims.claim("install", [str(one / "Game" / "data")])
 
 
 def test_worker_refuses_what_it_should_not_move(tmp_path, libs, jobs):
@@ -229,7 +229,7 @@ def test_uncommitted_copy_is_dropped_when_its_app_is_gone(libs, jobs, monkeypatc
     moves.expire()
     assert moves.status(status["id"])["state"] == protocol.MOVE_CANCELLED
     _wait_gone(two / str(ready["temp"]).rsplit("/", 1)[-1])
-    jobs.claim("install", [str(one / "Game")], [])
+    jobs.claims.claim("install", [str(one / "Game")])
 
 
 def test_copy_whose_app_is_gone_is_cancelled(libs, jobs, monkeypatch):
@@ -253,7 +253,7 @@ def test_copy_whose_app_is_gone_is_cancelled(libs, jobs, monkeypatch):
     dropped = _wait_state(moves, status["id"], {protocol.MOVE_CANCELLED})
     assert dropped["error"] == worker_moves.ABANDONED_ERROR
     assert [p.name for p in two.iterdir()] == []
-    jobs.claim("install", [str(one / "Game")], [])
+    jobs.claims.claim("install", [str(one / "Game")])
 
 
 # ── The app ──
@@ -464,7 +464,7 @@ def test_worker_restart_during_copy_removes_the_orphan(
         if status["state"] == protocol.MOVE_READY:
             # The worker restarts: it forgets its moves, the copy stays.
             worker.moves._moves.clear()
-            jobs.release(move_id)
+            jobs.claims.release(move_id)
             raise WorkerError("No such move.", protocol.CODE_NOT_FOUND)
         return status
 
@@ -484,17 +484,17 @@ def test_moves_and_mod_changes_exclude_each_other(libs, jobs):
     _game_folder(one / "Game")
     moves = Moves(jobs.config, jobs)
     root = os.path.realpath(one / "Game")
-    jobs.mods._busy[root] = "x"
+    jobs.claims.claim("mods", [root], message="Mods are being changed.")
     with pytest.raises(JobError) as caught:
         _ = moves.start({"source": str(one / "Game"), "target": str(two)})
     assert caught.value.code == protocol.CODE_BUSY
-    assert jobs.claims.clash([root], []) == ""
-    del jobs.mods._busy[root]
+    jobs.claims.release("mods")
     status = moves.start({"source": str(one / "Game"), "target": str(two)})
     # A mod change of the game waits for the move.
-    assert jobs._installing(os.path.join(root, "game"))
+    with pytest.raises(JobError):
+        jobs.claims.claim("mods", [os.path.join(root, "game")])
     _ = moves.cancel(status["id"])
-    assert not jobs._installing(root)
+    jobs.claims.claim("mods", [root])
 
 
 def test_move_warnings_reach_the_summary():
@@ -596,3 +596,50 @@ def test_next_start_keeps_folders_that_differ(libs, two_devices):
     assert (two / "Game" / "other.txt").is_file()
     assert (one / "Game" / "Game.exe").is_file()
     assert gf.list_renames() == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs symlinks")
+def test_a_library_behind_a_link_moves_on_the_worker(
+    tmp_path, libs, worker, two_devices, monkeypatch
+):
+    """The app knows the folders by links, the worker answers with real paths."""
+    one, two = libs
+    here = tmp_path / "here"
+    here.mkdir()
+    for folder in libs:
+        (here / folder.name).symlink_to(folder)
+    names = [str(here / "one"), str(here / "two")]
+    _configure(_url(worker), names)
+    monkeypatch.setattr(
+        gf, "copy_tree_parallel", lambda *_a, **_k: pytest.fail("copied here")
+    )
+    _game_folder(one / "Game")
+    game_id = add_game(
+        title="Game", exe_path=str(here / "one" / "Game" / "Game.exe"), developer="D"
+    )
+    ctx = gf.FilesContext(library_folders=names, downloads_folder="", pattern="{title}")
+    assert _move(game_id, here / "two", ctx).status == "moved"
+    row = get_game(game_id)
+    assert row is not None
+    assert row["exe_path"] == str(here / "two" / "Game" / "Game.exe")
+    assert (two / "Game" / "Game.exe").is_file()
+
+
+def test_folders_that_refuse_a_rename_are_copied(libs, jobs, monkeypatch):
+    """Two bind mounts of one filesystem have one device number and still
+    refuse rename()."""
+    one, two = libs
+    _game_folder(one / "Game")
+    real = os.rename
+
+    def across(source, target, **kwargs):
+        if str(source).startswith(str(one)) and str(target).startswith(str(two)):
+            raise OSError(18, "Invalid cross-device link")
+        return real(source, target, **kwargs)
+
+    monkeypatch.setattr(os, "rename", across)
+    moves = Moves(jobs.config, jobs)
+    status = moves.start({"source": str(one / "Game"), "target": str(two)})
+    assert status["mode"] == "copy"
+    _ = _wait_state(moves, status["id"], {protocol.MOVE_READY})
+    assert [p.name for p in one.iterdir()] == ["Game"]

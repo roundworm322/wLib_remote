@@ -28,7 +28,7 @@ import re
 import stat
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, cast
@@ -193,11 +193,11 @@ class Downloads:
         root = self._root()
         return [root] if root is not None else []
 
-    def _save(self, job: Download) -> None:
+    def _save(self, job: Download) -> bool:
         try:
             records = self._records(create=True)
             if records is None:
-                return
+                return False
             data = json.dumps({key: getattr(job, key) for key in Download.SAVED})
             tmp = records / f"{job.id}.tmp"
             tmp.unlink(missing_ok=True)
@@ -208,6 +208,8 @@ class Downloads:
             os.replace(tmp, records / f"{job.id}.json")
         except OSError as exc:
             _log.warning("Could not save download %s: %s", job.id, type(exc).__name__)
+            return False
+        return True
 
     def _forget(self, job: Download) -> None:
         _ = self._jobs.pop(job.id, None)
@@ -266,7 +268,7 @@ class Downloads:
         self.tick()
         with self._lock:
             statuses = [self._status(job) for job in self._jobs.values()]
-        return {"downloads": [s for s in statuses if s], **self.offer()}
+        return {"downloads": [s for s in statuses if s]}
 
     def submit(self, body: Mapping[str, object]) -> dict[str, object]:
         """Take over a download. The same id again continues it, with the
@@ -323,8 +325,9 @@ class Downloads:
                 # Until the old transfer has ended the new one waits: both
                 # would write the same partial file.
                 job.thread = old.thread
+            if not self._save(job):
+                raise _cannot_save()
             self._jobs[job_id] = job
-            self._save(job)
             self._pump()
             _log.info("Download %s added (%s)", job.id, job.host)
             return self._status(job) or {}
@@ -359,7 +362,8 @@ class Downloads:
                 return self._status(old) or {}
             if status is not None:
                 _ = self.torrents.cancel(job.id)
-            self.torrents.set_policy(job.id, policy)
+            if not self._save(job):
+                raise _cannot_save()
             try:
                 _ = self.torrents.start(
                     # The engine allows one download per game. The worker does
@@ -371,11 +375,12 @@ class Downloads:
                     lambda: data,
                     job_id=job.id,
                     root=root,
+                    policy=policy,
                 )
             except DownloadError as exc:
+                self._forget(job)
                 raise JobError(str(exc), protocol.CODE_BAD_REQUEST) from exc
             self._jobs[job.id] = job
-            self._save(job)
             _log.info("Download %s added (torrent)", job.id)
             return self._status(job) or {}
 
@@ -392,12 +397,12 @@ class Downloads:
                 if job.state in (QUEUED, RUNNING):
                     self._stop(job, pause=True)
                     job.state, job.retry_at, job.speed = PAUSED, 0.0, 0.0
-                    self._save(job)
+                    _ = self._save(job)
             elif action == "resume":
                 if job.state in (PAUSED, FAILED, QUEUED):
                     job.state, job.error = QUEUED, ""
                     job.retries, job.retry_at = 0, 0.0
-                    self._save(job)
+                    _ = self._save(job)
             elif action == "remove":
                 self._remove_host(job)
             else:
@@ -435,24 +440,25 @@ class Downloads:
 
     def _remove_host(self, job: Download) -> None:
         busy = job.busy()
-        self._stop(job, pause=False)  # A cancelled transfer deletes its own file.
+        self._stop(job, pause=False)  # A cancelled run deletes its own file.
         root = self._root()
         if root is not None:
-            if (
-                job.part_name
-                and not busy
-                and not any(
-                    other is not job and other.part_name == job.part_name
-                    for other in self._jobs.values()
-                )
-            ):
-                _ = delete_part(job.part_name, directory=root)
+            if not busy:
+                self._delete_part(job, root)
             if job.archive:
                 try:
                     (root / job.archive).unlink(missing_ok=True)
                 except OSError:
                     pass
         self._forget(job)
+
+    def _delete_part(self, job: Download, root: Path) -> None:
+        """Delete a removed download's partial file, unless another uses it."""
+        if job.part_name and not any(
+            other is not job and other.part_name == job.part_name
+            for other in self._jobs.values()
+        ):
+            _ = delete_part(job.part_name, directory=root)
 
     # -- installs ----------------------------------------------------------
 
@@ -470,8 +476,11 @@ class Downloads:
         if self.torrents is not None and self.in_torrents(path):
             self.torrents.mark_open(path)
 
-    def install_ended(self, path: str, *, installed: bool) -> None:
-        """An install of `path` is over; an installed download leaves the list."""
+    def install_ended(
+        self, path: str, *, installed: bool, parts: Sequence[str] = ()
+    ) -> None:
+        """An install of `path` (with its other `parts`) is over; installed
+        downloads leave the list."""
         if self.in_torrents(path):
             if self.torrents is not None:
                 self.torrents.release(path, installed=installed)
@@ -479,10 +488,11 @@ class Downloads:
             return
         if not installed:
             return
+        gone = {protocol.real(part) for part in (path, *parts)}
         with self._lock:
             for job in list(self._jobs.values()):
                 if job.archive and any(
-                    protocol.real(str(root / job.archive)) == protocol.real(path)
+                    protocol.real(str(root / job.archive)) in gone
                     for root in self.roots()
                 ):
                     self._forget(job)
@@ -561,7 +571,7 @@ class Downloads:
                 name=f"download-{job.id[:8]}",
                 daemon=True,
             )
-            self._save(job)
+            _ = self._save(job)
             job.thread.start()
 
     @staticmethod
@@ -578,7 +588,8 @@ class Downloads:
             with self._lock:
                 job.part_name = resume_part_name(info)
                 job.total = info.size
-                self._save(job)
+                if self._jobs.get(job.id) is job:  # Not removed or replaced.
+                    _ = self._save(job)
             if signals.pause.is_set() or signals.cancel.is_set():
                 if info.close:
                     info.close()
@@ -612,7 +623,7 @@ class Downloads:
                 interrupt=signals.interrupt,
             )
         except BaseException as exc:
-            self._end(job, signals, exc)
+            self._end(job, signals, exc, root)
             return
         with self._lock:
             if self._jobs.get(job.id) is not job:
@@ -624,14 +635,19 @@ class Downloads:
             job.bytes = job.total = path.stat().st_size if path.exists() else job.bytes
             job.url = job.share_url = job.user_agent = ""
             job.pixeldrain_api_key = job.mega_session = ""
-            self._save(job)
+            _ = self._save(job)
         _log.info("Download %s done", job.id)
 
-    def _end(self, job: Download, signals: _Signals, exc: BaseException) -> None:
+    def _end(
+        self, job: Download, signals: _Signals, exc: BaseException, root: Path
+    ) -> None:
         with self._lock:
             job.speed = 0.0
-            if signals.cancel.is_set() or self._jobs.get(job.id) is not job:
-                return  # Removed, cleaned away or replaced.
+            if signals.cancel.is_set():  # Removed or cleaned away.
+                self._delete_part(job, root)
+                return
+            if self._jobs.get(job.id) is not job:
+                return  # Replaced.
             if isinstance(exc, DownloadPaused) or signals.pause.is_set():
                 # A stop for shutdown keeps "running" in the record, so the
                 # next start continues it; act() sets PAUSED itself.
@@ -657,7 +673,7 @@ class Downloads:
                 job.state = QUEUED
             else:
                 job.state = FAILED
-            self._save(job)
+            _ = self._save(job)
 
     # -- status ------------------------------------------------------------
 
@@ -728,6 +744,14 @@ class Downloads:
             "retry_in": None,
             "can_continue": True,
         }
+
+
+def _cannot_save() -> JobError:
+    return JobError(
+        "The worker cannot write to its downloads folder (full, or not writable?).",
+        protocol.CODE_INTERNAL,
+        500,
+    )
 
 
 def _read_record(path: Path) -> Download | None:

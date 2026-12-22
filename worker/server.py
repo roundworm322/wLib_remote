@@ -148,6 +148,9 @@ class _Handler(BaseHTTPRequestHandler):
     sys_version: str = ""
     protocol_version: str = "HTTP/1.1"
     timeout: ClassVar[float | None] = IDLE_TIMEOUT_SECONDS
+    # For the log when a connection ends before its first request.
+    command: str = ""
+    path: str = ""
 
     @property
     def _server(self) -> WorkerServer:
@@ -227,7 +230,9 @@ class _Handler(BaseHTTPRequestHandler):
         if not ok:
             # The body was not read: never parse it as the next request.
             self.close_connection = True
-            self._fail(401, "A valid worker token is required.", "unauthorized")
+            self._fail(
+                401, "A valid worker token is required.", protocol.CODE_UNAUTHORIZED
+            )
         return ok
 
     def _body(self, limit: int) -> dict[str, object] | None:

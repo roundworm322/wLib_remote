@@ -186,10 +186,10 @@ def test_settings_test_shows_the_presented_fingerprint(tls_worker):
     )
     assert saved["cert_sha256"] == fingerprint
     tested = bridge.test_remote_worker({})
-    assert tested["success"] is True and tested["https"] is True
+    assert tested["success"] is True
     assert bridge.save_remote_worker({"enabled": True})["enabled"] is True
     client = remote_settings.configured_client()
-    assert client is not None and client.https
+    assert client is not None and client.base.startswith("https://")
 
 
 def test_a_fingerprint_with_an_http_address_is_refused():

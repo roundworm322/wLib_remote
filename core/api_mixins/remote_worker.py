@@ -25,6 +25,7 @@ from core.remote.protocol import (
     as_dict,
     clean_fingerprint,
     read_connection_code,
+    str_list,
     within,
 )
 
@@ -138,42 +139,31 @@ class RemoteWorkerMixin(ApiBase):
                     "error": "The certificate fingerprint is not a SHA-256 fingerprint.",
                 }
             values[remote_settings.SETTING_CERT] = cert
-        final_url = values.get(
-            remote_settings.SETTING_URL, get_setting(remote_settings.SETTING_URL) or ""
-        )
-        final_cert = values.get(
-            remote_settings.SETTING_CERT,
-            get_setting(remote_settings.SETTING_CERT) or "",
-        )
-        if final_cert and final_url and not final_url.lower().startswith("https://"):
+
+        def final(key: str) -> str:
+            return values.get(key, get_setting(key) or "")
+
+        final_url = final(remote_settings.SETTING_URL)
+        if (
+            final(remote_settings.SETTING_CERT)
+            and final_url
+            and not final_url.lower().startswith("https://")
+        ):
             return {
                 "success": False,
                 "error": "A certificate fingerprint needs an https:// worker address.",
             }
-        if "downloads" in payload:
-            values[remote_settings.SETTING_DOWNLOADS] = (
-                "true" if payload.get("downloads") is True else "false"
-            )
-        if "mods" in payload:
-            values[remote_mods.SETTING_MODS] = (
-                "true" if payload.get("mods") is True else "false"
-            )
-        if "background_local" in payload:
-            values[remote_settings.SETTING_BACKGROUND_LOCAL] = (
-                "true" if payload.get("background_local") is True else "false"
-            )
+        for name, key in (
+            ("downloads", remote_settings.SETTING_DOWNLOADS),
+            ("mods", remote_mods.SETTING_MODS),
+            ("background_local", remote_settings.SETTING_BACKGROUND_LOCAL),
+        ):
+            if name in payload:
+                values[key] = "true" if payload.get(name) is True else "false"
         if "enabled" in payload:
             enabled = payload.get("enabled") is True
             if enabled:
-                url = values.get(
-                    remote_settings.SETTING_URL,
-                    get_setting(remote_settings.SETTING_URL) or "",
-                )
-                token = values.get(
-                    remote_settings.SETTING_TOKEN,
-                    get_setting(remote_settings.SETTING_TOKEN) or "",
-                )
-                if not url or not token:
+                if not final_url or not final(remote_settings.SETTING_TOKEN):
                     return {
                         "success": False,
                         "error": "Enter the worker address and token first.",
@@ -186,6 +176,8 @@ class RemoteWorkerMixin(ApiBase):
             return {"success": False, "error": str(exc)}
         remote_storage.reset()
         remote_settings.forget_set_up()
+        # Installs that waited while the worker was turned off go on.
+        self._resume_nas_installs()
         return self.get_remote_worker()
 
     def test_remote_worker(self, options: object = None) -> dict[str, object]:
@@ -244,22 +236,12 @@ class RemoteWorkerMixin(ApiBase):
         ):
             # Only what the saved settings reach is remembered.
             remote_settings.remember_folders(info)
-        served = [
-            str(item)
-            for item in cast(list[object], info.get("served_folders") or [])
-            if item
-        ]
+        served = str_list(info.get("served_folders"))
         try:
             folders, _default = get_library_folders()
         except OSError:
             folders = []
-        unavailable = [
-            str(item)
-            for item in cast(list[object], info.get("unavailable_folders") or [])
-            if item
-        ]
-        tools = info.get("tools")
-        gaps = info.get("archive_gaps")
+        unavailable = str_list(info.get("unavailable_folders"))
         # The worker's name for each, with this device's name when it has one.
         here_of = {there: here for here, there in cast(list[list[str]], info["shares"])}
         unwritable: list[dict[str, str]] = []
@@ -278,9 +260,8 @@ class RemoteWorkerMixin(ApiBase):
         on_worker = [f for f in folders if within(f, served)]
         return {
             "success": True,
-            "https": url.lower().startswith("https://"),
             "version": str(info.get("version") or ""),
-            # Another wLib version or build: it works, the user may update.
+            # Another wLib version: it works, the user may update.
             "build_note": build_note(info),
             "commit": str(info.get("commit") or ""),
             "served_folders": served,
@@ -300,9 +281,6 @@ class RemoteWorkerMixin(ApiBase):
                 for f in folders
                 if not within(f, served) and not within(f, unavailable)
             ],
-            "tools": tools if isinstance(tools, dict) else {},
-            "archive_gaps": [str(gap) for gap in cast(list[object], gaps) if gap]
-            if isinstance(gaps, list)
-            else [],
+            "archive_gaps": str_list(info.get("archive_gaps")),
             "downloads": remote_settings.downloads_offered(info),
         }

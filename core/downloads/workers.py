@@ -11,7 +11,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast, final
+from typing import TypedDict, cast, final
 
 from core.downloads import failures, roots
 from core.downloads.queue import (
@@ -154,6 +154,10 @@ class TorrentContext:
     fetch: Callable[[], bytes]
 
 
+class _Root(TypedDict, total=False):
+    root: Path
+
+
 @final
 class TorrentWorker:
     kind = "torrent"
@@ -187,7 +191,7 @@ class TorrentWorker:
             if self._fetch_for is None:
                 raise DownloadError("Torrent downloads are unavailable in this build")
             fetch = self._fetch_for(self._rpdl_id(job))
-        extra_root = (
+        extra_root: _Root = (
             {"root": root}
             if roots.root_identity(root) != roots.root_identity(roots.current_root())
             else {}
@@ -220,7 +224,7 @@ class TorrentWorker:
         if snapshot is None or snapshot.get("stage") == "cancelled":
             if self._fetch_for is None:
                 raise DownloadError("Torrent downloads are unavailable in this build")
-            extra_root = (
+            extra_root: _Root = (
                 {"root": root}
                 if roots.root_identity(root)
                 != roots.root_identity(roots.current_root())

@@ -335,8 +335,6 @@ class TorrentSupervisor:
         self._restarts: list[float] = []
         self._open: set[Path] = set()
         self._last_disk_check = 0.0
-        # Seeding rules given for downloads that start next (`set_policy`).
-        self._policies: dict[str, SeedPolicy] = {}
         # The download queue's share of the shared limit (KiB/s, 0 = unlimited).
         self._download_kib = 0
 
@@ -761,11 +759,6 @@ class TorrentSupervisor:
 
     # --- public API -------------------------------------------------------
 
-    def set_policy(self, job_id: str, policy: SeedPolicy) -> None:
-        """The seeding rules of the job `start(job_id=...)` adds next."""
-        with self._lock:
-            self._policies[job_id] = policy
-
     def start(
         self,
         game_id: int,
@@ -777,6 +770,7 @@ class TorrentSupervisor:
         paused: bool = False,
         job_id: str = "",
         root: Path | None = None,
+        policy: SeedPolicy | None = None,
     ) -> str:
         """Start a job: `fetch` returns the `.torrent` bytes (it may raise DownloadError).
 
@@ -800,7 +794,7 @@ class TorrentSupervisor:
                 job.id = job_id
             job.area = roots.torrent_area(target_root)
             job.paused = paused
-            job.policy = self._policies.pop(job.id, None)
+            job.policy = policy
             self._jobs[job.id] = job
         threading.Thread(target=self._run, args=(job, fetch), daemon=True).start()
         return job.id
@@ -1145,18 +1139,18 @@ class TorrentSupervisor:
         """Push the current speed limits and port mapping to a running helper.
 
         The download limit is the queue's share of the shared limit
-        (`set_download_limit`); the upload limit and port mapping come from the settings.
+        (`set_download_limit`); the upload limit and port mapping come from the
+        settings, unless `options` gives them (the remote worker has no settings).
         """
-        _, upload = torrent_settings.limits_kib()
-        port_mapping = torrent_settings.port_mapping()
+        options = self._options()
+        if "upload_kib" not in options:
+            options = {
+                "upload_kib": torrent_settings.limits_kib()[1],
+                "port_mapping": torrent_settings.port_mapping(),
+            }
         with self._lock:
             _ = self._send(
-                {
-                    "cmd": "set_limits",
-                    "download_kib": self._download_kib,
-                    "upload_kib": upload,
-                    "port_mapping": port_mapping,
-                }
+                {"cmd": "set_limits", **options, "download_kib": self._download_kib}
             )
 
     def set_download_limit(self, kib: int) -> None:

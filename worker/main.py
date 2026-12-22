@@ -50,7 +50,7 @@ import signal
 import ssl
 import sys
 import tempfile
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from core.downloads.torrents import TorrentSupervisor
@@ -124,7 +124,7 @@ def _loopback(bind: str) -> bool:
         return False
 
 
-def _torrent_engine() -> object:
+def _torrent_engine(limit_kib: int) -> TorrentSupervisor | None:
     """The app's torrent supervisor, running its helper from this package."""
     import importlib.util
 
@@ -140,10 +140,9 @@ def _torrent_engine() -> object:
             "PYTHONPATH": here,
         }
 
-    limit = _number("WLIB_WORKER_DOWNLOAD_LIMIT", 0, 0, 10**9) or 0
     engine = torrents.TorrentSupervisor(
         command,
-        options=lambda: {"download_kib": limit, "upload_kib": 0},
+        options=lambda: {"download_kib": limit_kib, "upload_kib": 0},
     )
     # The install code asks this module-level engine what is seeding.
     torrents.supervisor = engine
@@ -183,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
     log = logging.getLogger("wlib.worker")
 
     from core.archive_install import archive_support_gaps
-    from worker.common import UID_HINT, WorkerConfig
+    from worker.common import UID_HINT, WorkerConfig, identity
     from worker.downloads import DEFAULT_ACTIVE, Downloads
     from worker.jobs import JobManager, configured_folders
     from worker.server import WorkerServer
@@ -195,6 +194,14 @@ def main(argv: list[str] | None = None) -> int:
         _ = pairing.read_token(found.token_path)
     except (pairing.SetupError, OSError, ValueError) as exc:
         log.error("No token or certificate: %s", exc)
+        if isinstance(exc, PermissionError):
+            log.error(
+                "The worker runs as %s and cannot use its state folder: was the"
+                + " uid changed? Remove the state volume, so that the worker makes"
+                + " a new token and certificate, and paste the new connection code"
+                + " into each app.",
+                identity(),
+            )
         return 2
     folders = configured_folders(os.environ.get("WLIB_WORKER_FOLDERS") or "")
     if not folders:
@@ -206,11 +213,8 @@ def main(argv: list[str] | None = None) -> int:
     if roots:
         log.error("Serving the whole filesystem (/) is refused.")
         return 2
-    try:
-        depth = int(os.environ.get("WLIB_WORKER_INBOX_DEPTH") or 2)
-    except ValueError:
-        depth = 0
-    if not 1 <= depth <= 8:
+    depth = _number("WLIB_WORKER_INBOX_DEPTH", 2, 1, 8)
+    if depth is None:
         log.error("WLIB_WORKER_INBOX_DEPTH must be a number from 1 to 8.")
         return 2
     installed = installed_folder(os.environ.get("WLIB_WORKER_INBOX_INSTALLED"))
@@ -240,10 +244,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     bind = (os.environ.get("WLIB_WORKER_BIND") or "127.0.0.1").strip()
-    try:
-        port = int(os.environ.get("WLIB_WORKER_PORT") or DEFAULT_PORT)
-    except ValueError:
-        log.error("WLIB_WORKER_PORT must be a number.")
+    port = _number("WLIB_WORKER_PORT", DEFAULT_PORT, 1, 65535)
+    if port is None:
+        log.error("WLIB_WORKER_PORT must be a number from 1 to 65535.")
         return 2
 
     tls: ssl.SSLContext | None = None
@@ -280,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
         mounts=mounts,
         downloads=downloads_folder,
     )
-    engine = cast("TorrentSupervisor | None", _torrent_engine())
+    engine = _torrent_engine(limit)
     downloads = Downloads(
         config, torrents=engine, max_active=max_downloads, limit_kib=limit
     )
@@ -300,12 +303,15 @@ def main(argv: list[str] | None = None) -> int:
             problem["reason"],
             UID_HINT,
         )
-    swept = jobs.sweep_trash()
-    if swept:
-        log.info("Deleting %s trash folders left from before", swept)
+    # Before anything saved is taken up: a second worker started by mistake
+    # stops here, as the port is taken.
     server = WorkerServer(
         (bind, port), token=pairing.TokenFile(found.token_path), jobs=jobs, tls=tls
     )
+    swept = jobs.sweep_trash()
+    if swept:
+        log.info("Deleting %s trash folders left from before", swept)
+    jobs.load()
     log.info("wLib remote worker on %s:%s for %s", bind, port, ", ".join(folders))
     own_inbox = [f for f in inbox if f != downloads_folder]
     if own_inbox:

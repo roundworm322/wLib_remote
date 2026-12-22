@@ -35,7 +35,7 @@ _ELLIPSIS = "…"
 _CODE = re.compile(r"wlib-worker:[A-Za-z0-9_-]+")
 _MAGNET = re.compile(r"""magnet:\?[^\s"'<>]*""", re.IGNORECASE)
 _URL = re.compile(r"""\b((?:https?|wss?|ftp)://[^\s/"'<>?#]+)([^\s"'<>]*)""", re.I)
-_QUOTED = re.compile(r"""(['"])(/[^'"\n]*)\1""")
+_QUOTED = re.compile(r"""(['"])(/(?:(?!\1)[^\n])*)\1""")
 _HOME = re.compile(r"(?<![\w./-])(/home|/Users)/[^/\s'\"]+")
 _IPV4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])")
 # The end of a path in an exception's text, where no quotes mark it.

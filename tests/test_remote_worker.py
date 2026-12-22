@@ -312,18 +312,14 @@ def test_another_protocol_is_refused(worker, monkeypatch):
     assert info.value.code == "version_mismatch"
 
 
-def test_only_the_protocol_must_match(monkeypatch):
+def test_only_the_protocol_must_match():
     ours = protocol.identity()
     assert protocol.version_mismatch(ours) == ""
     assert "protocol" in protocol.version_mismatch({**ours, "protocol": 99})
-    # Another wLib version or build works, and is only noted.
+    # Another wLib version works, and is only noted.
     assert protocol.version_mismatch({**ours, "version": "0.1"}) == ""
     assert protocol.build_note(ours) == ""
     assert "wLib 0.1" in protocol.build_note({**ours, "version": "0.1"})
-    monkeypatch.setattr(protocol, "build_commit", lambda: "a" * 40)
-    ours = protocol.identity()
-    assert protocol.build_note({**ours, "commit": ""}) == ""
-    assert "build" in protocol.build_note({**ours, "commit": "b" * 40})
 
 
 @pytest.mark.parametrize(
@@ -1062,30 +1058,6 @@ def test_slow_request_is_dropped(lib, inbox, monkeypatch):
         server.server_close()
 
 
-def test_build_commit_comes_from_the_checkout(tmp_path):
-    sha = "a" * 40
-    branch = tmp_path / "plain"
-    (branch / ".git" / "refs" / "heads").mkdir(parents=True)
-    (branch / ".git" / "HEAD").write_text("ref: refs/heads/remote-worker\n")
-    (branch / ".git" / "refs" / "heads" / "remote-worker").write_text(sha + "\n")
-    assert protocol.checkout_commit(str(branch)) == sha
-    packed = tmp_path / "packed"
-    (packed / ".git").mkdir(parents=True)
-    (packed / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
-    (packed / ".git" / "packed-refs").write_text(
-        "# pack-refs with: peeled\n" + "b" * 40 + " refs/heads/main\n"
-    )
-    assert protocol.checkout_commit(str(packed)) == "b" * 40
-    detached = tmp_path / "worktree"
-    gitdir = tmp_path / "main-repo" / ".git" / "worktrees" / "w"
-    gitdir.mkdir(parents=True)
-    (gitdir / "HEAD").write_text("c" * 40 + "\n")
-    detached.mkdir()
-    (detached / ".git").write_text(f"gitdir: {gitdir}\n")
-    assert protocol.checkout_commit(str(detached)) == "c" * 40
-    assert protocol.checkout_commit(str(tmp_path / "no-repo")) == ""
-
-
 def test_locked_library_is_served_once_it_is_there(tmp_path, monkeypatch):
     warm = tmp_path / "warm"
     play = tmp_path / "play" / "share"
@@ -1160,6 +1132,7 @@ def test_placed_install_survives_a_worker_restart(lib, inbox):
     assert "password" not in record.read_text()
 
     restarted = JobManager(config)
+    restarted.load()
     assert restarted.status(job.id)["state"] == protocol.STATE_PLACED
     _ = restarted.recording(job.id)
     recorded = RecordedInstall(
@@ -1197,6 +1170,7 @@ def test_install_starts_again_after_a_restart_while_placing(lib, inbox):
         },
     )
     jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    jobs.load()
     status = _wait(jobs, "a" * 32, {protocol.STATE_PLACED})
     assert (lib / "Game" / "Game.exe").is_file()
     assert status["result"]["destination"] == str(lib / "Game")
@@ -1215,6 +1189,7 @@ def test_install_stopped_while_moving_into_place_is_reported(lib, inbox):
         },
     )
     jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    jobs.load()
     status = jobs.status("b" * 32)
     assert status["state"] == protocol.STATE_FAILED
     assert status["error_code"] == protocol.CODE_INTERRUPTED
@@ -1245,6 +1220,7 @@ def test_finish_runs_again_after_a_restart(lib, inbox):
     del jobs
     record_path.write_text(json.dumps(record))
     restarted = JobManager(config)
+    restarted.load()
     end = _wait(restarted, job.id, {protocol.STATE_DONE})
     assert end["result"]["removed_old"] is True
     assert _wait_gone_all_but(lib, {"Game"})
@@ -1258,6 +1234,7 @@ def test_ended_jobs_are_kept_then_forgotten(lib, inbox):
     status = _wait(jobs, job.id, {protocol.STATE_FAILED})
     # An app that was away reads the end after a worker restart.
     restarted = JobManager(config, clock=lambda: now[0])
+    restarted.load()
     assert restarted.status(job.id)["error"] == status["error"]
     now[0] += worker_jobs.KEEP_ENDED_SECONDS + 1
     restarted.expire()
@@ -1266,17 +1243,42 @@ def test_ended_jobs_are_kept_then_forgotten(lib, inbox):
     assert not (_record_dir(lib) / f"{job.id}.json").exists()
 
 
-def test_mods_carry_survives_as_json():
-    from core.game_mods import UpdateCarry
+def test_a_saved_install_waits_for_its_library_folder(lib, inbox):
+    """The app retries an "unreachable" and forgets an install it is told is
+    not there, so a library mounted after the worker is the former."""
+    config = WorkerConfig(folders=[str(lib)], inbox=[str(inbox)])
+    jobs = JobManager(config)
+    job, _status, _old = _update_job(jobs, lib, inbox, None)
+    away = lib.with_name("away")
+    lib.rename(away)
+    restarted = JobManager(config)
+    restarted.load()
+    with pytest.raises(JobError) as caught:
+        _ = restarted.status(job.id)
+    assert caught.value.code == protocol.CODE_UNREACHABLE
+    away.rename(lib)
+    restarted.expire()
+    assert restarted.status(job.id)["state"] == protocol.STATE_PLACED
+    # It holds the game again, as before the restart.
+    with pytest.raises(JobError) as caught:
+        restarted.claims.claim("other", [os.path.realpath(lib / "Game")])
+    assert caught.value.code == protocol.CODE_BUSY
 
-    carry = UpdateCarry(
-        root="/lib/Game",
-        game_id=3,
-        enabled=["m1"],
-        replaced={"m1": ["a.txt"]},
-        mod_count=2,
-        previous_restore=["m0"],
-        changed={"m1": ["a.txt"]},
-    )
-    assert worker_jobs.carry_from_json(worker_jobs.carry_to_json(carry)) == carry
-    assert worker_jobs.carry_from_json(None) is None
+
+@pytest.mark.parametrize("answer", [b"HTTP/1.1 502 Bad Gateway", b"not http"])
+def test_a_proxy_without_its_worker_counts_as_unreachable(answer):
+    import socket
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+
+        def serve():
+            conn, _addr = listener.accept()
+            with conn:
+                _ = conn.recv(4096)
+                conn.sendall(answer + b"\r\nContent-Length: 0\r\n\r\n")
+
+        threading.Thread(target=serve, daemon=True).start()
+        client = WorkerClient(f"http://127.0.0.1:{listener.getsockname()[1]}", TOKEN)
+        with pytest.raises(WorkerError) as caught:
+            _ = client.hello()
+    assert caught.value.code == protocol.CODE_UNREACHABLE

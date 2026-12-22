@@ -487,6 +487,7 @@ def test_the_password_is_never_written_to_the_nas(lib, inbox, monkeypatch):
         assert '"protected": true' in saved
         # A restart in the middle cannot go on without it: the app is told.
         again = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+        again.load()
         status = again.status(job.id)
         assert status["state"] == protocol.STATE_FAILED
         assert "password" in str(status["error"])
@@ -515,6 +516,7 @@ def test_a_restart_keeps_the_time_the_app_was_last_seen(lib, inbox):
     again = JobManager(
         WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]), clock=lambda: now[0]
     )
+    again.load()
     now[0] += 20
     again.expire()
     deadline = time.monotonic() + 10
@@ -599,3 +601,91 @@ def test_the_worker_refuses_a_bad_or_reused_job_id(lib, inbox):
     assert job.id == "a" * 32
     with pytest.raises(worker_jobs.JobError):
         _ = jobs.start_place({**body, "id": "a" * 32, "title": "Other"})
+
+
+def _pending(**change):
+    entry = pending.PendingInstall(**{"job": "a" * 32, "title": "Game", **change})
+    pending.save(entry)
+    return entry
+
+
+def test_an_install_the_dialog_just_finished_is_not_done_again(monkeypatch):
+    stale = [_pending()]
+    pending.remove("a" * 32)
+    lists = iter([stale, [], []])
+    monkeypatch.setattr(pending, "entries", lambda: next(lists))
+    monkeypatch.setattr(resume.remote_settings, "configured_client", object)
+    monkeypatch.setattr(resume, "ACTIVE_SECONDS", 0)
+    monkeypatch.setattr(resume, "RETRY_SECONDS", 0)
+    monkeypatch.setattr(resume, "step", lambda *_: pytest.fail("done again"))
+    resume._loop()
+
+
+def test_a_cancel_the_worker_did_not_hear_is_sent_later():
+    _ = _pending(cancelled=True)
+    (entry,) = pending.entries()
+    cancelled = []
+
+    class Client:
+        def status(self, _job):
+            return {"state": protocol.STATE_PLACING, "stage": "extracting"}
+
+        def cancel(self, job):
+            cancelled.append(job)
+            return {}
+
+    assert resume.step(Client(), entry) is True
+    assert cancelled == [entry.job]
+
+
+def test_the_original_is_deleted_when_only_the_cleanup_was_followed(tmp_path):
+    original = tmp_path / "g.zip"
+    original.write_bytes(b"x")
+    entry = _pending(
+        phase=pending.PHASE_RECORDED,
+        reported=True,
+        originals=[str(original)],
+        delete_originals=True,
+        placed={},
+        recorded={"game_id": 1, "exe_path": str(tmp_path / "Game.sh")},
+    )
+
+    class Client:
+        def status(self, _job):
+            return {
+                "state": protocol.STATE_DONE,
+                "result": {"kept_old_folder_reason": "", "removed_old": True},
+            }
+
+    assert resume.step(Client(), entry) is False
+    assert not original.exists() and pending.entries() == []
+
+
+def test_a_game_is_free_when_the_worker_is_turned_off(monkeypatch):
+    from core.api_mixins.base import ApiBase
+    from core.remote import settings
+
+    _ = _pending(game_id=7)
+    monkeypatch.setattr(settings, "set_up", lambda: True)
+    assert ApiBase._nas_install_running(7) and not ApiBase._nas_install_running(8)
+    monkeypatch.setattr(settings, "set_up", lambda: False)
+    assert not ApiBase._nas_install_running(7)
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_only_the_workers_own_torrent_folders_install_there(tmp_path, lib, own):
+    torrent = tmp_path / "inbox" / "downloads" / "torrents" / "x" / "Game"
+    torrent.mkdir(parents=True)
+    downloads = tmp_path / "inbox" / "downloads" if own else tmp_path / "elsewhere"
+    parts = upload.parts_to_copy(
+        {
+            "served_folders": [str(lib)],
+            "inbox": [str(tmp_path / "inbox")],
+            "downloads": {"folder": str(downloads)},
+        },
+        archive_path=str(torrent),
+        library_folder=str(lib),
+        context=ai.InstallContext(),
+        source_kind="folder",
+    )
+    assert parts == ([] if own else None)

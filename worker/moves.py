@@ -31,7 +31,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
-from core import archive_install, game_mods
+from core import archive_install
 from core.archive_install import (
     ArchiveInstallError,
     InstallCancelled,
@@ -40,10 +40,13 @@ from core.archive_install import (
     remove_tree_collect,
     tree_bytes,
 )
+from core.game_files import (
+    _copy_folder_meta,  # pyright: ignore[reportPrivateUsage]
+)
 from core.game_scan import MOVE_PREFIX
 from core.remote import protocol
 from core.remote.protocol import within
-from worker.common import JobError, WorkerConfig, text
+from worker.common import Claims, JobError, WorkerConfig, text
 from worker.jobs import JobManager
 
 _log = logging.getLogger("wlib.worker")
@@ -120,7 +123,7 @@ class Moves:
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.config: WorkerConfig = config
-        self._jobs: JobManager = jobs
+        self._claims: Claims = jobs.claims
         self._clock: Callable[[], float] = clock
         self._lock: threading.Lock = threading.Lock()
         self._moves: dict[str, Move] = {}
@@ -150,25 +153,18 @@ class Moves:
             raise JobError(
                 "The target folder already exists.", protocol.CODE_WRONG_STATE, 409
             )
-        try:
-            same = _same_filesystem(source, target)
-        except OSError as exc:
-            raise JobError(str(exc), protocol.CODE_NOT_FOUND, 404) from exc
         move = Move(
             id=uuid.uuid4().hex,
             source=source,
             target=target,
             final=final,
-            mode="rename" if same else "copy",
+            mode="rename" if _can_rename(source, target) else "copy",
         )
         move.seen = self._clock()
-        self._jobs.claim(move.id, [source, final], [])
-        if self._jobs.mods.holds([source]):
-            self._jobs.release(move.id)
-            raise JobError(game_mods.MODS_BUSY, protocol.CODE_BUSY, 409)
+        self._claims.claim(move.id, [source, final])
         with self._lock:
             self._moves[move.id] = move
-        if same:
+        if move.mode == "rename":
             move.state = protocol.MOVE_READY
         else:
             move.temp = os.path.join(target, f"{MOVE_PREFIX}{time.time_ns()}")
@@ -347,7 +343,7 @@ class Moves:
     def _end_locked(self, move: Move, state: str) -> None:
         move.state = state
         move.ended = self._clock()
-        self._jobs.release(move.id)
+        self._claims.release(move.id)
 
     def _get_locked(self, move_id: str) -> Move:
         move = self._moves.get(move_id)
@@ -356,19 +352,26 @@ class Moves:
         return move
 
 
-def _same_filesystem(source: str, target: str) -> bool:
-    return os.stat(source).st_dev == os.stat(target).st_dev
+def _can_rename(source: str, target: str) -> bool:
+    """Whether a folder next to `source` can be renamed into `target`. Tried,
+    as two bind mounts of one filesystem have one device number but refuse."""
+    name = f"{MOVE_PREFIX}{time.time_ns()}"
+    here = os.path.join(os.path.dirname(source), name)
+    there = os.path.join(target, name)
+    try:
+        os.mkdir(here)
+    except OSError:
+        return False
+    try:
+        os.rename(here, there)
+    except OSError:
+        os.rmdir(here)
+        return False
+    os.rmdir(there)
+    return True
 
 
 def _drop(path: str, trash_root: str) -> None:
     """Delete a folder in the background (trash) or, failing that, now."""
     if not archive_install.defer_remove_tree(path, trash_root):
         _ = remove_tree_collect(path)
-
-
-def _copy_folder_meta(src: str, dst: str) -> None:
-    from core.game_files import (
-        _copy_folder_meta as copy_meta,  # pyright: ignore[reportPrivateUsage]
-    )
-
-    copy_meta(src, dst)

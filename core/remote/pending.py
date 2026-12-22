@@ -26,7 +26,6 @@ import json
 import logging
 import os
 import threading
-import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from typing import cast
@@ -66,7 +65,8 @@ class PendingInstall:
     # False until the worker answered the request: an entry is saved before
     # it, so a crash never leaves a job this device does not know.
     sent: bool = True
-    created: float = field(default_factory=time.time)
+    # The user cancelled it while the worker did not answer.
+    cancelled: bool = False
 
     @classmethod
     def from_json(cls, data: Mapping[str, object]) -> PendingInstall | None:
@@ -74,7 +74,6 @@ class PendingInstall:
         if not isinstance(job, str) or not job:
             return None
         game_id = data.get("game_id")
-        created = data.get("created")
         return cls(
             job=job,
             title=str(data.get("title") or ""),
@@ -91,9 +90,7 @@ class PendingInstall:
             delete_originals=data.get("delete_originals") is True,
             reported=data.get("reported") is True,
             sent=data.get("sent") is not False,
-            created=float(created)
-            if isinstance(created, int | float) and not isinstance(created, bool)
-            else time.time(),
+            cancelled=data.get("cancelled") is True,
         )
 
 

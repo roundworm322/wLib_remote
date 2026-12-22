@@ -5,10 +5,10 @@ Turning a mod on or off renames every file of it, and each rename checks both
 paths first. Over a network share that is several round trips per file; on
 the machine that holds the share it is none.
 
-The functions here are the operations of core/mod_operations.py, which
-WorkerModOperations (at the end) puts in place of the local ones. Each runs on
-the worker when it serves the game's folder, and as the local operation
-otherwise: a game on this device's own drive is never sent to the worker.
+WorkerModOperations stands in for the local operations of
+core/mod_operations.py. Each runs on the worker when it serves the game's
+folder, and as the local operation otherwise: a game on this device's own
+drive is never sent to the worker.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import cast, override
 
-from core import game_mods, game_mods_staging
+from core import game_mods
 from core.archive_install import ArchiveInstallError
 from core.archive_volumes import volume_set
 from core.game_mods import (
@@ -73,16 +73,6 @@ def enabled() -> bool:
     except (OSError, sqlite3.Error):
         return False
     return remote_settings.configured_client() is not None
-
-
-def on_worker(root: str) -> bool:
-    """Whether the mods of the game in `root` are changed on the worker.
-
-    Decided from the folders it had when last reached, without asking it."""
-    known = remote_settings.library_roots()
-    return (
-        known is not None and remote_settings.lexically_within(root, known)
-    ) and enabled()
 
 
 def _worker(root: str) -> WorkerClient | None:
@@ -172,12 +162,13 @@ def _run(
                 cancel_sent = True
             status = client.mods_status(op_id) if started else client.start_mods(body)
         except WorkerError as exc:
-            if exc.code != protocol.CODE_UNREACHABLE:
+            restarted = started and exc.code == protocol.CODE_NOT_FOUND
+            if exc.code != protocol.CODE_UNREACHABLE and not restarted:
                 _forget_identity()
                 raise ModError(str(exc)) from exc
             now = time.monotonic()
             failing_since = failing_since or now
-            if now - failing_since > LOST_SECONDS:
+            if restarted or now - failing_since > LOST_SECONDS:
                 _forget_identity()
                 raise LostWorker(
                     f"Lost the remote worker: {exc} An unfinished change is "
@@ -264,151 +255,13 @@ def _change(
     return result
 
 
-# --- reading ----------------------------------------------------------------
-
-
-def read_state(root: str) -> ModState:
-    """The mod list, as it is on the share now."""
-    if on_worker(root):
-        refresh_folders([root, game_mods.mods_dir(root)])
-    return game_mods.read_state(root)
-
-
-def tidy(root: str, keep: Iterable[str] = ()) -> None:
-    """Repair an unfinished change and delete previews an earlier session left."""
-    kept = list(keep)
-    if not on_worker(root):
-        _ = game_mods.recover_root(root)
-        game_mods.discard_all_staged(root, keep=kept)
-        return
-    try:
-        client = _worker(root)
-        if client is not None:
-            _ = _run(client, root, "tidy", {"keep": kept, "session": _SESSION})
-        else:  # Asked just now: the folder is not the worker's.
-            _ = game_mods.recover_root(root)
-            game_mods.discard_all_staged(root, keep=kept)
-    except game_mods.ModStateDamaged:
-        raise
-    except ModError as exc:
-        # The list can still be read; nothing is repaired from here, where a
-        # change the worker is running would look like an unfinished one.
-        _log.info("The remote worker did not check the mods: %s", exc)
-
-
-def recover_pending_changes(
-    on_repaired: Callable[[RecoveredChange], None] | None = None,
-) -> list[RecoveredChange]:
-    """At start: undo unfinished changes; the worker undoes its own, meanwhile."""
-    if any(on_worker(pending.root) for pending in game_mods.list_pending_changes()):
-        threading.Thread(
-            target=recover_on_worker,
-            args=(on_repaired,),
-            name="wlib-mods-recovery",
-            daemon=True,
-        ).start()
-    return game_mods.recover_pending_changes(on_repaired, skip=on_worker)
-
-
-def recover_on_worker(
-    on_repaired: Callable[[RecoveredChange], None] | None = None,
-) -> None:
-    for pending in game_mods.list_pending_changes():
-        if not on_worker(pending.root):
-            continue
-        try:
-            client = _worker(pending.root)
-            if client is None:
-                continue
-            result = _run(
-                client, pending.root, "tidy", {"keep": [], "session": _SESSION}
-            )
-        except (ModError, ArchiveInstallError, OSError) as exc:
-            _log.warning("Mod recovery waits for the remote worker: %s", exc)
-            continue
-        if result.get("busy") is True:
-            continue
-        recovered = result.get("recovered")
-        if recovered is not False:
-            game_mods.remove_pending_change(pending.root)
-        if isinstance(recovered, bool) and on_repaired is not None:
-            on_repaired(RecoveredChange(pending.game_id, pending.root, recovered))
-    # Folders that turned out not to be the worker's.
-    _ = game_mods.recover_pending_changes(on_repaired, skip=on_worker)
-
-
-# --- adding a mod -----------------------------------------------------------
+# --- handing a mod over -----------------------------------------------------
 
 
 def _readable(path: str) -> bool:
     """Whether the worker can read `path` itself (its library or inbox)."""
     known = remote_settings.known_folders()
     return known is not None and remote_settings.lexically_within(path, known[1])
-
-
-def hash_file(
-    root: str,
-    path: str,
-    *,
-    cancel: threading.Event | None = None,
-    bytes_cb: BytesCb | None = None,
-) -> tuple[int, str]:
-    if _readable(path) and (client := _worker(root)) is not None:
-        result = _run(
-            client, root, "hash", {"path": path}, cancel=cancel, bytes_cb=bytes_cb
-        )
-        size = result.get("size")
-        return size if isinstance(size, int) else 0, str(result.get("sha256") or "")
-    return game_mods_staging.hash_file(path, cancel=cancel, bytes_cb=bytes_cb)
-
-
-def stage_archive(
-    root: str,
-    archive_path: str,
-    *,
-    password: str = "",
-    cancel: threading.Event | None = None,
-    bytes_cb: BytesCb | None = None,
-) -> str:
-    client = _worker(root)
-    if client is None:
-        return game_mods_staging.stage_archive(
-            root, archive_path, password=password, cancel=cancel, bytes_cb=bytes_cb
-        )
-    if _readable(archive_path):
-        return _stage(client, root, archive_path, password, cancel, bytes_cb)
-    # One large file crosses the network quickly; its many small ones do not.
-    volumes = volume_set(archive_path)
-    parts = [str(p) for p in volumes.parts] if volumes is not None else [archive_path]
-    with _Parcel(root, cancel, bytes_cb) as parcel:
-        for part in parts:
-            parcel.copy(part, sum(os.path.getsize(p) for p in parts))
-        sent = os.path.join(parcel.folder, os.path.basename(archive_path))
-        return _stage(client, root, sent, password, cancel, bytes_cb)
-
-
-def stage_folder(
-    root: str,
-    folder: str,
-    *,
-    cancel: threading.Event | None = None,
-    bytes_cb: BytesCb | None = None,
-) -> str:
-    client = _worker(root)
-    source = os.path.abspath(os.path.expanduser(folder))
-    if client is not None and _readable(source):
-        return _stage(client, root, source, "", cancel, bytes_cb)
-    if client is None or not os.path.isdir(source):
-        return game_mods_staging.stage_folder(
-            root, folder, cancel=cancel, bytes_cb=bytes_cb
-        )
-    with _Parcel(root, cancel, bytes_cb) as parcel:
-        packed = parcel.pack(source)
-        if packed is not None:
-            return _stage(client, root, packed, "", cancel, bytes_cb)
-    return game_mods_staging.stage_folder(
-        root, folder, cancel=cancel, bytes_cb=bytes_cb
-    )
 
 
 def _stage(
@@ -499,179 +352,7 @@ class _Parcel:
         return target
 
 
-def detect_mod_root(root: str, staged_id: str) -> RootDetection:
-    client = _worker(root)
-    if client is None:
-        return game_mods.detect_mod_root(game_mods.staging_dir(root, staged_id), root)
-    result = _run(client, root, "detect", {"staged_id": staged_id})
-    candidates = [
-        RootCandidate(**cast(dict[str, object], item))  # pyright: ignore[reportArgumentType]
-        for item in cast(list[object], result.get("candidates") or [])
-    ]
-    best = result.get("best")
-    return RootDetection(
-        candidates,
-        candidates[best] if isinstance(best, int) else None,
-        result.get("clear") is True,
-        result.get("not_drop_in") is True,
-    )
-
-
-def build_preview(
-    game_root: str, staged_id: str, mod_root: str, target: str, state: ModState
-) -> Preview:
-    client = _worker(game_root)
-    if client is None:
-        return game_mods.build_preview(game_root, staged_id, mod_root, target, state)
-    result = _run(
-        client,
-        game_root,
-        "preview",
-        {"staged_id": staged_id, "mod_root": mod_root, "target": target},
-    )
-    preview = cast(dict[str, object], result.get("preview"))
-    return Preview(**preview)  # pyright: ignore[reportArgumentType]
-
-
-def preview_folders(root: str, staged_id: str) -> tuple[list[str], list[str]]:
-    """The mod's folders and the game's folders that the preview offers."""
-    client = _worker(root)
-    if client is None:
-        return game_mods.staged_folder_list(root, staged_id), game_mods.game_folders(
-            root
-        )
-    result = _run(client, root, "folders", {"staged_id": staged_id})
-    return str_list(result.get("mod_folders"), keep_empty=True), str_list(
-        result.get("game_folders"), keep_empty=True
-    )
-
-
-def discard_staged(root: str, staged_id: str) -> None:
-    if on_worker(root):
-        try:
-            client = _worker(root)
-            if client is not None:
-                _ = _run(client, root, "discard", {"staged_id": staged_id})
-                return
-        except ModError as exc:
-            # The worker deletes it later (tidy).
-            _log.info("A mod preview was not deleted yet: %s", exc)
-            return
-    game_mods.discard_staged(root, staged_id)
-
-
-# --- changing mods ----------------------------------------------------------
-
-
-def add_staged_mod(
-    root: str,
-    game_id: int,
-    staged_id: str,
-    *,
-    mod_root: str,
-    target: str,
-    name: str,
-    made_for: str,
-    source: str,
-    added_at: str,
-    source_size: int = 0,
-    source_sha256: str = "",
-    recipe: RecipeRef | None = None,
-) -> Mod:
-    """game_mods.add_staged_mod(); the mod is added turned off."""
-    client = _worker(root)
-    if client is None:
-        return game_mods.add_staged_mod(
-            root,
-            game_id,
-            staged_id,
-            mod_root=mod_root,
-            target=target,
-            name=name,
-            made_for=made_for,
-            source=source,
-            added_at=added_at,
-            source_size=source_size,
-            source_sha256=source_sha256,
-            recipe=recipe,
-        )
-    args: dict[str, object] = {
-        "game_id": game_id,
-        "staged_id": staged_id,
-        "mod_root": mod_root,
-        "target": target,
-        "name": name,
-        "made_for": made_for,
-        "source": source,
-        "added_at": added_at,
-        "source_size": source_size,
-        "source_sha256": source_sha256,
-    }
-    if recipe is not None:
-        args["recipe"] = {"id": recipe.id, "name": recipe.name}
-    mod = _state(_run(client, root, "add", args)).mod(staged_id)
-    if mod is None:
-        raise ModError("The mod was not added.")
-    return mod
-
-
-def set_enabled(root: str, game_id: int, mod_id: str, enabled: bool) -> ModState:
-    client = _worker(root)
-    if client is None:
-        return game_mods.set_enabled(root, game_id, mod_id, enabled)
-    args = {"mod_id": mod_id, "enabled": enabled}
-    return _state(_change(client, root, game_id, "enable", args))
-
-
-def set_order(root: str, game_id: int, order: Sequence[str]) -> ModState:
-    client = _worker(root)
-    if client is None:
-        return game_mods.set_order(root, game_id, order)
-    return _state(_change(client, root, game_id, "order", {"order": list(order)}))
-
-
-def change_mods(root: str, game_id: int, mods: Sequence[Mod]) -> ModState:
-    """game_mods.change_mods() for a list that differs in order and switches only."""
-    client = _worker(root)
-    if client is None:
-        return game_mods.change_mods(root, game_id, mods)
-    wanted = [{"id": mod.id, "enabled": mod.enabled} for mod in mods]
-    return _state(_change(client, root, game_id, "change", {"mods": wanted}))
-
-
-def remove_mod(root: str, game_id: int, mod_id: str) -> ModState:
-    client = _worker(root)
-    if client is None:
-        return game_mods.remove_mod(root, game_id, mod_id)
-    return _state(_change(client, root, game_id, "remove", {"mod_id": mod_id}))
-
-
-def restore_after_update(root: str, game_id: int) -> ModState:
-    client = _worker(root)
-    if client is None:
-        return game_mods.restore_after_update(root, game_id)
-    return _state(_change(client, root, game_id, "restore", {}))
-
-
-def update_details(
-    root: str, mod_id: str, *, name: str | None = None, made_for: str | None = None
-) -> Mod:
-    client = _worker(root)
-    if client is None:
-        return game_mods.update_details(root, mod_id, name=name, made_for=made_for)
-    args = {"mod_id": mod_id, "name": name, "made_for": made_for}
-    mod = _state(_run(client, root, "details", args)).mod(mod_id)
-    if mod is None:
-        raise ModError("This mod is not in the list.")
-    return mod
-
-
-def mark_seen(root: str) -> None:
-    client = _worker(root)
-    if client is None:
-        game_mods.mark_seen(root)
-        return
-    _ = _run(client, root, "seen")
+# --- the operations ---------------------------------------------------------
 
 
 class WorkerModOperations(ModOperations):
@@ -679,21 +360,88 @@ class WorkerModOperations(ModOperations):
 
     @override
     def on_worker(self, root: str) -> bool:
-        return on_worker(root)
+        """Whether the mods of the game in `root` are changed on the worker.
+
+        Decided from the folders it had when last reached, without asking it."""
+        known = remote_settings.library_roots()
+        return (
+            known is not None and remote_settings.lexically_within(root, known)
+        ) and enabled()
+
+    # -- reading ----------------------------------------------------------
 
     @override
     def read_state(self, root: str) -> ModState:
-        return read_state(root)
+        """The mod list, as it is on the share now."""
+        if self.on_worker(root):
+            refresh_folders([root, game_mods.mods_dir(root)])
+        return super().read_state(root)
 
     @override
     def tidy(self, root: str, keep: Iterable[str] = ()) -> None:
-        tidy(root, keep)
+        """Repair an unfinished change and delete previews an earlier session left."""
+        kept = list(keep)
+        if not self.on_worker(root):
+            super().tidy(root, kept)
+            return
+        try:
+            client = _worker(root)
+            if client is not None:
+                _ = _run(client, root, "tidy", {"keep": kept, "session": _SESSION})
+            else:  # Asked just now: the folder is not the worker's.
+                super().tidy(root, kept)
+        except game_mods.ModStateDamaged:
+            raise
+        except ModError as exc:
+            # The list can still be read; nothing is repaired from here, where a
+            # change the worker is running would look like an unfinished one.
+            _log.info("The remote worker did not check the mods: %s", exc)
 
     @override
     def recover_pending_changes(
-        self, on_repaired: Callable[[RecoveredChange], None] | None = None
+        self,
+        on_repaired: Callable[[RecoveredChange], None] | None = None,
     ) -> list[RecoveredChange]:
-        return recover_pending_changes(on_repaired)
+        """At start: undo unfinished changes; the worker undoes its own, meanwhile."""
+        if any(
+            self.on_worker(pending.root) for pending in game_mods.list_pending_changes()
+        ):
+            threading.Thread(
+                target=self._recover_on_worker,
+                args=(on_repaired,),
+                name="wlib-mods-recovery",
+                daemon=True,
+            ).start()
+        return game_mods.recover_pending_changes(on_repaired, skip=self.on_worker)
+
+    def _recover_on_worker(
+        self,
+        on_repaired: Callable[[RecoveredChange], None] | None = None,
+    ) -> None:
+        for pending in game_mods.list_pending_changes():
+            if not self.on_worker(pending.root):
+                continue
+            try:
+                client = _worker(pending.root)
+                if client is None:
+                    continue
+                result = _run(
+                    client, pending.root, "tidy", {"keep": [], "session": _SESSION}
+                )
+            except (ModError, ArchiveInstallError, OSError) as exc:
+                _log.warning("Mod recovery waits for the remote worker: %s", exc)
+                continue
+            if result.get("busy") is True:
+                continue
+            recovered = result.get("recovered")
+            if recovered is not False:
+                game_mods.remove_pending_change(pending.root)
+            if isinstance(recovered, bool) and on_repaired is not None:
+                on_repaired(RecoveredChange(pending.game_id, pending.root, recovered))
+        # Folders that turned out not to be the worker's.
+        _ = game_mods.recover_pending_changes(on_repaired, skip=self.on_worker)
+
+    # -- adding a mod -----------------------------------------------------
 
     @override
     def hash_file(
@@ -704,7 +452,13 @@ class WorkerModOperations(ModOperations):
         cancel: threading.Event | None = None,
         bytes_cb: BytesCb | None = None,
     ) -> tuple[int, str]:
-        return hash_file(root, path, cancel=cancel, bytes_cb=bytes_cb)
+        if _readable(path) and (client := _worker(root)) is not None:
+            result = _run(
+                client, root, "hash", {"path": path}, cancel=cancel, bytes_cb=bytes_cb
+            )
+            size = result.get("size")
+            return size if isinstance(size, int) else 0, str(result.get("sha256") or "")
+        return super().hash_file(root, path, cancel=cancel, bytes_cb=bytes_cb)
 
     @override
     def stage_archive(
@@ -716,9 +470,23 @@ class WorkerModOperations(ModOperations):
         cancel: threading.Event | None = None,
         bytes_cb: BytesCb | None = None,
     ) -> str:
-        return stage_archive(
-            root, archive_path, password=password, cancel=cancel, bytes_cb=bytes_cb
+        client = _worker(root)
+        if client is None:
+            return super().stage_archive(
+                root, archive_path, password=password, cancel=cancel, bytes_cb=bytes_cb
+            )
+        if _readable(archive_path):
+            return _stage(client, root, archive_path, password, cancel, bytes_cb)
+        # One large file crosses the network quickly; its many small ones do not.
+        volumes = volume_set(archive_path)
+        parts = (
+            [str(p) for p in volumes.parts] if volumes is not None else [archive_path]
         )
+        with _Parcel(root, cancel, bytes_cb) as parcel:
+            for part in parts:
+                parcel.copy(part, sum(os.path.getsize(p) for p in parts))
+            sent = os.path.join(parcel.folder, os.path.basename(archive_path))
+            return _stage(client, root, sent, password, cancel, bytes_cb)
 
     @override
     def stage_folder(
@@ -729,11 +497,34 @@ class WorkerModOperations(ModOperations):
         cancel: threading.Event | None = None,
         bytes_cb: BytesCb | None = None,
     ) -> str:
-        return stage_folder(root, folder, cancel=cancel, bytes_cb=bytes_cb)
+        client = _worker(root)
+        source = os.path.abspath(os.path.expanduser(folder))
+        if client is not None and _readable(source):
+            return _stage(client, root, source, "", cancel, bytes_cb)
+        if client is not None and os.path.isdir(source):
+            with _Parcel(root, cancel, bytes_cb) as parcel:
+                packed = parcel.pack(source)
+                if packed is not None:
+                    return _stage(client, root, packed, "", cancel, bytes_cb)
+        return super().stage_folder(root, folder, cancel=cancel, bytes_cb=bytes_cb)
 
     @override
     def detect_mod_root(self, root: str, staged_id: str) -> RootDetection:
-        return detect_mod_root(root, staged_id)
+        client = _worker(root)
+        if client is None:
+            return super().detect_mod_root(root, staged_id)
+        result = _run(client, root, "detect", {"staged_id": staged_id})
+        candidates = [
+            RootCandidate(**cast(dict[str, object], item))  # pyright: ignore[reportArgumentType]
+            for item in cast(list[object], result.get("candidates") or [])
+        ]
+        best = result.get("best")
+        return RootDetection(
+            candidates,
+            candidates[best] if isinstance(best, int) else None,
+            result.get("clear") is True,
+            result.get("not_drop_in") is True,
+        )
 
     @override
     def build_preview(
@@ -744,15 +535,43 @@ class WorkerModOperations(ModOperations):
         target: str,
         state: ModState,
     ) -> Preview:
-        return build_preview(game_root, staged_id, mod_root, target, state)
+        client = _worker(game_root)
+        if client is None:
+            return super().build_preview(game_root, staged_id, mod_root, target, state)
+        result = _run(
+            client,
+            game_root,
+            "preview",
+            {"staged_id": staged_id, "mod_root": mod_root, "target": target},
+        )
+        preview = cast(dict[str, object], result.get("preview"))
+        return Preview(**preview)  # pyright: ignore[reportArgumentType]
 
     @override
     def preview_folders(self, root: str, staged_id: str) -> tuple[list[str], list[str]]:
-        return preview_folders(root, staged_id)
+        client = _worker(root)
+        if client is None:
+            return super().preview_folders(root, staged_id)
+        result = _run(client, root, "folders", {"staged_id": staged_id})
+        return str_list(result.get("mod_folders"), keep_empty=True), str_list(
+            result.get("game_folders"), keep_empty=True
+        )
 
     @override
     def discard_staged(self, root: str, staged_id: str) -> None:
-        discard_staged(root, staged_id)
+        if self.on_worker(root):
+            try:
+                client = _worker(root)
+                if client is not None:
+                    _ = _run(client, root, "discard", {"staged_id": staged_id})
+                    return
+            except ModError as exc:
+                # The worker deletes it later (tidy).
+                _log.info("A mod preview was not deleted yet: %s", exc)
+                return
+        super().discard_staged(root, staged_id)
+
+    # -- changing mods ----------------------------------------------------
 
     @override
     def add_staged_mod(
@@ -771,42 +590,80 @@ class WorkerModOperations(ModOperations):
         source_sha256: str = "",
         recipe: RecipeRef | None = None,
     ) -> Mod:
-        return add_staged_mod(
-            root,
-            game_id,
-            staged_id,
-            mod_root=mod_root,
-            target=target,
-            name=name,
-            made_for=made_for,
-            source=source,
-            added_at=added_at,
-            source_size=source_size,
-            source_sha256=source_sha256,
-            recipe=recipe,
-        )
+        client = _worker(root)
+        if client is None:
+            return super().add_staged_mod(
+                root,
+                game_id,
+                staged_id,
+                mod_root=mod_root,
+                target=target,
+                name=name,
+                made_for=made_for,
+                source=source,
+                added_at=added_at,
+                source_size=source_size,
+                source_sha256=source_sha256,
+                recipe=recipe,
+            )
+        args: dict[str, object] = {
+            "game_id": game_id,
+            "staged_id": staged_id,
+            "mod_root": mod_root,
+            "target": target,
+            "name": name,
+            "made_for": made_for,
+            "source": source,
+            "added_at": added_at,
+            "source_size": source_size,
+            "source_sha256": source_sha256,
+        }
+        if recipe is not None:
+            args["recipe"] = {"id": recipe.id, "name": recipe.name}
+        mod = _state(_run(client, root, "add", args)).mod(staged_id)
+        if mod is None:
+            raise ModError("The mod was not added.")
+        return mod
 
     @override
     def set_enabled(
         self, root: str, game_id: int, mod_id: str, enabled: bool
     ) -> ModState:
-        return set_enabled(root, game_id, mod_id, enabled)
+        client = _worker(root)
+        if client is None:
+            return super().set_enabled(root, game_id, mod_id, enabled)
+        args = {"mod_id": mod_id, "enabled": enabled}
+        return _state(_change(client, root, game_id, "enable", args))
 
     @override
     def set_order(self, root: str, game_id: int, order: Sequence[str]) -> ModState:
-        return set_order(root, game_id, order)
+        client = _worker(root)
+        if client is None:
+            return super().set_order(root, game_id, order)
+        return _state(_change(client, root, game_id, "order", {"order": list(order)}))
 
     @override
     def change_mods(self, root: str, game_id: int, mods: Sequence[Mod]) -> ModState:
-        return change_mods(root, game_id, mods)
+        """game_mods.change_mods() for a list that differs in order and switches only."""
+        client = _worker(root)
+        if client is None:
+            return super().change_mods(root, game_id, mods)
+        wanted = [{"id": mod.id, "enabled": mod.enabled} for mod in mods]
+        return _state(_change(client, root, game_id, "change", {"mods": wanted}))
 
     @override
     def remove_mod(self, root: str, game_id: int, mod_id: str) -> ModState:
-        return remove_mod(root, game_id, mod_id)
+        client = _worker(root)
+        if client is None:
+            return super().remove_mod(root, game_id, mod_id)
+        return _state(_change(client, root, game_id, "remove", {"mod_id": mod_id}))
 
     @override
     def restore_after_update(self, root: str, game_id: int) -> ModState:
-        return restore_after_update(root, game_id)
+        client = _worker(root)
+        if client is None:
+            return super().restore_after_update(root, game_id)
+        return _state(_change(client, root, game_id, "restore", {}))
 
     @override
     def update_details(
@@ -817,11 +674,22 @@ class WorkerModOperations(ModOperations):
         name: str | None = None,
         made_for: str | None = None,
     ) -> Mod:
-        return update_details(root, mod_id, name=name, made_for=made_for)
+        client = _worker(root)
+        if client is None:
+            return super().update_details(root, mod_id, name=name, made_for=made_for)
+        args = {"mod_id": mod_id, "name": name, "made_for": made_for}
+        mod = _state(_run(client, root, "details", args)).mod(mod_id)
+        if mod is None:
+            raise ModError("This mod is not in the list.")
+        return mod
 
     @override
     def mark_seen(self, root: str) -> None:
-        mark_seen(root)
+        client = _worker(root)
+        if client is None:
+            super().mark_seen(root)
+            return
+        _ = _run(client, root, "seen")
 
 
 OPERATIONS = WorkerModOperations()

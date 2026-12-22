@@ -36,7 +36,6 @@ from core.downloads.queue import (
 )
 from core.remote.protocol import as_int
 
-HOSTS = ("pixeldrain", "mega", "buzzheavier")
 ACTIVE_POLL_SECONDS = 1.0
 IDLE_POLL_SECONDS = 10.0
 # Nobody looked at the downloads for this long: stop asking the worker.
@@ -258,12 +257,14 @@ class NasWorker:
             "device": socket.gethostname(),
             **extra,
         }
-        asked = self._clock()
         status = client.submit_download(body)
         with self._lock:
-            self._items[job.id] = status
-            self._sent_at[job.id] = asked
-            _ = self._sending.pop(job.id, None)
+            wanted = self._sending.pop(job.id, None) is not None
+            if wanted:
+                self._items[job.id] = status
+                self._sent_at[job.id] = self._clock()
+        if not wanted:  # Removed here while it was sent.
+            _ = self._act(job.id, "remove")
         self._wake.set()
 
     def _in_background(self, job: QueueJob, work: Callable[[], None]) -> None:
@@ -343,11 +344,19 @@ class NasWorker:
         """Continue on the worker; hand it over again when it needs a new link."""
         with self._lock:
             held = self._items.get(job.id)
-        if held is None or (
-            held.get("state") == "failed" and job.previous_error in _LINK_FAILURES
+        if (held is None and not job.source.get("sent")) or (
+            held is not None
+            and held.get("state") == "failed"
+            and job.previous_error in _LINK_FAILURES
         ):
             self.prepare(job, None)
             return
+        with self._lock:
+            # The worker has it: an attempt to hand it over again that failed
+            # here no longer counts.
+            self._resolving.discard(job.id)
+            if self._sending.get(job.id):
+                del self._sending[job.id]
         _ = self._act(job.id, "resume", expect="queued")
 
     def stop(self, job: QueueJob) -> None:
@@ -356,10 +365,11 @@ class NasWorker:
     def remove(self, job: QueueJob, *, keep_partial: bool = False) -> None:
         del keep_partial  # The worker keys partial files by the host's file.
         with self._lock:
-            _ = self._sending.pop(job.id, None)
+            # A hand-over that failed here may still have reached the worker.
+            failed = self._sending.pop(job.id, "")
             self._resolving.discard(job.id)
         self._manager.forget(job.id)
-        if job.source.get("sent"):
+        if job.source.get("sent") or failed:
             _ = self._act(job.id, "remove")
 
     def forget(self, job: QueueJob) -> None:
@@ -449,9 +459,9 @@ class NasWorker:
         return True
 
     def unclaimed(self, claimed: set[str]) -> list[QueueJob]:
+        self._want_list()  # Another device may add one at any time.
         with self._lock:
             if not self._listed_at:
-                self._want_list()
                 return []
             items = [
                 item

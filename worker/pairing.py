@@ -45,8 +45,8 @@ TLS_NAME = "tls.pem"
 SHOWN_NAME = "code-shown"
 
 # Addresses that mean "every address of this machine": useless in a code.
-_UNSPECIFIED = ("0.0.0.0", "::", "[::]")
-_LOOPBACK = re.compile(r"^(127\.\d+\.\d+\.\d+|::1|\[::1\]|localhost)$", re.I)
+_UNSPECIFIED = ("0.0.0.0", "[::]")
+_LOOPBACK = re.compile(r"^(127\.\d+\.\d+\.\d+|\[::1\]|localhost)$", re.I)
 MIN_TOKEN_LENGTH = 32
 
 _log = logging.getLogger("wlib.worker")
@@ -215,18 +215,20 @@ class TokenFile:
             return self._token
 
 
-def _given_host(environ: Mapping[str, str]) -> str:
-    """WLIB_WORKER_ADDRESS without scheme, path or port."""
-    host = (environ.get("WLIB_WORKER_ADDRESS") or "").strip().rstrip("/")
-    host = host.split("://", 1)[-1].split("/", 1)[0]
-    if host.startswith("["):
-        return host.split("]", 1)[0] + "]"
-    return re.sub(r":\d+$", "", host) if host.count(":") == 1 else host
+def _given(environ: Mapping[str, str]) -> tuple[str, str]:
+    """(host, port) of WLIB_WORKER_ADDRESS, each "" when it has none; an IPv6
+    address in brackets."""
+    text = (environ.get("WLIB_WORKER_ADDRESS") or "").strip()
+    text = text.split("://", 1)[-1].split("/", 1)[0]
+    if text.count(":") > 1 and not text.startswith("["):
+        return f"[{text}]", ""
+    host, port = re.fullmatch(r"(.*?)(?::(\d+))?", text, re.S).groups("")  # pyright: ignore[reportOptionalMemberAccess]
+    return host, port
 
 
 def address_problem(environ: Mapping[str, str]) -> str:
     """Why the address for the code is unusable or limited, or ""."""
-    host = _given_host(environ)
+    host, _port = _given(environ)
     if host in _UNSPECIFIED:
         return (
             f"WLIB_WORKER_ADDRESS is {host}, which means every address of this"
@@ -240,7 +242,7 @@ def address_problem(environ: Mapping[str, str]) -> str:
             + " address. Set it (in .env) to this machine's LAN IP address, or"
             + " enter the address in the apps as well."
         )
-    if _LOOPBACK.match(host or (environ.get("WLIB_WORKER_BIND") or "").strip()):
+    if _LOOPBACK.match(host):
         return (
             f"WLIB_WORKER_ADDRESS is {host}: only this machine can use the"
             + " connection code."
@@ -252,18 +254,16 @@ def address(environ: Mapping[str, str], https: bool) -> str:
     """The address devices reach the worker at, for the connection code:
     WLIB_WORKER_ADDRESS, else the address it listens on when that is one
     LAN address; "" when unknown or when it is 0.0.0.0."""
-    host = (environ.get("WLIB_WORKER_ADDRESS") or "").strip().rstrip("/")
-    host = host.split("://", 1)[-1]
-    if _given_host(environ) in _UNSPECIFIED:
+    host, port = _given(environ)
+    if host in _UNSPECIFIED:
         return ""
     if not host:
         bind = (environ.get("WLIB_WORKER_BIND") or "").strip()
         if bind in ("", "0.0.0.0", "::", "127.0.0.1", "::1", "localhost"):
             return ""
         host = f"[{bind}]" if ":" in bind else bind
-    if not re.search(r":\d+$", host):
-        host += ":" + ((environ.get("WLIB_WORKER_PORT") or "").strip() or "7841")
-    return ("https://" if https else "http://") + host
+    port = port or (environ.get("WLIB_WORKER_PORT") or "").strip() or "7841"
+    return f"{'https' if https else 'http'}://{host}:{port}"
 
 
 def first_certificate(path: str) -> str:

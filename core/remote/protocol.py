@@ -5,14 +5,13 @@ JSON over HTTP with a bearer token. The handshake (GET /v1/hello) compares
 PROTOCOL_VERSION: an app and a worker that speak the same protocol work
 together, whatever wLib version each is. Raise PROTOCOL_VERSION with every
 change to a request or an answer that the other side would misread. Another
-wLib version or build is only reported (build_note), so updating the apps
+wLib version is only reported (build_note), so updating the apps
 does not stop the worker until the protocol changes.
 """
 
 from __future__ import annotations
 
 import base64
-import functools
 import hashlib
 import json
 import os
@@ -152,8 +151,7 @@ def build_commit() -> str:
     """The commit this build was made from ("" when unknown).
 
     WLIB_BUILD_COMMIT, else core/remote/BUILD_COMMIT (written into the
-    worker image), else the HEAD of the git checkout it runs from (an app or
-    worker started from source).
+    worker image).
     """
     value = (os.environ.get(COMMIT_ENV) or "").strip()
     if value:
@@ -161,56 +159,9 @@ def build_commit() -> str:
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "BUILD_COMMIT")
     try:
         with open(here, encoding="utf-8") as handle:
-            value = handle.read().strip()
+            return handle.read().strip()
     except OSError:
-        value = ""
-    return value or _checkout_commit()
-
-
-_SHA_RE = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
-
-
-@functools.cache
-def _checkout_commit() -> str:
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    return checkout_commit(root)
-
-
-def checkout_commit(root: str) -> str:
-    """HEAD of the git checkout at `root`, read from .git without git ("" if none)."""
-    git = os.path.join(root, ".git")
-    try:
-        if os.path.isfile(git):  # a worktree or submodule: "gitdir: <path>"
-            with open(git, encoding="utf-8") as handle:
-                line = handle.read().strip()
-            if not line.startswith("gitdir:"):
-                return ""
-            git = os.path.join(root, line[len("gitdir:") :].strip())
-        common = git
-        commondir = os.path.join(git, "commondir")
-        if os.path.isfile(commondir):
-            with open(commondir, encoding="utf-8") as handle:
-                common = os.path.join(git, handle.read().strip())
-        with open(os.path.join(git, "HEAD"), encoding="utf-8") as handle:
-            head = handle.read().strip()
-        if not head.startswith("ref:"):
-            return head if _SHA_RE.fullmatch(head) else ""
-        ref = head[len("ref:") :].strip()
-        for base in (git, common):
-            try:
-                with open(os.path.join(base, *ref.split("/")), encoding="utf-8") as h:
-                    sha = h.read().strip()
-                return sha if _SHA_RE.fullmatch(sha) else ""
-            except OSError:
-                continue
-        with open(os.path.join(common, "packed-refs"), encoding="utf-8") as handle:
-            for line in handle:
-                parts = line.split()
-                if len(parts) == 2 and parts[1] == ref and _SHA_RE.fullmatch(parts[0]):
-                    return parts[0]
-    except OSError:
-        pass
-    return ""
+        return ""
 
 
 def identity() -> dict[str, object]:
@@ -231,16 +182,11 @@ def version_mismatch(theirs: Mapping[str, object]) -> str:
 
 
 def build_note(theirs: Mapping[str, object]) -> str:
-    """The other side's wLib version or build when it differs from ours ("" when
-    it is the same): they work together, but the user may want to update."""
-    ours = identity()
-    if theirs.get("version") != ours["version"]:
-        return f"wLib {theirs.get('version')}, this app is {ours['version']}"
-    their_commit = str(theirs.get("commit") or "")
-    our_commit = str(ours["commit"] or "")
-    if their_commit and our_commit and their_commit != our_commit:
-        return f"build {their_commit[:12]}, this app is {our_commit[:12]}"
-    return ""
+    """The other side's wLib version when it differs from ours ("" when it is
+    the same): they work together, but the user may want to update."""
+    if theirs.get("version") == APP_VERSION:
+        return ""
+    return f"wLib {theirs.get('version')}, this app is {APP_VERSION}"
 
 
 def error_payload(exc: BaseException) -> dict[str, object]:

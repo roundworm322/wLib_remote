@@ -24,12 +24,12 @@ from core.game_mods import ModError, ModState, RecipeRef
 from core.remote import protocol
 from core.remote.protocol import within
 from worker.common import (
+    Claims,
     JobError,
     WorkerConfig,
     bad_request,
     flag,
     integer,
-    nested,
     text,
     texts,
 )
@@ -43,8 +43,8 @@ ANSWER_SECONDS = 1.0
 # change of the game folder always runs to its end.
 ABANDON_SECONDS = 120.0
 KEEP_ENDED_SECONDS = 600.0
-# A preview folder nobody here knows (another session, a device copying an
-# archive into it) is deleted once it is this old.
+# A preview folder of another run of wLib, or that a device is copying an
+# archive into, is deleted once it is this old.
 STAGING_KEEP_SECONDS = 3600.0
 
 _ID_RE = re.compile(r"[0-9a-f]{32}")
@@ -123,18 +123,16 @@ class ModJobs:
     def __init__(
         self,
         config: WorkerConfig,
+        claims: Claims,
         *,
-        installing: Callable[[str], bool] = lambda _root: False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._config = config
-        # Whether an install is replacing the game in a folder.
-        self._installing = installing
+        # Shared with installs and moves: a change holds its game folder.
+        self._claims = claims
         self._clock = clock
         self._lock = threading.Lock()
         self._ops: dict[str, _Op] = {}
-        # Resolved game folder -> id of the operation that has it.
-        self._busy: dict[str, str] = {}
         # Previews made here: staged id -> the run of wLib that asked for it.
         self._staged: dict[str, str] = {}
         self._closing = False
@@ -189,20 +187,14 @@ class ModJobs:
                     op_id, name, real, cast(dict[str, object], args), seen=self._clock()
                 )
                 if name in self._run:
-                    if real in self._busy:
+                    try:
+                        self._claims.claim(op_id, [real], message=game_mods.MODS_BUSY)
+                    except JobError:
                         return self._taken(op)
-                    self._busy[real] = op_id
                 self._ops[op_id] = op
             else:
                 op = known  # The app asked again after a lost answer.
         if known is None:
-            # Taken first, then checked: an install does it the same way round,
-            # so of two that start together at least one sees the other.
-            if name in self._run and self._installing(real):
-                with self._lock:
-                    del self._ops[op_id]
-                    _ = self._busy.pop(real, None)
-                return self._taken(op)
             threading.Thread(
                 target=self._work, args=(op, run), name=f"mods-{op_id[:8]}", daemon=True
             ).start()
@@ -224,17 +216,6 @@ class ModJobs:
         op.cancel.set()
         with self._lock:
             return op.status()
-
-    def busy(self, root: str) -> bool:
-        """Whether an operation changes this game folder now."""
-        with self._lock:
-            return protocol.real(root) in self._busy
-
-    def holds(self, paths: list[str]) -> bool:
-        """Whether an operation changes a game folder that is one of `paths`
-        (resolved), holds one or lies inside one."""
-        with self._lock:
-            return any(nested(path, root) for path in paths for root in self._busy)
 
     def expire(self) -> None:
         now = self._clock()
@@ -294,8 +275,7 @@ class ModJobs:
             op.result, op.error = result, error
             op.state = protocol.STATE_DONE if error is None else protocol.STATE_FAILED
             op.ended = self._clock()
-            if self._busy.get(op.root) == op.id:
-                del self._busy[op.root]
+            self._claims.release(op.id)
         op.over.set()
 
     # -- reading a mod ----------------------------------------------------
@@ -308,16 +288,12 @@ class ModJobs:
 
     def _source(self, op: _Op) -> str:
         path = text(op.args, "path")
-        roots = self._config.archive_roots()
         parts = [path]
         if not os.path.isdir(path):
             volumes = volume_set(path)
             if volumes is not None:
                 parts = [str(part) for part in volumes.parts]
-        if not all(
-            within(part, roots, strictly=True) and not os.path.islink(part)
-            for part in parts
-        ):
+        if not self._config.readable(parts):
             raise JobError(
                 "The mod is not in a folder this worker can read.",
                 protocol.CODE_PATH_REFUSED,
@@ -388,9 +364,8 @@ class ModJobs:
         keep, asking = set(texts(op.args, "keep")), text(op.args, "session")
         with self._lock:
             made = dict(self._staged)
-        # What this app made and does not name any more is left over; another
-        # device's previews, and folders nobody made here, may be in use.
-        keep |= {i for i, session in made.items() if session != asking}
+        # What this app made and does not name any more is left over; what
+        # others made may be in use while it is young.
         staging = game_mods.to_os(
             op.root, game_mods.join_rel(game_mods.MODS_DIR, "staging")
         )
@@ -400,7 +375,7 @@ class ModJobs:
                 keep |= {
                     entry.name
                     for entry in scan
-                    if entry.name not in made
+                    if made.get(entry.name) != asking
                     and now - entry.stat(follow_symlinks=False).st_mtime
                     < STAGING_KEEP_SECONDS
                 }

@@ -6,7 +6,8 @@ from __future__ import annotations
 import errno
 import os
 import secrets
-from collections.abc import Mapping
+import threading
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
@@ -155,6 +156,14 @@ class WorkerConfig:
     def archive_roots(self) -> list[str]:
         return [*self.served(), *self.inboxes()]
 
+    def readable(self, parts: Sequence[str]) -> bool:
+        """Whether every part of an archive lies inside those, none a link."""
+        roots = self.archive_roots()
+        return all(
+            not os.path.islink(part) and protocol.within(part, roots, strictly=True)
+            for part in parts
+        )
+
     def downloads_root(self) -> Path | None:
         """wLib's own subfolder of the downloads folder, or None when the
         downloads folder is not set or not there. Creates nothing."""
@@ -230,33 +239,48 @@ def _at_or_below(folder: str, mount: str) -> bool:
 
 
 class Claims:
-    """What running jobs hold, so two never change the same game's files.
+    """What running work holds, so two never change the same game's files.
 
-    A job claims folders (the previous version's folder, a move's source and
-    target) and names (a new game's title in its library folder). Two
-    claims clash when a folder is the same as, inside or around another,
-    or when a name is the same. Callers hold their own lock around claim()
-    and release(); this class has none.
+    An install or a move claims folders (the previous version's folder, a
+    move's source and target) and names (a new game's title in its library
+    folder); a mod change claims its game folder. Two claims clash when a
+    folder is the same as, inside or around another, or when a name is the
+    same.
     """
 
     def __init__(self) -> None:
-        self._held: dict[str, tuple[list[str], list[str]]] = {}
+        self._lock: threading.Lock = threading.Lock()
+        self._held: dict[str, tuple[list[str], list[str], str]] = {}
 
-    def clash(self, paths: list[str], names: list[str]) -> str:
-        """The id of a job whose claim clashes with this one ("" when none)."""
-        for owner, (held_paths, held_names) in self._held.items():
-            if any(name in held_names for name in names):
-                return owner
-            for path in paths:
-                if any(nested(path, held) for held in held_paths):
-                    return owner
-        return ""
+    def claim(
+        self,
+        owner: str,
+        paths: list[str],
+        names: list[str] | None = None,
+        *,
+        message: str = "Another install or move of this game is running.",
+        force: bool = False,
+    ) -> None:
+        """Hold these; JobError with the holder's `message` when one is taken
+        (`force`: hold them anyway, for files that are already in place)."""
+        names = names or []
+        with self._lock:
+            for held_paths, held_names, held_by in self._held.values():
+                if not force and (
+                    any(name in held_names for name in names)
+                    or any(nested(p, held) for p in paths for held in held_paths)
+                ):
+                    raise JobError(held_by, protocol.CODE_BUSY, 409)
+            self._held[owner] = (paths, names, message)
 
-    def claim(self, owner: str, paths: list[str], names: list[str]) -> None:
-        self._held[owner] = (list(paths), list(names))
+    def held(self, owner: str) -> tuple[list[str], list[str]]:
+        with self._lock:
+            paths, names, _message = self._held.get(owner, ([], [], ""))
+            return paths, names
 
     def release(self, owner: str) -> None:
-        _ = self._held.pop(owner, None)
+        with self._lock:
+            _ = self._held.pop(owner, None)
 
 
 def nested(a: str, b: str) -> bool:

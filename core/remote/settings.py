@@ -146,6 +146,7 @@ def seen_from_here(
         "unavailable_folders": view.away,
         "other_folders": view.other,
         "shares": [list(pair) for pair in view.pairs],
+        "downloads": shares.from_worker(info.get("downloads"), view.pairs),
     }
 
 

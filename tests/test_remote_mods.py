@@ -183,18 +183,19 @@ def test_a_mod_change_and_an_install_of_the_game_exclude_each_other(nas, tmp_pat
     api, library, jobs = nas
     game_id, root = _install(library)
     mod_id = _add(api, game_id, tmp_path, {"game/script.rpy": "mod"})
-    jobs.mods._installing = lambda found: found == os.path.realpath(root)
+    real = os.path.realpath(root)
+    jobs.claims.claim("install", [real])
     assert api.set_game_mod_enabled(game_id, mod_id, True)["success"]
     result = _wait(api, game_id)
     assert result == {"success": False, "error": gm.MODS_BUSY}
-    assert jobs.mods._busy == {}
+    jobs.claims.release("install")
     client = _client(jobs)
     # The other way round: an update is refused while its mods change.
     archive = tmp_path / "inbox" / "Game-0.6.zip"
     with zipfile.ZipFile(archive, "w") as packed:
         packed.writestr("Game/Game.sh", "new")
     exe = os.path.join(root, "Game.sh")
-    jobs.mods._busy[os.path.realpath(root)] = "x"
+    jobs.claims.claim("mods", [real], message="Mods are being changed.")
     request = {
         "archive_path": str(archive),
         "library_folder": str(library),
@@ -203,8 +204,9 @@ def test_a_mod_change_and_an_install_of_the_game_exclude_each_other(nas, tmp_pat
     }
     with pytest.raises(WorkerError, match="Mods are being changed"):
         _ = client.start_place(request)
-    assert jobs.claims.clash([os.path.realpath(root)], []) == ""
-    del jobs.mods._busy[os.path.realpath(root)]
+    jobs.claims.release("mods")
+    # The refused install holds nothing.
+    jobs.claims.claim("x", [real])
 
 
 def test_only_one_device_changes_a_game_at_a_time(nas, tmp_path):
@@ -361,3 +363,25 @@ def test_mod_downloads_follow_the_game(nas, tmp_path, monkeypatch):
     refused = api.start_mod_download(here, "l", None, True)
     assert refused["success"] is False and "this device" in refused["error"]
     assert asked == [None, True, False]
+
+
+def test_a_worker_restarted_during_a_change_may_have_finished_it(
+    nas, tmp_path, monkeypatch
+):
+    api, library, jobs = nas
+    game_id, root = _install(library)
+    mod_id = _add(api, game_id, tmp_path, {"game/script.rpy": "mod"})
+    enable, real = jobs.mods._run["enable"], WorkerClient.mods_status
+
+    def slow(op):
+        time.sleep(1.5)
+        return enable(op)
+
+    def restarted(self, op_id):
+        _ = real(self, op_id)
+        raise WorkerError("No such mod change.", "not_found")
+
+    jobs.mods._run["enable"] = slow
+    monkeypatch.setattr(WorkerClient, "mods_status", restarted)
+    with pytest.raises(remote_mods.LostWorker):
+        _ = remote_mods.OPERATIONS.set_enabled(root, game_id, mod_id, True)

@@ -30,7 +30,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import threading
 import time
 import uuid
@@ -54,7 +53,7 @@ from core.archive_install import (
     undo_placement,
 )
 from core.archive_volumes import volume_set
-from core.game_mods import MODS_BUSY, UpdateCarry
+from core.game_mods import UpdateCarry
 from core.remote import protocol
 from core.remote.protocol import within
 from worker import inbox
@@ -101,18 +100,6 @@ KEEP_ENDED_SECONDS = 7 * 24 * 3600.0
 # How often leftover staging folders (crashed installs, archive copies whose
 # device stopped) are removed once they are no longer live.
 STAGING_SWEEP_SECONDS = 3600.0
-# Stages before the library changes; cancel works during these.
-CANCELLABLE_STAGES = frozenset(
-    {
-        "",
-        "preparing",
-        "extracting",
-        "copying",
-        "fixing permissions",
-        "turning mods off",
-        "carrying saves",
-    }
-)
 # place_files() stages after which a stopped install cannot simply start
 # again: the previous version may already have been renamed.
 _LATE_STAGES = frozenset({"moving into place", "updating library"})
@@ -130,11 +117,8 @@ class Job:
     placed: PlacedInstall | None = None
     # The app said it is writing its database for this install.
     recording: bool = False
-    # The worker stopped the job because its app was away too long.
-    abandoned: bool = False
     result: dict[str, object] | None = None
     error: dict[str, object] | None = None
-    created: float = field(default_factory=time.time)
     seen: float = field(default_factory=time.time)
     ended: float = 0.0
     # The place request, to start again after a worker restart. Its
@@ -144,8 +128,7 @@ class Job:
     # removed when the job ends, however it ends.
     upload: str = ""
     heartbeat: StagingHeartbeat | None = None
-    # What runs after placed: "finish", "close" (the worker closes an
-    # abandoned job) or "undo", with what it needs.
+    # What runs after placed: "finish" or "undo", with what it needs.
     action: str = ""
     recorded: dict[str, object] | None = None
     finish: dict[str, object] | None = None
@@ -157,9 +140,6 @@ class Job:
             "stage": self.stage,
             "done": self.done,
             "total": self.total,
-            "cancellable": self.state == protocol.STATE_PLACING
-            and self.stage in CANCELLABLE_STAGES
-            and not self.cancel.is_set(),
         }
         if self.result is not None:
             status["result"] = self.result
@@ -189,43 +169,6 @@ def _launch_file_ok(path: str, folders: Sequence[str]) -> bool:
     )
 
 
-def carry_to_json(carry: UpdateCarry | None) -> dict[str, object] | None:
-    """The mods an update turned off, as JSON (None when there were none)."""
-    return None if carry is None else dataclasses.asdict(carry)
-
-
-def carry_from_json(data: object) -> UpdateCarry | None:
-    if not isinstance(data, Mapping):
-        return None
-    raw = cast(Mapping[str, object], data)
-
-    def strings(value: object) -> list[str]:
-        if not isinstance(value, list):
-            return []
-        return [str(item) for item in cast(list[object], value)]
-
-    def paths(value: object) -> dict[str, list[str]]:
-        if not isinstance(value, Mapping):
-            return {}
-        return {
-            str(key): strings(item)
-            for key, item in cast(Mapping[object, object], value).items()
-        }
-
-    game_id, mod_count = raw.get("game_id"), raw.get("mod_count")
-    if not isinstance(game_id, int) or not isinstance(mod_count, int):
-        return None
-    return UpdateCarry(
-        root=str(raw.get("root") or ""),
-        game_id=game_id,
-        enabled=strings(raw.get("enabled")),
-        replaced=paths(raw.get("replaced")),
-        mod_count=mod_count,
-        previous_restore=strings(raw.get("previous_restore")),
-        changed=paths(raw.get("changed")),
-    )
-
-
 class JobManager:
     def __init__(
         self,
@@ -239,23 +182,21 @@ class JobManager:
         self._clock: Callable[[], float] = clock
         self._lock: threading.Lock = threading.Lock()
         self._jobs: dict[str, Job] = {}
-        # What running jobs (installs and moves) hold.
+        # What running installs, moves and mod changes hold.
         self.claims: Claims = Claims()
         # Library folders whose leftover trash was looked for.
         self._swept: set[str] = set()
-        self.mods: ModJobs = ModJobs(config, installing=self._installing, clock=clock)
+        self.mods: ModJobs = ModJobs(config, self.claims, clock=clock)
         # Library folders whose saved jobs were read.
         self._loaded: set[str] = set()
         self._staging_swept: float | None = None
         # The last write check: (when, result). Each hello would otherwise
         # create a file in every folder.
         self._write_check: tuple[float, list[dict[str, str]]] | None = None
-        self._load_new_folders()
 
     # -- requests ---------------------------------------------------------
 
     def hello(self) -> dict[str, object]:
-        tools = {name: shutil.which(name) or "" for name in ("7zz", "7z", "unrar")}
         return {
             # Archives the worker cannot extract (a tool missing from its image).
             "archive_gaps": archive_support_gaps(),
@@ -266,7 +207,6 @@ class JobManager:
             "unavailable_folders": self.config.unavailable(),
             # There, but the worker cannot create files in them (its uid).
             "unwritable_folders": self.unwritable(),
-            "tools": tools,
             "downloads": self.downloads.offer(),
         }
 
@@ -315,29 +255,12 @@ class JobManager:
                     "This install was already started.", protocol.CODE_WRONG_STATE, 409
                 )
             self._expire_locked()
-            self._claim_locked(job.id, request.paths, request.names)
-            job.created = job.seen = self._clock()
+            self.claims.claim(job.id, request.paths, request.names)
+            job.seen = self._clock()
             self._jobs[job.id] = job
-        # Taken first, then checked, as a mod change does it the other way
-        # round: of two that start together at least one sees the other.
-        if self.mods.holds(request.paths):
-            with self._lock:
-                del self._jobs[job.id]
-                self.claims.release(job.id)
-            raise JobError(MODS_BUSY, protocol.CODE_BUSY, 409)
-        with self._lock:
             self._save_locked(job)
         self._launch_place(job, request)
         return job
-
-    def claim(self, owner: str, paths: list[str], names: list[str]) -> None:
-        """Hold game folders for another kind of job (a move); JobError if taken."""
-        with self._lock:
-            self._claim_locked(owner, paths, names)
-
-    def release(self, owner: str) -> None:
-        with self._lock:
-            self.claims.release(owner)
 
     def status(self, job_id: str) -> dict[str, object]:
         with self._lock:
@@ -431,7 +354,7 @@ class JobManager:
                 "notes": list(notes),
             }
             self._save_locked(job)
-        self._run_finish(job, placed, recorded, remove_old, delete_archive, notes)
+        self._run_finish(job, placed)
         return job
 
     def delete_trash(self, body: Mapping[str, object]) -> dict[str, object]:
@@ -472,7 +395,7 @@ class JobManager:
         with self._lock:
             self._expire_locked()
         _ = self.sweep_trash()
-        self._load_new_folders()
+        self.load()
         now = time.monotonic()
         if (
             self._staging_swept is None
@@ -510,10 +433,7 @@ class JobManager:
                 403,
             )
         volumes = volume_set(archive_path) if source_kind == "archive" else None
-        if volumes is not None and not all(
-            not os.path.islink(part) and within(part, self.config.archive_roots())
-            for part in volumes.parts
-        ):
+        if volumes is not None and not self.config.readable(volumes.parts):
             raise JobError(
                 "A part of this archive is not in a folder this worker can read.",
                 protocol.CODE_PATH_REFUSED,
@@ -524,12 +444,7 @@ class JobManager:
             _check_upload(upload, library_folder, source_kind, parts)
         context = InstallContext.from_json(mapping(body, "context"))
         self._check_context(context)
-        game = context.game or {}
-        exe_paths = [str(game.get("exe_path") or "")]
-        exe_paths.extend(str(t.get("exe_path") or "") for t in context.targets)
-        paths = sorted(
-            {protocol.real(os.path.dirname(p)) for p in exe_paths if p.strip()}
-        )
+        paths = sorted({protocol.real(os.path.dirname(p)) for p in context.exe_paths})
         title = optional_text(body, "title").strip().casefold()
         names = [f"{protocol.real(library_folder)}\0{title}"]
         return _PlaceRequest(
@@ -594,22 +509,18 @@ class JobManager:
 
     # -- finish -----------------------------------------------------------------
 
-    def _run_finish(
-        self,
-        job: Job,
-        placed: PlacedInstall,
-        recorded: RecordedInstall,
-        remove_old: bool,
-        delete_archive: bool,
-        notes: Sequence[str] = (),
-    ) -> None:
+    def _run_finish(self, job: Job, placed: PlacedInstall) -> None:
+        """finish_install() with what job.recorded and job.finish say."""
+        finish = job.finish or {}
+        notes = protocol.str_list(finish.get("notes"))
+
         def run() -> None:
             try:
                 result = finish_install(
                     placed,
-                    recorded,
-                    remove_old=remove_old,
-                    delete_archive=delete_archive,
+                    RecordedInstall.from_json(job.recorded or {}),
+                    remove_old=finish.get("remove_old") is True,
+                    delete_archive=finish.get("delete_archive") is True,
                     progress_cb=lambda stage: self._stage(job, stage),
                 )
             except BaseException as exc:
@@ -629,27 +540,20 @@ class JobManager:
                 moved = inbox.move_installed(self.config, placed)
                 if moved:
                     result = {**result, "archive_moved_to": moved}
-            self.downloads.install_ended(placed.archive_path, installed=True)
+            self.downloads.install_ended(
+                placed.archive_path, installed=True, parts=placed.archive_parts
+            )
             self._end(job, protocol.STATE_DONE, result=result)
 
         threading.Thread(target=run, name=f"finish-{job.id[:8]}", daemon=True).start()
-
-    def _installing(self, root: str) -> bool:
-        """Whether an install or a move holds the game in `root` (resolved);
-        the mod changes of worker/mods.py wait for it."""
-        with self._lock:
-            return bool(self.claims.clash([root], []))
 
     # -- checks -----------------------------------------------------------
 
     def _check_context(self, context: InstallContext) -> None:
         """Refuse an update whose previous version is outside the served folders."""
         folders = self.config.served()
-        game = context.game or {}
-        paths = [str(game.get("exe_path") or "")]
-        paths.extend(str(t.get("exe_path") or "") for t in context.targets)
-        for path in paths:
-            if path.strip() and not within(path, folders, strictly=True):
+        for path in context.exe_paths:
+            if not within(path, folders, strictly=True):
                 raise JobError(
                     f"{path} is not in a library folder this worker serves.",
                     protocol.CODE_PATH_REFUSED,
@@ -709,19 +613,17 @@ class JobManager:
 
     # -- state --------------------------------------------------------------
 
-    def _claim_locked(self, owner: str, paths: list[str], names: list[str]) -> None:
-        holder = self.claims.clash(paths, names)
-        if holder:
-            raise JobError(
-                "Another install or move of this game is running.",
-                protocol.CODE_BUSY,
-                409,
-            )
-        self.claims.claim(owner, paths, names)
-
     def _job_locked(self, job_id: str) -> Job:
         job = self._jobs.get(job_id)
         if job is None:
+            if any(protocol.real(f) not in self._loaded for f in self.config.folders):
+                # Its record may be in the folder that is not there yet: the
+                # app asks again instead of taking the install for lost.
+                raise JobError(
+                    "A library folder is not available on the NAS yet.",
+                    protocol.CODE_UNREACHABLE,
+                    503,
+                )
             raise JobError("No such job.", protocol.CODE_NOT_FOUND, 404)
         return job
 
@@ -772,25 +674,17 @@ class JobManager:
             cleanup_staging_dir(job.upload)
 
     def _close_abandoned_locked(self, job: Job, placed: PlacedInstall) -> None:
-        job.abandoned = True
         job.state = protocol.STATE_FINISHING
         if job.recording:
             # The app's database may name the new version: keep it, keep the
             # old one and the archive too, and turn the mods back on.
             _log.warning("Job %s was not finished; closing it safely", job.id)
             notes = ["The app stopped before finishing; nothing was removed."]
-            job.action = "close"
+            job.action = "finish"
             job.recorded = RecordedInstall().to_json()
             job.finish = {"remove_old": False, "delete_archive": False, "notes": notes}
             self._save_locked(job)
-            self._run_finish(
-                job,
-                placed,
-                RecordedInstall(),
-                remove_old=False,
-                delete_archive=False,
-                notes=notes,
-            )
+            self._run_finish(job, placed)
             return
         _log.warning("Job %s was not recorded; undoing it", job.id)
         job.action = "undo"
@@ -829,10 +723,8 @@ class JobManager:
             "state": job.state,
             "stage": job.stage,
             "recording": job.recording,
-            "abandoned": job.abandoned,
             "result": job.result,
             "error": job.error,
-            "created": job.created,
             "seen": job.seen,
             "ended": job.ended,
             "upload": job.upload,
@@ -844,9 +736,11 @@ class JobManager:
             record["action"] = job.action
             record["recorded"] = job.recorded
             record["finish"] = job.finish
+            record["claims"] = self.claims.held(job.id)
             if job.placed is not None:
                 record["placed"] = job.placed.to_json()
-                record["carry"] = carry_to_json(job.placed.mod_carry)
+                carry = job.placed.mod_carry
+                record["carry"] = carry and dataclasses.asdict(carry)
         folder = os.path.join(job.folder, STATE_DIR, INSTALLS_DIR)
         path = os.path.join(folder, f"{job.id}.json")
         try:
@@ -860,30 +754,34 @@ class JobManager:
             # The install itself goes on; only a restart would lose it.
             _log.error("Could not save job %s: %s", job.id, exc)
 
-    def _load_new_folders(self) -> None:
-        """Read the saved jobs of each library folder once it is there."""
+    def load(self) -> None:
+        """Take up the saved jobs of each library folder once it is there. First
+        called when the worker has its port: no other worker runs them then."""
         for folder in self.config.served():
             real = protocol.real(folder)
             if real in self._loaded:
                 continue
+            self._load_folder(real)
             self._loaded.add(real)
-            records = os.path.join(real, STATE_DIR, INSTALLS_DIR)
-            try:
-                names = sorted(os.listdir(records))
-            except OSError:
+
+    def _load_folder(self, real: str) -> None:
+        records = os.path.join(real, STATE_DIR, INSTALLS_DIR)
+        try:
+            names = sorted(os.listdir(records))
+        except OSError:
+            return
+        for name in names:
+            if not name.endswith(".json"):
                 continue
-            for name in names:
-                if not name.endswith(".json"):
-                    continue
-                path = os.path.join(records, name)
-                try:
-                    with open(path, encoding="utf-8") as handle:
-                        record = cast(object, json.load(handle))
-                except (OSError, ValueError) as exc:
-                    _log.error("Could not read the saved job %s: %s", path, exc)
-                    continue
-                if isinstance(record, Mapping):
-                    self._resume(cast(Mapping[str, object], record), real)
+            path = os.path.join(records, name)
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    record = cast(object, json.load(handle))
+            except (OSError, ValueError) as exc:
+                _log.error("Could not read the saved job %s: %s", path, exc)
+                continue
+            if isinstance(record, Mapping):
+                self._resume(cast(Mapping[str, object], record), real)
 
     def _resume(self, record: Mapping[str, object], folder: str) -> None:
         """Take a saved job up again after a worker restart."""
@@ -894,10 +792,8 @@ class JobManager:
         job.state = str(record.get("state") or "")
         job.stage = str(record.get("stage") or "")
         job.recording = record.get("recording") is True
-        job.abandoned = record.get("abandoned") is True
         job.result = protocol.as_dict(record.get("result"))
         job.error = protocol.as_dict(record.get("error"))
-        job.created = _number(record.get("created"), self._clock())
         job.ended = _number(record.get("ended"), 0.0)
         # Restarts do not make an abandoned install look fresh.
         job.seen = _number(record.get("seen"), self._clock())
@@ -943,8 +839,7 @@ class JobManager:
             return
         try:
             request = self._parse_place(job.body)
-            with self._lock:
-                self._claim_locked(job.id, request.paths, request.names)
+            self.claims.claim(job.id, request.paths, request.names)
         except JobError as exc:
             self._end(
                 job,
@@ -956,48 +851,31 @@ class JobManager:
         job.stage = ""
         self._launch_place(job, request)
 
-    def _resume_placed(self, job: Job, record: Mapping[str, object]) -> None:
+    def _reattach(self, job: Job, record: Mapping[str, object]) -> PlacedInstall:
+        """The saved job's files in place, with what the job held again."""
         placed = PlacedInstall.from_json(protocol.as_dict(record.get("placed")) or {})
-        placed.mod_carry = carry_from_json(record.get("carry"))
+        carry = protocol.as_dict(record.get("carry"))
+        placed.mod_carry = UpdateCarry(**carry) if carry else None  # pyright: ignore[reportArgumentType]
         job.placed = placed
         if job.upload:
             job.heartbeat = StagingHeartbeat(job.upload)
         self.downloads.install_started(placed.archive_path)
-        try:
-            request = self._parse_place(job.body)
-            paths, names = request.paths, request.names
-        except JobError:
-            paths, names = [], []
-        with self._lock:
-            # Placed files are there: they stay claimed even when the
-            # request no longer checks out (a library folder renamed).
-            self.claims.claim(job.id, paths, names)
-            self._save_locked(job)
+        held = cast(list[object], record.get("claims") or [[], []])
+        paths, names = map(protocol.str_list, held)
+        self.claims.claim(job.id, paths, names, force=True)
+        return placed
+
+    def _resume_placed(self, job: Job, record: Mapping[str, object]) -> None:
+        _ = self._reattach(job, record)
         _log.info("Install job %s waits for its app again", job.id)
 
     def _resume_finishing(self, job: Job, record: Mapping[str, object]) -> None:
-        placed = PlacedInstall.from_json(protocol.as_dict(record.get("placed")) or {})
-        placed.mod_carry = carry_from_json(record.get("carry"))
-        if job.action not in ("finish", "close") or not placed.destination:
+        if job.action == "undo" or not record.get("placed"):
             # An undo that stopped part way cannot tell which version is where.
             self._end(job, protocol.STATE_FAILED, error=_interrupted_error(job.folder))
             return
-        if job.upload:
-            job.heartbeat = StagingHeartbeat(job.upload)
-        finish = job.finish or {}
-        notes = finish.get("notes")
-        self.downloads.install_started(placed.archive_path)
         _log.info("Finishing install job %s again after a restart", job.id)
-        self._run_finish(
-            job,
-            placed,
-            RecordedInstall.from_json(job.recorded or {}),
-            remove_old=finish.get("remove_old") is True,
-            delete_archive=finish.get("delete_archive") is True,
-            notes=[str(n) for n in cast(list[object], notes)]
-            if isinstance(notes, list)
-            else [],
-        )
+        self._run_finish(job, self._reattach(job, record))
 
 
 def _check_upload(

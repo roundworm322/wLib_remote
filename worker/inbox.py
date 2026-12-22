@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 
 from core.archive_formats import archive_suffix
 from core.archive_install import (
@@ -26,7 +26,7 @@ from core.archive_install import (
     check_volume_set,
     detect_archive_tool,
 )
-from core.archive_volumes import volume_set
+from core.archive_volumes import VolumeSet, volume_set
 from core.downloads.roots import SUBFOLDER
 from core.remote import protocol
 from core.remote.protocol import real, within
@@ -42,8 +42,7 @@ def list_archives(config: WorkerConfig) -> dict[str, object]:
     """Archives in the inbox folders, one entry per archive (first part only)."""
     archives: list[dict[str, object]] = []
     for folder in config.inboxes():
-        for path in _archive_files(folder, config):
-            volumes = volume_set(path)
+        for path, volumes in _archive_files(folder, config):
             # Listed once: under its first part, or its lowest part present
             # when the first is missing.
             lead = volumes and (volumes.first or (volumes.parts or ("",))[0])
@@ -72,8 +71,10 @@ def list_archives(config: WorkerConfig) -> dict[str, object]:
     return {"folders": list(config.inboxes()), "archives": archives}
 
 
-def _archive_files(folder: str, config: WorkerConfig) -> list[str]:
-    found: list[str] = []
+def _archive_files(
+    folder: str, config: WorkerConfig
+) -> list[tuple[str, VolumeSet | None]]:
+    found: list[tuple[str, VolumeSet | None]] = []
     base_depth = folder.rstrip(os.sep).count(os.sep)
     for current, dirs, files in os.walk(folder):
         depth = current.rstrip(os.sep).count(os.sep) - base_depth
@@ -86,12 +87,19 @@ def _archive_files(folder: str, config: WorkerConfig) -> list[str]:
             and not (d == "torrents" and os.path.basename(current) == SUBFOLDER)
             and not os.path.islink(os.path.join(current, d))
         ]
+        # The parts of an archive share their name up to the first dot. Looking
+        # for them among all files each time takes minutes in a big folder.
+        alike: dict[str, list[str]] = {}
+        for name in files:
+            alike.setdefault(name.lower().split(".", 1)[0], []).append(name)
         for name in sorted(files):
             path = os.path.join(current, name)
             if name.startswith(".") or os.path.islink(path):
                 continue
-            if archive_suffix(name) or volume_set(path) is not None:
-                found.append(path)
+            siblings = alike[name.lower().split(".", 1)[0]]
+            volumes = volume_set(path, siblings=siblings)
+            if archive_suffix(name) or volumes is not None:
+                found.append((path, volumes))
     return found
 
 
@@ -127,7 +135,7 @@ def inspect(
         return {"success": False, "error": "Archive file was not found."}
     entry_path = path
     volumes = volume_set(path)
-    if volumes is not None and not _parts_served(volumes.parts, config):
+    if volumes is not None and not config.readable(volumes.parts):
         raise JobError(
             "A part of this archive is not in a folder this worker serves.",
             protocol.CODE_PATH_REFUSED,
@@ -150,13 +158,6 @@ def inspect(
         "tool_error": tool_error or "",
         **torrent,
     }
-
-
-def _parts_served(parts: Sequence[str], config: WorkerConfig) -> bool:
-    return all(
-        not os.path.islink(part) and within(part, config.archive_roots())
-        for part in parts
-    )
 
 
 def move_installed(config: WorkerConfig, placed: PlacedInstall) -> str:

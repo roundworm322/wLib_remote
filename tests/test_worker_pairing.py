@@ -165,6 +165,8 @@ def test_a_ca_signed_certificate_is_not_pinned(tmp_path):
         ({"WLIB_WORKER_BIND": "192.168.1.5"}, True, "https://192.168.1.5:7841"),
         ({"WLIB_WORKER_BIND": "fd00::5"}, True, "https://[fd00::5]:7841"),
         ({"WLIB_WORKER_BIND": "0.0.0.0"}, True, ""),
+        ({"WLIB_WORKER_ADDRESS": "fd00::5"}, True, "https://[fd00::5]:7841"),
+        ({"WLIB_WORKER_ADDRESS": "https://nas.lan/wlib"}, True, "https://nas.lan:7841"),
         ({"WLIB_WORKER_ADDRESS": "0.0.0.0"}, True, ""),
         ({"WLIB_WORKER_ADDRESS": "0.0.0.0:7841"}, True, ""),
         ({"WLIB_WORKER_ADDRESS": "[::]:7841"}, True, ""),
