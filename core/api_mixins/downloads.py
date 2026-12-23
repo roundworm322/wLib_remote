@@ -1326,6 +1326,14 @@ class DownloadsMixin(ApiBase):
         from core.downloads.torrents import supervisor as torrent_supervisor
 
         in_torrents = in_torrent_area(archive_path)
+        from core.remote import installs as remote_installs
+        from core.remote.settings import in_worker_downloads
+
+        # What the worker knows of its own download, when this device sees it.
+        there = on_worker
+        if there is None and in_worker_downloads(archive_path):
+            there = remote_installs.inspect_on_worker(archive_path, "")
+        there = there or {}
         if downloaded_by_wlib:
             self._update_downloads.manager.mark_open(archive_path)
         if in_torrents:
@@ -1360,14 +1368,12 @@ class DownloadsMixin(ApiBase):
             "source_kind": "folder" if folder_source else "archive",
             "outside_library_folders": outside_library_folders,
             "suggested_library_folder": suggested_library_folder,
-            "torrent_source": in_torrents
-            or (on_worker or {}).get("torrent_source") is True,
+            "torrent_source": in_torrents or there.get("torrent_source") is True,
             "torrent_seeding": (
                 in_torrents and torrent_supervisor.is_seeding_path(archive_path)
             )
-            or (on_worker or {}).get("torrent_seeding") is True,
-            "downloaded_by_wlib": downloaded_by_wlib
-            or (on_worker or {}).get("downloaded") is True,
+            or there.get("torrent_seeding") is True,
+            "downloaded_by_wlib": downloaded_by_wlib or there.get("downloaded") is True,
             "browser_file": browser_file,
             # Read by the remote worker: this device does not see the file.
             "on_nas": on_worker is not None,

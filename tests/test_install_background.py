@@ -168,6 +168,19 @@ def test_a_nas_install_that_ends_tells_the_window(api, monkeypatch):
     ]
 
 
+def test_a_nas_install_says_that_its_dropped_cover_was_lost(api, monkeypatch):
+    events: list[tuple[str, object]] = []
+    monkeypatch.setattr(api, "_post_ui_event", lambda n, d=None: events.append((n, d)))
+    monkeypatch.setattr(api, "_after_archive_install", lambda *_a: 7)
+    entry = pending.PendingInstall(
+        job="d" * 32, title="Saga", after={"dropped_cover_stage": "e" * 32}
+    )
+    api._nas_install_finished(entry, {})
+    [detail] = [d for name, d in events if name == "wlib-background-install"]
+    assert isinstance(detail, dict)
+    assert "It has no local cover. This drop is no longer valid" in detail["message"]
+
+
 def test_waiting_nas_installs_go_on_once_there_is_a_window(api, monkeypatch):
     """Before, how they ended could not be shown."""
     started: list[int] = []

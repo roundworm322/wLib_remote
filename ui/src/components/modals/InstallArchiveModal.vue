@@ -18,6 +18,7 @@ import { turnedOffText, updateModLines } from "../../utils/gameMods";
 import { useVersionDefault } from "../../composables/useVersionDefault";
 import { useOpenGameMods } from "../../composables/useOpenGameMods";
 import { useBackgroundInstalls } from "../../composables/useBackgroundInstalls";
+import { useUpdateDownloads } from "../../composables/useUpdateDownloads";
 import { backgroundInstallPercent } from "../../utils/backgroundInstalls";
 import { useModalKeyboard } from "../../utils/modalKeyboard";
 import { choicesAfterInspect, createInstallPreview, formatInstallError, knownInstallVersion, mergeArchiveFields, nasArchiveFacts, openInstallArchive, preselectLibraryFolder, formatLibraryFreeSpace, resolveOldVersionChoice, type InstallArchiveSeed } from "../../utils/installArchive";
@@ -38,6 +39,7 @@ const emit = defineEmits<{ installed: [archivePath: string] }>();
 const { makeVersionTargetDefault } = useVersionDefault();
 const openGameMods = useOpenGameMods();
 const backgroundInstalls = useBackgroundInstalls();
+const updateDownloads = useUpdateDownloads();
 
 type Phase = "pick" | "inspecting" | "ready" | "installing" | "done";
 
@@ -190,7 +192,8 @@ const notifyAfterInstall = (res: ArchiveInstallResponse, name: string) => {
 const reportDetached = (res: ArchiveInstallResponse | null, name: string, archivePath: string) => {
   backgroundInstalls.refresh();
   if (res?.success) {
-    emit("installed", archivePath);
+    // "installed" went out when the dialog closed; another may be open now.
+    updateDownloads.refresh();
     const done = [
       "The install is done.",
       res.needs_executable ? "No launch file was found: choose it in the game's settings." : "",

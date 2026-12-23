@@ -270,3 +270,19 @@ def test_a_request_without_paths_resolves_nothing(monkeypatch):
     if os.sep == "/":
         assert sent == {"path": "/library/A", "title": "A"}
         assert resolved == []
+
+
+@pytest.mark.skipif(os.sep != "/", reason="the paths of a device with /")
+def test_a_home_path_is_this_devices_home(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/me")
+    pairs = (("/home/me/games", "/library"),)
+    sent = shares.to_worker(
+        {"path": "~/games/A", "other": "~/b", "title": "~A~", "password": "~/games"},
+        pairs,
+    )
+    assert sent == {
+        "path": "/library/A",
+        "other": "/home/me/b",
+        "title": "~A~",
+        "password": "~/games",
+    }

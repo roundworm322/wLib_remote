@@ -330,6 +330,8 @@ def install_message(done: str, result: Mapping[str, object]) -> str:
         message += f" Mods turned off: {off}. Turn them on again in the Mods tab."
     if result.get("kept_old_folder_reason"):
         message += f" Old folder kept: {result['kept_old_folder_reason']}"
+    if result.get("cover_error"):
+        message += f" It has no local cover. {result['cover_error']}"
     return message
 
 
@@ -1592,7 +1594,8 @@ class ApiBase:
 
         installed_id = self._after_archive_install(result, entry.after)
         if installed_id is not None:
-            _ = self._save_dropped_cover(installed_id, entry.after)
+            cover_error = self._save_dropped_cover(installed_id, entry.after)
+            result = {**result, "cover_error": cover_error}
         title = entry.title or "A game"
         message = install_message("The install on the NAS is done.", result)
         send_notification(f"{title} is installed", message)

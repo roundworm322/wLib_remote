@@ -64,7 +64,7 @@ wLib's modules that do the work (`core/archive_install.py`, `core/game_files.py`
 - `core/storage_usage.py`: `MeasureBudget.remote_scan` names a scan so the worker counts a hard-linked file once per scan.
 - `core/game_mods.py`: `recover_pending_changes(skip=...)` leaves the worker's games to it; `core/game_scan.py` skips `.wlib-worker` folders.
 
-Three changes in the fork do not need a worker and work on any device: *Continue in background* in the install dialog (`background_archive_install()`, `get_background_installs()`), the memory budget for 7-Zip (`core/unpack_memory.py`, used by `extract_with_tool()`: it limits 7-Zip to the memory that is free and refuses an archive that needs more), and the RAR codec check (`seven_zip_reads_rar()`, `archive_support_gaps()`, `_short_tool_detail()`).
+Two changes in the fork do not need a worker and work on any device: *Continue in background* in the install dialog (`background_archive_install()`, `get_background_installs()`) and the RAR codec check (`seven_zip_reads_rar()`, `archive_support_gaps()`, `_short_tool_detail()`).
 
 **Local only.** The worker's address is on your own network, so installs, mods, moves and Storage use it whatever the network policy says. A download on the NAS is an internet transfer you start: under **Local only** starting, resuming or retrying one asks for the same one-time approval as a download on the device, and `NasWorker` carries that approval into the thread that hands the download over. A download the worker already has goes on there. The worker process has no settings, so `worker/main.py` registers an open policy for the code it shares with the app.
 

@@ -20,6 +20,7 @@ from core.remote import mods as remote_mods
 from core.remote import upload
 from core.remote.connection import WorkerClient
 from core.remote.protocol import WorkerError
+from worker import mods as worker_mods
 
 CHANGES = {"stage", "add", "enable", "order", "change", "remove", "restore"}
 
@@ -524,3 +525,22 @@ def test_an_archive_still_being_copied_is_kept(nas):
     os.utime(os.path.join(staging, left, "mod.zip"), (old, old))
     _ = _op(_client(jobs), root, "tidy", {"keep": [], "session": "other"})
     assert os.listdir(staging) == [copying]
+
+
+def test_a_vanishing_staging_folder_keeps_the_previews_of_others(nas, monkeypatch):
+    _api, library, jobs = nas
+    _game_id, root = _install(library)
+    staging = os.path.join(root, ".wlib-mods", "staging")
+    for name in ("a" * 32, "b" * 32):
+        _write(staging, f"{name}/mod.zip", "x")
+    real = os.stat
+
+    def stat(path, *args, **kwargs):
+        if str(path).endswith("a" * 32):
+            raise FileNotFoundError(path)
+        return real(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker_mods.os, "stat", stat)
+        _ = _op(_client(jobs), root, "tidy", {"keep": [], "session": "other"})
+    assert os.path.isdir(os.path.join(staging, "b" * 32))

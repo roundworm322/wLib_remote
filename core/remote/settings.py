@@ -151,7 +151,7 @@ def seen_from_here(
         client,
         served=str_list(info.get("served_folders")),
         away=str_list(info.get("unavailable_folders")),
-        library=library,
+        library=[os.path.expanduser(folder) for folder in library],
         before=client.shares,
     )
     client.shares = (
@@ -322,6 +322,12 @@ def runs_on_worker(wanted: object, host: str, *, torrent: bool = False) -> bool:
             "The NAS cannot download this one. Choose this device, or another mirror."
         )
     return able
+
+
+def in_worker_downloads(path: str) -> bool:
+    """Whether `path` lies in the worker's downloads folder, which this device
+    may have mounted too."""
+    return lexically_within(path, [str(_remembered_downloads().get("folder") or "")])
 
 
 def _remembered_downloads() -> dict[str, object]:

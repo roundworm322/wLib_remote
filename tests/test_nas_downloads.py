@@ -1112,6 +1112,8 @@ def test_local_only_asks_before_a_nas_download_goes_on(nas):
     job = device.add()
     device.until(lambda: job.state == RUNNING and job.bytes_done >= 100_000)
     _ = device.queue.pause(job.id)
+    # The row says so before the worker did it.
+    device.until(lambda: [row["state"] for row in nas.all()] == [PAUSED])
     device.until(lambda: job.state == PAUSED)
     nas.host.hold_at = None
     nas.host.release.set()

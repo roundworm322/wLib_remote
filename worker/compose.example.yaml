@@ -65,10 +65,10 @@ services:
       # the # of the four lines below, and set WLIB_INBOX_HOST_PATH and
       # WLIB_WORKER_INBOX=/inbox in .env. Add `read_only: true` to keep
       # installed archives where they are.
-      # - type: bind
-      #   source: ${WLIB_INBOX_HOST_PATH}
-      #   target: /inbox
-      #   bind: { create_host_path: false }
+      #- type: bind
+      #  source: ${WLIB_INBOX_HOST_PATH}
+      #  target: /inbox
+      #  bind: { create_host_path: false }
 
 volumes:
   wlib-worker-state:

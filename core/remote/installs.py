@@ -275,47 +275,48 @@ def install_archive_remote(
     progress_cb = args.get("progress_cb")
     bytes_cb = args.get("bytes_cb")
     cancel = args.get("cancel")
+    copied: upload.CopiedArchive | None = None
+    if copy_parts:
+        _check_before_copying(archive_path, args)
+        copied = upload.copy_archive(
+            copy_parts,
+            library_folder,
+            progress_cb=progress_cb,
+            bytes_cb=bytes_cb,
+            cancel=cancel,
+        )
+    # POST /v1/jobs/place, less the job id and the copy's folder.
+    place: dict[str, object] = {
+        "archive_path": copied.archive if copied is not None else archive_path,
+        "library_folder": library_folder,
+        "pattern": args["pattern"],
+        "title": args["title"],
+        "version": args.get("version", ""),
+        "creator": args.get("creator", ""),
+        "engine": args.get("engine", ""),
+        "game_id": game_id,
+        "target_id": target_id,
+        "source_kind": source_kind,
+        "exe_relpath": args.get("exe_relpath", ""),
+        "password": args.get("password", ""),
+        # The launch file is picked for this device's system.
+        "platform": sys.platform,
+        "context": context.to_json(),
+    }
+    # record_install()'s arguments besides the placed install.
+    record: dict[str, object] = {
+        "cover_image": args.get("cover_image", ""),
+        "tags": args.get("tags", ""),
+        "rating": args.get("rating", ""),
+        "lc_url": args.get("lc_url", ""),
+        "lc_dismissed": args.get("lc_dismissed", ""),
+        "ownership": args.get("ownership", ""),
+        "collections": args.get("collections"),
+        "screenshots": list(args.get("screenshots", ())),
+    }
+    # From here on it goes on without this device; a copy does not.
     _set_active(1)
     try:
-        copied: upload.CopiedArchive | None = None
-        if copy_parts:
-            _check_before_copying(archive_path, args)
-            copied = upload.copy_archive(
-                copy_parts,
-                library_folder,
-                progress_cb=progress_cb,
-                bytes_cb=bytes_cb,
-                cancel=cancel,
-            )
-        # POST /v1/jobs/place, less the job id and the copy's folder.
-        place: dict[str, object] = {
-            "archive_path": copied.archive if copied is not None else archive_path,
-            "library_folder": library_folder,
-            "pattern": args["pattern"],
-            "title": args["title"],
-            "version": args.get("version", ""),
-            "creator": args.get("creator", ""),
-            "engine": args.get("engine", ""),
-            "game_id": game_id,
-            "target_id": target_id,
-            "source_kind": source_kind,
-            "exe_relpath": args.get("exe_relpath", ""),
-            "password": args.get("password", ""),
-            # The launch file is picked for this device's system.
-            "platform": sys.platform,
-            "context": context.to_json(),
-        }
-        # record_install()'s arguments besides the placed install.
-        record: dict[str, object] = {
-            "cover_image": args.get("cover_image", ""),
-            "tags": args.get("tags", ""),
-            "rating": args.get("rating", ""),
-            "lc_url": args.get("lc_url", ""),
-            "lc_dismissed": args.get("lc_dismissed", ""),
-            "ownership": args.get("ownership", ""),
-            "collections": args.get("collections"),
-            "screenshots": list(args.get("screenshots", ())),
-        }
         return _run_remote(
             client,
             place,

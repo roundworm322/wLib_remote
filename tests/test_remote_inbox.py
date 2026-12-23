@@ -159,6 +159,28 @@ def test_inbox_over_http_and_through_the_client(worker, inbox_dir, monkeypatch):
     assert inspect_on_worker(str(archive), "") is None
 
 
+def test_a_mounted_nas_download_is_known_as_one(config, inbox_dir, request):
+    """This device sees the file too; only the worker knows where it is from."""
+    from core.api import Api
+
+    archive = _zip(inbox_dir / "wLib downloads" / "Alpha-1.0.zip")
+    plain = _zip(inbox_dir / "Beta-1.0.zip")
+    config.downloads = str(inbox_dir)
+    worker = request.getfixturevalue("worker")  # It reads the folder at start.
+    _use_worker(worker, inbox_dir.parent)
+    client = remote_settings.configured_client()
+    assert client is not None
+    _ = remote_settings.hello(client)
+    api = Api()
+    try:
+        facts = api.inspect_archive(str(archive))
+        assert facts["success"] is True and facts["on_nas"] is False
+        assert facts["downloaded_by_wlib"] is True
+        assert api.inspect_archive(str(plain))["downloaded_by_wlib"] is False
+    finally:
+        database.update_settings({remote_settings.SETTING_ENABLED: "false"})
+
+
 def _use_worker(server, lib):
     from core.api_mixins.base import (
         SOURCE_TAGS_MERGED_ONCE_SETTING,
@@ -328,6 +350,19 @@ def test_move_leaves_library_and_read_only_inboxes_alone(
         == ""
     )
     assert archive.exists()
+
+
+def test_what_the_worker_downloaded_is_listed_at_any_depth(lib, inbox_dir):
+    _zip(inbox_dir / "wLib downloads" / "Done.zip")
+    _zip(inbox_dir / "other" / "Nested.zip")
+    config = WorkerConfig(
+        folders=[str(lib)],
+        inbox=[str(inbox_dir)],
+        inbox_depth=1,
+        downloads=str(inbox_dir),
+    )
+    listed = _names(worker_inbox.list_archives(config))
+    assert listed == [os.path.join("wLib downloads", "Done.zip")]
 
 
 def test_inbox_depth_and_installed_folder_are_configured(lib, inbox_dir):

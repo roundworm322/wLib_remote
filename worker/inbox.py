@@ -86,7 +86,11 @@ def _archive_files(
         dirs[:] = [
             d
             for d in sorted(dirs)
-            if depth < config.inbox_depth - 1
+            if (
+                depth < config.inbox_depth - 1
+                # What the worker downloaded is listed whatever the depth.
+                or (depth == 0 and folder == config.downloads and d == SUBFOLDER)
+            )
             and not d.startswith(".")
             and not (depth == 0 and d == config.installed_folder)
             and not (d == "torrents" and os.path.basename(current) == SUBFOLDER)

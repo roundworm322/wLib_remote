@@ -69,6 +69,9 @@ def test_enabling_needs_address_and_token(bridge):
 def test_bad_values_are_refused(bridge):
     assert bridge.save_remote_worker("x")["success"] is False
     assert bridge.save_remote_worker({"url": "ftp://nas"})["success"] is False
+    malformed = {"url": "https://[fd00::1:7841", "token": TOKEN}
+    assert "not valid" in str(bridge.save_remote_worker(malformed)["error"])
+    assert "not valid" in str(bridge.test_remote_worker(malformed)["error"])
     assert bridge.save_remote_worker({"url": 5})["success"] is False
     assert bridge.save_remote_worker({"token": ["a"]})["success"] is False
     # A blank token leaves the saved one alone.

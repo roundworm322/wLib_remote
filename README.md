@@ -86,11 +86,10 @@ Every device in the house does step 3 with the same code. The [worker guide](wor
 
 ### Also without a worker
 
-Three changes help on any device, with or without a NAS:
+Two changes help on any device, with or without a NAS:
 
-- **Continue in background** in the install dialog: the install goes on while you use the rest of wLib, the game being updated stays locked, and a notification says how it ended. Installs on the NAS always offer it; for installs on the device, turn on **Continue in background for installs on this device** in **Settings > Remote worker**.
+- **Continue in background** in the install dialog: the install goes on while you use the rest of wLib, the game being updated stays locked, and a notification says how it ended. Installs on the NAS always offer it, once the archive is there; for installs on the device, turn on **Continue in background for installs on this device** in **Settings > Remote worker**.
 - **RAR check:** wLib uses a 7-Zip for `.rar` only when it has the RAR codec, and unrar otherwise, so a 7-Zip without it no longer fails every compressed RAR file.
-- **Low memory:** wLib gives 7-Zip only the memory that is free (or that the container may use), and says so before it starts when an archive needs more, instead of the system killing the install.
 
 ### Security
 

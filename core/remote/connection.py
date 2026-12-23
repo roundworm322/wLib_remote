@@ -118,9 +118,13 @@ class WorkerClient:
         timeout: float = REQUEST_TIMEOUT_SECONDS,
         cert_sha256: str = "",
     ) -> None:
-        parsed = urllib.parse.urlsplit(url.strip())
+        invalid = f"The worker address is not valid: {url!r}."
+        try:
+            parsed = urllib.parse.urlsplit(url.strip())
+        except ValueError as exc:  # Such as "https://[fd00::1:7841".
+            raise WorkerError(invalid) from exc
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise WorkerError(f"The worker address is not valid: {url!r}.")
+            raise WorkerError(invalid)
         pin = protocol.clean_fingerprint(cert_sha256)
         if pin is None:
             raise WorkerError(

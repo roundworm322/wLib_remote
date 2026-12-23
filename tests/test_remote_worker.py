@@ -326,22 +326,70 @@ def test_failed_database_write_undoes_the_update_on_the_worker(
     assert worker.jobs.hello()["served_folders"] == [str(lib)]
 
 
+def test_an_update_keeps_a_game_stored_with_a_home_path(
+    tmp_path, lib, inbox, worker, monkeypatch
+):
+    """The library keeps `~` as typed; the worker has another home."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    first = install_archive(
+        _zip(inbox / "Game-1.0.zip", {"Game/Game.exe": "v1"}),
+        library_folder=str(lib),
+        pattern="{title}-{version}",
+        title="Game",
+        version="1.0",
+    )
+    other = lib / "Game-1.0" / "two" / "Other.exe"
+    other.parent.mkdir()
+    other.write_text("other")
+    typed = "~/" + other.relative_to(tmp_path).as_posix()
+    _ = database.add_game("Other", typed)
+    real = worker.jobs.start_place
+
+    def elsewhere(body):
+        monkeypatch.setenv("HOME", str(tmp_path / "worker"))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path / "worker"))
+        return real(body)
+
+    monkeypatch.setattr(worker.jobs, "start_place", elsewhere)
+    result = install_archive_remote(
+        _client(worker),
+        _zip(inbox / "Game-2.0.zip", {"Game/Game.exe": "v2"}),
+        library_folder=str(lib),
+        pattern="{title}-{version}",
+        title="Game",
+        version="2.0",
+        game_id=first["game_id"],
+        sleep=_no_sleep,
+    )
+    assert result["removed_old"] is False
+    assert other.read_text() == "other"
+
+
 def test_archive_on_this_device_is_copied_to_the_worker(tmp_path, lib, worker):
     elsewhere = tmp_path / "Downloads"
     elsewhere.mkdir()
     archive = _zip(elsewhere / "g.zip", ENTRIES)
     stages = []
+    on_nas = []
+
+    def progress(stage):
+        stages.append(stage)
+        on_nas.append(remote_installs.active())
+
     result = install_archive_remote(
         _client(worker),
         archive,
         library_folder=str(lib),
         pattern="{title}",
         title="Game",
-        progress_cb=stages.append,
+        progress_cb=progress,
         sleep=_no_sleep,
     )
     assert result["exe_path"] == str(lib / "Game" / LAUNCHER)
     assert stages[0] == "copying to the NAS"
+    # Closing wLib ends the copy, but not what the worker does after it.
+    assert on_nas[0] is False and on_nas[-1] is True
     # The worker installed it...
     [job] = worker.jobs._jobs.values()
     assert job.state == protocol.STATE_DONE and job.upload

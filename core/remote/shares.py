@@ -72,7 +72,10 @@ def _translate(value: object, rename: Callable[[str], str | None]) -> object:
         return value if found is None else found
     if isinstance(value, Mapping):
         items = cast(Mapping[object, object], value).items()
-        return {key: _translate(item, rename) for key, item in items}
+        return {
+            key: item if key == "password" else _translate(item, rename)
+            for key, item in items
+        }
     if isinstance(value, list | tuple):
         return [_translate(item, rename) for item in cast(Sequence[object], value)]
     return value
@@ -84,12 +87,17 @@ def _longest_first(pairs: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
 
 def to_worker(value: object, pairs: Pairs, sep: str = os.sep) -> object:
     """This device's paths in `value` as the worker names them, also those
-    that reach its folders through a link (or a mapped drive's UNC path)."""
+    that reach its folders through a link (or a mapped drive's UNC path).
+
+    The library keeps a `~` as it was typed; it is this device's home."""
     if sep != "/" and all(here == there for here, there in pairs):
         return value  # Only a worker on Windows, as in the tests, has those.
     known = _longest_first(pairs)
 
     def rename(path: str) -> str | None:
+        home = sep == os.sep and path.startswith(("~/", "~" + os.sep))
+        if home:
+            path = os.path.normpath(os.path.expanduser(path))
         found = _renamed(path, known, sep + "/")
         if found is None and sep == os.sep and os.path.isabs(path):
             # Only now: resolving can hang while the share's server is away.
@@ -97,7 +105,7 @@ def to_worker(value: object, pairs: Pairs, sep: str = os.sep) -> object:
             found = _renamed(
                 os.path.realpath(path), _longest_first(resolved), sep + "/"
             )
-        return found
+        return path if home and found is None else found
 
     return _translate(value, rename)
 

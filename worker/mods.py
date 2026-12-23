@@ -9,7 +9,6 @@ changes a game folder, and none while an install replaces that folder.
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import os
 import re
@@ -84,10 +83,16 @@ class _Op:
 def _last_change(folder: str) -> float:
     """When a staging folder or something directly in it last changed: a file
     still being copied into it does not touch the folder itself."""
-    newest = os.stat(folder, follow_symlinks=False).st_mtime
-    with contextlib.suppress(NotADirectoryError), os.scandir(folder) as scan:
-        for entry in scan:
-            newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
+    newest = 0.0
+    try:
+        newest = os.stat(folder, follow_symlinks=False).st_mtime
+        with os.scandir(folder) as scan:
+            for entry in scan:
+                newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
+    except NotADirectoryError:
+        pass
+    except OSError:
+        return time.time()  # Someone is changing it now.
     return newest
 
 
