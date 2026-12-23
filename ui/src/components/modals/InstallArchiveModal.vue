@@ -179,6 +179,13 @@ const continueInBackground = async () => {
 };
 /** What a finished install still asks of the user, as toasts. */
 const notifyAfterInstall = (res: ArchiveInstallResponse, name: string) => {
+  const installed = res.installed_target;
+  if (installed) {
+    notify(`Installed ${installed.label} in a separate folder.`, "success", name, {
+      label: "Make default",
+      run: () => void makeVersionTargetDefault(installed),
+    });
+  }
   if (res.cover_error) notify(`The game was installed without its local cover. ${res.cover_error}`, "error", name);
   const turnedOff = res.mods_turned_off ?? 0;
   const gameId = res.game_id;
@@ -833,13 +840,6 @@ const install = async (exeRelpath = "") => {
     result.value = res;
     phase.value = "done";
     emit("installed", archive.value.trim());
-    const installed = res.installed_target;
-    if (installed) {
-      notify(`Installed ${installed.label} in a separate folder.`, "success", title.value.trim(), {
-        label: "Make default",
-        run: () => void makeVersionTargetDefault(installed),
-      });
-    }
     notifyAfterInstall(res, title.value.trim());
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);

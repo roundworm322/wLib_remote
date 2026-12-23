@@ -40,8 +40,10 @@ sends what an install needs with the request.
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
+import shutil
 import signal
 import ssl
 import sys
@@ -145,10 +147,6 @@ def _stop_on_signals() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    # core.database reads its data folder at import; keep it away from any
-    # real one before core is imported.
-    if not (os.environ.get("WLIB_DATA_DIR") or "").strip():
-        os.environ["WLIB_DATA_DIR"] = tempfile.mkdtemp(prefix="wlib-worker-")
     if args[:1] == ["code"]:
         from worker.pairing import code_command
 
@@ -156,6 +154,12 @@ def main(argv: list[str] | None = None) -> int:
     if args:
         print("Usage: python -m worker [code [--new]]")
         return 2
+    # core.database reads its data folder at import; keep it away from any
+    # real one before core is imported.
+    if not (os.environ.get("WLIB_DATA_DIR") or "").strip():
+        data = tempfile.mkdtemp(prefix="wlib-worker-")
+        os.environ["WLIB_DATA_DIR"] = data
+        _ = atexit.register(shutil.rmtree, data, ignore_errors=True)
     _stop_on_signals()
     logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
     from worker import redact

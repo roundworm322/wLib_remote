@@ -490,7 +490,6 @@ class JobManager:
                     source_kind=request.source_kind,
                     exe_relpath=optional_text(body, "exe_relpath"),
                     password=optional_text(body, "password"),
-                    # Older apps send none: then the worker's own system.
                     platform=optional_text(body, "platform") or None,
                     owner=job.id,
                 )

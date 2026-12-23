@@ -39,7 +39,7 @@ from core.downloads.workers import (
     HostContext,
     TorrentContext,
 )
-from core.remote.protocol import as_int
+from core.remote.protocol import CODE_UNREACHABLE, as_int
 
 ACTIVE_POLL_SECONDS = 1.0
 IDLE_POLL_SECONDS = 10.0
@@ -66,6 +66,12 @@ class NasClient(Protocol):
     def download_action(
         self, job_id: str, action: str, body: Mapping[str, object] | None = None
     ) -> dict[str, object]: ...
+
+
+def _reason(exc: Exception) -> str:
+    if getattr(exc, "code", "") == CODE_UNREACHABLE:
+        return MSG_UNREACHABLE
+    return str(exc) or type(exc).__name__
 
 
 def _text(value: object) -> str:
@@ -183,7 +189,7 @@ class NasWorker:
             items = _items(client.downloads().get("downloads"))
         except Exception as exc:
             with self._lock:
-                self._error = str(exc) or type(exc).__name__
+                self._error = _reason(exc)
             return
         with self._lock:
             self._items, self._error, self._listed_at = items, "", asked
@@ -199,7 +205,7 @@ class NasWorker:
                     raise RuntimeError(MSG_OFF)
                 status = client.download_action(job_id, action, body)
             except Exception as exc:
-                status, failed = {}, str(exc) or type(exc).__name__
+                status, failed = {}, _reason(exc)
             with self._lock:
                 _ = self._pending.pop(job_id, None)
                 if failed:
@@ -387,7 +393,7 @@ class NasWorker:
             if listed and not error and job.source.get("sent"):
                 details["gone"] = True
             elif error:
-                details["hint"] = error if error == MSG_OFF else MSG_UNREACHABLE
+                details["hint"] = error
             phase = {
                 "ready": PHASE_DONE,
                 "running": PHASE_RUNNING,
@@ -406,7 +412,7 @@ class NasWorker:
             job.source["sent"] = True
         details = {key: item[key] for key in _TORRENT_DETAIL_KEYS if key in item}
         if error and item.get("state") in ("queued", "running"):
-            details["hint"] = MSG_UNREACHABLE
+            details["hint"] = error
         total = as_int(item.get("total"))
         failure = _text(item.get("error"))
         if (

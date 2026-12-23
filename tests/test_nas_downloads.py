@@ -363,6 +363,21 @@ def test_a_row_stays_while_the_worker_does_not_answer(nas):
     assert "does not answer" in str(job.details["hint"])
 
 
+def test_a_row_says_why_the_nas_refuses(nas, monkeypatch):
+    nas.host.hold_at = 100_000
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == RUNNING)
+    refusal = "The downloads folder is not available on the NAS."
+    monkeypatch.setattr(
+        nas.downloads,
+        "listing",
+        lambda: (_ for _ in ()).throw(JobError(refusal, "unavailable", 503)),
+    )
+    device.sync()
+    assert job.details["hint"] == refusal
+
+
 def test_failures_reach_the_row_and_retry_hands_it_over_again(nas):
     nas.host.error = DownloadError("link expired or removed")
     device = Device(nas)

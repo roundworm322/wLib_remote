@@ -382,7 +382,7 @@ onBeforeUnmount(() => {
             :game-running="runningGames.includes(job.game_id)"
             :can-move-up="section.id === 'upnext' && index > 0"
             :can-move-down="section.id === 'upnext' && index < section.jobs.length - 1"
-            :draggable="section.id === 'upnext' && section.jobs.length > 1"
+            :draggable="section.id === 'upnext' && section.jobs.length > 1 && !job.on_nas"
             @action="onAction(job, $event)"
             @seed="(seed, remember) => downloads.answerSeed(job.job_id, seed, remember)"
             @dragstart="onDragStart(job, $event)"
