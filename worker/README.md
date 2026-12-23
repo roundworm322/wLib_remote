@@ -246,7 +246,7 @@ the compose file. Without Docker, see the last rows and
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `WLIB_WORKER_UID`, `WLIB_WORKER_GID` | required | *Compose.* The numeric user and group the worker runs as: the library's owner. |
-| `WLIB_WORKER_ADDRESS` | required | The NAS's IP address. Docker publishes the port on it only, and it goes into the connection code. Without Docker: the address (`host` or `host:port`) for the code; by default the listen address, when that is one LAN address. |
+| `WLIB_WORKER_ADDRESS` | required | The NAS's IP address, an IPv6 one in square brackets (`[fd00::5]`). Docker publishes the port on it only, and it goes into the connection code. Without Docker: the address (`host` or `host:port`) for the code; by default the listen address, when that is one LAN address. |
 | `WLIB_LIBRARY_HOST_PATH` | required | *Compose.* The library folder on the NAS, mounted at `/library`. |
 | `WLIB_WORKER_IMAGE` | `ghcr.io/roundworm322/wlib-worker:latest` | *Compose.* The image: a version such as `…:2.0.0`, or [one you built](#building-the-image). |
 | `WLIB_WORKER_PORT` | `7841` | The port the devices use. |
@@ -366,10 +366,11 @@ busy), while other games install in parallel, from any number of devices.
 
 Each device remembers which folders the worker served the last time it
 answered. When the worker cannot be used (it does not answer, speaks another
-protocol, refuses the token, or presents another certificate), work in those
-folders fails with the reason (it never falls back to moving the archive
-through the device), and work anywhere else runs on the device as if no
-worker were set up. A device that has never reached its worker installs
+protocol, refuses the token, or presents another certificate), installs and
+mod changes in those folders fail with the reason (they never fall back to
+moving the archive through the device), moves, deletes and the Storage page
+[run on the device](#moves-deletes-and-the-storage-page), and work anywhere
+else runs there as if no worker were set up. A device that has never reached its worker installs
 nothing until it does, or until the worker is turned off in its settings.
 
 ### Downloads

@@ -26,11 +26,11 @@ StateDirectoryMode=0700
 Environment=WLIB_WORKER_STATE=/var/lib/wlib-worker
 #Environment=WLIB_WORKER_LOG_CODE=false
 #Environment=WLIB_WORKER_REDACT_LOGS=true
-Environment=WLIB_WORKER_FOLDERS=<library folder>[:<another>]
-#Environment=WLIB_WORKER_INBOX=<inbox folder>
+Environment="WLIB_WORKER_FOLDERS=<library folder>[:<another>]"
+#Environment="WLIB_WORKER_INBOX=<inbox folder>"
 # Without it, downloads go into the first inbox folder; with neither there are none.
-#Environment=WLIB_WORKER_DOWNLOADS=<downloads folder>
-#Environment=WLIB_WORKER_MOUNTS=<mount point>[:<another>]
+#Environment="WLIB_WORKER_DOWNLOADS=<downloads folder>"
+#Environment="WLIB_WORKER_MOUNTS=<mount point>[:<another>]"
 Environment=WLIB_WORKER_BIND=<LAN address>
 Environment=WLIB_WORKER_PORT=7841
 Restart=on-failure

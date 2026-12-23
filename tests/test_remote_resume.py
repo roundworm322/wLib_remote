@@ -627,6 +627,7 @@ def test_nothing_is_sent_while_the_share_is_not_mounted_here(
 ):
     here = tmp_path / "mnt"  # The empty mount point of the library's share.
     here.mkdir()
+    database.update_setting("library_folder", str(here))
     client = _client(worker)
     client.shares = ((str(here), str(lib)),)
     monkeypatch.setattr(

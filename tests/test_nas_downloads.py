@@ -440,12 +440,14 @@ def test_a_forgotten_partial_file_is_deleted_at_the_next_start(nas):
     nas.folder.mkdir(exist_ok=True)
     (nas.folder / RECORDS).mkdir(exist_ok=True)
     old, new = nas.folder / "resume-1.part", nas.folder / "resume-2.part"
-    for part in (old, new):
+    killed = nas.folder / f"{'a' * 32}.part"  # A host that cannot resume.
+    for part in (old, new, killed):
         part.write_bytes(b"x")
     os.utime(old, (1, 1))
+    os.utime(killed, (1, 1))
     _ = nas.start()
     assert nas.all() == []
-    assert new.exists() and not old.exists()
+    assert new.exists() and not old.exists() and not killed.exists()
 
 
 def test_the_same_mirror_again_continues_the_partial_file(nas):
@@ -815,6 +817,24 @@ def test_a_seeding_torrent_survives_a_restart_and_its_install(torrent_nas, tmp_p
         assert device.nas.stop_seeding(job.id)
         device.until(lambda: not nas.all())
         assert not Path(path).exists()
+    finally:
+        swarm.close()
+
+
+def test_a_torrent_without_its_record_stops(torrent_nas, tmp_path):
+    nas = torrent_nas
+    database.update_settings({"torrent_seed_mode": "always"})
+    swarm = Swarm(_game_folder(tmp_path, archive=False))
+    try:
+        device = Device(nas)
+        job = _add_torrent(device, swarm)
+        device.until(lambda: job.state == READY, 40)
+        nas.stop()
+        (nas.folder / RECORDS / f"{job.id}.json").unlink()
+        nas.start_engine()
+        assert nas.all() == []
+        status = nas.downloads.torrents.status_for(job.id)
+        assert status is None or status["seed_state"] != "seeding"
     finally:
         swarm.close()
 

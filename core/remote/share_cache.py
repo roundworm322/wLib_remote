@@ -125,7 +125,7 @@ def slow_close_mounts(
         return []
     slow: list[str] = []
     for folder in folders:
-        path = os.path.realpath(folder)
+        path = os.path.realpath(os.path.expanduser(folder))
         holding = [
             m for m in mounts if path == m[0] or path.startswith(m[0].rstrip("/") + "/")
         ]

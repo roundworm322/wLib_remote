@@ -118,7 +118,7 @@ def from_worker(value: object, pairs: Pairs, sep: str = os.sep) -> object:
         return value
     back = _longest_first((there, here) for here, there in pairs)
     names = {there.rstrip("/"): here.rstrip(sep) for there, here in back}
-    within_text = re.compile(rf"(?<![\w/.])({'|'.join(map(re.escape, names))})(?=/)")
+    within_text = re.compile(rf"(?<=[\s'\"(])({'|'.join(map(re.escape, names))})(?=/)")
 
     def rename(text: str) -> str:
         found = _renamed(text, back, "/" + sep)
@@ -246,6 +246,9 @@ def look(
     for here, there in before:
         if here in pairs or here in other:
             continue
+        unused = all(_tail(folder, here, os.sep) is None for folder in library)
+        if unused and there in pairs.values():
+            continue  # The share is mounted somewhere else now.
         gone = not os.path.isdir(here) or not _holds_files(here)
         if there in away or (there in served and gone):
             pairs[here] = there
@@ -260,5 +263,6 @@ def look(
         ],
         other=other,
         absent=[f for f in seen if f not in seen_here and not _holds_files(f)],
-        pairs=tuple(sorted(pairs.items())),
+        # What is there now comes first: from_worker() names that one.
+        pairs=tuple(pairs.items()),
     )

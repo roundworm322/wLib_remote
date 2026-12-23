@@ -4686,6 +4686,8 @@ class PlacedInstall(_JsonData):
     # Every part of a multi-part archive, for delete_archive.
     archive_parts: list[str] = dataclass_field(default_factory=list)
     source_kind: str = "archive"
+    # The archive or folder is still there: a downloaded folder can be moved.
+    source_left: bool = False
     library_folder: str = ""
     library_folders: list[str] = dataclass_field(default_factory=list)
     game_id: int | None = None
@@ -5419,6 +5421,7 @@ def place_files(
         archive_path=archive_path,
         archive_parts=list(volumes.parts) if volumes is not None else [archive_path],
         source_kind="folder" if folder_source else "archive",
+        source_left=not moved_from,
         library_folder=library_folder,
         library_folders=library_folders,
         game_id=game_id,

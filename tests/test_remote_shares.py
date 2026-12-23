@@ -292,9 +292,27 @@ def test_a_path_inside_a_message_is_this_devices():
     pairs = (("/mnt/games", "/library"), ("/mnt/two", "/library2"))
     answer = {
         "reason": "Previous contents kept at /library/A.wlib-old-1.",
-        "error": "In /library2/B: is in use by /library/C; not a/library/D, /library3/E",
+        "error": "In '/library2/B': is in use by /library/C; not a/library/D, /library3/E",
+        "folder": "Patch [EN]/library/maps",
     }
     assert shares.from_worker(answer, pairs) == {
         "reason": "Previous contents kept at /mnt/games/A.wlib-old-1.",
-        "error": "In /mnt/two/B: is in use by /mnt/games/C; not a/library/D, /library3/E",
+        "error": "In '/mnt/two/B': is in use by /mnt/games/C; not a/library/D, /library3/E",
+        "folder": "Patch [EN]/library/maps",
     }
+
+
+@pytest.mark.parametrize("kept", ["", "Sub", None])
+def test_a_share_mounted_at_a_new_path_is_named_by_it(tmp_path, kept):
+    old, new = tmp_path / "a", _games(tmp_path / "b")
+    old.mkdir()
+    view = shares.look(
+        _Finder({"/library": new}),
+        served=["/library"],
+        away=[],
+        library=[str(new)] if kept is None else [str(old / kept), str(new)],
+        before=((str(old), "/library"),),
+    )
+    assert shares.from_worker("/library/Game", view.pairs) == str(new / "Game")
+    # A folder still in the library is the worker's also while it is away.
+    assert (str(old) in view.served) is (kept is not None)

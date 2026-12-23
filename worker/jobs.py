@@ -317,8 +317,8 @@ class JobManager:
             raise JobError(str(exc), protocol.CODE_UNDO_FAILED, 500) from exc
         if body.get("discard") is True:
             kept_new = kept_new or placed.destination
-            # A torrent's folder was moved there, not copied: it is the download.
-            if placed.source_kind != "folder" and archive_install.defer_remove_tree(
+            # A torrent's folder that was moved there is the only copy of it.
+            if placed.source_left and archive_install.defer_remove_tree(
                 kept_new, placed.library_folder
             ):
                 kept_new = ""

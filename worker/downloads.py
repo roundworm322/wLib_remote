@@ -48,7 +48,6 @@ from core.downloads.transfer import (
     DownloadPaused,
     FileInfo,
     delete_part,
-    RESUME_PREFIX,
     resume_part_name,
     transfer,
 )
@@ -258,6 +257,11 @@ class Downloads:
                     and not status.get("loaded_paused")
                 ):
                     _ = self.torrents.resume(job.id)
+        if self.torrents is not None:
+            # One whose record is lost would seed on unseen: tick() drops it.
+            for status in self.torrents.status():
+                job_id = str(status.get("job_id") or "")
+                _ = self._jobs.setdefault(job_id, Download(id=job_id, engine="torrent"))
         self._delete_old_parts(records.parent)
         if self._jobs:
             _log.info("Continuing with %s saved downloads", len(self._jobs))
@@ -471,7 +475,7 @@ class Downloads:
     def _delete_old_parts(self, root: Path) -> None:
         """Delete partial files kept for a download that never came."""
         used = {job.part_name for job in self._jobs.values()}
-        for part in root.glob(f"{RESUME_PREFIX}*.part"):
+        for part in root.glob("*.part"):
             try:
                 if (
                     part.name not in used

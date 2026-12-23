@@ -1723,3 +1723,29 @@ def test_a_library_of_thousands_of_games_fits_in_a_request(lib, inbox):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("copied", [True, False])
+def test_a_late_cancel_deletes_only_a_copy_of_the_torrent(
+    tmp_path, lib, copied, monkeypatch
+):
+    from core.downloads import roots
+
+    downloads = tmp_path / "dl"
+    folder = downloads / "wLib downloads" / "torrents" / ("a" * 32) / "Game"
+    folder.mkdir(parents=True)
+    (folder / LAUNCHER).write_text("run")
+    jobs = JobManager(
+        WorkerConfig(
+            folders=[str(lib)], inbox=[str(downloads)], downloads=str(downloads)
+        )
+    )
+    monkeypatch.setattr(roots, "fixed_roots", jobs.downloads.roots)
+    monkeypatch.setattr(ai, "_torrent_seeding", lambda _path: copied)
+    job = jobs.start_place(_place_body(folder, lib, source_kind="folder"))
+    _ = _wait(jobs, job.id, {protocol.STATE_PLACED})
+    assert folder.is_dir() is copied
+    ended = jobs.undo(job.id, {"library_updated": False, "discard": True})
+    # A folder that was moved is the only one there is.
+    assert bool(ended["kept_new"]) is not copied
+    assert (lib / "Game").is_dir() is not copied
