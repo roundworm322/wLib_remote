@@ -1494,7 +1494,11 @@ def test_an_install_below_a_served_folder_survives_a_restart(tmp_path):
 def test_a_saved_install_waits_for_the_folder_of_its_archive(lib, inbox):
     body = _place_body(_zip(inbox / "g.zip", ENTRIES), lib, password="")
     record = {"id": "c" * 32, "folder": os.path.realpath(lib), "state": "placing"}
-    _write_record(lib, {**record, "stage": "extracting", "body": body})
+    game = os.path.realpath(lib / "Game")
+    _write_record(
+        lib,
+        {**record, "stage": "extracting", "body": body, "claims": [[game], []]},
+    )
     away = inbox.with_name("away")
     inbox.rename(away)
     jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
@@ -1502,6 +1506,11 @@ def test_a_saved_install_waits_for_the_folder_of_its_archive(lib, inbox):
     with pytest.raises(JobError) as caught:
         _ = jobs.status("c" * 32)
     assert caught.value.code == protocol.CODE_UNREACHABLE
+    # Nothing else takes its game meanwhile, however often the worker looks.
+    jobs.expire()
+    with pytest.raises(JobError) as caught:
+        jobs.claims.claim("other", [game])
+    assert caught.value.code == protocol.CODE_BUSY
     away.rename(inbox)
     jobs.expire()
     _ = _wait(jobs, "c" * 32, {protocol.STATE_PLACED})

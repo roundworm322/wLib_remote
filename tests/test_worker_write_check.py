@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import errno
 import os
+import socket
 import subprocess
 import sys
 
@@ -101,3 +102,28 @@ assert not local_only()
 assert request_allowed(url="https://pixeldrain.com/api/file/x")[0]
 """
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+def test_a_taken_port_is_said_in_one_line(tmp_path):
+    lib, state = tmp_path / "lib", tmp_path / "state"
+    lib.mkdir()
+    state.mkdir()
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        ran = subprocess.run(
+            [sys.executable, "-m", "worker"],
+            env={
+                **os.environ,
+                "WLIB_WORKER_ADDRESS": "127.0.0.1",
+                "WLIB_WORKER_BIND": "127.0.0.1",
+                "WLIB_WORKER_PORT": str(taken.getsockname()[1]),
+                "WLIB_WORKER_FOLDERS": str(lib),
+                "WLIB_WORKER_STATE": str(state),
+                "WLIB_WORKER_DOWNLOADS": "off",
+            },
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    assert ran.returncode == 2, ran.stderr
+    assert "Cannot listen on 127.0.0.1" in ran.stderr
+    assert "Traceback" not in ran.stderr

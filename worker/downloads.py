@@ -75,7 +75,6 @@ MSG_TORRENT_LOST = (
 RETRY_DELAYS = (30.0, 120.0, 600.0)
 SPEED_WINDOW_SECONDS = 3.0
 _ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
-_NAME_RE = re.compile(r"[^\x00-\x1f\x7f]*")
 # Text about the game that the apps show; never used as a path.
 _GAME_KEYS = ("title", "version", "f95_url", "lc_url")
 
@@ -303,7 +302,8 @@ class Downloads:
                 protocol.CODE_NOT_FOUND,
                 404,
             )
-        self._load()
+        with self._lock:
+            self._load()
         game = {key: _text(mapping(body, "game"), key, 2048) for key in _GAME_KEYS}
         job = Download(
             id=job_id,
@@ -825,9 +825,7 @@ def _text(body: Mapping[str, object], key: str, limit: int = 8192) -> str:
     value = optional_text(body, key)
     if len(value) > limit:
         raise bad_request(f"{key} must be a string.")
-    return (
-        value if _NAME_RE.fullmatch(value) else re.sub(r"[\x00-\x1f\x7f]", " ", value)
-    )
+    return re.sub(r"[\x00-\x1f\x7f]", " ", value)
 
 
 def _set_account(job: Download, body: Mapping[str, object]) -> None:

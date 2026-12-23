@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import secrets
 import threading
 from collections.abc import Mapping, Sequence
@@ -273,6 +274,17 @@ def _at_or_below(folder: str, mount: str) -> bool:
     return folder == mount or folder.startswith(mount.rstrip(os.sep) + os.sep)
 
 
+def given_address(environ: Mapping[str, str]) -> tuple[str, str]:
+    """(host, port) of WLIB_WORKER_ADDRESS, each "" when it has none; an IPv6
+    address in brackets."""
+    text = (environ.get("WLIB_WORKER_ADDRESS") or "").strip()
+    text = text.split("://", 1)[-1].split("/", 1)[0]
+    if text.count(":") > 1 and not text.startswith("["):
+        return f"[{text}]", ""
+    host, port = re.fullmatch(r"(.*?)(?::(\d+))?", text, re.S).groups("")  # pyright: ignore[reportOptionalMemberAccess]
+    return host, port
+
+
 class Claims:
     """What running work holds, so two never change the same game's files.
 
@@ -300,10 +312,11 @@ class Claims:
         (`force`: hold them anyway, for files that are already in place)."""
         names = names or []
         with self._lock:
-            for held_paths, held_names, held_by in self._held.values():
-                if not force and (
-                    any(name in held_names for name in names)
-                    or any(nested(p, held) for p in paths for held in held_paths)
+            for holder, (held_paths, held_names, held_by) in self._held.items():
+                if force or holder == owner:
+                    continue
+                if any(name in held_names for name in names) or any(
+                    nested(p, held) for p in paths for held in held_paths
                 ):
                     raise JobError(held_by, protocol.CODE_BUSY, 409)
             self._held[owner] = (paths, names, message)

@@ -9,6 +9,7 @@ changes a game folder, and none while an install replaces that folder.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -78,6 +79,16 @@ class _Op:
         if self.error is not None:
             status.update(self.error)
         return status
+
+
+def _last_change(folder: str) -> float:
+    """When a staging folder or something directly in it last changed: a file
+    still being copied into it does not touch the folder itself."""
+    newest = os.stat(folder, follow_symlinks=False).st_mtime
+    with contextlib.suppress(NotADirectoryError), os.scandir(folder) as scan:
+        for entry in scan:
+            newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
+    return newest
 
 
 def changed_folders(before: ModState, after: ModState) -> list[str]:
@@ -347,8 +358,7 @@ class ModJobs:
                     entry.name
                     for entry in scan
                     if made.get(entry.name) != asking
-                    and now - entry.stat(follow_symlinks=False).st_mtime
-                    < STAGING_KEEP_SECONDS
+                    and now - _last_change(entry.path) < STAGING_KEEP_SECONDS
                 }
         except OSError:
             pass

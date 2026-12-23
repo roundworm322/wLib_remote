@@ -207,11 +207,6 @@ class _Handler(BaseHTTPRequestHandler):
             self._disarm()
 
     @override
-    def finish(self) -> None:
-        self._disarm()
-        super().finish()
-
-    @override
     def log_message(self, format: str, *args: object) -> None:
         # Method and path only (the default also logs nothing from the body).
         # The apps ask how far things are every second: not worth a line.

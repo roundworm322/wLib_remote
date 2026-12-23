@@ -16,10 +16,14 @@ import sys
 import threading
 import time
 import uuid
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from typing import Required, TypedDict, Unpack, cast
 
 from core.archive_install import (
+    ArchivePasswordRequired,
+    build_destination,
+    destination_exists,
     ArchiveInstallError,
     PlacedInstall,
     RecordedInstall,
@@ -275,6 +279,7 @@ def install_archive_remote(
     try:
         copied: upload.CopiedArchive | None = None
         if copy_parts:
+            _check_before_copying(archive_path, args)
             copied = upload.copy_archive(
                 copy_parts,
                 library_folder,
@@ -326,6 +331,31 @@ def install_archive_remote(
         )
     finally:
         _set_active(-1)
+
+
+def _zip_needs_password(path: str) -> bool:
+    try:
+        with zipfile.ZipFile(path) as zf:
+            return any(info.flag_bits & 0x1 for info in zf.infolist())
+    except (OSError, zipfile.BadZipFile):
+        return False  # Another format, or one the install reports on.
+
+
+def _check_before_copying(archive_path: str, args: InstallArgs) -> None:
+    """Refuse here what the worker would refuse once it has the whole archive."""
+    if not args.get("password") and _zip_needs_password(archive_path):
+        raise ArchivePasswordRequired()
+    # An update may replace its folder, and the engine is known only inside.
+    if args.get("game_id") is None and "{engine}" not in args["pattern"]:
+        destination = build_destination(
+            args["library_folder"],
+            args["pattern"],
+            args.get("creator", ""),
+            args["title"],
+            args.get("version", ""),
+        )
+        if os.path.lexists(destination):
+            raise destination_exists(destination)
 
 
 def _run_remote(

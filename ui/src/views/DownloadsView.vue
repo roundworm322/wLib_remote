@@ -50,7 +50,7 @@ const visibleOffers = computed(() => {
 });
 const sections = computed(() => groupDownloads(ordered.value, seeding.value, visibleOffers.value));
 const waitingIds = computed(() => sections.value.find((section) => section.id === 'upnext')?.jobs.map((job) => job.job_id) ?? []);
-const hasUnfinished = computed(() => jobs.value.some((job) => job.kind !== 'browser' && job.state !== 'ready'));
+const hasUnfinished = computed(() => jobs.value.some((job) => job.kind !== 'browser' && !job.on_nas && job.state !== 'ready'));
 const anyPausable = computed(() => jobs.value.some((job) => ['running', 'queued', 'preparing', 'retry_wait', 'held'].includes(job.state)));
 const anyPaused = computed(() => jobs.value.some((job) => job.state === 'paused'));
 const forecast = computed(() => queue.value && hasUnfinished.value ? forecastText(queue.value.forecast) : null);

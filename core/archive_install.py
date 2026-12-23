@@ -278,6 +278,12 @@ def sanitize_path_segment(segment: str) -> str:
     return cleaned.strip()
 
 
+def destination_exists(destination: str) -> ArchiveInstallError:
+    return ArchiveInstallError(
+        f"The destination folder already exists: {destination}. Change the version or destination."
+    )
+
+
 def build_destination(
     library_folder: str,
     pattern: str,
@@ -525,9 +531,7 @@ def detect_archive_tool(
     ):
         return BUNDLED_7ZZ, None
 
-    seven_zips = [
-        found for found in (host_which(name) for name in ("7zz", "7z", "7za")) if found
-    ]
+    seven_zips = _seven_zips()
     if fmt == "7z" and seven_zips:
         return seven_zips[0], None
     if fmt == "rar":
@@ -620,6 +624,11 @@ def seven_zip_reads_rar(tool: str) -> bool:
     return reads
 
 
+def _seven_zips() -> list[str]:
+    """This machine's 7-Zip programs, the preferred one first."""
+    return [found for name in ("7zz", "7z", "7za") if (found := host_which(name))]
+
+
 def archive_support_gaps() -> list[str]:
     """The archives this machine cannot extract, one sentence each.
 
@@ -627,9 +636,7 @@ def archive_support_gaps() -> list[str]:
     a missing tool shows before an install fails on it.
     """
     gaps: list[str] = []
-    seven_zips = [
-        found for found in (host_which(name) for name in ("7zz", "7z", "7za")) if found
-    ]
+    seven_zips = _seven_zips()
     if not seven_zips:
         seven_zip_gap = (
             ".7z archives, zips split into parts and zips with uncommon "
@@ -672,10 +679,9 @@ def find_7zip_tool(
         and (not library_folder or _writable_in_sandbox(library_folder))
     ):
         return BUNDLED_7ZZ
-    for candidate in ("7zz", "7z", "7za"):
-        found = host_which(candidate)
-        if found:
-            return found
+    seven_zips = _seven_zips()
+    if seven_zips:
+        return seven_zips[0]
     return _windows_7zip() if _is_windows(platform) else None
 
 
@@ -4917,9 +4923,7 @@ def place_files(
                 )
         dest_real = _real(destination)
         if os.path.lexists(destination) and dest_real != old_real:
-            raise ArchiveInstallError(
-                f"The destination folder already exists: {destination}. Change the version or destination."
-            )
+            raise destination_exists(destination)
         if old_root and dest_real == old_real and os.path.lexists(destination):
             # An in-place update renames the whole folder aside, which would
             # break any other library game stored inside it.

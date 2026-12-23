@@ -277,9 +277,19 @@ def main(argv: list[str] | None = None) -> int:
         )
     # Before anything saved is taken up: a second worker started by mistake
     # stops here, as the port is taken.
-    server = WorkerServer(
-        (bind, port), token=pairing.TokenFile(found.token_path), jobs=jobs, tls=tls
-    )
+    try:
+        server = WorkerServer(
+            (bind, port), token=pairing.TokenFile(found.token_path), jobs=jobs, tls=tls
+        )
+    except OSError as exc:
+        log.error(
+            "Cannot listen on %s:%s: %s. Check WLIB_WORKER_BIND and"
+            + " WLIB_WORKER_PORT, and that no other worker is running.",
+            bind,
+            port,
+            exc,
+        )
+        return 2
     swept = jobs.sweep_trash()
     if swept:
         log.info("Deleting %s trash folders left from before", swept)

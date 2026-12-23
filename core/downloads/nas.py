@@ -259,7 +259,11 @@ class NasWorker:
                 work()
             except Exception as exc:
                 with self._lock:
-                    self._sending[job.id] = str(exc) or type(exc).__name__
+                    wanted = job.id in self._sending
+                    if wanted:
+                        self._sending[job.id] = str(exc) or type(exc).__name__
+                if not wanted:  # Removed here; the worker may have it even so.
+                    _ = self._act(job.id, "remove")
 
         with self._lock:
             self._sending[job.id] = ""

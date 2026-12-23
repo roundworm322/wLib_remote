@@ -392,6 +392,8 @@ def test_a_windows_path_in_a_mod_list_leaves_the_folder(monkeypatch):
     assert [gm._leaves_folder(n) for n in names] == [os.name == "nt"] * 2 + [False]
     monkeypatch.setattr(os, "sep", "\\")
     assert [gm._leaves_folder(n) for n in names] == [True, True, False]
+    # Any other colon is a name a Linux device gave a file.
+    assert not gm._leaves_folder("game/Part 2: The End.rpy")
 
 
 def test_a_mod_on_this_devices_disk_is_sent_though_the_path_is_the_nas_s(
@@ -493,3 +495,32 @@ def test_a_game_and_a_mod_reached_through_a_link_go_to_the_nas(nas, tmp_path):
     staged = ops.stage_archive(linked, archive)
     assert ops.detect_mod_root(linked, staged).best is not None
     assert jobs.ops == ["hash", "stage", "detect"]
+
+
+def test_a_cancel_does_not_wait_for_a_nas_that_is_away(nas, tmp_path, monkeypatch):
+    monkeypatch.setattr(remote_mods, "RETRY_SECONDS", 0.01)
+    _api, library, jobs = nas
+    _game_id, root = _install(library)
+    client, cancel = _client(jobs), threading.Event()
+
+    def away(_body):
+        cancel.set()
+        raise WorkerError("gone", "unreachable")
+
+    monkeypatch.setattr(client, "start_mods", away)
+    with pytest.raises(remote_mods.LostWorker):
+        _ = remote_mods._run(client, root, "hash", cancel=cancel)
+
+
+def test_an_archive_still_being_copied_is_kept(nas):
+    _api, library, jobs = nas
+    _game_id, root = _install(library)
+    staging = os.path.join(root, ".wlib-mods", "staging")
+    old = time.time() - 7200
+    copying, left = "a" * 32, "b" * 32
+    for name in (copying, left):
+        _write(staging, f"{name}/mod.zip", "x")
+        os.utime(os.path.join(staging, name), (old, old))
+    os.utime(os.path.join(staging, left, "mod.zip"), (old, old))
+    _ = _op(_client(jobs), root, "tidy", {"keep": [], "session": "other"})
+    assert os.listdir(staging) == [copying]

@@ -7,7 +7,7 @@ link or connection code:
     paths       <library>/…, <inbox>/…, <downloads>/…, <state>/…, <path>
                 (a game's folder or archive name says what is in the library)
     addresses   <ip> (loopback and 0.0.0.0 stay: they explain setup errors)
-    host names  <host> (WLIB_WORKER_NAME, the host of WLIB_WORKER_ADDRESS)
+    host name   <host> (the one in WLIB_WORKER_ADDRESS)
     links       their site only: https://mega.nz/<…> (a link can hold a key)
     the code    not logged at all: `python -m worker code` prints it
 
@@ -30,7 +30,7 @@ import sys
 from collections.abc import Mapping
 from typing import override
 
-from worker.common import configured_folders
+from worker.common import configured_folders, given_address
 
 
 _ELLIPSIS = "…"
@@ -105,27 +105,18 @@ class Redactor:
         if self._data:
             roots = "|".join(re.escape(folder) for folder, _ in self._data)
             self._data_pattern = re.compile(rf"(?<![\w./-])({roots})(?![\w.-]){_TAIL}")
-        hosts: set[str] = set()
-        for name in ("WLIB_WORKER_NAME", "WLIB_WORKER_ADDRESS"):
-            host = (environ.get(name) or "").strip().split("://", 1)[-1]
-            host = host.split("/", 1)[0]
-            if host.count(":") == 1:
-                host = host.split(":", 1)[0]
-            if host and host.lower() != "localhost":
-                try:
-                    _ = ipaddress.ip_address(host.strip("[]"))
-                except ValueError:
-                    hosts.add(host)
-        self._hosts: re.Pattern[str] | None = (
-            re.compile(
-                r"(?<![\w.-])("
-                + "|".join(re.escape(h) for h in sorted(hosts, key=len, reverse=True))
-                + r")(?![\w-])",
-                re.IGNORECASE,
+        host, _port = given_address(environ)
+        self._host: re.Pattern[str] | None = None
+        # An IP address is found by its form.
+        if (
+            host
+            and host.lower() != "localhost"
+            and not host.startswith("[")
+            and not _IPV4.fullmatch(host)
+        ):
+            self._host = re.compile(
+                rf"(?<![\w.-]){re.escape(host)}(?![\w-])", re.IGNORECASE
             )
-            if hosts
-            else None
-        )
 
     def path(self, path: str) -> str:
         """An absolute path as the log may show it."""
@@ -178,8 +169,8 @@ class Redactor:
                 text,
             )
         text = _HOME.sub(r"\1/<user>", text)
-        if self._hosts is not None:
-            text = self._hosts.sub("<host>", text)
+        if self._host is not None:
+            text = self._host.sub("<host>", text)
         return _IPV4.sub(lambda m: _ip(m[0]), text)
 
 

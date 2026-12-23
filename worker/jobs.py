@@ -791,6 +791,8 @@ class JobManager:
         for record in saved:
             if self._waits(record):
                 complete = False
+                # Nothing else may change its game's files meanwhile.
+                self._hold_again(str(record.get("id") or ""), record)
             else:
                 self._resume(record, real)
         return complete
@@ -822,8 +824,12 @@ class JobManager:
         job.result = protocol.as_dict(record.get("result"))
         job.error = protocol.as_dict(record.get("error"))
         job.ended = _number(record.get("ended"), 0.0)
-        # Restarts do not make an abandoned install look fresh.
-        job.seen = _number(record.get("seen"), self._clock())
+        # Restarts do not make an abandoned install look fresh, but its app
+        # gets an hour: it could not reach a worker that was off.
+        now = self._clock()
+        job.seen = max(
+            _number(record.get("seen"), now), now - PLACED_WAIT_SECONDS + 3600
+        )
         job.upload = str(record.get("upload") or "")
         job.body = protocol.as_dict(record.get("body")) or {}
         job.action = str(record.get("action") or "")
@@ -892,10 +898,14 @@ class JobManager:
         if job.upload:
             job.heartbeat = StagingHeartbeat(job.upload)
         self.downloads.install_started(placed.archive_path)
+        self._hold_again(job.id, record)
+        return placed
+
+    def _hold_again(self, job_id: str, record: Mapping[str, object]) -> None:
+        """Claim what the saved job held; another job cannot have it."""
         held = cast(list[object], record.get("claims") or [[], []])
         paths, names = map(protocol.str_list, held)
-        self.claims.claim(job.id, paths, names, force=True)
-        return placed
+        self.claims.claim(job_id, paths, names, force=True)
 
     def _resume_placed(self, job: Job, record: Mapping[str, object]) -> None:
         _ = self._reattach(job, record)

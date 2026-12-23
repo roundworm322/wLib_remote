@@ -14,19 +14,20 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from core.archive_install import (
     ArchiveInstallError,
     PlacedInstall,
     RecordedInstall,
+    defer_remove_tree,
     install_result,
 )
 from core.remote import connection as remote_connection
 from core.remote import installs as remote_installs
 from core.remote import settings as remote_settings
 from core.remote import pending, protocol
-from core.remote.protocol import WorkerError
+from core.remote.protocol import WorkerError, as_dict
 
 _log = logging.getLogger("wlib.remote")
 
@@ -115,7 +116,9 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
         status = client.status(entry.job)
     except WorkerError as exc:
         if exc.code != protocol.CODE_NOT_FOUND:
-            _note(entry.job, {**progress(entry.job), "waiting": True})
+            # A NAS that is away is what "waiting" says; a refusal has a reason.
+            away = exc.code == protocol.CODE_UNREACHABLE
+            _wait(entry, "" if away else str(exc))
             return False
         pending.remove(entry.job)
         if entry.phase == pending.PHASE_RECORDED:
@@ -161,13 +164,7 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
             _failed(entry, str(status.get("error") or "The install did not finish."))
         return False
     if entry.cancelled and entry.phase == pending.PHASE_PLACING:
-        # The cancel came too late to stop it; nothing is recorded yet.
-        try:
-            _ = client.undo(entry.job, False, "", None)
-        except WorkerError as exc:
-            _log.info("Could not undo %s yet: %s", entry.title, exc)
-        else:
-            pending.remove(entry.job)
+        _undo_placed(client, entry, as_dict(status.get("result")) or {})
         return False
     try:
         result = remote_installs.complete_install(
@@ -175,10 +172,7 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
         )
     except remote_installs.RetryLater as exc:
         _log.info("%s waits: %s", entry.title, exc)
-        _note(
-            entry.job,
-            {**progress(entry.job), "waiting": True, "reason": str(exc)},
-        )
+        _wait(entry, str(exc))
         return False
     except ArchiveInstallError as exc:
         _failed(entry, str(exc))
@@ -189,6 +183,31 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
         return False
     _installed(entry, result)
     return False
+
+
+def _wait(entry: pending.PendingInstall, reason: str) -> None:
+    _note(entry.job, {**progress(entry.job), "waiting": True, "reason": reason})
+
+
+def _undo_placed(
+    client: remote_connection.WorkerClient,
+    entry: pending.PendingInstall,
+    result: Mapping[str, object],
+) -> None:
+    """The cancel came too late to stop it; nothing is recorded yet. Undo it and
+    delete the new version, whose folder would refuse the next install."""
+    placed = PlacedInstall.from_json(result)
+    try:
+        new = client.undo(entry.job, False, "", None) or placed.destination
+    except WorkerError as exc:
+        _log.info("Could not undo %s yet: %s", entry.title, exc)
+        return
+    pending.remove(entry.job)
+    # A torrent's folder was moved there, not copied: it is the download.
+    if placed.source_kind == "folder" or not defer_remove_tree(
+        new, placed.library_folder
+    ):
+        _failed(entry, f"It was cancelled, but its files stay in {new}.")
 
 
 def _cleaned_up_or_not(entry: pending.PendingInstall) -> None:

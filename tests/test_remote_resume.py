@@ -554,12 +554,15 @@ def test_a_restart_keeps_the_time_the_app_was_last_seen(lib, inbox):
         }
     )
     _ = _wait_state(jobs, job.id, {protocol.STATE_PLACED})
-    now[0] += worker_jobs.PLACED_WAIT_SECONDS - 10
+    now[0] += worker_jobs.PLACED_WAIT_SECONDS * 2
     again = JobManager(
         WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]), clock=lambda: now[0]
     )
     again.load()
-    now[0] += 20
+    # Its app, which could not reach a worker that was off, gets an hour.
+    again.expire()
+    assert again._jobs[job.id].state == protocol.STATE_PLACED
+    now[0] += 3601
     again.expire()
     deadline = time.monotonic() + 10
     while again.status(job.id)["state"] not in protocol.ENDED_STATES:
@@ -934,3 +937,97 @@ def test_an_older_list_keeps_the_originals_it_did_not_delete():
     kept = pending.PendingInstall.from_json(old)
     deleted = pending.PendingInstall.from_json({**old, "delete_originals": True})
     assert kept.originals == [] and deleted.originals == ["/x/g.zip"]
+
+
+@pytest.fixture
+def placed(lib, inbox, worker, monkeypatch):
+    """Start an install, lose the worker, cancel, and let it place the files:
+    the entry the resume finds."""
+
+    def start(**options):
+        client = _Flaky(f"http://127.0.0.1:{worker.server_address[1]}", TOKEN)
+        client.away.set()
+        monkeypatch.setattr(remote_installs, "LOST_WORKER_SECONDS", 0.0)
+        cancel = threading.Event()
+        real = client.start_place
+
+        def start_place(body):
+            real(body)
+            cancel.set()
+
+        client.start_place = start_place
+        client.cancel = lambda _job: (_ for _ in ()).throw(
+            WorkerError("away", protocol.CODE_UNREACHABLE)
+        )
+        with pytest.raises(InstallContinues):
+            _ = install_archive_remote(
+                client,
+                _zip(inbox / "g.zip"),
+                library_folder=str(lib),
+                pattern="{title}",
+                title="Game",
+                cancel=cancel,
+                sleep=_no_sleep,
+                **options,
+            )
+        (entry,) = pending.entries()
+        assert entry.cancelled
+        _ = _wait_state(worker.jobs, entry.job, {protocol.STATE_PLACED})
+        assert _names(lib) == ["Game"]
+        return entry
+
+    return start
+
+
+def test_a_late_cancel_leaves_no_new_version_behind(lib, worker, monkeypatch, placed):
+    monkeypatch.setattr(resume, "on_failed", lambda *_: pytest.fail("reported"))
+    entry = placed()
+    assert resume.step(_client(worker), entry) is False
+    assert _wait_names(lib, []) == [] and pending.entries() == []
+    assert database.get_all_games() == []
+
+
+def test_a_late_cancel_says_when_the_files_stay(lib, worker, monkeypatch, placed):
+    said = []
+    monkeypatch.setattr(resume, "on_failed", lambda _e, message: said.append(message))
+    monkeypatch.setattr(resume, "defer_remove_tree", lambda *_: False)
+    assert resume.step(_client(worker), placed()) is False
+    assert len(said) == 1 and str(lib / "Game") in said[0]
+    assert _names(lib) == ["Game"] and pending.entries() == []
+
+
+def test_a_waiting_install_says_why_only_while_it_is_so():
+    entry = _pending()
+    _ = resume.step(_Answers(WorkerError("wrong token", "worker_unauthorized")), entry)
+    assert resume.progress(entry.job)["reason"] == "wrong token"
+    away = WorkerError("timed out", protocol.CODE_UNREACHABLE)
+    _ = resume.step(_Answers(away), entry)
+    assert resume.progress(entry.job)["reason"] == ""
+    assert resume.progress(entry.job)["waiting"] is True
+
+
+def test_an_archive_that_cannot_install_is_not_copied(
+    tmp_path, lib, worker, monkeypatch
+):
+    monkeypatch.setattr(upload, "copy_archive", lambda *_a, **_k: pytest.fail("copied"))
+    archive = _zip(tmp_path / "g.zip")
+
+    def install(**options):
+        return install_archive_remote(
+            _client(worker),
+            archive,
+            library_folder=str(lib),
+            pattern="{title}",
+            title="Game",
+            **options,
+        )
+
+    (lib / "Game").mkdir()
+    with pytest.raises(ArchiveInstallError, match="already exists"):
+        _ = install()
+    (lib / "Game").rmdir()
+    data = bytearray(Path(archive).read_bytes())
+    data[data.index(b"PK\x01\x02") + 8] |= 1  # marked as encrypted
+    Path(archive).write_bytes(data)
+    with pytest.raises(ai.ArchivePasswordRequired):
+        _ = install()

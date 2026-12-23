@@ -124,7 +124,8 @@ def _run(
                 raise ModError(str(exc)) from exc
             now = time.monotonic()
             failing_since = failing_since or now
-            if restarted or now - failing_since > LOST_SECONDS:
+            gave_up = cancel is not None and cancel.is_set()
+            if restarted or gave_up or now - failing_since > LOST_SECONDS:
                 remote_settings.forget_hello()
                 raise LostWorker(
                     f"Lost the remote worker: {exc} An unfinished change is "

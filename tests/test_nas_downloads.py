@@ -883,6 +883,28 @@ def test_a_row_removed_while_it_is_handed_over_does_not_stay_there(nas, monkeypa
     assert device.rows() == []
 
 
+def test_a_row_removed_while_its_hand_over_loses_the_answer(nas, monkeypatch):
+    device = Device(nas)
+    entered, go = threading.Event(), threading.Event()
+    real = WorkerClient.submit_download
+
+    def lost(self, body):
+        _ = real(self, body)
+        entered.set()
+        assert go.wait(5)
+        raise WorkerError("timed out", "unreachable")
+
+    monkeypatch.setattr(WorkerClient, "submit_download", lost)
+    job = device.add()
+    device.until(entered.is_set)
+    assert device.queue.remove(job.id)
+    go.set()
+    end = time.monotonic() + 10
+    while nas.all():
+        assert time.monotonic() < end
+        time.sleep(0.02)
+
+
 def test_retry_after_a_failed_hand_over_of_a_sent_row_goes_on(nas):
     nas.host.hold_at = 100_000
     device = Device(nas)

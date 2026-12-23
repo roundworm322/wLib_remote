@@ -11,7 +11,9 @@ const props = defineProps<{ queue: DownloadQueueSummary; jobs: DownloadQueueJob[
 const WIDTH = 300;
 const HEIGHT = 48;
 const history = computed(() => props.queue.history ?? []);
-const running = computed(() => props.jobs.some((job) => job.state === 'running'));
+const running = computed(() => props.jobs.some((job) => job.state === 'running' && !job.on_nas));
+// The NAS downloads with its own network: not part of this device's speed.
+const onNas = computed(() => props.jobs.some((job) => job.state === 'running' && job.on_nas));
 const points = computed(() => chartPoints(history.value, WIDTH, HEIGHT));
 const area = computed(() => points.value ? `0,${HEIGHT} ${points.value} ${WIDTH},${HEIGHT}` : '');
 const summary = computed(() => chartSummary(history.value));
@@ -26,7 +28,7 @@ const limit = computed(() => props.queue.settings.download_limit_kib);
   <section class="summary" aria-labelledby="speed-heading" data-testid="speed-summary">
     <div class="flex flex-wrap items-baseline gap-x-6 gap-y-1">
       <h3 id="speed-heading" class="sr-only">Download speed</h3>
-      <p v-if="!running && queue.speed <= 0" class="text-sm" style="color: var(--text-secondary)" data-testid="speed-idle">Nothing is downloading.</p>
+      <p v-if="!running && queue.speed <= 0" class="text-sm" style="color: var(--text-secondary)" data-testid="speed-idle">Nothing is downloading{{ onNas ? ' on this device' : '' }}.</p>
       <template v-else>
         <p class="text-2xl font-bold font-mono" style="color: var(--text-primary)">{{ formatSpeed(queue.speed) }}</p>
         <p class="text-xs" style="color: var(--text-muted)">Peak {{ formatSpeed(queue.peak) }}</p>

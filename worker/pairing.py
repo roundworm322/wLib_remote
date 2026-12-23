@@ -34,6 +34,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from core.remote import protocol
+from worker.common import given_address
 
 TOKEN_NAME = "token"
 TLS_NAME = "tls.pem"
@@ -203,20 +204,9 @@ class TokenFile:
             return self._token
 
 
-def _given(environ: Mapping[str, str]) -> tuple[str, str]:
-    """(host, port) of WLIB_WORKER_ADDRESS, each "" when it has none; an IPv6
-    address in brackets."""
-    text = (environ.get("WLIB_WORKER_ADDRESS") or "").strip()
-    text = text.split("://", 1)[-1].split("/", 1)[0]
-    if text.count(":") > 1 and not text.startswith("["):
-        return f"[{text}]", ""
-    host, port = re.fullmatch(r"(.*?)(?::(\d+))?", text, re.S).groups("")  # pyright: ignore[reportOptionalMemberAccess]
-    return host, port
-
-
 def address_problem(environ: Mapping[str, str]) -> str:
     """Why the address for the code is unusable or limited, or ""."""
-    host, _port = _given(environ)
+    host, _port = given_address(environ)
     if host in _UNSPECIFIED:
         return (
             f"WLIB_WORKER_ADDRESS is {host}, which means every address of this"
@@ -242,7 +232,7 @@ def address(environ: Mapping[str, str]) -> str:
     """The address devices reach the worker at, for the connection code:
     WLIB_WORKER_ADDRESS, else the address it listens on when that is one
     LAN address; "" when unknown or when it is 0.0.0.0."""
-    host, port = _given(environ)
+    host, port = given_address(environ)
     if host in _UNSPECIFIED:
         return ""
     if not host:
