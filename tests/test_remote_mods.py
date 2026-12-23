@@ -527,6 +527,24 @@ def test_an_archive_still_being_copied_is_kept(nas):
     assert os.listdir(staging) == [copying]
 
 
+@pytest.mark.skipif(os.sep != "/", reason="makes links")
+def test_a_mod_the_worker_would_refuse_is_copied_to_it(nas, tmp_path):
+    api, library, _jobs = nas
+    game_id, _root = _install(library)
+    inbox = tmp_path / "inbox"
+    outside = tmp_path / "outside.zip"
+    with zipfile.ZipFile(outside, "w") as bundle:
+        bundle.writestr("game/link.rpy", "linked")
+    (inbox / "link.zip").symlink_to(outside)
+    _write(str(tmp_path / "folder"), "game/folder.rpy", "linked")
+    (inbox / "link").symlink_to(tmp_path / "folder")
+    for kind, name in (("file", "link.zip"), ("folder", "link")):
+        options = {"kind": kind, "path": str(inbox / name)}
+        assert api.inspect_mod_source(game_id, options)["success"]
+        found = _wait(api, game_id)
+        assert found["success"], (name, found)
+
+
 def test_a_vanishing_staging_folder_keeps_the_previews_of_others(nas, monkeypatch):
     _api, library, jobs = nas
     _game_id, root = _install(library)

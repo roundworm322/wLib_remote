@@ -76,6 +76,8 @@ def test_names_the_apps_code_logs_are_left_out():
 
     line = text("wlib.archive", "Renamed %d in %s: %s", 2, "Game.zip", "G/a:b -> G/a_b")
     assert line == "Renamed 2 in <name>: <name>"
+    for name in ("Secret Game.7z", "Secret Game.7z.001", "Secret Game.zip.001"):
+        assert text("wlib.archive", "No room for %s", name) == "No room for <name>"
     assert text("core.game_mods", "%s with 7-Zip %s", "x.rpy", "21.06") == (
         "<name> with 7-Zip 21.06"
     )

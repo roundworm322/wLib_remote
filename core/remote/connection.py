@@ -176,7 +176,8 @@ class WorkerClient:
                 payload = _json_object(exc.read())
             except (OSError, http.client.HTTPException):
                 payload = {}
-            message = str(payload.get("error") or f"HTTP {exc.code}")
+            said = shares.from_worker(payload.get("error"), self.shares)
+            message = str(said or f"HTTP {exc.code}")
             code = str(payload.get("error_code") or "")
             if not code and exc.code in (502, 503, 504):
                 # A reverse proxy's answer while the worker behind it is away.

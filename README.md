@@ -33,14 +33,14 @@ Without a worker set up, nothing changes: everything works as in wLib.
 - **Downloads on the NAS.** Pixeldrain, MEGA, Buzzheavier and RPDL torrents can download straight onto the NAS, while your device sleeps or is off, and torrents seed there.
 - **Mods without the wait.** Turning a mod on or off renames its files on the NAS instead of over the network.
 - **Set up with one code.** Fill in four values, start the container, and paste the connection code it logs into wLib. The worker makes its own token and https certificate.
-- **Measured.** With the library on NFS between two emulated machines, installs, updates and moves returned 2.5–4.5× sooner than in wLib alone, and the deletes wLib leaves for the background finished 5–12× sooner. Only an archive copied from the device still crosses the network. The [benchmarks](docs/remote-worker-benchmarks.md) give the setup and its limits.
+- **Measured.** With the library on NFS between two emulated machines, installs, updates and moves returned 2.5–4.5× sooner than in wLib alone, and the deletes wLib leaves for the background finished 5–12× sooner. Only an archive copied from the device still crosses the network. The [benchmarks](docs/remote-worker-benchmarks.md), taken before wLib 2.0.0, give the setup and its limits.
 - **Safe when the NAS is away.** Work outside the NAS's folders never waits for it, and an install that loses the NAS finishes by itself when it comes back.
 
 ## Quick start
 
 You need a NAS or home server that holds the game library, shares it with your devices over NFS or SMB, and runs Docker.
 
-**1. The app.** Download wLib with the remote worker from the [Releases](https://github.com/roundworm322/wLib_remote/releases) page, in the same formats as wLib: AppImage, deb, rpm, Flatpak or tar.gz for Linux, MSI or portable ZIP for Windows. It replaces wLib and keeps its library; without a worker it works exactly like wLib. Add the library share as a library folder (**Settings > Library**).
+**1. The app.** Download wLib with the remote worker from the [Releases](https://github.com/roundworm322/wLib_remote/releases) page, in the same formats as wLib: AppImage, deb, rpm, Flatpak or tar.gz for Linux, MSI or portable ZIP for Windows. It replaces wLib and keeps its library (on Windows, uninstall a wLib of the same version first); without a worker it works exactly like wLib, less sync through Google Drive. Add the library share as a library folder (**Settings > Library**).
 
 **2. The worker.** On the NAS, in a new folder:
 
@@ -100,7 +100,7 @@ Two changes help on any device, with or without a NAS:
 
 ## How it relates to wLib
 
-This repository follows [kirin-3/wLib](https://github.com/kirin-3/wLib) and is meant to be offered back to it. All of wLib's features are here, unchanged: the library, Discover, updates and downloads, saves, mods and tools, launching through Wine or Proton, the Steam Deck mode, and sync. [wLib's own README](https://github.com/kirin-3/wLib#readme) and [user guide](https://github.com/kirin-3/wLib/wiki) describe them.
+This repository follows [kirin-3/wLib](https://github.com/kirin-3/wLib) and is meant to be offered back to it. All of wLib's features are here, unchanged: the library, Discover, updates and downloads, saves, mods and tools, launching through Wine or Proton, the Steam Deck mode, and sync, except through Google Drive: that needs a key only wLib's own builds have, so use a folder or Dropbox. [wLib's own README](https://github.com/kirin-3/wLib#readme) and [user guide](https://github.com/kirin-3/wLib/wiki) describe them.
 
 - The worker joins wLib's code at a few hooks, and a device without a worker runs wLib's own code paths ([where it joins](docs/remote-worker.md#where-it-joins-wlibs-own-code)).
 - The app and the worker only need to speak the same protocol version; any wLib version that does works with any worker.

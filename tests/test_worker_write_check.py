@@ -62,6 +62,7 @@ def test_records_of_an_earlier_uid_are_named(tmp_path, monkeypatch):
     ]
 
 
+@pytest.mark.skipif(os.sep != "/", reason="the worker runs on Linux only")
 @pytest.mark.parametrize("name", ["FOLDERS", "INBOX", "DOWNLOADS"])
 def test_the_whole_disk_is_never_served(name, tmp_path, monkeypatch, caplog):
     from worker import main

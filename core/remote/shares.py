@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -111,11 +112,21 @@ def to_worker(value: object, pairs: Pairs, sep: str = os.sep) -> object:
 
 
 def from_worker(value: object, pairs: Pairs, sep: str = os.sep) -> object:
-    """The worker's paths in `value` as this device names them."""
+    """The worker's paths in `value` as this device names them, also those
+    inside a message."""
     if all(here == there for here, there in pairs):
         return value
     back = _longest_first((there, here) for here, there in pairs)
-    return _translate(value, lambda path: _renamed(path, back, "/" + sep))
+    names = {there.rstrip("/"): here.rstrip(sep) for there, here in back}
+    within_text = re.compile(rf"(?<![\w/.])({'|'.join(map(re.escape, names))})(?=/)")
+
+    def rename(text: str) -> str:
+        found = _renamed(text, back, "/" + sep)
+        if found is None:
+            found = within_text.sub(lambda match: names[match[1]], text)
+        return found
+
+    return _translate(value, rename)
 
 
 # --- finding out -------------------------------------------------------------

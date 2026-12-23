@@ -333,18 +333,20 @@ async function startExtra(build: UpdateBuild, mirror: UpdateMirror, browser: boo
   if (!current || (extraStatus.value[buildKey(build)] ?? IDLE_ROW).state === 'busy') return;
   const session = pickerSession;
   setExtraStatus(build, {state: 'busy'});
-  // The NAS as chosen, where it can take this file; else as the setting says.
-  const modsOnNas = nas.value?.mods === true && nasCanDownload(nas.value, {torrent: false, host: mirror.host});
-  const chosen = nasChoice.value === true && !modsOnNas ? null : nasChoice.value;
-  const waits = !(modsOnNas && (chosen ?? nas.value?.default === true));
+  // On the NAS only where it can take this file, as chosen or as the setting says.
+  const there = nas.value?.mods === true
+    && nasCanDownload(nas.value, {torrent: false, host: mirror.host})
+    && (nasChoice.value ?? nas.value.default === true);
+  // Until the worker answered, the backend applies the saved default.
+  const place = nas.value ? there : null;
   const status = await settleExtraStart(browser
     ? api.openModDownloadInBrowser(current.id, mirror.link_id)
-    : api.startModDownload(current.id, mirror.link_id, null, chosen));
+    : api.startModDownload(current.id, mirror.link_id, null, place));
   if (status.state === 'added') {
     downloads.refresh();
     const message = browser
       ? `wLib will look for the mod ${build.label} for ${current.title} when you return.`
-      : addedNotice(current.title, waits && !!downloads.queue.value?.settings?.download_pause_while_playing && downloads.runningGames.value.includes(current.id));
+      : addedNotice(current.title, !there && !!downloads.queue.value?.settings?.download_pause_while_playing && downloads.runningGames.value.includes(current.id));
     notify(message, 'success', '', {label: 'Open Downloads', run: () => { void router.push('/downloads'); }});
   }
   if (session === pickerSession) setExtraStatus(build, status);

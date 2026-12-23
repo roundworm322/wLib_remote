@@ -39,9 +39,10 @@ _MAGNET = re.compile(r"""magnet:\?[^\s"'<>]*""", re.IGNORECASE)
 _URL = re.compile(r"""\b((?:https?|wss?|ftp)://[^\s/"'<>?#]+)([^\s"'<>]*)""", re.I)
 _QUOTED = re.compile(r"""(['"])(/(?:(?!\1)[^\n])*)\1""")
 # A file name or relative path among the arguments of a log call.
-_NAME = re.compile(r"[\\/]|\.[A-Za-z]\w{0,4}$")
+_SUFFIX = r"\.(?:7z|[A-Za-z]\w{0,4})"
+_NAME = re.compile(rf"[\\/]|{_SUFFIX}(?:\.\d{{3}})?$", re.I)
 # The same inside a longer text, once its absolute paths became labels.
-_NAMED = re.compile(r"[\\/]|\.[A-Za-z]\w{0,4}\b")
+_NAMED = re.compile(rf"[\\/]|{_SUFFIX}\b", re.I)
 _LABEL = re.compile(r"<[^<>]*>(?:/[^\s'\"]*)?")
 _HOME = re.compile(r"(?<![\w./-])(/home|/Users)/[^/\s'\"]+")
 _IPV4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])")

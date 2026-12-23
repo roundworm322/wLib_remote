@@ -181,6 +181,39 @@ def test_a_mounted_nas_download_is_known_as_one(config, inbox_dir, request):
         database.update_settings({remote_settings.SETTING_ENABLED: "false"})
 
 
+def test_the_workers_tools_extract_what_it_installs(
+    worker, lib, inbox_dir, tmp_path, monkeypatch
+):
+    """This device needs no 7-Zip for an install on the NAS."""
+    import core.archive_install as ai
+    from core.api import Api
+
+    archive = tmp_path / "Alpha-1.0.7z"
+    archive.write_bytes(b"7z\xbc\xaf\x27\x1c")
+    monkeypatch.setattr(
+        ai, "detect_archive_tool", lambda *_a, **_k: (None, "Install 7-Zip")
+    )
+    local = tmp_path / "local"
+    local.mkdir()
+    _use_worker(worker, inbox_dir.parent)
+    client = remote_settings.configured_client()
+    assert client is not None
+    _ = remote_settings.hello(client)
+    api = Api()
+
+    def tool_error(folder):
+        facts = api.inspect_archive(str(archive), None, None, str(folder))
+        assert facts["success"] is True, facts
+        return facts["tool_error"]
+
+    try:
+        assert tool_error(lib) == ""
+        assert tool_error(local) == "Install 7-Zip"
+    finally:
+        database.update_settings({remote_settings.SETTING_ENABLED: "false"})
+    assert tool_error(lib) == "Install 7-Zip"
+
+
 def _use_worker(server, lib):
     from core.api_mixins.base import (
         SOURCE_TAGS_MERGED_ONCE_SETTING,

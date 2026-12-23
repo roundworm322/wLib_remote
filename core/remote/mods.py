@@ -223,6 +223,9 @@ def _readable(root: str, path: str) -> bool:
     known = remote_settings.known_folders()
     return (
         known is not None
+        # The worker takes neither: such a mod is copied to it.
+        and path == path.strip()
+        and not os.path.islink(path)
         and remote_settings.lexically_within(path, known[1])
         and not on_own_disk(path, root)
     )

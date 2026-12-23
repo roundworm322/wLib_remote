@@ -1,6 +1,6 @@
 # Remote worker benchmarks
 
-How long the common library actions take with the game library on an NFS share, in wLib as it is (vanilla, upstream `af3498e`) and with the remote worker (fork, `039b689`). The two machines are emulated, so the numbers show how the two compare, not how fast either is on real hardware: read [Limitations](#limitations) before quoting them.
+How long the common library actions take with the game library on an NFS share, in wLib as it is (vanilla, upstream `af3498e`) and with the remote worker (fork, `039b689`). Both builds are from before wLib 2.0.0, which was not measured again. The two machines are emulated, so the numbers show how the two compare, not how fast either is on real hardware: read [Limitations](#limitations) before quoting them.
 
 ## Results
 
@@ -108,4 +108,4 @@ Both variants were slower than in the main runs: the host had just restarted, it
 - **Moves** were measured only between two disks; on one filesystem the worker's move would be a rename.
 - **Noise.** The host ran both machines and was almost fully used. The first vanilla run was the slowest in several steps (row 1: 74 s against 55–59 s), probably cold host caches; the medians barely move. The fork's ranges are narrow.
 - **Not measured**: adding a mod, SMB, Windows devices, several devices at once, archives other than zip, and downloads.
-- **Builds.** The fork commit measured, `039b689`, predates later changes on this branch: refactors, renames, settings and wording, none of which change what these actions do on the NAS or over the network.
+- **Builds.** The fork commit measured, `039b689`, and the wLib it is compared with are based on wLib 1.3.0. Since then wLib 2.0.0 changed how it installs and extracts, and the worker had many fixes, so the numbers of a 2.0.0 build differ.

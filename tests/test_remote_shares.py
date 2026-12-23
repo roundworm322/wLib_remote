@@ -286,3 +286,15 @@ def test_a_home_path_is_this_devices_home(monkeypatch):
         "title": "~A~",
         "password": "~/games",
     }
+
+
+def test_a_path_inside_a_message_is_this_devices():
+    pairs = (("/mnt/games", "/library"), ("/mnt/two", "/library2"))
+    answer = {
+        "reason": "Previous contents kept at /library/A.wlib-old-1.",
+        "error": "In /library2/B: is in use by /library/C; not a/library/D, /library3/E",
+    }
+    assert shares.from_worker(answer, pairs) == {
+        "reason": "Previous contents kept at /mnt/games/A.wlib-old-1.",
+        "error": "In /mnt/two/B: is in use by /mnt/games/C; not a/library/D, /library3/E",
+    }

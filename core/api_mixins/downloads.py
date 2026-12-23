@@ -1296,6 +1296,14 @@ class DownloadsMixin(ApiBase):
             _tool, tool_error = detect_archive_tool(
                 entry_path, library_folder=os.path.expanduser(library_folder)
             )
+            if tool_error:
+                from core.remote import settings as remote_settings
+
+                files = [old_exe, *(t["exe_path"] for t in own_targets)]
+                if remote_settings.set_up() and not remote_settings.outside_worker(
+                    readable=(), served=[library_folder, *filter(None, files)]
+                ):
+                    tool_error = None  # The worker extracts it, with its own tools.
         destination = ""
         if library_folder.strip() and title.strip():
             destination = build_destination(
