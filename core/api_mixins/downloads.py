@@ -688,7 +688,7 @@ class DownloadsMixin(ApiBase):
             return self._fetch_checked_rpdl_torrent(wanted_id)
 
         try:
-            nas = runs_on_worker(on_nas, "", torrent=True)
+            nas = runs_on_worker(on_nas, "", game_id=coerced_id, torrent=True)
         except WorkerError as exc:
             return {"success": False, "error": str(exc)}
         try:

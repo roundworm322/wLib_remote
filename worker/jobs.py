@@ -159,6 +159,7 @@ class Job:
 @dataclass
 class _PlaceRequest:
     archive_path: str
+    parts: Sequence[str]  # Every file of the archive.
     library_folder: str
     source_kind: str
     context: InstallContext
@@ -386,7 +387,7 @@ class JobManager:
         resolved = os.path.join(protocol.real(parent), name)
         if not os.path.isdir(resolved) or os.path.islink(resolved):
             raise JobError(f"{path} was not found.", protocol.CODE_NOT_FOUND, 404)
-        archive_install.delete_trash_here(resolved)
+        archive_install.start_trash_delete(resolved)
         return {"accepted": True}
 
     def sweep_trash(self) -> int:
@@ -440,8 +441,8 @@ class JobManager:
             raise refused(
                 "A part of this archive is not in a folder this worker can read."
             )
+        parts = volumes.parts if volumes is not None else [archive_path]
         if upload:
-            parts = volumes.parts if volumes is not None else [archive_path]
             _check_upload(upload, library_folder, source_kind, parts)
         context = InstallContext.from_json(mapping(body, "context"))
         self._check_context(context)
@@ -450,6 +451,7 @@ class JobManager:
         names = [f"{protocol.real(library_folder)}\0{title}"]
         return _PlaceRequest(
             archive_path=archive_path,
+            parts=parts,
             library_folder=library_folder,
             source_kind=source_kind,
             context=context,
@@ -467,7 +469,7 @@ class JobManager:
             job.heartbeat = StagingHeartbeat(job.upload)
         # Held until the install is over, so a torrent that stops seeding
         # meanwhile does not delete the files under it.
-        self.downloads.install_started(request.archive_path)
+        self.downloads.install_started(request.archive_path, request.parts)
 
         def run() -> None:
             try:
@@ -909,7 +911,7 @@ class JobManager:
         job.placed = placed
         if job.upload:
             job.heartbeat = StagingHeartbeat(job.upload)
-        self.downloads.install_started(placed.archive_path)
+        self.downloads.install_started(placed.archive_path, placed.archive_parts)
         self._hold_again(job.id, record)
         return placed
 

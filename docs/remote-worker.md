@@ -104,7 +104,7 @@ The route table is `ROUTES` in `worker/server.py`:
 | `POST /v1/moves/<id>/commit`, `/revert`, `/cancel`; `POST /v1/moves/discard` | Finish, undo or drop a move; remove a copy a crash left |
 | `GET`/`POST /v1/installed` | Where each device installed its games |
 | `GET /v1/inbox`, `POST /v1/inbox/inspect` | Archives in the inbox folders, and what the install dialog reads from one |
-| `GET`/`POST /v1/downloads`, `POST /v1/downloads/<id>/<action>` | Downloads the worker owns; pause, resume, remove, seed, stop_seeding |
+| `GET`/`POST /v1/downloads`, `POST /v1/downloads/<id>/<action>` | Downloads the worker owns; pause, resume, remove, installed, seed, stop_seeding |
 | `POST /v1/mods`, `GET /v1/mods/<id>`, `POST /v1/mods/<id>/cancel` | One mod operation in a game folder |
 
 ## Files on disk

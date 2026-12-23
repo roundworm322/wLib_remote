@@ -646,6 +646,51 @@ def test_nothing_is_sent_while_the_share_is_not_mounted_here(
     assert _names(here) == [] and pending.entries() == []
 
 
+def test_nothing_is_installed_here_while_the_nas_has_the_folder_locked(
+    tmp_path, lib, worker
+):
+    """Neither side has the library then: only the empty mount points."""
+    here = tmp_path / "mnt"
+    here.symlink_to(lib)
+    host, port = worker.server_address[:2]
+    database.update_settings(
+        {
+            "library_folder": str(here),
+            "remote_worker_enabled": "true",
+            "remote_worker_url": f"http://{host}:{port}",
+            "remote_worker_token": TOKEN,
+        }
+    )
+
+    def install(match):
+        client = remote_settings.configured_client()
+        assert client is not None
+        with pytest.raises(ArchiveInstallError, match=match):
+            _ = install_archive_remote(
+                client,
+                _zip(tmp_path / "g.zip"),
+                library_folder=str(here),
+                pattern="{title}",
+                title="Game",
+                sleep=_no_sleep,
+            )
+
+    try:
+        client = remote_settings.configured_client()
+        assert client is not None
+        _ = remote_settings.hello(client)
+        here.unlink()
+        here.mkdir()
+        lib.rename(tmp_path / "locked")
+        install("not available on the NAS")
+        # Also once the worker is off: that is still what it said last.
+        database.update_setting("remote_worker_url", "http://127.0.0.1:9")
+        install("could not be reached|not answer|unreachable")
+        assert _names(here) == []
+    finally:
+        database.update_setting("remote_worker_enabled", "false")
+
+
 def test_the_worker_refuses_a_bad_or_reused_job_id(lib, inbox):
     jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
     body = {

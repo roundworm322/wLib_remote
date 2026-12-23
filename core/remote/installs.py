@@ -39,6 +39,7 @@ from core.archive_install import (
 from core.remote import pending, protocol, upload
 from core.remote.connection import WorkerClient
 from core.remote.settings import (
+    away_folders,
     configured_client,
     hello,
     known_folders,
@@ -207,6 +208,17 @@ class InstallArgs(TypedDict, total=False):
     password: str
 
 
+def _install_here(archive_path: str, args: InstallArgs) -> dict[str, object]:
+    readable = (known_folders() or ([], []))[1]
+    if lexically_within(archive_path, readable) and not os.path.exists(archive_path):
+        raise ArchiveInstallError(
+            "This archive is only on the NAS, which cannot install into "
+            + f"{args['library_folder']}. Choose a library folder on the NAS, or "
+            + "download it on this device."
+        )
+    return install_archive(archive_path, **args)
+
+
 def install_archive_remote(
     client: WorkerClient,
     archive_path: str,
@@ -241,7 +253,7 @@ def install_archive_remote(
         needed = [archive_path] if source_kind == "folder" else []
         if outside_worker(readable=needed, served=[library_folder]):
             _log.info("Installing here: %s", exc)
-            return install_archive(archive_path, **args)
+            return _install_here(archive_path, args)
         raise ArchiveInstallError(str(exc)) from exc
     finally:
         client.timeout = timeout
@@ -256,6 +268,13 @@ def install_archive_remote(
         expected_destination=args.get("expected_destination", ""),
         keep_old=old_version == "keep",
     )
+    unavailable = str_list(info.get("unavailable_folders"))
+    if lexically_within(library_folder, away_folders(unavailable, client.shares)):
+        # Here it would go into the empty folder the share is mounted on.
+        raise ArchiveInstallError(
+            f"{library_folder} is not available on the NAS right now. Unlock or "
+            + "mount it there and try again."
+        )
     copy_parts = upload.parts_to_copy(
         info,
         archive_path=archive_path,
@@ -265,7 +284,7 @@ def install_archive_remote(
     )
     if copy_parts is None:
         _log.info("The remote worker does not serve these paths; installing here")
-        return install_archive(archive_path, **args)
+        return _install_here(archive_path, args)
     if lexically_within(library_folder, str_list(info.get("absent_folders"))):
         raise ArchiveInstallError(
             f"{library_folder} is not mounted on this device now. Connect to the "

@@ -7,6 +7,7 @@ import hashlib
 import logging
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -310,3 +311,16 @@ def test_stored_rar5_extracts_with_any_seven_zip(tmp_path):
     staging = tmp_path / "staging"
     _ = ai.extract_with_tool(tool, str(STORED), str(staging))
     _check_game(staging)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Debian's alternatives link")
+def test_unrar_free_is_no_unrar(monkeypatch, tmp_path):
+    tool = tmp_path / "unrar-free"
+    tool.write_text("")
+    (tmp_path / "unrar").symlink_to(tool)
+    _which(
+        monkeypatch,
+        {"unrar": str(tmp_path / "unrar"), "bsdtar": "/usr/bin/bsdtar"},
+    )
+    assert ai.detect_archive_tool("/g/game.rar") == ("/usr/bin/bsdtar", None)
+    assert any("rar" in gap for gap in ai.archive_support_gaps())

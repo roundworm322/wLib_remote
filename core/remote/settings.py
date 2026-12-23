@@ -252,10 +252,17 @@ def outside_worker(*, readable: Sequence[str], served: Sequence[str] = ()) -> bo
     known = known_folders()
     if known is None:
         return False
-    served_folders, readable_folders = known
+    away = away_folders(str_list(_remembered().get("away")), known_shares())
+    served_folders, readable_folders = ([*folders, *away] for folders in known)
     return not all(lexically_within(p, readable_folders) for p in readable) or not all(
         lexically_within(p, served_folders) for p in served
     )
+
+
+def away_folders(unavailable: Sequence[str], pairs: shares.Pairs) -> list[str]:
+    """The worker's library folders that are not there on the NAS now (a locked
+    share), less those that only share their path with one of this device's."""
+    return [here for here, _there in pairs if here in unavailable]
 
 
 # --- downloads -------------------------------------------------------------
@@ -271,35 +278,49 @@ def downloads_offered(info: Mapping[str, object]) -> dict[str, object]:
     }
 
 
-def download_choice() -> dict[str, object]:
+def _downloads_there(game_id: int | None) -> bool:
+    """Whether a download goes to the worker when the user does not choose.
+
+    Not for a game in a folder the worker does not serve (one not installed
+    yet goes into the default library folder): the worker cannot install it,
+    and its downloads folder need not be mounted here.
+    """
+    from core.database import get_game, get_setting
+
+    if (get_setting(SETTING_DOWNLOADS) or "true") != "true":
+        return False
+    game = get_game(game_id) if game_id is not None else None
+    place = str((game or {}).get("exe_path") or get_setting("library_folder") or "")
+    return not place or not outside_worker(readable=(), served=[place])
+
+
+def download_choice(game_id: int | None = None) -> dict[str, object]:
     """Whether a download can run on the worker, for the download picker.
 
     Asks the worker now (briefly); {"hosts": [], "torrents": False, ...} when
     none is set up or it does not answer, with the reason in "error".
     """
-    from core.database import get_setting
-
     nothing: dict[str, object] = {"folder": "", "hosts": [], "torrents": False}
     client = configured_client(timeout=5)
     if client is None:
         return {**nothing, "configured": False, "default": False, "error": ""}
-    default = (get_setting(SETTING_DOWNLOADS) or "true") == "true"
     try:
         offer, error = downloads_offered(hello(client)), ""
     except WorkerError as exc:
         offer, error = nothing, str(exc)
+    default = _downloads_there(game_id)
     return {**offer, "configured": True, "default": default, "error": error}
 
 
-def runs_on_worker(wanted: object, host: str, *, torrent: bool = False) -> bool:
-    """Where a new download runs: the user's choice, else the saved default.
+def runs_on_worker(
+    wanted: object, host: str, *, game_id: int | None = None, torrent: bool = False
+) -> bool:
+    """Where a new download runs: the user's choice, else the default.
 
     `wanted` True asks for the worker and raises WorkerError when it cannot
-    take this download; False is this device. Anything else follows the
-    setting, and only for what the worker offered when last reached.
+    take this download; False is this device. Anything else is the default for
+    the game, and only for what the worker offered when last reached.
     """
-    from core.database import get_setting
-
     if wanted is False or configured_client() is None:
         if wanted is True:
             raise WorkerError("No remote worker is set up.")
@@ -309,7 +330,7 @@ def runs_on_worker(wanted: object, host: str, *, torrent: bool = False) -> bool:
         if choice["error"]:
             raise WorkerError(str(choice["error"]))
     else:
-        if (get_setting(SETTING_DOWNLOADS) or "true") != "true":
+        if not _downloads_there(game_id):
             return False
         choice = _remembered_downloads()
     able = (

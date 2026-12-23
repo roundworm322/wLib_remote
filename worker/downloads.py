@@ -164,7 +164,8 @@ class Downloads:
         self._limit_kib: int = max(0, limit_kib)
         self._lock: threading.RLock = threading.RLock()
         self._jobs: dict[str, Download] = {}
-        self._open: set[str] = set()  # Archives an install reads now.
+        # The files an install reads now, by its archive.
+        self._open: dict[str, set[str]] = {}
         self._loaded: bool = False
         self._closing: bool = False
 
@@ -405,6 +406,8 @@ class Downloads:
     ) -> dict[str, object]:
         with self._lock:
             job = self._jobs.get(job_id)
+            if job is None and action == "installed":
+                return {"id": job_id, "state": "removed"}  # Installed here.
             if job is None:
                 raise JobError("No such download.", protocol.CODE_NOT_FOUND, 404)
             if job.engine == "torrent":
@@ -422,6 +425,8 @@ class Downloads:
                     _ = self._save(job)
             elif action == "remove":
                 self._remove_host(job, keep_partial=body.get("keep_partial") is True)
+            elif action == "installed":
+                self._forget(job)
             else:
                 raise JobError("Unknown action.", protocol.CODE_NOT_FOUND, 404)
             self._pump()
@@ -443,6 +448,10 @@ class Downloads:
                     protocol.CODE_WRONG_STATE,
                     409,
                 )
+        elif action == "installed":
+            folder = (engine.status_for(job.id) or {}).get("folder_path")
+            if folder:
+                self.install_ended(str(folder), installed=True)
         elif action == "remove":
             # An open question about seeding would keep the files for good.
             _ = engine.answer_seed(job.id, False)
@@ -465,7 +474,9 @@ class Downloads:
         if root is not None:
             if not busy and not keep_partial:
                 self._delete_part(job, root)
-            if job.archive and protocol.real(str(root / job.archive)) not in self._open:
+            with self._lock:
+                held = set[str]().union(*self._open.values())
+            if job.archive and protocol.real(str(root / job.archive)) not in held:
                 try:
                     (root / job.archive).unlink(missing_ok=True)
                 except OSError:
@@ -505,10 +516,12 @@ class Downloads:
     def seeding(self, path: str) -> bool:
         return self.torrents is not None and self.torrents.is_seeding_path(path)
 
-    def install_started(self, path: str) -> None:
+    def install_started(self, path: str, parts: Sequence[str] = ()) -> None:
         if not self.in_torrents(path):
             with self._lock:
-                self._open.add(protocol.real(path))
+                self._open[protocol.real(path)] = set(
+                    map(protocol.real, (path, *parts))
+                )
         elif self.torrents is not None:
             self.torrents.mark_open(path)
 
@@ -523,7 +536,7 @@ class Downloads:
             self.tick()
             return
         with self._lock:
-            self._open.discard(protocol.real(path))
+            _ = self._open.pop(protocol.real(path), None)
         if not installed:
             return
         gone = {protocol.real(part) for part in (path, *parts)}

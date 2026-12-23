@@ -1578,7 +1578,7 @@ def test_torrents_are_loaded_before_saved_installs(lib, inbox, monkeypatch):
     monkeypatch.setattr(
         jobs.downloads,
         "install_started",
-        lambda path: (order.append("install"), started(path)),
+        lambda path, parts: (order.append("install"), started(path, parts)),
     )
     jobs.load()
     assert order[:2] == ["tick", "install"]

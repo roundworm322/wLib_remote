@@ -550,6 +550,11 @@ class NasWorker:
         _ = self._act(job_id, "stop_seeding")
         return True
 
+    def installed(self, job_id: str) -> None:
+        """Take an installed download off the worker's list; its files stay."""
+        if self.holds(job_id):
+            _ = self._act(job_id, "installed")
+
     def set_speed_share(self, kib: int, limited: bool) -> None:
         del kib, limited  # The worker has its own limit.
 

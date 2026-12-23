@@ -306,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif downloads_folder:
         log.info(
-            "Downloads go into %s, and From NAS lists them (torrents: %s)",
+            "Downloads go into %s, where From NAS lists the archives (torrents: %s)",
             downloads_folder,
             "yes" if engine is not None else "no, libtorrent is missing",
         )

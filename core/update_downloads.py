@@ -734,7 +734,7 @@ class UpdateDownloads:
         if masked_download_site(url) == "f95":
             source["f95_handoff"] = True
         try:
-            nas = runs_on_worker(on_nas, host)
+            nas = runs_on_worker(on_nas, host, game_id=game_id)
         except WorkerError as exc:
             raise DownloadError(str(exc)) from exc
         if nas:

@@ -414,9 +414,9 @@ def test_prune_kept_versions_safety_in_use_and_crash_recovery(
 
     # 1) Folder in use (v0.6) is kept with a note; v0.7 is pruned through the trash flow;
     #    installed version (Japanese) is never pruned.
-    #    Simulate a crash during background trash delete by blocking _start_trash_delete!
+    #    Simulate a crash during background trash delete by blocking start_trash_delete!
     started_trash: list[str] = []
-    real_start_trash = ai._start_trash_delete
+    real_start_trash = ai.start_trash_delete
 
     def fake_start_trash(trash_path):
         started_trash.append(trash_path)
@@ -432,7 +432,7 @@ def test_prune_kept_versions_safety_in_use_and_crash_recovery(
 
     with monkeypatch.context() as mp:
         mp.setattr(gf, "folder_users", fake_folder_users)
-        mp.setattr(ai, "_start_trash_delete", fake_start_trash)
+        mp.setattr(ai, "start_trash_delete", fake_start_trash)
         res = ai.install_archive(
             str(archive),
             library_folder=str(library),
@@ -462,7 +462,7 @@ def test_prune_kept_versions_safety_in_use_and_crash_recovery(
     assert os.path.isdir(leftover_trash)
 
     # 2) Next start sweeps the crashed removal cleanly.
-    monkeypatch.setattr(ai, "_start_trash_delete", real_start_trash)
+    monkeypatch.setattr(ai, "start_trash_delete", real_start_trash)
     swept = gf.sweep_leftovers([str(library)])
     assert swept >= 1
     deadline = time.monotonic() + 5.0

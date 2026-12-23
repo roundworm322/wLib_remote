@@ -1475,7 +1475,8 @@ class ApiBase:
         if after.get("torrent_source") is True:
             torrent_supervisor.release(archive_path, installed=True)
         # An installed download leaves "Ready to install".
-        _ = self._download_queue.installed(archive_path)
+        for job_id in self._download_queue.installed(archive_path):
+            self._nas_downloads.installed(job_id)
         self._prune_unused_download_roots()
         installed_id = result.get("game_id")
         # An added version leaves the game's own links and details alone.

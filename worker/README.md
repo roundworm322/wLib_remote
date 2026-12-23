@@ -253,7 +253,7 @@ the compose file. Without Docker, see the last rows and
 | `WLIB_WORKER_NAME` | the IP address | *Compose.* A name the devices reach the NAS by (`nas.lan`), for the connection code. |
 | `WLIB_WORKER_FOLDERS` | `/library` | Library folders as the worker sees them, `:`-separated. For more than one, add a volume for each in `compose.yaml`. A folder that is not there is not served until it appears. Without Docker: required. |
 | `WLIB_DOWNLOADS_HOST_PATH` | a Docker volume | *Compose.* Where the worker's downloads go on the NAS, mounted at `/downloads`. The devices do not need it mounted. |
-| `WLIB_WORKER_DOWNLOADS` | `/downloads` | The worker's downloads folder, outside the library folders; `off` keeps every download on the devices. *From NAS* lists what it downloaded. Without Docker the default is the first inbox folder. |
+| `WLIB_WORKER_DOWNLOADS` | `/downloads` | The worker's downloads folder, outside the library folders; `off` keeps every download on the devices. *From NAS* lists the archives it downloaded from file hosts. Without Docker the default is the first inbox folder. |
 | `WLIB_WORKER_MAX_DOWNLOADS` | `2` | File-host downloads at the same time, 1 to 10; torrents do not count. |
 | `WLIB_WORKER_DOWNLOAD_LIMIT` | `0` | KiB/s for the file hosts together, and for the torrents together; `0` is no limit. |
 | `WLIB_INBOX_HOST_PATH` | none | *Compose.* An [inbox folder](#inbox-folders) on the NAS, mounted at `/inbox`. Also remove the `#` of its volume lines in `compose.yaml`. |
@@ -368,8 +368,9 @@ Each device remembers which folders the worker served the last time it
 answered. When the worker cannot be used (it does not answer, speaks another
 protocol, refuses the token, or presents another certificate), installs and
 mod changes in those folders fail with the reason (they never fall back to
-moving the archive through the device), moves, deletes and the Storage page
-[run on the device](#moves-deletes-and-the-storage-page), and work anywhere
+moving the archive through the device), deletes and the Storage page
+[run on the device](#moves-deletes-and-the-storage-page), as do moves when the
+worker does not answer (for the other reasons they fail), and work anywhere
 else runs there as if no worker were set up. A device that has never reached its worker installs
 nothing until it does, or until the worker is turned off in its settings.
 
@@ -385,13 +386,16 @@ owns it:
   downloads folder; this device into its own download folder. When the
   worker is set up but cannot be used, the dialog says the download runs on
   this device and why.
+- A game in a library folder the worker does not serve is downloaded by this
+  device unless you choose the NAS, which could not install it.
 - It finishes with no app running, and continues after a worker restart.
 - It retries network errors itself. A link that expired needs the device
   again: the row says so, and *Retry* resolves a new one.
 - Every device lists the downloads of games in its own library, whichever
   device started them. Their rows use none of the device's
   download slots, speed limit or pause while a game runs.
-- A finished archive installs with *From NAS*, on the worker.
+- A finished download installs from its row on the Downloads page, on the
+  worker; *From NAS* also lists the archives from file hosts, not torrents.
 - With **Local only** on (Settings → Sources), starting or resuming one asks
   first, as for a download on the device. One the worker already has goes on.
 

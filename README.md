@@ -75,7 +75,7 @@ Every device in the house does step 3 with the same code. The [worker guide](wor
 ### Downloads
 
 - **Downloaded by: The NAS / This device** in the download dialog, with a default in Settings. The NAS downloads into its own downloads folder; this device into its own.
-- File hosts (Pixeldrain, MEGA, Buzzheavier) and RPDL torrents run on the NAS and land in its inbox, ready for **From NAS**. Torrents keep seeding by the rules you chose.
+- File hosts (Pixeldrain, MEGA, Buzzheavier) and RPDL torrents run on the NAS and install there from the **Downloads** page; **From NAS** lists the archives from file hosts too. Torrents keep seeding by the rules you chose.
 - The **Downloads** page shows them with the others: pause, resume, remove and retry, from any device.
 
 ### More than one device

@@ -18,6 +18,7 @@ import pytest
 
 import core.database as database
 from core import source_choices
+from core.archive_install import ArchiveInstallError
 from core.downloads import roots, torrents
 from core.downloads.manager import DownloadManager
 from core.downloads import credentials
@@ -309,6 +310,7 @@ def test_a_torrent_that_never_started_is_kept_as_failed(tmp_path):
         load=lambda: None,
         cleanup=lambda: None,
         set_download_limit=lambda _kib: None,
+        status=lambda: [],
         status_for=lambda _id: None,
         shutdown=lambda: None,
     )
@@ -474,6 +476,31 @@ def test_a_removed_download_leaves_an_archive_that_is_being_installed(nas):
     assert nas.all() == [] and archive.exists()
 
 
+def test_a_download_installed_by_this_device_does_not_come_back(nas):
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == READY)
+    archive = str(job.details["archive_path"])
+    (done,) = device.queue.installed(archive)
+    device.nas.installed(done)
+    device.until(lambda: not nas.all())
+    assert os.path.exists(archive)
+    # The worker's own install took it off its list already.
+    assert nas.client().download_action(done, "installed")["state"] == "removed"
+
+
+def test_no_part_of_an_archive_goes_while_it_is_installed(nas):
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == READY)
+    second = nas.folder / "Some Game v1.zip"
+    nas.downloads.install_started(str(nas.folder / "first"), [str(second)])
+    _ = nas.client().download_action(job.id, "remove")
+    assert second.exists()
+    nas.downloads.install_ended(str(nas.folder / "first"), installed=False)
+    assert not nas.downloads._open
+
+
 def test_a_finished_download_whose_archive_is_gone_is_forgotten(nas):
     device = Device(nas)
     job = device.add()
@@ -636,6 +663,44 @@ def test_the_user_chooses_where_a_download_runs(nas, wanted, default, expected):
             _ = remote_settings.runs_on_worker(True, "dlsite")
     else:
         assert remote_settings.runs_on_worker(wanted, "dlsite") is False
+
+
+def test_a_game_on_this_device_is_downloaded_here_by_default(nas, tmp_path):
+    """The NAS cannot install it, and its download may not be readable here."""
+    host, port = nas.address
+    (here := tmp_path / "Local").mkdir()
+    database.update_settings(
+        {
+            remote_settings.SETTING_ENABLED: "true",
+            remote_settings.SETTING_URL: f"http://{host}:{port}",
+            remote_settings.SETTING_TOKEN: TOKEN,
+            remote_settings.SETTING_DOWNLOADS: "true",
+            "library_folder": str(nas.lib),
+        }
+    )
+    ids = [
+        database.add_game(title=folder.name, exe_path=str(folder / "G" / "game.sh"))
+        for folder in (nas.lib, here)
+    ]
+    assert remote_settings.download_choice()["default"] is True
+    for game_id, there in zip(ids, (True, False), strict=True):
+        assert remote_settings.download_choice(game_id)["default"] is there
+        for wanted, expected in ((None, there), (True, True)):
+            assert (
+                remote_settings.runs_on_worker(wanted, "pixeldrain", game_id=game_id)
+                is expected
+            )
+    # One that is on the NAS all the same says why it cannot be installed.
+    client = remote_settings.configured_client()
+    assert client is not None
+    with pytest.raises(ArchiveInstallError, match="only on the NAS"):
+        _ = install_archive_remote(
+            client,
+            str(nas.folder / "unseen.zip"),
+            library_folder=str(here),
+            pattern="{title}",
+            title="Some Game",
+        )
 
 
 # --- RPDL torrents, with the real engine ------------------------------------
@@ -1041,6 +1106,21 @@ def test_a_torrent_that_never_arrived_is_sent_again(nas, monkeypatch):
         }
         device.nas.start(job)
     assert fetched == [job.id, "resume"]
+
+
+def test_a_torrent_installed_by_this_device_is_done_on_the_nas(torrent_nas, tmp_path):
+    nas = torrent_nas
+    database.update_settings({"torrent_seed_mode": "never"})
+    swarm = Swarm(_game_folder(tmp_path, archive=False))
+    try:
+        device = Device(nas)
+        job = _add_torrent(device, swarm)
+        device.until(lambda: job.state == READY, 40)
+        (done,) = device.queue.installed(str(job.details["folder_path"]))
+        device.nas.installed(done)
+        device.until(lambda: not nas.all())
+    finally:
+        swarm.close()
 
 
 @pytest.mark.parametrize("mark", ["installed", "queue_removed"])

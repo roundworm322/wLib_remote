@@ -47,7 +47,7 @@ class RemoteWorkerMixin(ApiBase):
         game's mods to be changed there (core/remote/mods.py)."""
         return {
             "success": True,
-            **remote_settings.download_choice(),
+            **remote_settings.download_choice(self._coerce_db_id(game_id)),
             "mods": self._mods_on_nas(game_id),
         }
 

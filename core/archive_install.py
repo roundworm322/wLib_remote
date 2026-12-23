@@ -538,7 +538,7 @@ def detect_archive_tool(
         for found in seven_zips:
             if seven_zip_reads_rar(found):
                 return found, None
-        found = host_which("unrar")
+        found = _unrar()
         if found:
             return found, None
     # bsdtar opens one file; it cannot follow the parts of a multi-part set
@@ -600,6 +600,15 @@ def _codecs_list_rar5(info: str) -> bool:
     return False
 
 
+def _unrar() -> str | None:
+    """RARLAB's unrar. Debian's unrar-free uses the name too; it lists archives
+    in another format and reads few of them."""
+    found = host_which("unrar")
+    if found and os.path.basename(os.path.realpath(found)) == "unrar-free":
+        return None
+    return found
+
+
 def seven_zip_reads_rar(tool: str) -> bool:
     """True when this 7-Zip can decompress RAR: `7z i` lists the Rar5 codec.
 
@@ -643,9 +652,7 @@ def archive_support_gaps() -> list[str]:
             "compression: install 7-Zip."
         )
         gaps.append(seven_zip_gap)
-    if not host_which("unrar") and not any(
-        seven_zip_reads_rar(tool) for tool in seven_zips
-    ):
+    if not _unrar() and not any(seven_zip_reads_rar(tool) for tool in seven_zips):
         gaps.append(".rar archives: install unrar, or the RAR codec for 7-Zip.")
     for module in sorted(set(TAR_COMPRESSION_MODULES.values())):
         try:
@@ -1112,16 +1119,8 @@ def is_trash_name(name: str) -> bool:
     return _TRASH_NAME_RE.fullmatch(name) is not None
 
 
-def delete_trash_here(trash: str) -> None:
-    """Delete a trash folder on a background thread in this process."""
-    _start_trash_delete(trash, offer_worker=False)
-
-
-def _start_trash_delete(trash: str, *, offer_worker: bool = True) -> None:
-    """Delete a trash folder on a daemon thread, at most once at a time.
-
-    `offer_worker` False deletes it here even when a remote worker is set up.
-    """
+def start_trash_delete(trash: str) -> None:
+    """Delete a trash folder on a daemon thread, at most once at a time."""
     with _trash_lock:
         if trash in _trash_in_flight:
             return
@@ -1131,7 +1130,7 @@ def _start_trash_delete(trash: str, *, offer_worker: bool = True) -> None:
         try:
             hook = cast(
                 Callable[[str], bool] | None,
-                remote_hooks.find("delete_trash") if offer_worker else None,
+                remote_hooks.find("delete_trash"),
             )
             if hook is not None:
                 try:
@@ -1165,7 +1164,7 @@ def defer_remove_tree(path: str, trash_root: str) -> bool:
         os.rename(path, trash)
     except OSError:
         return False
-    _start_trash_delete(trash)
+    start_trash_delete(trash)
     return True
 
 
@@ -1185,7 +1184,7 @@ def sweep_trash(library_folder: str) -> int:
                 continue
             candidate = os.path.join(base, name)
             if os.path.isdir(candidate) and not os.path.islink(candidate):
-                _start_trash_delete(candidate)
+                start_trash_delete(candidate)
                 started += 1
     except OSError:
         return started
