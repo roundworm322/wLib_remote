@@ -383,7 +383,8 @@ class NasWorker:
             error = self._error
         if item is None:
             details: dict[str, object] = dict(job.details)
-            if listed and not error:
+            # The worker never had one that waits for its hand-over.
+            if listed and not error and job.source.get("sent"):
                 details["gone"] = True
             elif error:
                 details["hint"] = error if error == MSG_OFF else MSG_UNREACHABLE

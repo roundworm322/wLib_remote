@@ -175,19 +175,29 @@ const continueInBackground = async () => {
   }
   backgroundInstalls.refresh();
 };
+/** What a finished install still asks of the user, as toasts. */
+const notifyAfterInstall = (res: ArchiveInstallResponse, name: string) => {
+  if (res.cover_error) notify(`The game was installed without its local cover. ${res.cover_error}`, "error", name);
+  const turnedOff = res.mods_turned_off ?? 0;
+  const gameId = res.game_id;
+  if (turnedOff && typeof gameId === "number") {
+    notify(`${turnedOffText(turnedOff)} after the update.`, "info", name, {
+      label: "Review mods",
+      run: () => void openGameMods(gameId),
+    });
+  }
+};
 const reportDetached = (res: ArchiveInstallResponse | null, name: string, archivePath: string) => {
   backgroundInstalls.refresh();
   if (res?.success) {
     emit("installed", archivePath);
-    notify("The install is done.", "success", `${name} is installed`);
-    const turnedOff = res.mods_turned_off ?? 0;
-    if (turnedOff && typeof res.game_id === "number") {
-      const modsGameId = res.game_id;
-      notify(`${turnedOffText(turnedOff)} after the update.`, "info", name, {
-        label: "Review mods",
-        run: () => void openGameMods(modsGameId),
-      });
-    }
+    const done = [
+      "The install is done.",
+      res.needs_executable ? "No launch file was found: choose it in the game's settings." : "",
+      res.kept_old_folder_reason ? `Old folder kept: ${String(res.kept_old_folder_reason)}` : "",
+    ];
+    notify(done.filter(Boolean).join(" "), "success", `${name} is installed`);
+    notifyAfterInstall(res, name);
     return;
   }
   if (res?.error_code === "install_continues_on_worker") {
@@ -817,7 +827,6 @@ const install = async (exeRelpath = "") => {
       if (addingVersion.value) updatePreview();
       return;
     }
-    if (res.cover_error) notify(`The game was installed without its local cover. ${res.cover_error}`, "error");
     result.value = res;
     phase.value = "done";
     emit("installed", archive.value.trim());
@@ -828,14 +837,7 @@ const install = async (exeRelpath = "") => {
         run: () => void makeVersionTargetDefault(installed),
       });
     }
-    const turnedOff = res.mods_turned_off ?? 0;
-    if (turnedOff && typeof res.game_id === "number") {
-      const modsGameId = res.game_id;
-      notify(`${turnedOffText(turnedOff)} after the update.`, "info", title.value.trim(), {
-        label: "Review mods",
-        run: () => void openGameMods(modsGameId),
-      });
-    }
+    notifyAfterInstall(res, title.value.trim());
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     if (run.detached) {

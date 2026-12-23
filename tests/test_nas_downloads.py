@@ -883,6 +883,25 @@ def test_a_row_removed_while_it_is_handed_over_does_not_stay_there(nas, monkeypa
     assert device.rows() == []
 
 
+def test_a_row_read_before_its_hand_over_stays(nas, monkeypatch):
+    """Another thread reads the rows while "Choose another" removes the old one."""
+    device = Device(nas)
+    nas.host.error = DownloadError("HTTP 500")
+    old = device.add()
+    device.until(lambda: old.state == ATTENTION)
+    nas.host.error = None
+    remove = device.queue._remove_data
+
+    def while_read(job, *args, **kwargs):
+        device.sync()
+        return remove(job, *args, **kwargs)
+
+    monkeypatch.setattr(device.queue, "_remove_data", while_read)
+    job = device.add(replaces=old.id)
+    device.until(lambda: job.state == READY)
+    assert device.rows() == [job]
+
+
 def test_a_row_removed_while_its_hand_over_loses_the_answer(nas, monkeypatch):
     device = Device(nas)
     entered, go = threading.Event(), threading.Event()
