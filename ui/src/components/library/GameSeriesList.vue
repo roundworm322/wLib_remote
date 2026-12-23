@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
 // Game Detail's "In this series": every game of the series in series order.
+// A series with only the open game shows no list; the header names the series.
 // The open game is marked; choosing another game opens it.
 import { computed } from "vue";
 import { IconCircleCheck } from "@tabler/icons-vue";
@@ -8,7 +9,7 @@ import CoverImage from "../CoverImage.vue";
 import CoverPlaceholder from "../CoverPlaceholder.vue";
 import type { GameRecord } from "../../services/api";
 import { gameCoverSrc } from "../../utils/gameCover";
-import { getGamePlayStatusMeta, isWishlisted } from "../../utils/libraryGames";
+import { getGamePlayStatusMeta, isInstalled } from "../../utils/libraryGames";
 import { gamesInSeries } from "../../utils/series";
 
 const props = defineProps<{
@@ -21,7 +22,7 @@ const members = computed(() => gamesInSeries(props.games, props.game.series));
 </script>
 
 <template>
-  <div v-if="members.length" class="space-y-3" data-testid="game-series-list">
+  <div v-if="members.length > 1" class="space-y-3" data-testid="game-series-list">
     <h3 class="detail-group-heading mb-2">In this series</h3>
     <ol class="series-list" :aria-label="`Games in the series ${game.series}`">
       <li v-for="member in members" :key="member.id">
@@ -31,7 +32,7 @@ const members = computed(() => gamesInSeries(props.games, props.game.series));
           :is="member.id === game.id ? 'div' : 'button'"
           :type="member.id === game.id ? undefined : 'button'"
           class="series-row"
-          :class="member.id === game.id ? 'series-row--current' : 'ui-hover-surface'"
+          :class="{ 'ui-hover-surface': member.id !== game.id }"
           :aria-current="member.id === game.id ? 'true' : undefined"
           @click="member.id === game.id || emit('open', member.id)"
         >
@@ -46,7 +47,7 @@ const members = computed(() => gamesInSeries(props.games, props.game.series));
               <component :is="getGamePlayStatusMeta(member).icon" class="w-3.5 h-3.5" :class="getGamePlayStatusMeta(member).toneClass" aria-hidden="true" />
               {{ getGamePlayStatusMeta(member).label }}
               <span aria-hidden="true">·</span>
-              <span v-if="isWishlisted(member)">Not installed</span>
+              <span v-if="!isInstalled(member)">Not installed</span>
               <span v-else class="inline-flex items-center gap-1"><IconCircleCheck class="w-3.5 h-3.5" aria-hidden="true" />Installed</span>
             </span>
           </span>
@@ -74,10 +75,6 @@ const members = computed(() => gamesInSeries(props.games, props.game.series));
   background: var(--bg-raised);
   color: var(--text-primary);
   text-align: left;
-}
-.series-row--current {
-  border-color: var(--brand);
-  background: var(--brand-glow-strong);
 }
 .series-position {
   width: 4.5rem;
@@ -114,7 +111,12 @@ const members = computed(() => gamesInSeries(props.games, props.game.series));
 }
 .series-current {
   flex-shrink: 0;
-  color: var(--text-secondary);
+  margin-inline-end: 0.25rem;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid color-mix(in srgb, var(--brand) 55%, transparent);
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--brand) 14%, var(--bg-surface));
+  color: var(--text-primary);
   font-size: 0.75rem;
   font-weight: 600;
 }

@@ -10,6 +10,7 @@ from typing import cast
 
 from core.bridge_exposure import python_only
 from core.app_version import APP_VERSION
+from core.metadata_preferences import read_field_orders
 from core.api_mixins.base import ApiBase
 
 
@@ -39,7 +40,7 @@ class SyncMixin(ApiBase):
         self, result: dict[str, object], provider: str
     ) -> dict[str, object]:
         if result.get("success"):
-            opened = self.open_in_browser(str(result["url"]))
+            opened = self.open_in_browser(str(result["url"]), kind="account")
             if not opened.get("success"):
                 self.library_sync.cancel_signin()
                 return {
@@ -76,10 +77,14 @@ class SyncMixin(ApiBase):
         return self.library_sync.list_snapshots()
 
     def restore_sync_snapshot(self, name: str) -> dict[str, object]:
+        before = read_field_orders()
         with self._library_import_running():
             result = self.library_sync.restore_snapshot(name)
         if result.get("success"):
-            self.source_resolver.enqueue(None)
+            if read_field_orders() != before:
+                self._field_orders_changed()
+            else:
+                self.source_resolver.enqueue(None)
             # Upload the restored library so other devices get it too.
             _ = self.library_sync.start_run()
         return result
@@ -173,6 +178,8 @@ class SyncMixin(ApiBase):
 
         from core.library_backup import import_library_backup
 
+        before = read_field_orders()
+
         try:
             with self._library_import_running():
                 payload = import_library_backup(path, dict(options or {}), passphrase)
@@ -189,7 +196,9 @@ class SyncMixin(ApiBase):
             *cast(list[int], payload.get("created_ids", [])),
             *cast(list[int], payload.get("updated_ids", [])),
         ]
-        if imported_ids:
+        if read_field_orders() != before:
+            self._field_orders_changed()
+        elif imported_ids:
             self.source_resolver.enqueue(imported_ids)
         self.cover_cache.wake()
         # Imported games can change which shortcuts Steam should show.
@@ -249,7 +258,7 @@ class SyncMixin(ApiBase):
             self.source_resolver.enqueue(game_ids)
         checkable_ids = self._game_ids_with_version_source(game_ids) if game_ids else []
         if checkable_ids:
-            check_result = self.check_all_updates(checkable_ids, skip_archived=True)
+            check_result = self.check_all_updates(checkable_ids, skip_muted=True)
             if check_result.get("success"):
                 payload["metadata_check"] = "started"
             else:
@@ -260,9 +269,21 @@ class SyncMixin(ApiBase):
         self._refresh_synced_library()
         return {"success": True, **payload}
 
-    def start_f95_account_read(self) -> dict[str, object]:
+    def start_f95_account_read(
+        self, allow_network_once: object = False
+    ) -> dict[str, object]:
         """Start reading the signed-in F95 Watched games and Bookmarks lists."""
-        return self.f95_account_reader.start()
+        from core.network_policy import require_explicit_network_action
+
+        if blocked := require_explicit_network_action(
+            action="F95Zone account read",
+            site="f95",
+            allow_network_once=allow_network_once,
+        ):
+            return blocked
+        return self.f95_account_reader.start(
+            allow_network_once=allow_network_once is True
+        )
 
     def get_f95_account_read_status(self) -> dict[str, object]:
         return self.f95_account_reader.status()
@@ -300,7 +321,7 @@ class SyncMixin(ApiBase):
             self.source_resolver.enqueue(added_ids)
             metadata_check = (
                 "started"
-                if self.check_all_updates(added_ids, skip_archived=True).get("success")
+                if self.check_all_updates(added_ids, skip_muted=True).get("success")
                 else "busy"
             )
         self._refresh_synced_library()

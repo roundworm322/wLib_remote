@@ -1,13 +1,38 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { compareBySeries } from "./series.ts";
-import type { GameRecord, LaunchTarget } from "../services/api.ts";
+import type { GameRecord, LaunchTarget, LaunchTargetVersionKind } from "../services/api.ts";
 import type { CollectionTabKind, FilterCollection, FilterMinRating, SortDir, SortField, ThreadStateFilter } from "./libraryViewState.ts";
 import { getPlayStatusMeta, normalizePlayStatus } from "./playStatus.ts";
 import { ratingSiteName } from "./gameSources.ts";
 import { automaticTags } from "./threadDetails.ts";
-import { hasNewerVersion, normalizeVersion } from "./versionOrder.ts";
+import { compareVersions, hasNewerVersion, normalizeVersion } from "./versionOrder.ts";
+import {
+  gameOwnership,
+  isInstalled,
+  isInstalledPath,
+  isOwned,
+  isOwnershipUnknown,
+  isWishlisted,
+  OWNERSHIP_LABELS,
+  OWNERSHIP_VALUES,
+  parseOwnership,
+  resolveOwnership,
+} from "./ownership.ts";
 
 export { normalizeVersion } from "./versionOrder.ts";
+export {
+  gameOwnership,
+  isInstalled,
+  isInstalledPath,
+  isOwned,
+  isOwnershipUnknown,
+  isWishlisted,
+  OWNERSHIP_LABELS,
+  OWNERSHIP_VALUES,
+  parseOwnership,
+  resolveOwnership,
+} from "./ownership.ts";
+export type { GameOwnership, StoredGameOwnership } from "./ownership.ts";
 
 // One shared collator: `localeCompare` with options builds a new one on every
 // call, which made sorting a 2000-game library take tens of milliseconds.
@@ -167,18 +192,14 @@ export const toggleExcludedFilterValue = (
     key,
   );
 
-export const isWishlisted = (game: Pick<GameRecord, "exe_path">): boolean =>
-  !String(game.exe_path || "").trim();
-
 export const hasAvailableUpdate = (
   game: Pick<GameRecord, "version" | "latest_version"> &
-    { skipped_version?: GameRecord["skipped_version"]; play_status?: GameRecord["play_status"] } &
+    { update_checks_off?: boolean; skipped_version?: GameRecord["skipped_version"]; play_status?: GameRecord["play_status"] } &
     Partial<Pick<GameRecord, "exe_path">>,
 ): boolean => {
-  if ("exe_path" in game && isWishlisted(game as Pick<GameRecord, "exe_path">))
+  if ("exe_path" in game && !isInstalled(game))
     return false;
-  // Archived games keep their found update hidden, like a skipped one.
-  if (isArchived(game)) return false;
+  if (updatesMuted(game)) return false;
   return hasNewerVersion(game.version, game.latest_version, game.skipped_version);
 };
 
@@ -186,10 +207,13 @@ export const hasAvailableUpdate = (
 export const isArchived = (game: { play_status?: GameRecord["play_status"] }): boolean =>
   normalizePlayStatus(game.play_status) === "Archived";
 
+export const updatesMuted = (game: { play_status?: string | undefined; update_checks_off?: boolean }): boolean =>
+  !!game.update_checks_off || isArchived(game);
+
 export const isUpdateSkipped = (
   game: Pick<GameRecord, "latest_version"> & { skipped_version?: string | undefined } & Partial<Pick<GameRecord, "exe_path">>,
 ): boolean => {
-  if ("exe_path" in game && isWishlisted(game as Pick<GameRecord, "exe_path">)) return false;
+  if ("exe_path" in game && !isInstalled(game)) return false;
   const skipped = normalizeVersion(game.skipped_version);
   return !!skipped && skipped === normalizeVersion(game.latest_version);
 };
@@ -199,7 +223,7 @@ export const hasUnplayedUpdate = (
 ): boolean => {
   const installed = normalizeVersion(game.version);
   const played = normalizeVersion(game.last_played_version);
-  return !isWishlisted(game) && !!installed && !!played && installed !== played;
+  return isInstalled(game) && !!installed && !!played && installed !== played;
 };
 
 // The installed version differs from the version the user finished. "Differs",
@@ -568,6 +592,11 @@ const QUICK_FILTER_EMPTY: Record<Exclude<FilterCollection, "All">, { title: stri
     scoped: "No favorites in",
     detail: "Right-click a game and choose Favorite to add it here.",
   },
+  "Update checks off": {
+    title: "No games with update checks off",
+    scoped: "No games with update checks off in",
+    detail: "Right-click a game and choose Stop checking for updates.",
+  },
   "Updates available": {
     title: "No updates available",
     scoped: "No updates available in",
@@ -647,6 +676,12 @@ export interface EffectiveLaunchTarget {
   label: string;
   exe_path: string;
   isDefault: boolean;
+  isVersion?: boolean;
+  version?: string;
+  versionKind?: LaunchTargetVersionKind;
+  installRoot?: string;
+  /** True on the first ordinary target when version targets precede it. */
+  separatorBefore?: boolean;
 }
 
 export const formatPlaytime = (seconds: number | null | undefined): string => {
@@ -701,27 +736,151 @@ export const formatLastPlayed = (value?: string | null): string => {
 export const getGamePlayStatusMeta = (game: Pick<GameRecord, "play_status" | "status">) =>
   getPlayStatusMeta(game.play_status, game.status);
 
-const sortLaunchTargets = (targets: LaunchTarget[]): LaunchTarget[] =>
+const sortLaunchTargets = (targets: readonly LaunchTarget[]): LaunchTarget[] =>
   [...targets].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
 
-/** Name of the canonical default launch target; empty shows "Default". */
+export const isVersionLaunchTarget = (
+  target: Pick<LaunchTarget, "version_kind"> | null | undefined,
+): boolean => Boolean(target?.version_kind?.trim());
+
+export const formatVersionTargetLabel = (version: string | null | undefined): string => {
+  const text = String(version ?? "").trim();
+  if (!text) return "Previous version";
+  if (/^v(?=\d)/i.test(text)) return `v${text.slice(1)}`;
+  return `v${text}`;
+};
+
+export const launchTargetDisplayLabel = (
+  target: Pick<LaunchTarget, "label" | "version" | "version_kind">,
+): string => {
+  const label = target.label?.trim();
+  if (label) return label;
+  return isVersionLaunchTarget(target) ? formatVersionTargetLabel(target.version) : "";
+};
+
+/** The version beside the name of a kept or added version; "" when the name already says it. */
+export const launchTargetVersionBadge = (
+  target: Pick<LaunchTarget, "label" | "version" | "version_kind">,
+): string => {
+  if (!isVersionLaunchTarget(target)) return "";
+  const plain = (text: string) => text.trim().replace(/^v(?=\d)/i, "").toLowerCase();
+  const name = plain(launchTargetDisplayLabel(target));
+  const version = target.version?.trim() ? formatVersionTargetLabel(target.version) : "Version";
+  return name === plain(version) || name === "previous version" ? "" : version;
+};
+
+/**
+ * What "Remove from list" does. It only forgets the entry
+ * (`delete_game_launch_target()`), for a version as for any launch target.
+ */
+export const forgetTargetText = (
+  target: Pick<LaunchTarget, "label" | "exe_path" | "version" | "version_kind" | "install_root">,
+  { fileFound, canUninstall }: { fileFound: boolean; canUninstall: boolean },
+): { title: string; message: string } => {
+  const isVersion = isVersionLaunchTarget(target);
+  const folder = fileFound ? (isVersion && target.install_root?.trim()) || gameFolder(target.exe_path) : "";
+  return {
+    title: `Remove "${launchTargetDisplayLabel(target)}" from the list?`,
+    message: [
+      `wLib forgets this ${isVersion ? "version" : "launch target"}. It deletes no files${folder ? `: they stay in ${folder}` : "."}`,
+      canUninstall ? 'To delete the files too, choose "Uninstall this version…" instead.' : "",
+    ].filter(Boolean).join("\n\n"),
+  };
+};
+
+const createdTimestamp = (target: Pick<LaunchTarget, "created_at">): number => {
+  const parsed = Date.parse(target.created_at || "");
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+const compareCreatedDesc = (a: LaunchTarget, b: LaunchTarget): number =>
+  createdTimestamp(b) - createdTimestamp(a) || b.id - a.id;
+
+export const sortVersionLaunchTargets = (targets: readonly LaunchTarget[]): LaunchTarget[] => {
+  const list = [...targets];
+  if (list.length <= 1) return list;
+  const allHaveOrder =
+    list.every((target) => Boolean(normalizeVersion(target.version))) &&
+    list.every((left, i) =>
+      list.slice(i + 1).every((right) => compareVersions(left.version, right.version) !== null),
+    );
+  if (!allHaveOrder) {
+    return list.sort(compareCreatedDesc);
+  }
+  return list.sort(
+    (a, b) => (compareVersions(b.version, a.version) ?? 0) || compareCreatedDesc(a, b),
+  );
+};
+
+export const splitLaunchTargets = (
+  targets: readonly LaunchTarget[] | null | undefined,
+): { versions: LaunchTarget[]; ordinary: LaunchTarget[] } => {
+  const versions: LaunchTarget[] = [];
+  const ordinary: LaunchTarget[] = [];
+  for (const target of targets ?? []) {
+    if (isVersionLaunchTarget(target)) versions.push(target);
+    else ordinary.push(target);
+  }
+  return {
+    versions: sortVersionLaunchTargets(versions),
+    ordinary: sortLaunchTargets(ordinary),
+  };
+};
+
+export const getOrdinaryLaunchTargets = (
+  targets: readonly LaunchTarget[] | null | undefined,
+): LaunchTarget[] => splitLaunchTargets(targets).ordinary;
+
+/** Name of the canonical default launch target.
+ * When unnamed and the game has version targets, shows `v<version> (default)`, else "Default". */
 export const defaultTargetLabel = (
-  game: Pick<GameRecord, "default_target_label"> | null | undefined,
-): string => game?.default_target_label?.trim() || "Default";
+  game: Partial<Pick<GameRecord, "default_target_label" | "version" | "launch_targets">> | null | undefined,
+): string => {
+  const custom = game?.default_target_label?.trim();
+  if (custom) return custom;
+  const hasVersions = (game?.launch_targets ?? []).some(isVersionLaunchTarget);
+  const installedVersion = game?.version?.trim() ?? "";
+  if (hasVersions && installedVersion) {
+    return `${formatVersionTargetLabel(installedVersion)} (default)`;
+  }
+  return "Default";
+};
 
 export const getEffectiveLaunchTargets = (
-  game: Pick<GameRecord, "id" | "exe_path" | "launch_targets" | "default_target_label">,
-): EffectiveLaunchTarget[] => [
-  { id: `default-${game.id}`, label: defaultTargetLabel(game), exe_path: game.exe_path, isDefault: true },
-  ...sortLaunchTargets(game.launch_targets || []).map((target) => ({
-    id: `target-${target.id}`,
-    label: target.label,
-    exe_path: target.exe_path,
-    isDefault: false,
-  })),
-];
+  game: Pick<GameRecord, "id" | "exe_path" | "launch_targets" | "default_target_label"> &
+    Partial<Pick<GameRecord, "version">>,
+): EffectiveLaunchTarget[] => {
+  const { versions, ordinary } = splitLaunchTargets(game.launch_targets);
+  const hasVersions = versions.length > 0;
+  return [
+    {
+      id: `default-${game.id}`,
+      label: defaultTargetLabel(game),
+      exe_path: game.exe_path,
+      isDefault: true,
+    },
+    ...versions.map((target) => ({
+      id: `target-${target.id}`,
+      label: launchTargetDisplayLabel(target),
+      exe_path: target.exe_path,
+      isDefault: false,
+      isVersion: true,
+      version: target.version ?? "",
+      versionKind: target.version_kind ?? "",
+      installRoot: target.install_root ?? "",
+    })),
+    ...ordinary.map((target, index) => ({
+      id: `target-${target.id}`,
+      label: target.label,
+      exe_path: target.exe_path,
+      isDefault: false,
+      isVersion: false,
+      ...(hasVersions && index === 0 ? { separatorBefore: true } : {}),
+    })),
+  ];
+};
 
 export const hasAdditionalLaunchTargets = (
   game: Pick<GameRecord, "exe_path" | "launch_targets">,
   running: boolean,
-): boolean => !isWishlisted(game) && !running && (game.launch_targets || []).length > 0;
+): boolean => isInstalled(game) && !running && (game.launch_targets || []).length > 0;

@@ -21,6 +21,7 @@ from core.database import (
     delete_game,
     get_all_games,
     get_collections,
+    get_new_game_collection,
     get_connection,
     get_setting,
     init_db,
@@ -541,6 +542,7 @@ def test_library_filter_presets_round_trip_through_backup(tmp_path):
             "name": "Ren'Py now",
             "filterCollection": "Favorites",
             "filterStatuses": ["Playing"],
+            "filterOwnership": "",
             "filterInstallState": "installed",
             "filterMinRating": "",
             "filterThreadStates": [],
@@ -651,7 +653,8 @@ def test_library_filter_presets_keep_or_groups_and_match_choices_through_backup(
     assert preset["filterTagMatch"] == "any"
     assert preset["filterSourceMatch"] == "all"
     assert len(preset["orGroups"]) == 1
-    assert preset["orGroups"][0]["filterInstallState"] == "wishlist"
+    assert preset["orGroups"][0]["filterOwnership"] == "wishlist"
+    assert preset["orGroups"][0]["filterInstallState"] == ""
     assert preset["orGroups"][0]["filterStatuses"] == ["Not started"]
     assert preset["orGroups"][0]["filterSources"] == ["f95", "lc"]
     assert preset["orGroups"][0]["filterSourceMatch"] == "all"
@@ -2001,12 +2004,20 @@ def test_old_export_without_user_f95_tags_keeps_local_value(tmp_path):
             ]
         ),
     )
-    assert Api().import_library_backup(str(path), {"sections": [SECTION_METADATA]})[
+    api = Api()
+    assert api.import_library_backup(str(path), {"sections": [SECTION_METADATA]})[
         "success"
     ]
+    assert api.source_resolver.wait_idle()
     games = {g["title"]: g for g in get_all_games()}
     assert games["Kept"]["user_f95_tags"] == "sandbox"
     assert games["New Game"]["user_f95_tags"] == ""
+
+    # The first actual list still replaces the unedited legacy baseline.
+    api._refresh_f95_info_for_url(url, {"tags": ["3dcg"]})
+    games = {g["title"]: g for g in get_all_games()}
+    assert games["Kept"]["tags"] == "3dcg"
+    assert games["Kept"]["user_f95_tags"] == ""
 
 
 def test_import_new_game_uses_metadata_without_metadata_section(tmp_path):
@@ -2606,6 +2617,7 @@ def test_import_settings_preserves_json_types(tmp_path):
             "name": "Ren'Py now",
             "filterCollection": "Favorites",
             "filterStatuses": ["Playing"],
+            "filterOwnership": "",
             "filterInstallState": "installed",
             "filterMinRating": "",
             "filterThreadStates": [],
@@ -3007,11 +3019,12 @@ def test_journal_export_import_and_older_reader(tmp_path, monkeypatch):
     game_id = add_game("Journal", "/game", version="0.7")
     session_id = database.start_play_session(game_id, "0.7")
     database.record_play_tick(game_id, session_id, 300, True)
-    update_game(game_id, {"skipped_version": "0.8"})
+    update_game(game_id, {"skipped_version": "0.8", "update_checks_off": True})
     backup = build_library_backup()
     state = backup["games"][0]["user_state"]
     assert state["last_played_version"] == "0.7"
     assert state["skipped_version"] == "0.8"
+    assert state["update_checks_off"] is True
     assert len(state["play_sessions"]) == 1
     assert set(state["play_sessions"][0]) == {
         "version",
@@ -3032,6 +3045,7 @@ def test_journal_export_import_and_older_reader(tmp_path, monkeypatch):
     assert Api().import_library_backup(str(path))["success"]
     imported = get_all_games()[0]
     assert imported["last_played_version"] == "0.7"
+    assert imported["update_checks_off"] is True
     assert database.get_play_sessions(imported["id"])[0]["duration_seconds"] == 300
 
     # The previous reader only picks its known scalar fields from user_state.
@@ -3041,7 +3055,8 @@ def test_journal_export_import_and_older_reader(tmp_path, monkeypatch):
         tuple(
             field
             for field in library_backup.USER_STATE_FIELDS
-            if field not in ("last_played_version", "skipped_version")
+            if field
+            not in ("last_played_version", "skipped_version", "update_checks_off")
         ),
     )
     fields = library_backup._import_fields_for_game(
@@ -5116,3 +5131,946 @@ def test_external_import_never_sets_commands():
     from core.library_backup import EXTERNAL_IMPORT_SECTIONS, SECTION_LAUNCH_CONFIG
 
     assert SECTION_LAUNCH_CONFIG not in EXTERNAL_IMPORT_SECTIONS
+
+
+def test_ownership_backup_export_import_and_legacy_fallback(tmp_path):
+    from contextlib import closing
+    from core.database import get_all_games, get_connection, get_game
+    from core.library_backup import (
+        BACKUP_FORMAT,
+        SECTION_METADATA,
+        SECTION_USER_STATE,
+        apply_library_backup,
+        build_library_backup,
+    )
+
+    legacy_installed_id = add_game(
+        "Legacy Installed",
+        "/games/legacy/game.exe",
+        "https://f95zone.to/threads/legacy-inst.9001/",
+    )
+    pathless_owned_id = add_game(
+        "Pathless Owned",
+        "",
+        "https://f95zone.to/threads/pathless-owned.9002/",
+        ownership="owned",
+    )
+    unknown_id = add_game(
+        "Unknown Game",
+        "/games/unknown/game.exe",
+        "https://f95zone.to/threads/unknown-game.9003/",
+        ownership="unknown",
+    )
+    # Simulate a pre-upgrade row whose raw ownership column is unset ''.
+    with closing(get_connection()) as conn:
+        conn.execute(
+            "UPDATE games SET ownership = '' WHERE id = ?", (legacy_installed_id,)
+        )
+        conn.commit()
+
+    # Export without executable_paths must resolve legacy ownership before path omission.
+    backup = build_library_backup({"sections": [SECTION_METADATA, SECTION_USER_STATE]})
+    by_title = {g["metadata"]["title"]: g for g in backup["games"]}
+    assert by_title["Legacy Installed"]["user_state"]["ownership"] == "owned"
+    assert "executable_paths" not in by_title["Legacy Installed"]
+    assert by_title["Pathless Owned"]["user_state"]["ownership"] == "owned"
+    assert by_title["Unknown Game"]["user_state"]["ownership"] == "unknown"
+
+    # Older backup with missing or invalid ownership preserves existing choices.
+    legacy_payload = {
+        "format": BACKUP_FORMAT,
+        "format_version": 1,
+        "exported_at": "2026-01-01T00:00:00Z",
+        "selected_sections": ["user_state", "executable_paths"],
+        "games": [
+            {
+                "metadata": {
+                    "title": "Pathless Owned",
+                    "f95_url": "https://f95zone.to/threads/pathless-owned.9002/",
+                },
+                "user_state": {"play_status": "Completed"},
+                "executable_paths": {"exe_path": ""},
+            },
+            {
+                "metadata": {
+                    "title": "Unknown Game",
+                    "f95_url": "https://f95zone.to/threads/unknown-game.9003/",
+                },
+                "user_state": {"ownership": "invalid_value", "play_status": "Playing"},
+                "executable_paths": {"exe_path": ""},
+            },
+            {
+                "metadata": {
+                    "title": "New Legacy Installed",
+                    "f95_url": "https://f95zone.to/threads/new-legacy-inst.9004/",
+                },
+                "user_state": {"play_status": "Not Started"},
+                "executable_paths": {"exe_path": "/games/new/game.exe"},
+            },
+            {
+                "metadata": {
+                    "title": "New Legacy Pathless",
+                    "f95_url": "https://f95zone.to/threads/new-legacy-pathless.9005/",
+                },
+                "user_state": {"play_status": "Not Started"},
+                "executable_paths": {"exe_path": ""},
+            },
+        ],
+    }
+    apply_library_backup(legacy_payload)
+    assert get_game(pathless_owned_id)["ownership"] == "owned"
+    assert get_game(unknown_id)["ownership"] == "unknown"
+
+    all_by_title = {str(g["title"]): g for g in get_all_games()}
+    assert all_by_title["New Legacy Installed"]["ownership"] == "owned"
+    assert all_by_title["New Legacy Pathless"]["ownership"] == "wishlist"
+    # Newly imported legacy rows are materialized in SQLite too.
+    assert (
+        get_game(int(str(all_by_title["New Legacy Installed"]["id"])))["ownership"]
+        == "owned"
+    )
+    assert (
+        get_game(int(str(all_by_title["New Legacy Pathless"]["id"])))["ownership"]
+        == "wishlist"
+    )
+
+    # Fill-missing import preserves explicit Unknown and Owned.
+    overwrite_attempt = {
+        "format": BACKUP_FORMAT,
+        "format_version": 1,
+        "exported_at": "2026-01-02T00:00:00Z",
+        "selected_sections": ["user_state"],
+        "games": [
+            {
+                "metadata": {
+                    "title": "Unknown Game",
+                    "f95_url": "https://f95zone.to/threads/unknown-game.9003/",
+                },
+                "user_state": {"ownership": "wishlist"},
+            }
+        ],
+    }
+    apply_library_backup(overwrite_attempt, merge_mode="fill_missing")
+    assert get_game(unknown_id)["ownership"] == "unknown"
+
+
+def test_filter_presets_legacy_wishlist_and_ownership_survive_backup_and_sync():
+    from core.database import get_library_filter_presets, update_setting
+    from core.library_backup import (
+        BACKUP_FORMAT,
+        SECTION_SETTINGS_GENERAL,
+        apply_library_backup,
+        build_library_backup,
+    )
+
+    legacy_presets = [
+        {
+            "name": "Wanted RP",
+            "filterInstallState": "wishlist",
+            "filterStatuses": ["Not Started"],
+            "filterSources": ["f95"],
+            "sortBy": "rating",
+            "sortDir": "desc",
+            "orGroups": [
+                {
+                    "filterOwnership": "owned",
+                    "filterInstallState": "not_installed",
+                    "filterSources": ["dlsite"],
+                }
+            ],
+        }
+    ]
+    payload = {
+        "format": BACKUP_FORMAT,
+        "format_version": 1,
+        "exported_at": "2026-01-01T00:00:00Z",
+        "selected_sections": [SECTION_SETTINGS_GENERAL],
+        "games": [],
+        "settings": {"general": {"library_filter_presets": json.dumps(legacy_presets)}},
+    }
+    apply_library_backup(payload)
+    stored = get_library_filter_presets()
+    assert len(stored) == 1
+    assert stored[0]["filterOwnership"] == "wishlist"
+    assert stored[0]["filterInstallState"] == ""
+    assert stored[0]["filterStatuses"] == ["Not Started"]
+    assert stored[0]["filterSources"] == ["f95"]
+    assert stored[0]["orGroups"][0]["filterOwnership"] == "owned"
+    assert stored[0]["orGroups"][0]["filterInstallState"] == "not_installed"
+    assert stored[0]["orGroups"][0]["filterSources"] == ["dlsite"]
+
+    # Round-trip export preserves both groups and independent ownership/install state.
+    exported = build_library_backup({"sections": [SECTION_SETTINGS_GENERAL]})
+    update_setting("library_filter_presets", "[]")
+    apply_library_backup(exported)
+    reloaded = get_library_filter_presets()
+    assert reloaded == stored
+
+
+def test_manual_details_round_trip_merge_rules_absent_keys_and_omitted_paths(
+    tmp_path, monkeypatch
+):
+    from core.library_backup import (
+        SECTION_USER_STATE,
+        apply_library_backup,
+        build_library_backup,
+    )
+
+    db_source = str(tmp_path / "source.db")
+    db_target = str(tmp_path / "target.db")
+    monkeypatch.setattr("core.database.DB_PATH", db_source)
+    init_db()
+
+    gid = add_game(
+        "Manual Saga",
+        "/games/manual-saga/run.sh",
+        developer="Indie Dev",
+        engine="Ren'Py",
+        version="1.2",
+        ownership="owned",
+    )
+    assert gid is not None
+    update_game(
+        gid,
+        {
+            "original_title": "手動サーガ",
+            "publisher": "Indie Pub",
+            "release_date": "2024-02-29",
+            "language": "Japanese, English",
+            "translation_status": "fan",
+            "development_status": "ongoing",
+            "overview": "Hand-written description.",
+            "user_screenshots": [
+                "https://cdn.example.com/s1.png",
+                "https://cdn.example.com/s2.webp",
+            ],
+            "rating_story": 5,
+            "progress": "Chapter 2 note",
+        },
+    )
+    source_uid = str(get_all_games()[0]["sync_uid"])
+
+    # Export without executable_paths (portable details only).
+    exported = build_library_backup({"sections": [SECTION_USER_STATE]})
+    assert "executable_paths" not in exported["games"][0]
+
+    # Clean restore on fresh device: manual details survive and entry is uninstalled.
+    monkeypatch.setattr("core.database.DB_PATH", db_target)
+    init_db()
+    restored_res = apply_library_backup(exported)
+    assert (restored_res["created"], restored_res["updated"]) == (1, 0)
+    restored = get_all_games()[0]
+    assert restored["sync_uid"] == source_uid
+    assert restored["exe_path"] == ""
+    assert restored["ownership"] == "owned"
+    assert restored["original_title"] == "手動サーガ"
+    assert restored["publisher"] == "Indie Pub"
+    assert restored["release_date"] == "2024-02-29"
+    assert restored["language"] == "Japanese, English"
+    assert restored["translation_status"] == "fan"
+    assert restored["development_status"] == "ongoing"
+    assert restored["overview"] == "Hand-written description."
+    assert restored["user_screenshots"] == [
+        "https://cdn.example.com/s1.png",
+        "https://cdn.example.com/s2.webp",
+    ]
+    assert restored["rating_story"] == 5.0
+    assert restored["progress"] == "Chapter 2 note"
+
+    # Older backup without the five new keys never erases local manual details.
+    older = json.loads(json.dumps(exported))
+    for key in (
+        "publisher",
+        "release_date",
+        "translation_status",
+        "development_status",
+        "user_screenshots",
+    ):
+        older["games"][0]["metadata"].pop(key, None)
+    apply_library_backup(older, merge_mode="overwrite")
+    after_old = get_all_games()[0]
+    assert after_old["publisher"] == "Indie Pub"
+    assert after_old["release_date"] == "2024-02-29"
+    assert after_old["translation_status"] == "fan"
+    assert after_old["development_status"] == "ongoing"
+    assert after_old["user_screenshots"] == [
+        "https://cdn.example.com/s1.png",
+        "https://cdn.example.com/s2.webp",
+    ]
+
+    # Fill-missing keeps populated fields and fills cleared ones (including empty list).
+    local_id = int(str(after_old["id"]))
+    update_game(local_id, {"publisher": "", "user_screenshots": []})
+    incoming = json.loads(json.dumps(exported))
+    incoming["games"][0]["metadata"]["publisher"] = "Filled Pub"
+    incoming["games"][0]["metadata"]["release_date"] = "2025-01-01"
+    incoming["games"][0]["metadata"]["user_screenshots"] = [
+        "https://cdn.example.com/filled.png"
+    ]
+    apply_library_backup(incoming, merge_mode="fill_missing")
+    after_fill = get_all_games()[0]
+    assert after_fill["publisher"] == "Filled Pub"
+    assert after_fill["release_date"] == "2024-02-29"
+    assert after_fill["user_screenshots"] == ["https://cdn.example.com/filled.png"]
+
+    # Overwrite replaces all present manual fields.
+    apply_library_backup(incoming, merge_mode="overwrite")
+    after_overwrite = get_all_games()[0]
+    assert after_overwrite["release_date"] == "2025-01-01"
+
+
+def test_duplicate_titles_export_without_paths_clean_restore_second_sync_and_legacy_ambiguous(
+    tmp_path, monkeypatch
+):
+    from core.library_backup import (
+        SECTION_USER_STATE,
+        apply_library_backup,
+        build_library_backup,
+        build_sync_backup,
+        inspect_library_backup,
+    )
+
+    db_a = str(tmp_path / "device_a.db")
+    db_b = str(tmp_path / "device_b.db")
+
+    monkeypatch.setattr("core.database.DB_PATH", db_a)
+    init_db()
+    id_1 = add_game("Duplicate Title", "/games/dup1/game.sh", ownership="owned")
+    id_2 = add_game("Duplicate Title", "/games/dup2/game.sh", ownership="wishlist")
+    assert id_1 is not None and id_2 is not None
+    update_game(
+        id_1,
+        {
+            "progress": "Notes for original release",
+            "publisher": "Pub Alpha",
+            "release_date": "2022-05-10",
+        },
+    )
+    update_game(
+        id_2,
+        {
+            "progress": "Notes for remake",
+            "publisher": "Pub Beta",
+            "release_date": "2025-08-20",
+        },
+    )
+    a_by_id = {int(str(g["id"])): g for g in get_all_games()}
+    uid_1 = str(a_by_id[id_1]["sync_uid"])
+    uid_2 = str(a_by_id[id_2]["sync_uid"])
+    assert uid_1 and uid_2 and uid_1 != uid_2
+
+    # 1. Export without executable paths.
+    backup_file = tmp_path / "dup-no-paths.json"
+    exported = build_library_backup({"sections": [SECTION_USER_STATE]})
+    write_backup(backup_file, exported)
+    assert all("executable_paths" not in g for g in exported["games"])
+
+    # 2. Clean restore on fresh Device B.
+    monkeypatch.setattr("core.database.DB_PATH", db_b)
+    init_db()
+    restored = apply_library_backup(exported)
+    assert (restored["created"], restored["updated"], restored["ambiguous"]) == (
+        2,
+        0,
+        0,
+    )
+    b_by_uid = {str(g["sync_uid"]): g for g in get_all_games()}
+    assert set(b_by_uid) == {uid_1, uid_2}
+    assert b_by_uid[uid_1]["exe_path"] == ""
+    assert b_by_uid[uid_1]["ownership"] == "owned"
+    assert b_by_uid[uid_1]["progress"] == "Notes for original release"
+    assert b_by_uid[uid_1]["publisher"] == "Pub Alpha"
+    assert b_by_uid[uid_2]["exe_path"] == ""
+    assert b_by_uid[uid_2]["ownership"] == "wishlist"
+    assert b_by_uid[uid_2]["progress"] == "Notes for remake"
+    assert b_by_uid[uid_2]["publisher"] == "Pub Beta"
+
+    # 3. Edit one copy on Device A and run a second sync onto Device B.
+    monkeypatch.setattr("core.database.DB_PATH", db_a)
+    update_game(id_1, {"progress": "Notes for original release — updated"})
+    sync_payload = build_sync_backup("2026-12-16T12:00:00Z", "device-a")
+
+    monkeypatch.setattr("core.database.DB_PATH", db_b)
+    synced = apply_library_backup(
+        sync_payload, {"sections": ["metadata", "user_state"]}, sync=True
+    )
+    assert (synced["created"], synced["updated"], synced["ambiguous"]) == (0, 2, 0)
+    b_after_sync = {str(g["sync_uid"]): g for g in get_all_games()}
+    assert len(b_after_sync) == 2
+    assert b_after_sync[uid_1]["progress"] == "Notes for original release — updated"
+    assert b_after_sync[uid_2]["progress"] == "Notes for remake"
+
+    # 4. Legacy import (without UIDs) keeps existing ambiguous skip and report behavior.
+    legacy = json.loads(backup_file.read_text(encoding="utf-8"))
+    for item in legacy["games"]:
+        item.pop("uid", None)
+    legacy_file = tmp_path / "dup-legacy.json"
+    write_backup(legacy_file, legacy)
+    preview = inspect_library_backup(str(legacy_file))
+    assert preview["counts"]["ambiguous_games"] == 2
+    legacy_applied = apply_library_backup(legacy)
+    assert (
+        legacy_applied["created"],
+        legacy_applied["updated"],
+        legacy_applied["ambiguous"],
+        legacy_applied["skipped"],
+    ) == (0, 0, 2, 2)
+    b_after_legacy = {str(g["sync_uid"]): g for g in get_all_games()}
+    assert len(b_after_legacy) == 2
+    assert b_after_legacy[uid_1]["progress"] == "Notes for original release — updated"
+    assert b_after_legacy[uid_2]["progress"] == "Notes for remake"
+
+
+SOURCE_LISTINGS_URL = "https://f95zone.to/threads/listing.4242/"
+
+
+def _listing_game() -> int:
+    game_id = add_game(
+        "Listing Game", "/games/listing.exe", f95_url=SOURCE_LISTINGS_URL
+    )
+    assert game_id is not None
+    return game_id
+
+
+def _import_listings(value, *, merge_mode="overwrite", include=True):
+    metadata: dict[str, object] = {
+        "title": "Listing Game",
+        "f95_url": SOURCE_LISTINGS_URL,
+    }
+    if include:
+        metadata["source_listings"] = value
+    return apply_library_backup(
+        base_backup([{"metadata": metadata}]),
+        {"sections": [SECTION_METADATA]},
+        merge_mode=merge_mode,
+    )
+
+
+def _listings(game_id: int):
+    return next(game for game in get_all_games() if game["id"] == game_id)[
+        "source_listings"
+    ]
+
+
+def test_source_listings_export_never_chosen_choice_and_clear():
+    game_id = _listing_game()
+    meta = build_library_backup({"sections": [SECTION_METADATA]})["games"][0][
+        "metadata"
+    ]
+    assert meta["source_listings"] is None
+    update_game(game_id, {"source_listings": {"dlsite": "rj01748604", "f95": "1"}})
+    meta = build_library_backup({"sections": [SECTION_METADATA]})["games"][0][
+        "metadata"
+    ]
+    # F95 and LC never travel here; IDs keep their provider's form.
+    assert meta["source_listings"] == {"dlsite": "RJ01748604"}
+    update_game(game_id, {"source_listings": {}})
+    meta = build_library_backup({"sections": [SECTION_METADATA]})["games"][0][
+        "metadata"
+    ]
+    assert meta["source_listings"] == {}
+
+
+def test_source_listings_import_keeps_choices_on_omission_and_null():
+    game_id = _listing_game()
+    update_game(game_id, {"source_listings": {"animesharing": "2100000"}})
+    assert _import_listings(None, include=False)["updated"] == 1
+    assert _listings(game_id) == {"animesharing": "2100000"}
+    _import_listings(None)
+    assert _listings(game_id) == {"animesharing": "2100000"}
+    _import_listings("not an object")
+    assert _listings(game_id) == {"animesharing": "2100000"}
+    # An object with no usable entry is not a clear either.
+    _import_listings({"f95": "5", "unknown": "x"})
+    assert _listings(game_id) == {"animesharing": "2100000"}
+
+
+def test_source_listings_import_explicit_clear_and_replace():
+    game_id = _listing_game()
+    update_game(game_id, {"source_listings": {"animesharing": "2100000"}})
+    _import_listings({"dlsite": "RJ02"})
+    assert _listings(game_id) == {"dlsite": "RJ02"}
+    _import_listings({})
+    assert _listings(game_id) == {}
+
+
+def test_source_listings_fill_missing_keeps_an_explicit_clear():
+    game_id = _listing_game()
+    _import_listings({"dlsite": "RJ02"}, merge_mode="fill_missing")
+    assert _listings(game_id) == {"dlsite": "RJ02"}
+    update_game(game_id, {"source_listings": {}})
+    _import_listings({"dlsite": "RJ03"}, merge_mode="fill_missing")
+    assert _listings(game_id) == {}
+
+
+def test_source_listings_round_trip_into_a_new_library():
+    game_id = _listing_game()
+    update_game(
+        game_id,
+        {"source_listings": {"dlsite": "RJ02", "animesharing": "2100000"}},
+    )
+    backup = build_library_backup({"sections": [SECTION_METADATA]})
+    with closing(get_connection()) as conn:
+        conn.execute("DELETE FROM games")
+        conn.commit()
+    assert (
+        apply_library_backup(backup, {"sections": [SECTION_METADATA]})["created"] == 1
+    )
+    assert get_all_games()[0]["source_listings"] == {
+        "dlsite": "RJ02",
+        "animesharing": "2100000",
+    }
+
+
+def test_source_listings_undo_restores_never_chosen():
+    game_id = _listing_game()
+    update_game(game_id, {"source_listings": {"dlsite": "RJ02"}})
+    update_game(game_id, {"source_listings": None})
+    assert _listings(game_id) is None
+    with closing(get_connection()) as conn:
+        assert (
+            conn.execute(
+                "SELECT source_listings FROM games WHERE id = ?", (game_id,)
+            ).fetchone()[0]
+            == ""
+        )
+
+
+def test_source_health_excluded_from_backup_and_preserved_on_restore():
+    from core.database import get_source_health, write_source_health
+
+    game_id = _listing_game()
+    write_source_health(
+        [
+            {
+                "site": "lc",
+                "operation": "versions",
+                "state": "sign_in_required",
+                "code": "lc_login_required",
+                "retry_at": "",
+                "game_ids": [game_id],
+                "at": "2026-12-20T14:02:00Z",
+            }
+        ],
+        bulk=True,
+    )
+    backup = build_library_backup(
+        {
+            "sections": [
+                SECTION_METADATA,
+                SECTION_USER_STATE,
+                SECTION_LAUNCH_CONFIG,
+                SECTION_SETTINGS_GENERAL,
+                SECTION_SETTINGS_PATHS,
+            ]
+        }
+    )
+    serialized = json.dumps(backup)
+    assert "source_health" not in serialized
+    assert "lc_login_required" not in serialized
+    assert "sign_in_required" not in serialized
+
+    before = get_source_health()
+    assert len(before) == 1
+    assert before[0]["site"] == "lc"
+
+    apply_library_backup(
+        backup,
+        {
+            "sections": [
+                SECTION_METADATA,
+                SECTION_USER_STATE,
+                SECTION_LAUNCH_CONFIG,
+                SECTION_SETTINGS_GENERAL,
+                SECTION_SETTINGS_PATHS,
+            ]
+        },
+    )
+    after = get_source_health()
+    assert after == before
+
+
+def test_version_targets_backup_round_trip_old_backup_unknown_kind_and_host_path(
+    tmp_path, monkeypatch
+):
+    """Version target fields round-trip in backups, stay out of sync, check host paths, and handle old/future backups."""
+    v08_dir = tmp_path / "Game" / "0.8"
+    v08_dir.mkdir(parents=True)
+    v08_exe = v08_dir / "Game.sh"
+    v08_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    game_id = add_game(
+        "Versioned Game",
+        str(tmp_path / "Game" / "0.9" / "Game.sh"),
+        version="0.9",
+        f95_url="https://f95zone.to/threads/ver-backup.888/",
+    )
+    assert game_id is not None
+    add_game_launch_target(
+        game_id,
+        "v0.8",
+        str(v08_exe),
+        version="0.8",
+        install_root=str(v08_dir),
+        version_kind="kept",
+    )
+    add_game_launch_target(game_id, "Config", str(tmp_path / "Game" / "Config.sh"))
+
+    # Library sync never carries launch targets or their version data.
+    sync_payload = json.dumps(build_sync_backup("2026-12-20T00:00:00Z", "dev-a"))
+    assert "version_kind" not in sync_payload
+    assert "install_root" not in sync_payload
+
+    # Round-trip export and import into a clean DB.
+    api = Api()
+    export_res = api.export_library_backup(
+        {"sections": [SECTION_METADATA, SECTION_LAUNCH_TARGETS]}, str(tmp_path / "out")
+    )
+    assert export_res["success"] is True
+
+    delete_game(game_id)
+    assert get_all_games() == []
+
+    applied = api.import_library_backup(
+        str(export_res["path"]),
+        {"sections": [SECTION_METADATA, SECTION_LAUNCH_TARGETS]},
+    )
+    assert applied["success"] is True
+    imported_id = get_all_games()[0]["id"]
+    restored = list_game_launch_targets(imported_id)
+    assert len(restored) == 2
+    by_label = {t["label"]: t for t in restored}
+    assert by_label["v0.8"]["version"] == "0.8"
+    assert by_label["v0.8"]["install_root"] == str(v08_dir)
+    assert by_label["v0.8"]["version_kind"] == "kept"
+    assert by_label["Config"]["version"] == ""
+    assert by_label["Config"]["install_root"] == ""
+    assert by_label["Config"]["version_kind"] == ""
+
+    # Merging an old backup (missing version keys) keeps local version data on matched target.
+    from core.library_backup import BACKUP_FORMAT
+
+    old_backup = {
+        "format": BACKUP_FORMAT,
+        "format_version": 1,
+        "selected_sections": [SECTION_METADATA, SECTION_LAUNCH_TARGETS],
+        "games": [
+            {
+                "metadata": {
+                    "title": "Versioned Game",
+                    "f95_url": "https://f95zone.to/threads/ver-backup.888/",
+                },
+                SECTION_LAUNCH_TARGETS: [
+                    {"label": "v0.8", "exe_path": str(v08_exe), "sort_order": 0},
+                ],
+            }
+        ],
+    }
+    _ = apply_library_backup(
+        old_backup, {"sections": [SECTION_METADATA, SECTION_LAUNCH_TARGETS]}
+    )
+    merged = list_game_launch_targets(imported_id)
+    assert len(merged) == 1
+    assert merged[0]["version"] == "0.8"
+    assert merged[0]["install_root"] == str(v08_dir)
+    assert merged[0]["version_kind"] == "kept"
+
+    # Importing an old backup into a new game creates ordinary targets with empty version fields.
+    delete_game(imported_id)
+    _ = apply_library_backup(
+        old_backup, {"sections": [SECTION_METADATA, SECTION_LAUNCH_TARGETS]}
+    )
+    fresh_id = get_all_games()[0]["id"]
+    fresh_targets = list_game_launch_targets(fresh_id)
+    assert fresh_targets[0]["version"] == ""
+    assert fresh_targets[0]["install_root"] == ""
+    assert fresh_targets[0]["version_kind"] == ""
+
+    # Unknown version_kind from a newer wLib normalizes to 'installed', and foreign/missing install_root is checked.
+    foreign_root = "/linux/only/root" if os.name == "nt" else r"C:\Games\Foreign\0.7"
+    missing_root = str(tmp_path / "missing_06")
+    future_backup = {
+        "format": BACKUP_FORMAT,
+        "format_version": 1,
+        "selected_sections": [SECTION_METADATA, SECTION_LAUNCH_TARGETS],
+        "games": [
+            {
+                "metadata": {
+                    "title": "Versioned Game",
+                    "f95_url": "https://f95zone.to/threads/ver-backup.888/",
+                },
+                SECTION_LAUNCH_TARGETS: [
+                    {
+                        "label": "v0.7",
+                        "exe_path": str(v08_exe),
+                        "sort_order": 0,
+                        "version": "0.7",
+                        "install_root": foreign_root,
+                        "version_kind": "branch",
+                    },
+                    {
+                        "label": "v0.6",
+                        "exe_path": str(v08_exe),
+                        "sort_order": 1,
+                        "version": "0.6",
+                        "install_root": missing_root,
+                        "version_kind": "kept",
+                    },
+                ],
+            }
+        ],
+    }
+    future_path = tmp_path / "future.json"
+    future_path.write_text(json.dumps(future_backup), encoding="utf-8")
+    inspected = api.inspect_library_backup(str(future_path))
+    warnings = cast(list[dict[str, object]], inspected["warnings"])
+    assert any(
+        w["type"] == "foreign_path"
+        and w["scope"] == "launch_target"
+        and w["field"] == "install_root"
+        for w in warnings
+    )
+    assert any(
+        w["type"] == "missing_path"
+        and w["scope"] == "launch_target"
+        and w["field"] == "install_root"
+        for w in warnings
+    )
+    _ = apply_library_backup(
+        future_backup, {"sections": [SECTION_METADATA, SECTION_LAUNCH_TARGETS]}
+    )
+    imported_future = {t["label"]: t for t in list_game_launch_targets(fresh_id)}
+    assert imported_future["v0.7"]["version_kind"] == "installed"
+    assert imported_future["v0.7"]["install_root"] == ""
+    assert imported_future["v0.6"]["version_kind"] == "kept"
+    assert imported_future["v0.6"]["install_root"] == missing_root
+
+
+def test_previous_versions_keep_setting_is_device_local_and_validates(tmp_path):
+    from core.api import Api
+    from core.api_mixins.base import (
+        SOURCE_TAGS_MERGED_ONCE_SETTING,
+        SOURCES_RESOLVED_ONCE_SETTING,
+    )
+    from core.database import (
+        PREVIOUS_VERSIONS_KEEP_SETTING,
+        get_previous_versions_keep,
+        update_setting,
+    )
+    from core.library_backup import (
+        SECTION_SETTINGS_GENERAL,
+        SECTION_SETTINGS_PATHS,
+        build_library_backup,
+        build_sync_backup,
+    )
+
+    update_setting(SOURCES_RESOLVED_ONCE_SETTING, "1")
+    update_setting(SOURCE_TAGS_MERGED_ONCE_SETTING, "1")
+    api = Api()
+    # Default is 1.
+    assert get_previous_versions_keep() == 1
+    assert api.get_settings()["previous_versions_keep"] == 1
+
+    # Valid saves: 1..99 and "all".
+    assert api.save_settings({"previous_versions_keep": 3})["success"] is True
+    assert get_previous_versions_keep() == 3
+    assert api.get_settings()["previous_versions_keep"] == 3
+
+    assert api.save_settings({"previous_versions_keep": "all"})["success"] is True
+    assert get_previous_versions_keep() is None
+    assert api.get_settings()["previous_versions_keep"] == "all"
+
+    # Invalid inputs rejected by save_settings.
+    for bad in (0, -1, 100, "0", "100", "abc", True, False, None, "9" * 5000):
+        res = api.save_settings({"previous_versions_keep": bad})
+        assert res["success"] is False, f"expected failure for {bad!r}"
+
+    # Invalid stored values read as 1.
+    for bad_stored in ("", "0", "-2", "100", "invalid", "ALL", "9" * 5000):
+        update_setting(PREVIOUS_VERSIONS_KEEP_SETTING, bad_stored)
+        assert get_previous_versions_keep() == 1
+        assert api.get_settings()["previous_versions_keep"] == 1
+
+    # Device-local: absent from library backup exports and sync payloads.
+    update_setting(PREVIOUS_VERSIONS_KEEP_SETTING, "5")
+    exported = build_library_backup(
+        {"sections": [SECTION_SETTINGS_GENERAL, SECTION_SETTINGS_PATHS]}
+    )
+    settings_section = cast(dict[str, object], exported.get("settings", {}))
+    general = cast(dict[str, object], settings_section.get("general", {}))
+    paths = cast(dict[str, object], settings_section.get("paths", {}))
+    assert PREVIOUS_VERSIONS_KEEP_SETTING not in general
+    assert PREVIOUS_VERSIONS_KEEP_SETTING not in paths
+
+    sync_payload = build_sync_backup("2026-12-21T00:00:00Z", "dev-a")
+    sync_settings = cast(dict[str, object], sync_payload.get("settings", {}))
+    sync_general = cast(dict[str, object], sync_settings.get("general", {}))
+    assert PREVIOUS_VERSIONS_KEEP_SETTING not in sync_general
+
+
+def test_backup_saves_on_version_switch_setting_default_export_sync_and_blank_backup():
+    from core.api import Api
+    from core.api_mixins.base import (
+        SOURCE_TAGS_MERGED_ONCE_SETTING,
+        SOURCES_RESOLVED_ONCE_SETTING,
+    )
+    from core.database import (
+        BACKUP_SAVES_ON_VERSION_SWITCH_SETTING,
+        backup_saves_on_version_switch_enabled,
+        get_setting,
+        update_setting,
+    )
+    from core.library_backup import (
+        SECTION_SETTINGS_GENERAL,
+        SYNC_SECTIONS,
+        apply_library_backup,
+        build_library_backup,
+        build_sync_backup,
+    )
+
+    update_setting(SOURCES_RESOLVED_ONCE_SETTING, "1")
+    update_setting(SOURCE_TAGS_MERGED_ONCE_SETTING, "1")
+    api = Api()
+
+    # Default is on when the setting was never written.
+    assert get_setting(BACKUP_SAVES_ON_VERSION_SWITCH_SETTING) is None
+    assert backup_saves_on_version_switch_enabled() is True
+    assert api.get_settings()["backup_saves_on_version_switch"] is True
+
+    # A backup from a device where the setting is unset writes "".
+    blank_backup = build_library_backup({"sections": [SECTION_SETTINGS_GENERAL]})
+    blank_general = cast(
+        dict[str, object],
+        cast(dict[str, object], blank_backup["settings"])["general"],
+    )
+    assert blank_general[BACKUP_SAVES_ON_VERSION_SWITCH_SETTING] == ""
+
+    # Saving off and on updates the DB and get_settings().
+    assert (
+        api.save_settings({"backup_saves_on_version_switch": False})["success"] is True
+    )
+    assert get_setting(BACKUP_SAVES_ON_VERSION_SWITCH_SETTING) == "false"
+    assert backup_saves_on_version_switch_enabled() is False
+    assert api.get_settings()["backup_saves_on_version_switch"] is False
+
+    # Importing a blank backup keeps the local value ("false").
+    _ = apply_library_backup(blank_backup, {"sections": [SECTION_SETTINGS_GENERAL]})
+    assert get_setting(BACKUP_SAVES_ON_VERSION_SWITCH_SETTING) == "false"
+    assert backup_saves_on_version_switch_enabled() is False
+
+    # Export and sync include the explicit value.
+    exported = build_library_backup({"sections": [SECTION_SETTINGS_GENERAL]})
+    exported_general = cast(
+        dict[str, object],
+        cast(dict[str, object], exported["settings"])["general"],
+    )
+    assert exported_general[BACKUP_SAVES_ON_VERSION_SWITCH_SETTING] == "false"
+
+    sync_payload = build_sync_backup("2026-12-21T00:00:00Z", "dev-a")
+    sync_general = cast(
+        dict[str, object],
+        cast(dict[str, object], sync_payload["settings"])["general"],
+    )
+    assert sync_general[BACKUP_SAVES_ON_VERSION_SWITCH_SETTING] == "false"
+
+    # Flip locally to on, then import the exported backup -> restores off.
+    assert (
+        api.save_settings({"backup_saves_on_version_switch": True})["success"] is True
+    )
+    assert backup_saves_on_version_switch_enabled() is True
+    _ = apply_library_backup(exported, {"sections": [SECTION_SETTINGS_GENERAL]})
+    assert get_setting(BACKUP_SAVES_ON_VERSION_SWITCH_SETTING) == "false"
+    assert backup_saves_on_version_switch_enabled() is False
+
+    # Mirror sync with a blank value restores the default (on), not "false".
+    blank_sync = build_sync_backup("2026-12-21T01:00:00Z", "dev-b")
+    cast(
+        dict[str, object],
+        cast(dict[str, object], blank_sync["settings"])["general"],
+    )[BACKUP_SAVES_ON_VERSION_SWITCH_SETTING] = ""
+    _ = apply_library_backup(
+        blank_sync, {"sections": SYNC_SECTIONS}, mirror=True, sync=True
+    )
+    assert get_setting(BACKUP_SAVES_ON_VERSION_SWITCH_SETTING) == ""
+    assert backup_saves_on_version_switch_enabled() is True
+    assert api.get_settings()["backup_saves_on_version_switch"] is True
+
+
+def test_version_events_never_export_sync_or_bump_sync_timestamp():
+    from core import database
+    from core.library_backup import (
+        apply_library_backup,
+        build_library_backup,
+        build_sync_backup,
+    )
+
+    game_id = database.add_game(
+        "Local Events",
+        "/games/local-events/game.sh",
+        "https://f95zone.to/threads/551122/",
+        version="0.9",
+    )
+    assert game_id is not None
+
+    before = database.get_setting("sync_local_modified_at")
+    event_id = database.record_version_event(
+        game_id, "0.9", "installed", at="2026-05-01T12:00:00+00:00"
+    )
+    assert event_id is not None
+    assert database.get_setting("sync_local_modified_at") == before
+
+    for payload in (
+        build_library_backup(),
+        build_sync_backup("2026-05-01T12:05:00Z", "dev-a"),
+    ):
+        text = json.dumps(payload)
+        assert "version_events" not in text
+        assert "game_version_events" not in text
+        assert "made_default" not in text
+        assert "2026-05-01T12:00:00+00:00" not in text
+        apply_library_backup(payload, {"sections": ["user_state"]})
+        events = database.get_version_events(game_id)
+        assert len(events) == 1
+        assert events[0]["id"] == event_id
+
+    assert database.get_setting("sync_local_modified_at") == before
+
+
+def test_new_game_collection_is_exported_and_restored(tmp_path):
+    create_collection("Inbox")
+    update_setting("new_game_collection", "Inbox")
+    backup = build_library_backup({"sections": [SECTION_SETTINGS_GENERAL]})
+    general = backup["settings"]["general"]
+    assert general["new_game_collection"] == "Inbox"
+
+    update_setting("new_game_collection", "")
+    update_setting("collections", "[]")
+    apply_library_backup(backup, {"sections": [SECTION_SETTINGS_GENERAL]})
+    assert get_new_game_collection() == "Inbox"
+
+    # A file with no choice (an older wLib, or None there) keeps the local one.
+    del general["new_game_collection"]
+    apply_library_backup(backup, {"sections": [SECTION_SETTINGS_GENERAL]})
+    assert get_new_game_collection() == "Inbox"
+    general["new_game_collection"] = ""
+    apply_library_backup(backup, {"sections": [SECTION_SETTINGS_GENERAL]})
+    assert get_new_game_collection() == "Inbox"
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_restored_and_synced_games_skip_the_new_game_collection(sync):
+    create_collection("Inbox")
+    create_collection("Backlog")
+    update_setting("new_game_collection", "Inbox")
+    backup = base_backup(
+        [
+            {"metadata": {"title": "Plain"}, "user_state": {}},
+            {
+                "metadata": {"title": "Sorted"},
+                "user_state": {"collections": ["Backlog"]},
+            },
+        ]
+    )
+    assert apply_library_backup(backup, None, sync=sync)["created"] == 2
+    games = {game["title"]: game["collections"] for game in get_all_games()}
+    assert games == {"Plain": [], "Sorted": ["Backlog"]}

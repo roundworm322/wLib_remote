@@ -25,11 +25,38 @@ if TYPE_CHECKING:
     from core.steam_sync import SteamSync
 
 
+def _detect_launch_target_root(
+    game: Mapping[str, object], exe_path: str, version: str
+) -> tuple[str, str]:
+    """Detect the install root for a launch target using the uninstall root rule."""
+    from core.game_files import detect_root, load_context
+
+    return detect_root(
+        {**game, "exe_path": exe_path, "version": version},
+        load_context(),
+    )
+
+
+def _optional_target_text(value: object, field_name: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"Launch target {field_name} must be text")
+    return value.strip()
+
+
 def _busy_code(reason: str) -> str:
     """`web_media_converting` opens the progress dialog; other busy reasons are a toast."""
     from core.web_video import WEB_MEDIA_BUSY
 
     return "web_media_converting" if reason == WEB_MEDIA_BUSY else "game_busy"
+
+
+def _is_auto_version_label(label: str, version: str) -> bool:
+    from core.database import format_version_target_label
+
+    clean = label.strip()
+    return clean in (format_version_target_label(version), "Previous version")
 
 
 class LaunchMixin(ApiBase):
@@ -156,7 +183,24 @@ class LaunchMixin(ApiBase):
 
         if not isinstance(enabled, bool):
             return {"success": False, "error": "Sandbox preference must be a boolean."}
-        return {"success": True, "changed": set_sandbox_for_all_games(enabled)}
+        changed = set_sandbox_for_all_games(enabled)
+        return {"success": True, "changed": len(changed), "undo_ids": changed}
+
+    def set_sandbox_for_games(
+        self, game_ids: object, enabled: object
+    ) -> dict[str, object]:
+        """Set the sandbox preference of some games (Undo of the change above)."""
+        from core.database import set_sandbox_for_games
+
+        if not isinstance(enabled, bool):
+            return {"success": False, "error": "Sandbox preference must be a boolean."}
+        if not isinstance(game_ids, list):
+            return {"success": False, "error": "Game IDs must be a list."}
+        ids = [self._coerce_db_id(value) for value in cast(list[object], game_ids)]
+        known = [value for value in ids if value is not None]
+        if len(known) != len(ids):
+            return {"success": False, "error": "Invalid game ID."}
+        return {"success": True, "changed": set_sandbox_for_games(known, enabled)}
 
     def open_game_sandbox_folder(self, game_id: int) -> dict[str, object]:
         from core.database import get_game
@@ -336,16 +380,51 @@ class LaunchMixin(ApiBase):
             print(f"Failed to list launch targets for game {coerced_id}: {exc}")
             return []
 
+    def detect_launch_target_root(
+        self,
+        game_id: object = None,
+        exe_path: object = "",
+        version: object = "",
+    ) -> dict[str, object]:
+        coerced_game_id = self._coerce_db_id(game_id)
+        if coerced_game_id is None:
+            return {
+                "success": False,
+                "error": "Parent game was not found",
+                "error_code": "game_not_found",
+            }
+        game = database.get_game(coerced_game_id)
+        if game is None:
+            return {
+                "success": False,
+                "error": "Parent game was not found",
+                "error_code": "game_not_found",
+            }
+        try:
+            clean_exe = _optional_target_text(exe_path, "executable path")
+            clean_version = _optional_target_text(version, "version")
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "error_code": "invalid_target"}
+        root, source = _detect_launch_target_root(game, clean_exe, clean_version)
+        return {"success": True, "install_root": root, "root_source": source}
+
     def create_launch_target(
         self,
         game_id: object = None,
         label: object = "",
         exe_path: object = "",
         sort_order: object | None = None,
+        version: object = "",
+        version_kind: object = "",
+        install_root: object = "",
     ) -> dict[str, object]:
         import sqlite3
 
-        from core.database import add_game_launch_target
+        from core.database import (
+            add_game_launch_target,
+            format_version_target_label,
+            validate_launch_target_version_kind,
+        )
 
         coerced_game_id = self._coerce_db_id(game_id)
         if coerced_game_id is None:
@@ -355,13 +434,48 @@ class LaunchMixin(ApiBase):
                 "error_code": "game_not_found",
             }
 
-        add_target_fn = cast(
-            Callable[[int, object, object, object | None], dict[str, object]],
-            add_game_launch_target,
-        )
+        try:
+            clean_version = _optional_target_text(version, "version")
+            clean_kind = validate_launch_target_version_kind(version_kind)
+            clean_install_root = _optional_target_text(install_root, "install folder")
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "error_code": "invalid_target"}
+
+        if clean_version and not clean_kind:
+            clean_kind = "installed"
+        if not clean_kind:
+            clean_version = ""
+            clean_install_root = ""
+
+        effective_label = label
+        if clean_kind and (
+            effective_label is None
+            or (isinstance(effective_label, str) and not effective_label.strip())
+        ):
+            effective_label = format_version_target_label(clean_version)
+
+        if (
+            clean_kind == "installed"
+            and not clean_install_root
+            and isinstance(exe_path, str)
+            and exe_path.strip()
+        ):
+            game = database.get_game(coerced_game_id)
+            if game is not None:
+                clean_install_root, _source = _detect_launch_target_root(
+                    game, exe_path.strip(), clean_version
+                )
 
         try:
-            target = add_target_fn(coerced_game_id, label, exe_path, sort_order)
+            target = add_game_launch_target(
+                coerced_game_id,
+                effective_label,
+                exe_path,
+                sort_order,
+                version=clean_version,
+                install_root=clean_install_root,
+                version_kind=clean_kind,
+            )
         except ValueError as exc:
             return {"success": False, "error": str(exc), "error_code": "invalid_target"}
         except sqlite3.IntegrityError:
@@ -385,7 +499,11 @@ class LaunchMixin(ApiBase):
     ) -> dict[str, object]:
         import sqlite3
 
-        from core.database import update_game_launch_target
+        from core.database import (
+            get_game_launch_target,
+            update_game_launch_target,
+            validate_launch_target_version_kind,
+        )
 
         coerced_id = self._coerce_db_id(target_id)
         if coerced_id is None:
@@ -401,15 +519,140 @@ class LaunchMixin(ApiBase):
                 "error_code": "invalid_target",
             }
 
-        update_target_fn = cast(
-            Callable[[int, Mapping[str, object]], dict[str, object] | None],
-            update_game_launch_target,
-        )
+        existing = get_game_launch_target(coerced_id)
+        if existing is None:
+            return {
+                "success": False,
+                "error": "Launch target was not found",
+                "error_code": "target_not_found",
+            }
+
+        raw_fields = dict(cast(Mapping[str, object], fields or {}))
+        db_fields: dict[str, object] = {}
+        for key in ("label", "exe_path", "sort_order"):
+            if key in raw_fields:
+                db_fields[key] = raw_fields[key]
+
+        not_a_version = False
+        if "not_a_version" in raw_fields:
+            raw_not_version = raw_fields["not_a_version"]
+            if not isinstance(raw_not_version, bool):
+                return {
+                    "success": False,
+                    "error": "not_a_version must be a boolean",
+                    "error_code": "invalid_target",
+                }
+            not_a_version = raw_not_version
 
         try:
-            target = update_target_fn(
-                coerced_id, dict(cast(Mapping[str, object], fields or {}))
+            has_version = "version" in raw_fields
+            has_kind = "version_kind" in raw_fields
+            has_root = "install_root" in raw_fields
+            clean_version = (
+                _optional_target_text(raw_fields["version"], "version")
+                if has_version
+                else existing["version"]
             )
+            clean_kind = (
+                validate_launch_target_version_kind(raw_fields["version_kind"])
+                if has_kind
+                else existing["version_kind"]
+            )
+            clean_root = (
+                _optional_target_text(raw_fields["install_root"], "install folder")
+                if has_root
+                else existing["install_root"]
+            )
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "error_code": "invalid_target"}
+
+        next_exe = (
+            raw_fields["exe_path"].strip()
+            if "exe_path" in raw_fields
+            and isinstance(raw_fields["exe_path"], str)
+            and raw_fields["exe_path"].strip()
+            else existing["exe_path"]
+        )
+        exe_changed = "exe_path" in raw_fields and next_exe != existing["exe_path"]
+
+        if not_a_version:
+            db_fields["version"] = ""
+            db_fields["version_kind"] = ""
+            db_fields["install_root"] = ""
+        elif has_kind:
+            if not clean_kind:
+                if has_version and clean_version:
+                    return {
+                        "success": False,
+                        "error": "Version kind cannot be empty when setting a version",
+                        "error_code": "invalid_target",
+                    }
+                db_fields["version"] = ""
+                db_fields["version_kind"] = ""
+                db_fields["install_root"] = ""
+            else:
+                db_fields["version_kind"] = clean_kind
+                db_fields["version"] = clean_version
+                if has_root:
+                    db_fields["install_root"] = clean_root
+                elif clean_kind == "installed" and (
+                    not existing["version_kind"]
+                    or not existing["install_root"]
+                    or has_version
+                    or exe_changed
+                ):
+                    game = database.get_game(existing["game_id"])
+                    if game is not None:
+                        detected, _source = _detect_launch_target_root(
+                            game, next_exe, clean_version
+                        )
+                        db_fields["install_root"] = detected
+        elif has_version:
+            cur_kind = existing["version_kind"]
+            if not cur_kind:
+                if clean_version:
+                    db_fields["version"] = clean_version
+                    db_fields["version_kind"] = "installed"
+                    if has_root:
+                        db_fields["install_root"] = clean_root
+                    else:
+                        game = database.get_game(existing["game_id"])
+                        if game is not None:
+                            detected, _source = _detect_launch_target_root(
+                                game, next_exe, clean_version
+                            )
+                            db_fields["install_root"] = detected
+                else:
+                    db_fields["version"] = ""
+                    db_fields["version_kind"] = ""
+                    db_fields["install_root"] = ""
+            else:
+                db_fields["version"] = clean_version
+                if has_root:
+                    db_fields["install_root"] = clean_root
+                elif (
+                    cur_kind == "installed"
+                    or not existing["install_root"]
+                    or exe_changed
+                ):
+                    game = database.get_game(existing["game_id"])
+                    if game is not None:
+                        detected, _source = _detect_launch_target_root(
+                            game, next_exe, clean_version
+                        )
+                        db_fields["install_root"] = detected
+        elif has_root:
+            db_fields["install_root"] = clean_root if existing["version_kind"] else ""
+        elif exe_changed and existing["version_kind"] == "installed":
+            game = database.get_game(existing["game_id"])
+            if game is not None:
+                detected, _source = _detect_launch_target_root(
+                    game, next_exe, existing["version"]
+                )
+                db_fields["install_root"] = detected
+
+        try:
+            target = update_game_launch_target(coerced_id, db_fields)
         except ValueError as exc:
             return {"success": False, "error": str(exc), "error_code": "invalid_target"}
         except (sqlite3.Error, TypeError, OverflowError) as exc:
@@ -508,6 +751,185 @@ class LaunchMixin(ApiBase):
         self._schedule_steam_sync()
         return {"success": True, "targets": targets}
 
+    def make_version_default(
+        self, game_id: object = None, target_id: object = None
+    ) -> dict[str, object]:
+        import sqlite3
+
+        from core.archive_install import (
+            absolute_game_path,
+            real_path,
+            relocate_launch_targets,
+        )
+        from core.database import (
+            format_version_target_label,
+            get_game,
+            get_game_launch_target,
+            is_version_launch_target,
+            list_game_launch_targets,
+            swap_default_with_launch_target,
+        )
+
+        coerced_game_id = self._coerce_db_id(game_id)
+        if coerced_game_id is None:
+            return {
+                "success": False,
+                "error": "Parent game was not found",
+                "error_code": "game_not_found",
+            }
+        coerced_target_id = self._coerce_db_id(target_id)
+        if coerced_target_id is None:
+            return {
+                "success": False,
+                "error": "Launch target was not found",
+                "error_code": "target_not_found",
+            }
+
+        with self._status_lock:
+            if coerced_game_id in self.launcher.get_running_games():
+                return {
+                    "success": False,
+                    "error": "Close the game before changing its default version.",
+                    "error_code": "game_running",
+                }
+            busy = self._game_busy_reason(coerced_game_id)
+            if busy:
+                return {
+                    "success": False,
+                    "error": busy,
+                    "error_code": _busy_code(busy),
+                }
+
+            game = get_game(coerced_game_id)
+            if game is None:
+                return {
+                    "success": False,
+                    "error": "Parent game was not found",
+                    "error_code": "game_not_found",
+                }
+            target = get_game_launch_target(coerced_target_id)
+            if target is None or target["game_id"] != coerced_game_id:
+                return {
+                    "success": False,
+                    "error": "Launch target was not found",
+                    "error_code": "target_not_found",
+                }
+            if not is_version_launch_target(target):
+                return {
+                    "success": False,
+                    "error": "Only version targets can be made the default.",
+                    "error_code": "not_a_version_target",
+                }
+
+            old_exe = str(game.get("exe_path") or "").strip()
+            if not old_exe:
+                return {
+                    "success": False,
+                    "error": "This game has no default executable to swap with.",
+                    "error_code": "not_installed",
+                }
+            old_version = str(game.get("version") or "").strip()
+            old_default_label = str(game.get("default_target_label") or "").strip()
+
+            target_exe = str(target["exe_path"] or "").strip()
+            target_version = str(target["version"] or "").strip()
+            target_label = str(target["label"] or "").strip()
+            target_kind = str(target["version_kind"] or "")
+
+            new_default_label = (
+                ""
+                if _is_auto_version_label(target_label, target_version)
+                else target_label
+            )
+            new_target_label = (
+                old_default_label
+                if old_default_label
+                else format_version_target_label(old_version)
+            )
+            old_default_root, _source = _detect_launch_target_root(
+                game, old_exe, old_version
+            )
+            new_default_root = (
+                str(target["install_root"] or "").strip()
+                or (_detect_launch_target_root(game, target_exe, target_version)[0])
+            )
+
+            all_targets = list_game_launch_targets(coerced_game_id)
+            ordinary: list[dict[str, object]] = [
+                {"id": t["id"], "label": t["label"], "exe_path": t["exe_path"]}
+                for t in all_targets
+                if t["id"] != coerced_target_id and not is_version_launch_target(t)
+            ]
+            old_exe_dir = os.path.dirname(absolute_game_path(old_exe))
+            new_exe_dir = os.path.dirname(absolute_game_path(target_exe))
+            relocated_map: dict[int, str] = {}
+            if ordinary and old_exe_dir and new_exe_dir:
+                updated_ord, _unmoved = relocate_launch_targets(
+                    old_exe_dir, new_exe_dir, ordinary
+                )
+                for before, after in zip(ordinary, updated_ord, strict=True):
+                    if before["exe_path"] != after["exe_path"]:
+                        relocated_map[int(str(before["id"]))] = str(after["exe_path"])
+            if (
+                ordinary
+                and old_default_root
+                and new_default_root
+                and real_path(old_default_root) != real_path(old_exe_dir)
+                and real_path(new_default_root) != real_path(new_exe_dir)
+            ):
+                remaining_ord = [
+                    item
+                    for item in ordinary
+                    if int(str(item["id"])) not in relocated_map
+                ]
+                if remaining_ord:
+                    updated_root, _unmoved2 = relocate_launch_targets(
+                        old_default_root, new_default_root, remaining_ord
+                    )
+                    for before, after in zip(remaining_ord, updated_root, strict=True):
+                        if before["exe_path"] != after["exe_path"]:
+                            relocated_map[int(str(before["id"]))] = str(
+                                after["exe_path"]
+                            )
+
+            try:
+                updated_game, updated_target = swap_default_with_launch_target(
+                    coerced_game_id,
+                    coerced_target_id,
+                    new_default_exe=target_exe,
+                    new_default_version=target_version,
+                    new_default_label=new_default_label,
+                    new_target_label=new_target_label,
+                    new_target_exe=old_exe,
+                    new_target_version=old_version,
+                    new_target_install_root=old_default_root,
+                    new_target_version_kind=target_kind,
+                    relocated_targets=list(relocated_map.items()),
+                )
+            except (ValueError, sqlite3.Error, TypeError, OverflowError) as exc:
+                return {
+                    "success": False,
+                    "error": str(exc) or "Could not switch default version",
+                    "error_code": "invalid_target",
+                }
+            if updated_game is None or updated_target is None:
+                return {
+                    "success": False,
+                    "error": "Launch target was not found",
+                    "error_code": "target_not_found",
+                }
+            updated_targets = list_game_launch_targets(coerced_game_id)
+
+        self._schedule_steam_sync()
+        self._post_ui_event("wlib-refresh-library", {"game_id": coerced_game_id})
+        return {
+            "success": True,
+            "game": updated_game,
+            "target": updated_target,
+            "targets": updated_targets,
+            "relocated_targets": len(relocated_map),
+        }
+
     def get_performance_tools(self, refresh: bool = False) -> dict[str, bool]:
         if self._performance_tools is None or refresh:
             self._performance_tools: dict[str, bool] | None = {
@@ -537,6 +959,28 @@ class LaunchMixin(ApiBase):
         hint = gamescope.install_hint(host_which, nixos)
         return {"installed": False, **hint}
 
+    def get_performance_tool_hints(self) -> dict[str, object]:
+        """The install commands for the missing GameMode and MangoHud, by tool."""
+        if is_windows():
+            return {}
+        from core import gamescope
+        from core.host_platform import host_system_layout
+
+        tools = self.get_performance_tools()
+        missing = [name for name in ("gamemode", "mangohud") if not tools.get(name)]
+        if not missing:
+            return {}
+        nixos, _links = host_system_layout()
+        # In Flatpak each lookup starts a host process: find each manager once.
+        found: dict[str, str | None] = {}
+
+        def which(manager: str) -> str | None:
+            if manager not in found:
+                found[manager] = host_which(manager)
+            return found[manager]
+
+        return {name: gamescope.install_hint(which, nixos, name) for name in missing}
+
     def launch_game(
         self,
         game_id: int | None = None,
@@ -549,6 +993,7 @@ class LaunchMixin(ApiBase):
         proton_version: str = "",
         launch_mode: str = "auto",
         display_server: object = None,
+        skip_switch_backup: object = False,
     ) -> Mapping[str, object]:
         """
         Uses the Launcher class to execute the game via Proton/Wine.
@@ -583,6 +1028,13 @@ class LaunchMixin(ApiBase):
                     {"gameId": game_id, "error": message},
                 )
 
+        def on_stage(stage: str) -> None:
+            if not self.launcher.shutting_down:
+                self._post_ui_event(
+                    "wlib-launch-stage",
+                    {"gameId": game_id, "stage": stage},
+                )
+
         from core.storage_usage import notify_storage_game_starting
 
         notify_storage_game_starting(self)
@@ -604,9 +1056,13 @@ class LaunchMixin(ApiBase):
                 "custom_prefix": custom_prefix,
                 "proton_version": proton_version,
                 "launch_mode": launch_mode,
+                "skip_switch_backup": skip_switch_backup is True,
             },
             on_tick,
             on_warning=on_warning,
+            save_operation=self._save_operation,
+            backups_root=self._save_backups_root(),
+            on_stage=on_stage,
         )
         # A conversion that started after the check above is caught by the
         # launcher's reservation.
@@ -769,6 +1225,11 @@ class LaunchMixin(ApiBase):
 
         result = environment()
         result["success"] = True
+        # Games that have a wLib shortcut in Steam now: turning the mode off removes
+        # them, and "Only marked games" removes the ones that are not marked.
+        result["shortcuts"], result["shortcuts_unmarked"] = (
+            database.count_steam_shortcuts(str(result.get("account_id") or ""))
+        )
         result["sync"] = (
             self.steam_sync.status() if self.steam_sync else {"running": False}
         )
@@ -908,11 +1369,18 @@ class LaunchMixin(ApiBase):
             else ""
         }
 
-    def get_game_play_sessions(self, game_id: int) -> dict[str, object]:
-        from core.database import get_play_sessions
+    def get_game_play_sessions(self, game_id: object) -> dict[str, object]:
+        from core.database import get_play_sessions, get_version_events
 
+        coerced_id = self._coerce_db_id(game_id)
+        if coerced_id is None:
+            return {"success": False, "error": "Invalid game id"}
         try:
-            return {"success": True, "sessions": get_play_sessions(game_id)}
+            return {
+                "success": True,
+                "sessions": get_play_sessions(coerced_id),
+                "events": get_version_events(coerced_id),
+            }
         except Exception as exc:
             return {"success": False, "error": str(exc)}
 

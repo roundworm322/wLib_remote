@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /** Opens the global install-from-archive dialog (hosted in App.vue). */
-import type { StoreLink } from "../services/api";
+import type { GameOwnership, OldVersionChoice, PersonalBookmark, StoreLink } from "../services/api";
 
 export interface InstallArchiveSeed {
+  droppedCoverStage?: string;
+  ownership?: GameOwnership;
+  /** Set only when they differ from the collection for new games. */
+  collections?: string[];
   links?: (StoreLink | string)[];
+  personalBookmarks?: PersonalBookmark[];
   title: string;
   version: string;
   creator: string;
@@ -22,12 +27,15 @@ export interface InstallArchiveSeed {
 }
 
 export interface InstallArchiveRequest {
+  anotherVersion?: boolean;
   seed?: InstallArchiveSeed | undefined;
   gameId?: number | undefined;
   archivePath?: string | undefined;
   archivePassword?: string | undefined;
   /** The version a queued download fetched; it labels the install unless the user edits it. */
   version?: string | undefined;
+  /** The Add Game dialog handed its draft over: it gets the draft back when the install is cancelled. */
+  returnToAddGame?: boolean | undefined;
 }
 
 /**
@@ -45,10 +53,24 @@ export function formatInstallError(res: { error?: string | undefined; error_code
   if (res?.error_code === "archive_password_wrong") {
     return "The archive password is wrong. Check the password and install again.";
   }
+  // The draft has the ticks, so only Add game can change them.
+  if (res?.error_code === "unknown_collection") return `${res.error} Close this window to choose the collections again.`;
   return res?.error || "Install failed.";
 }
 
 export const INSTALL_ARCHIVE_EVENT = "wlib-install-archive";
+/**
+ * Tells the Add Game dialog how its archive hand-off ended: `installed` false
+ * (closed or replaced without an install) gives the dialog its draft back.
+ */
+export const ADD_GAME_HANDOFF_EVENT = "wlib-add-game-handoff";
+export interface AddGameHandoffDetail {
+  installed: boolean;
+}
+export const endAddGameHandoff = (installed: boolean): void => {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent<AddGameHandoffDetail>(ADD_GAME_HANDOFF_EVENT, { detail: { installed } }));
+};
 
 export const openInstallArchive = (request: InstallArchiveRequest = {}): void => {
   if (typeof window === "undefined") return;
@@ -60,9 +82,10 @@ export const openInstallArchive = (request: InstallArchiveRequest = {}): void =>
 /** Select deletion only for archives staged by wLib. */
 export const defaultDeleteArchive = (downloadedByWlib: boolean | undefined): boolean => downloadedByWlib === true;
 
-/** The "Remove old version" and "Delete archive after install" choices. */
+/** The "Remove old version", "Keep as previous version" and "Delete archive after install" choices. */
 export interface ArchiveInstallChoices {
   removeOld: boolean;
+  oldVersionChoice: "remove" | "keep";
   deleteArchive: boolean;
 }
 
@@ -79,7 +102,27 @@ export const choicesAfterInspect = (
 ): ArchiveInstallChoices =>
   previous
     ? { ...previous }
-    : { removeOld: true, deleteArchive: torrentSource ? false : defaultDeleteArchive(downloadedByWlib) };
+    : {
+        removeOld: true,
+        oldVersionChoice: "remove",
+        deleteArchive: torrentSource ? false : defaultDeleteArchive(downloadedByWlib),
+      };
+
+/**
+ * The `old_version` an update sends. With keep offered, "keep" only on the user's pick;
+ * otherwise a folder that cannot be removed stays on disk ("leave").
+ */
+export const resolveOldVersionChoice = (state: {
+  canKeep: boolean;
+  choice: "remove" | "keep";
+  removable: boolean;
+  removeOld: boolean;
+}): OldVersionChoice => {
+  if (state.canKeep && state.choice === "keep") return "keep";
+  if (!state.removable) return "leave";
+  if (state.canKeep) return "remove";
+  return state.removeOld ? "remove" : "leave";
+};
 
 /** Apply automatic fills only to fields the user has left untouched. */
 export function mergeArchiveFields<T extends Record<string, string>>(
@@ -128,6 +171,12 @@ export function createInstallPreview<T, R>(
 /** Preserve the user's disk choice when later inspections suggest a folder. */
 export function preselectLibraryFolder(current: string, suggested: string | undefined, edited: boolean): string {
   return edited ? current : suggested || current;
+}
+
+/** The free space line of a library folder in Settings. `pending`: its answer can still come. */
+export function folderSpaceText(folder: { available: boolean; free_bytes: number | null } | undefined, pending: boolean): string {
+  if (!folder) return pending ? "Checking free space…" : "Free space unknown";
+  return folder.available && folder.free_bytes !== null ? formatLibraryFreeSpace(folder.free_bytes) : "Free space unknown";
 }
 
 export function formatLibraryFreeSpace(bytes: number | null): string {

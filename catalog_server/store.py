@@ -7,7 +7,7 @@ import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import NamedTuple, cast
 
 from core.catalog_format import META_SCHEMA_VERSION, SCHEMA_VERSION
 
@@ -23,8 +23,9 @@ IMPORT_ORIGIN = "import"
 # Version of the developer-ID kinds kept from first posts. Details stored with
 # an older version are read again (2 added DLsite and FANZA work IDs).
 IDS_VERSION = 2
-# Version of the Plus screenshot lists taken from LC thread pages. Plus threads
-# whose page was read before it (`screens_version` lower) are read once again.
+# Version of the images taken from LC thread pages. Plus threads, and Free
+# threads without a cover, whose page was read before it (`screens_version`
+# lower) are read once again.
 SCREENS_VERSION = 1
 
 # `origin` is set on rows imported from elsewhere (NULL when the source
@@ -36,6 +37,132 @@ _SEEN_COLUMNS = """
     removed_at TEXT,
     origin TEXT
 """
+
+# Optional first-post labels (enrich-community-provider-metadata). Rows read
+# before they existed keep NULL ("unknown") until the thread's next normal
+# read; adding them sends no page back to the queue.
+F95_LABEL_COLUMNS: dict[str, str] = {
+    # OS line as written, and its known platform names (forum_fields.PLATFORMS).
+    "os_text": "TEXT",
+    "platforms": "TEXT NOT NULL DEFAULT '[]'",
+    # "Release Date" as written and as an ISO date: the release the post states.
+    "release_text": "TEXT",
+    "released_at": "TEXT",
+    # "Thread Updated" as written and as an ISO date: the uploader's label.
+    "thread_updated_text": "TEXT",
+    "thread_updated_at": "TEXT",
+    # When the first post was last edited (UTC), from its "Last edited" time.
+    "edited_at": "TEXT",
+    # "Censored" as written, and 'yes' / 'no' when the text is clear.
+    "censored_text": "TEXT",
+    "censored": "TEXT",
+    "translator": "TEXT",
+    # 'machine', 'fan' or 'official' from the language or translator text: a hint.
+    "translation_hint": "TEXT",
+}
+LC_LABEL_COLUMNS: dict[str, str] = {
+    "platforms": "TEXT NOT NULL DEFAULT '[]'",
+    # The "Latest Update" field (`dateversionrelease`) as shown and as an ISO date.
+    "version_date_text": "TEXT",
+    "version_date": "TEXT",
+    # The `warning` custom field: its label and value as shown. Fixtures label
+    # it "Allow others to update?", so it is not read as a content warning.
+    "warning_label": "TEXT",
+    "warning_text": "TEXT",
+    "translation_hint": "TEXT",
+}
+
+
+# Optional DLsite edition evidence (enrich-store-provider-metadata). Batch
+# columns come from `product/info/ajax`, the others from `product.json`
+# (sources/dlsite_details.py). NULL means not read yet, never "none".
+DLSITE_EVIDENCE_COLUMNS: dict[str, str] = {
+    # Every option code as written, and the languages the verified codes name.
+    "options": "TEXT",
+    "languages": "TEXT",
+    # DLsite's series ("title") ID and name; never a user series.
+    "series_id": "TEXT",
+    "series_name": "TEXT",
+    # Translation links between product numbers: evidence, not group identity.
+    "translation_role": "TEXT",
+    "translation_original": "TEXT",
+    "translation_parent": "TEXT",
+    "translation_children": "TEXT",
+    "translation_language": "TEXT",
+    # From product.json: credited roles ({role: [names]}), platforms, the
+    # editions of one edition group ([{product_id, label, languages, order}]).
+    "creators": "TEXT",
+    "platforms": "TEXT",
+    "editions": "TEXT",
+    # Listing edit time (`update_date`), and the content file's own date,
+    # type and size. A listing edit alone is no file revision.
+    "listing_updated_at": "TEXT",
+    "file_date": "TEXT",
+    "file_type": "TEXT",
+    "file_size": "INTEGER",
+    # The language of the read short description ('en', 'ja', 'ko', 'zh' or
+    # 'und'), and when the full details were read (the enrichment queue).
+    "description_language": "TEXT",
+    "details_checked_at": "TEXT",
+}
+
+
+# Optional Steam store facts (enrich-store-provider-metadata). The first
+# GetItems pass fills the review, franchise, release and asset columns; the
+# second pass, for kept apps only, fills `languages` and `platforms`.
+STEAM_FACT_COLUMNS: dict[str, str] = {
+    # Steam's review scale (1-9) and its label, beside `rating` (percent).
+    "review_score": "INTEGER",
+    "review_label": "TEXT",
+    "franchises": "TEXT",
+    # `assets.last_modified`: the revision staged artwork is bound to.
+    "asset_revision": "TEXT",
+    # 'day', 'month', 'quarter' or 'year'; the planned period of an upcoming
+    # app at that precision; its store message. `released_at` holds only a
+    # real (or fully shown planned) day, never a placeholder.
+    "release_precision": "TEXT",
+    "release_planned": "TEXT",
+    "coming_soon": "INTEGER",
+    "coming_soon_text": "TEXT",
+    "original_released_at": "TEXT",
+    "early_access": "INTEGER",
+    # [{language, interface, audio, subtitles}] and ["windows", "mac", "linux"].
+    "languages": "TEXT",
+    "platforms": "TEXT",
+    "extras_checked_at": "TEXT",
+}
+
+
+# VNDB work observations (enrich-vndb-metadata), filled by the `vn` pages.
+# JSON lists keep VNDB's roles; NULL means not read yet or not given, never
+# "none". Cover scores are VNDB's vote averages (0 to 2) and vote count.
+VNDB_WORK_COLUMNS: dict[str, str] = {
+    "aliases": "TEXT",
+    # [{lang, title, latin, official, main}]; `title` keeps the chosen title.
+    "titles": "TEXT",
+    "platforms": "TEXT",
+    # VNDB's 1-5 length category, the average play time and its votes.
+    "length": "INTEGER",
+    "length_minutes": "INTEGER",
+    "length_votes": "INTEGER",
+    # [{vn_id, relation, official}], VNDB's relation names.
+    "relations": "TEXT",
+    "cover_width": "INTEGER",
+    "cover_height": "INTEGER",
+    "cover_sexual": "REAL",
+    "cover_violence": "REAL",
+    "cover_votecount": "INTEGER",
+    # The digest staged screenshots are bound to (optional gallery package).
+    "asset_revision": "TEXT",
+}
+
+
+def _column_sql(columns: Mapping[str, str]) -> str:
+    return ",\n    ".join(f"{name} {kind}" for name, kind in columns.items())
+
+
+_F95_LABEL_COLUMNS = _column_sql(F95_LABEL_COLUMNS)
+_LC_LABEL_COLUMNS = _column_sql(LC_LABEL_COLUMNS)
 
 CATALOG_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS f95_threads (
@@ -141,6 +268,7 @@ CREATE TABLE IF NOT EXISTS itch_games (
     tag_slugs TEXT NOT NULL DEFAULT '[]',
     platforms TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT,
+    created_at TEXT,
     nsfw INTEGER NOT NULL DEFAULT 0,
     url TEXT NOT NULL,
     {_SEEN_COLUMNS}
@@ -204,7 +332,8 @@ CREATE TABLE IF NOT EXISTS f95_thread_details (
     languages TEXT NOT NULL DEFAULT '[]',
     external_ids TEXT NOT NULL DEFAULT '{{}}',
     kept_after_failure INTEGER NOT NULL DEFAULT 0,
-    ids_version INTEGER NOT NULL DEFAULT 0
+    ids_version INTEGER NOT NULL DEFAULT 0,
+    {_F95_LABEL_COLUMNS}
 );
 -- LewdCorner threads from the latest-updates feed (or an Atlas import).
 -- `tier` is 'Premium' for a LewdCorner Plus thread and 'Free' otherwise.
@@ -254,7 +383,8 @@ CREATE TABLE IF NOT EXISTS lc_thread_details (
     origin TEXT,
     kept_after_failure INTEGER NOT NULL DEFAULT 0,
     ids_version INTEGER NOT NULL DEFAULT 0,
-    screens_version INTEGER NOT NULL DEFAULT 0
+    screens_version INTEGER NOT NULL DEFAULT 0,
+    {_LC_LABEL_COLUMNS}
 );
 -- One row per current catalog entry: the group of entries that are the
 -- same game across sites (see catalog_server/groups.py). Rebuilt each run.
@@ -265,6 +395,31 @@ CREATE TABLE IF NOT EXISTS game_groups (
     PRIMARY KEY (src, id)
 );
 CREATE INDEX IF NOT EXISTS game_groups_key ON game_groups (group_key);
+-- Exact listings of a group member's work outside its group (older
+-- Anime-Sharing threads, forum threads that state one work). Rebuilt with
+-- game_groups; see core/catalog_format.py.
+CREATE TABLE IF NOT EXISTS listing_relations (
+    src TEXT NOT NULL,
+    id TEXT NOT NULL,
+    alt_src TEXT NOT NULL,
+    alt_id TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    language TEXT,
+    edition TEXT,
+    PRIMARY KEY (src, id, alt_src, alt_id)
+);
+CREATE INDEX IF NOT EXISTS listing_relations_alt ON listing_relations (alt_src, alt_id);
+-- Qualified list preview references (see core/catalog_format.py). Empty
+-- while no provider is qualified; thread tables keep their URL-only rule.
+CREATE TABLE IF NOT EXISTS listing_previews (
+    src TEXT NOT NULL,
+    id TEXT NOT NULL,
+    variant TEXT NOT NULL,
+    url TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY (src, id, variant)
+);
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -340,6 +495,66 @@ CREATE TABLE IF NOT EXISTS imported_links (
     id_b TEXT NOT NULL,
     PRIMARY KEY (src_a, id_a, src_b, id_b)
 );
+-- What one sweep (`generation`, its `sweep_started_at`) did with each item,
+-- per path, e.g. itch.io's `feed` and `named` lanes (never published). One
+-- row per item and path holds its last outcome, so a replayed page or batch
+-- counts once. A sweep's rows go when the next sweep starts.
+CREATE TABLE IF NOT EXISTS sweep_outcomes (
+    source TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    path TEXT NOT NULL,
+    item TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    at TEXT NOT NULL,
+    PRIMARY KEY (source, generation, path, item)
+);
+-- itch.io screenshot links from a game's data.json, in page order (never
+-- published: VACUUM INTO copies all of catalog.sqlite, so they stay here).
+-- `revision` is the game's update time when the read happened, else the
+-- read time. A later read without screenshots keeps the stored ones.
+CREATE TABLE IF NOT EXISTS itch_gallery (
+    game_id TEXT PRIMARY KEY,
+    revision TEXT NOT NULL,
+    screenshots TEXT NOT NULL,
+    observed_at TEXT NOT NULL
+);
+-- Store artwork and sample references (DLsite samples, Steam screenshots
+-- and asset roles), staged for the optional gallery package and never
+-- published in the core. `assets` is a JSON list of [role, url] in page
+-- order; `revision` binds them to the core row they were read with.
+-- Every release of an eligible VNDB work (enrich-vndb-metadata), for the
+-- optional release package; never in the core. `vndb_release_evidence` is
+-- the last complete generation; a running pass writes `vndb_release_staging`
+-- and replaces the generation only when its last page is read.
+CREATE TABLE IF NOT EXISTS vndb_release_evidence (
+    release_id TEXT PRIMARY KEY,
+    data TEXT NOT NULL,
+    observed_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vndb_release_staging (
+    release_id TEXT PRIMARY KEY,
+    data TEXT NOT NULL,
+    observed_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_gallery (
+    provider TEXT NOT NULL,
+    listing_id TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    assets TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY (provider, listing_id)
+);
+-- Plain store text per language (DLsite `intro_s` that is not English):
+-- preserved evidence, kept out of the core so its size does not grow.
+-- `language` is 'ja', 'ko', 'zh' or 'und' (not known).
+CREATE TABLE IF NOT EXISTS provider_texts (
+    provider TEXT NOT NULL,
+    listing_id TEXT NOT NULL,
+    language TEXT NOT NULL,
+    text TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY (provider, listing_id, language)
+);
 CREATE TABLE IF NOT EXISTS source_status (
     source TEXT PRIMARY KEY,
     last_success_at TEXT,
@@ -374,9 +589,10 @@ SOURCE_TABLES: dict[str, tuple[tuple[str, str], ...]] = {
     "animesharing": (("animesharing_threads", "thread_id"),),
 }
 
-# The rows of a shared table that each source owns. A Standard feed never
-# lists Plus threads and the Plus listings never list Free ones, so each
-# sweep marks, counts and reports only its own tier.
+# The rows of a shared table that each source marks, counts and reports. The
+# Plus listings never list Free threads, and the feed lists Plus ones only
+# while the builder's account has Plus. So a feed sweep marks only Free
+# threads: losing Plus removes nothing.
 SOURCE_ROWS: dict[str, str] = {
     "lc": "tier = 'Free'",
     "lc_plus": "tier = 'Premium'",
@@ -407,6 +623,16 @@ DLSITE_DETAILS_NEW_DAYS = 7
 DLSITE_DETAILS_COVERED_BY: tuple[str, ...] = ("f95", "lc", "vndb", "ryuugames")
 
 
+class LcListingState(NamedTuple):
+    """What the guest Plus listing needs to know of a stored LC thread."""
+
+    ts: int | None
+    tier: str
+    origin: str | None
+    has_cover: bool
+    has_forum: bool
+
+
 @dataclass(frozen=True)
 class VndbTag:
     """One tag of VNDB's tag tree, as kept in `state.sqlite`."""
@@ -417,6 +643,10 @@ class VndbTag:
     meta: bool
     applicable: bool
     parents: tuple[str, ...]
+
+
+# Current rows that the source's own sweeps did not see since a given time.
+_MISSING = "WHERE removed_at IS NULL AND origin IS NULL AND last_seen < ?"
 
 
 def _owned(source: str) -> str:
@@ -431,6 +661,23 @@ def utc_now() -> str:
 
 def _json(value: object) -> object:
     return json.dumps(value, ensure_ascii=False) if isinstance(value, list) else value
+
+
+def _label_values(
+    columns: Mapping[str, str], details: Mapping[str, object]
+) -> dict[str, object]:
+    """The optional label columns of one read; lists as JSON, a missing value
+    as NULL (a list column as `[]`)."""
+    values: dict[str, object] = {}
+    for name, kind in columns.items():
+        value = details.get(name)
+        if "DEFAULT '[]'" in kind:
+            values[name] = json.dumps(
+                value if isinstance(value, list) else [], ensure_ascii=False
+            )
+        else:
+            values[name] = value if isinstance(value, str) and value else None
+    return values
 
 
 def _rows(cursor: sqlite3.Cursor) -> list[tuple[object, ...]]:
@@ -512,7 +759,27 @@ class CatalogStore:
                     + "rating_count_attempted INTEGER NOT NULL DEFAULT 0"
                 )
         self._add_source_metadata_columns()
+        self._add_columns(
+            (
+                ("f95_thread_details", F95_LABEL_COLUMNS),
+                ("lc_thread_details", LC_LABEL_COLUMNS),
+            )
+        )
         self.set_meta(META_SCHEMA_VERSION, str(SCHEMA_VERSION))
+
+    def _add_columns(self, tables: Iterable[tuple[str, Mapping[str, str]]]) -> None:
+        """Add the missing optional columns; existing rows keep NULL or the default."""
+        with self.conn:
+            for table, additions in tables:
+                columns = {
+                    str(row[1])
+                    for row in _rows(self.conn.execute(f"PRAGMA table_info({table})"))
+                }
+                for column, definition in additions.items():
+                    if column not in columns:
+                        _ = self.conn.execute(
+                            f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                        )
 
     def _add_source_metadata_columns(self) -> None:
         with self.conn:
@@ -528,6 +795,7 @@ class CatalogStore:
                         "genre_ids": "TEXT NOT NULL DEFAULT '[]'",
                         "description": "TEXT",
                         "description_checked_at": "TEXT",
+                        **DLSITE_EVIDENCE_COLUMNS,
                     },
                 ),
                 (
@@ -539,6 +807,7 @@ class CatalogStore:
                         "tag_ids": "TEXT NOT NULL DEFAULT '[]'",
                         # 0 finished, 1 in development, 2 cancelled.
                         "devstatus": "INTEGER",
+                        **VNDB_WORK_COLUMNS,
                     },
                 ),
                 (
@@ -547,6 +816,33 @@ class CatalogStore:
                         "original_title": "TEXT",
                         "language": "TEXT",
                         "description": "TEXT",
+                        # Allowlisted INFO observations (see sources/ryuugames.py).
+                        "aliases": "TEXT NOT NULL DEFAULT '[]'",
+                        "release_text": "TEXT",
+                        "released_at": "TEXT",
+                        "original_language": "TEXT",
+                        "official_languages": "TEXT NOT NULL DEFAULT '[]'",
+                        "translation": "TEXT",
+                        "getchu_ids": "TEXT NOT NULL DEFAULT '[]'",
+                        # WordPress featured image: its media ID, the ID last
+                        # looked up, and the kept image when the body had none.
+                        "featured_media": "INTEGER",
+                        "featured_checked": "INTEGER",
+                        "featured_cover_url": "TEXT",
+                        "featured_checked_at": "TEXT",
+                    },
+                ),
+                ("steam_apps", STEAM_FACT_COLUMNS),
+                # The feed's `createDate`; never a release version. The
+                # digest of the screenshots read with data.json: the revision
+                # the optional gallery is bound to.
+                ("itch_games", {"created_at": "TEXT", "asset_revision": "TEXT"}),
+                # The explicit version number and the title's language words.
+                (
+                    "animesharing_threads",
+                    {
+                        "version": "TEXT",
+                        "title_languages": "TEXT NOT NULL DEFAULT '[]'",
                     },
                 ),
             ):
@@ -604,8 +900,14 @@ class CatalogStore:
         columns = list(rows[0])
         names = ", ".join([*columns, "first_seen", "last_seen", "removed_at", "origin"])
         marks = ", ".join(["?"] * (len(columns) + 4))
+        # A partial post can omit its lead image. Preserve the existing cover
+        # until another verified lead image replaces it.
         updates = ", ".join(
-            f"{column} = excluded.{column}" for column in columns if column != key
+            "cover_url = COALESCE(excluded.cover_url, ryuu_posts.cover_url)"
+            if table == "ryuu_posts" and column == "cover_url"
+            else f"{column} = excluded.{column}"
+            for column in columns
+            if column != key
         )
         sql = (
             f"INSERT INTO {table} ({names}) VALUES ({marks}) "
@@ -656,12 +958,24 @@ class CatalogStore:
         with self.conn:
             for table, _key in SOURCE_TABLES[source]:
                 marked += self.conn.execute(
-                    f"UPDATE {table} SET removed_at = ? "
-                    + "WHERE removed_at IS NULL AND origin IS NULL AND last_seen < ?"
-                    + _owned(source),
+                    f"UPDATE {table} SET removed_at = ? {_MISSING}{_owned(source)}",
                     (now, sweep_started_at),
                 ).rowcount
         return marked
+
+    def count_missing(self, source: str, sweep_started_at: str) -> int:
+        """How many rows `mark_removed` would mark."""
+        missing = 0
+        for table, _key in SOURCE_TABLES[source]:
+            row = cast(
+                tuple[int],
+                self.conn.execute(
+                    f"SELECT COUNT(*) FROM {table} {_MISSING}{_owned(source)}",
+                    (sweep_started_at,),
+                ).fetchone(),
+            )
+            missing += row[0]
+        return missing
 
     def dlsite_details_queue(
         self, kind: str, limit: int, *, now: str | None = None
@@ -711,6 +1025,163 @@ class CatalogStore:
                 + "WHERE product_id = ?",
                 (description, now, product_id),
             ).rowcount
+
+    def set_dlsite_details(
+        self, product_id: str, details: Mapping[str, object], now: str
+    ) -> int:
+        """Store one product.json read: the legacy description (English only,
+        else NULL) and its language, the detail evidence and the read times.
+
+        Both queues then leave the work out. A detail the answer lacks keeps
+        the stored value, so a partial answer never clears richer data."""
+        columns = (
+            "creators",
+            "platforms",
+            "editions",
+            "listing_updated_at",
+            "file_date",
+            "file_type",
+            "file_size",
+        )
+        values = [
+            json.dumps(value, ensure_ascii=False)
+            if isinstance(value, (list, dict))
+            else value
+            for value in (details.get(column) for column in columns)
+        ]
+        kept = ", ".join(f"{column} = COALESCE(?, {column})" for column in columns)
+        with self.conn:
+            return self.conn.execute(
+                "UPDATE dlsite_works SET description = CASE WHEN ? IS NULL THEN description ELSE ? END, "
+                + "description_language = COALESCE(?, description_language), "
+                + f"description_checked_at = ?, details_checked_at = ?, {kept} "
+                + "WHERE product_id = ?",
+                (
+                    details.get("description_language"),
+                    details.get("description"),
+                    details.get("description_language"),
+                    now,
+                    now,
+                    *values,
+                    product_id,
+                ),
+            ).rowcount
+
+    def set_steam_extras(
+        self, app_id: int, extras: Mapping[str, object], now: str
+    ) -> int:
+        """Store the second-pass values of one app; a value the answer lacks
+        keeps the stored one."""
+        languages = extras.get("languages")
+        platforms = extras.get("platforms")
+        with self.conn:
+            return self.conn.execute(
+                "UPDATE steam_apps SET languages = COALESCE(?, languages), "
+                + "platforms = COALESCE(?, platforms), extras_checked_at = ? "
+                + "WHERE app_id = ?",
+                (
+                    None
+                    if languages is None
+                    else json.dumps(languages, ensure_ascii=False),
+                    None if platforms is None else json.dumps(platforms),
+                    now,
+                    app_id,
+                ),
+            ).rowcount
+
+    def dlsite_enrichment_queue(self, limit: int) -> list[tuple[str, str]]:
+        """Placed works whose full details were never read, as (product ID,
+        work URL), newest release first.
+
+        A placed work is a current DLsite work in `game_groups`, also one
+        whose group another source covers (the ordinary queue skips those).
+        Smartphone editions (`appx`) are never read. Works the ordinary
+        queue would read first are left to it, so one read serves both."""
+        covered = ", ".join(f"'{site}'" for site in DLSITE_DETAILS_COVERED_BY)
+        rows = self.conn.execute(
+            "SELECT w.product_id, w.url FROM dlsite_works w "
+            + "WHERE w.removed_at IS NULL AND w.details_checked_at IS NULL "
+            + "AND COALESCE(w.site, '') != 'appx' "
+            + "AND EXISTS (SELECT 1 FROM game_groups g "
+            + "WHERE g.src = 'dlsite' AND g.id = w.product_id) "
+            + "AND (w.description_checked_at IS NOT NULL OR EXISTS ("
+            + "SELECT 1 FROM game_groups g JOIN game_groups other "
+            + "ON other.group_key = g.group_key "
+            + "WHERE g.src = 'dlsite' AND g.id = w.product_id "
+            + f"AND other.src IN ({covered}))) "
+            + "ORDER BY w.released_at DESC, w.product_id LIMIT ?",
+            (limit,),
+        )
+        return cast(list[tuple[str, str]], rows.fetchall())
+
+    def replace_listing_previews(
+        self,
+        src: str,
+        listing_ids: Sequence[str],
+        rows: Sequence[Mapping[str, object]],
+        now: str,
+    ) -> int:
+        """Replace the preview references of the listed `listing_ids` with
+        `rows` (`id`, `variant`, `url`); a listing without rows loses its old
+        references. Returns how many rows were written."""
+        with self.conn:
+            for offset in range(0, len(listing_ids), 500):
+                chunk = list(listing_ids[offset : offset + 500])
+                marks = ", ".join(["?"] * len(chunk))
+                _ = self.conn.execute(
+                    f"DELETE FROM listing_previews WHERE src = ? AND id IN ({marks})",
+                    [src, *chunk],
+                )
+            _ = self.conn.executemany(
+                "INSERT OR REPLACE INTO listing_previews (src, id, variant, url, observed_at) "
+                + "VALUES (?, ?, ?, ?, ?)",
+                [(src, row["id"], row["variant"], row["url"], now) for row in rows],
+            )
+        return len(rows)
+
+    def ryuu_featured_queue(self, limit: int) -> list[tuple[int, int]]:
+        """Current posts without a body cover whose featured image was not
+        looked up for its present media ID, as (post ID, media ID), newest first."""
+        return cast(
+            list[tuple[int, int]],
+            self.conn.execute(
+                "SELECT post_id, featured_media FROM ryuu_posts "
+                + "WHERE removed_at IS NULL AND cover_url IS NULL "
+                + "AND featured_media > 0 "
+                + "AND (featured_checked IS NULL OR featured_checked != featured_media) "
+                + "ORDER BY post_id DESC LIMIT ?",
+                (limit,),
+            ).fetchall(),
+        )
+
+    def set_ryuu_featured_covers(
+        self, checked: Sequence[tuple[int, int]], urls: Mapping[int, str], now: str
+    ) -> int:
+        """Record the looked-up media IDs and keep the verified images. A post
+        whose image was not usable keeps its stored featured cover. Returns
+        how many covers were written."""
+        written = 0
+        with self.conn:
+            for post_id, media_id in checked:
+                url = urls.get(post_id)
+                cursor = self.conn.execute(
+                    "UPDATE ryuu_posts SET featured_checked = ?, featured_checked_at = ?, "
+                    + "featured_cover_url = COALESCE(?, featured_cover_url) "
+                    + "WHERE post_id = ? AND featured_media = ?",
+                    (media_id, now, url, post_id, media_id),
+                )
+                written += cursor.rowcount if url else 0
+        return written
+
+    def set_itch_asset_revisions(self, revisions: Mapping[str, str]) -> None:
+        """Set `asset_revision` on stored itch.io games; other columns and the
+        seen markers stay as they are."""
+        with self.conn:
+            for game_id, revision in revisions.items():
+                _ = self.conn.execute(
+                    "UPDATE itch_games SET asset_revision = ? WHERE id = ?",
+                    (revision, game_id),
+                )
 
     def f95_newest_ts(self) -> int | None:
         row = cast(
@@ -804,11 +1275,14 @@ class CatalogStore:
                 )
                 if kept.rowcount:
                     return 1
+            labels = _label_values(F95_LABEL_COLUMNS, details)
+            names = "".join(f", {name}" for name in labels)
+            marks = ", ?" * len(labels)
             _ = self.conn.execute(
                 "INSERT OR REPLACE INTO f95_thread_details (thread_id, thread_ts, fetched_at, "
                 + "status, overview, original_title, aliases, language, languages, external_ids, "
-                + "rating_count, rating_count_attempted, ids_version) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                + f"rating_count, rating_count_attempted, ids_version{names}) "
+                + f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?{marks})",
                 (
                     thread_id,
                     thread_ts,
@@ -822,6 +1296,7 @@ class CatalogStore:
                     json.dumps(details.get("external_ids") or {}, ensure_ascii=False),
                     details.get("rating_count") if details["status"] == "ok" else None,
                     IDS_VERSION,
+                    *labels.values(),
                 ),
             )
         return 1
@@ -839,10 +1314,11 @@ class CatalogStore:
         """Like `f95_details_queue`: changed threads newest first, then never-read ones.
 
         Details imported from Atlas and never checked on LC (`thread_ts` NULL)
-        count as never read. Plus threads whose screenshots were not taken
-        from their page (`screens_version` below `SCREENS_VERSION`) and that
-        did not change, read or not, join the changed threads (rank 0), after
-        the really changed ones, most viewed first. Details read before the current
+        count as never read. Plus threads, and Free threads without a cover,
+        whose images were not taken from their page (`screens_version` below
+        `SCREENS_VERSION`) and that did not change, read or not, join the
+        changed threads (rank 0), after the really changed ones, most viewed
+        first. Details read before the current
         `IDS_VERSION` come last. `kind` splits the queue as in
         `f95_details_queue`."""
         read = "d.thread_ts IS NOT NULL"
@@ -851,12 +1327,15 @@ class CatalogStore:
             f"({read} AND t.ts <= d.thread_ts AND d.status = 'ok' "
             + "AND d.origin IS NULL AND d.ids_version < :ids)"
         )
-        # A Plus page whose screenshots were never taken from it and that did
-        # not change: never read (no details, or details only from the Atlas
+        # A Plus or coverless thread whose images were never taken from its page
+        # and that did not change: never read (no details, or details only from the Atlas
         # import) and not new since `since_ts`, or read and not changed since.
         old_screens = (
-            "(t.tier = 'Premium' AND COALESCE(d.screens_version, 0) < :screens "
-            + f"AND ((NOT ({read}) AND t.ts <= :since) OR t.ts <= d.thread_ts))"
+            "((t.tier = 'Premium' OR t.cover_url IS NULL) "
+            + "AND COALESCE(d.screens_version, 0) < :screens "
+            + f"AND ((NOT ({read}) AND t.ts <= :since) "
+            # Never NULL: a NULL here would lose the newest-first order.
+            + "OR COALESCE(t.ts <= d.thread_ts, 0)))"
         )
         changed = f"({read} OR t.ts > :since)"
         rank = (
@@ -883,13 +1362,43 @@ class CatalogStore:
         return cast(list[tuple[int, int]], rows.fetchall())
 
     def upsert_lc_details(
-        self, thread_id: int, thread_ts: int, now: str, details: Mapping[str, object]
+        self,
+        thread_id: int,
+        thread_ts: int,
+        now: str,
+        details: Mapping[str, object],
+        cover_url: str | None = None,
+        screens: Sequence[str] = (),
     ) -> int:
         """Store what LC's page gave. A page without details (`missing`,
         `unreadable`) keeps stored `ok` or imported Atlas values and only
-        records the read."""
+        records the read.
+
+        `cover_url` and `screens` are the first post's images. They fill a
+        missing cover and missing screenshots and never replace stored ones.
+        Any read of a thread without a cover marks its images as taken
+        (`SCREENS_VERSION`), also when the page gave none, so it is not read
+        again for them until it changes."""
         with self.conn:
             self._write_lc_details(thread_id, thread_ts, now, details)
+            # After the details, whose replaced row resets the version.
+            _ = self.conn.execute(
+                "UPDATE lc_thread_details SET screens_version = ? WHERE thread_id = ? "
+                + "AND thread_id IN (SELECT thread_id FROM lc_threads WHERE cover_url IS NULL)",
+                (SCREENS_VERSION, thread_id),
+            )
+            if cover_url:
+                _ = self.conn.execute(
+                    "UPDATE lc_threads SET cover_url = ? "
+                    + "WHERE thread_id = ? AND cover_url IS NULL",
+                    (cover_url, thread_id),
+                )
+            if screens:
+                _ = self.conn.execute(
+                    "UPDATE lc_threads SET screens = ? "
+                    + "WHERE thread_id = ? AND screens = '[]'",
+                    (json.dumps(list(screens), ensure_ascii=False), thread_id),
+                )
         return 1
 
     def upsert_lc_premium_details(
@@ -903,11 +1412,12 @@ class CatalogStore:
         screens: Sequence[str] = (),
     ) -> int:
         """Like `upsert_lc_details`, and in the same transaction the page's
-        version, tags and screenshots for a Premium thread, whose feed is not
-        readable. Any read marks the screenshots as taken (`SCREENS_VERSION`).
+        version, tags and screenshots for a Premium thread. Any read marks the
+        screenshots as taken (`SCREENS_VERSION`).
 
-        The version is written only while the thread still has the `ts` the
-        page was read for, so a version always belongs to its update date.
+        A page without a version or tags keeps the stored ones, which can be
+        the feed's. Both are written only while the thread still has the `ts`
+        the page was read for, so a version always belongs to its update date.
         Screenshots are written whatever the `ts`, and an empty list keeps the
         stored one. Free threads keep the feed's version, tags and screenshots."""
         with self.conn:
@@ -918,11 +1428,12 @@ class CatalogStore:
             )
             if details["status"] == "ok":
                 _ = self.conn.execute(
-                    "UPDATE lc_threads SET version = ?, tags = ? "
+                    "UPDATE lc_threads SET version = COALESCE(?, version), "
+                    + "tags = COALESCE(?, tags) "
                     + "WHERE thread_id = ? AND tier = 'Premium' AND ts = ?",
                     (
-                        version,
-                        json.dumps(list(tags), ensure_ascii=False),
+                        version or None,
+                        json.dumps(list(tags), ensure_ascii=False) if tags else None,
                         thread_id,
                         thread_ts,
                     ),
@@ -957,39 +1468,63 @@ class CatalogStore:
                 wanted if any_status else [*wanted, IMPORT_ORIGIN],
             ).rowcount
 
-    def lc_listing_state(
-        self, thread_ids: Iterable[int]
-    ) -> dict[int, tuple[int | None, str, str | None]]:
-        """`ts`, tier and origin of the stored LC threads among `thread_ids`."""
+    def lc_listing_state(self, thread_ids: Iterable[int]) -> dict[int, LcListingState]:
+        """The stored LC threads among `thread_ids`, for the Plus listing."""
         wanted = list(thread_ids)
         if not wanted:
             return {}
         marks = ", ".join(["?"] * len(wanted))
         found = cast(
-            list[tuple[int, int | None, str, str | None]],
+            list[tuple[int, int | None, str, str | None, int, int]],
             self.conn.execute(
-                f"SELECT thread_id, ts, tier, origin FROM lc_threads WHERE thread_id IN ({marks})",
+                "SELECT thread_id, ts, tier, origin, cover_url IS NOT NULL, "
+                + f"node_id IS NOT NULL FROM lc_threads WHERE thread_id IN ({marks})",
                 wanted,
             ).fetchall(),
         )
-        return {thread_id: (ts, tier, origin) for thread_id, ts, tier, origin in found}
+        return {
+            thread_id: LcListingState(ts, tier, origin, bool(cover), bool(forum))
+            for thread_id, ts, tier, origin, cover, forum in found
+        }
 
-    def lc_premium_covers(self, thread_ids: Iterable[int]) -> dict[int, str | None]:
-        """The `Premium` threads among `thread_ids`, with their cover URL."""
+    def fill_lc_listing(
+        self,
+        node_id: int,
+        tier: str,
+        covers: Iterable[tuple[int, str | None]],
+        now: str,
+    ) -> int:
+        """Record that a guest Plus listing shows these stored threads, whose
+        other fields belong to the feed: set the forum, the tier and, when the
+        card has one, the cover. `covers` is (thread ID, card cover) pairs."""
+        values = [(node_id, tier, cover, now, thread_id) for thread_id, cover in covers]
+        with self.conn:
+            _ = self.conn.executemany(
+                "UPDATE lc_threads SET node_id = ?, tier = ?, "
+                + "cover_url = COALESCE(?, cover_url), last_seen = ?, removed_at = NULL "
+                + "WHERE thread_id = ?",
+                values,
+            )
+        return len(values)
+
+    def lc_page_targets(
+        self, thread_ids: Iterable[int]
+    ) -> dict[int, tuple[bool, str | None]]:
+        """Whether each of these threads is `Premium`, and its cover URL."""
         wanted = list(thread_ids)
         if not wanted:
             return {}
         marks = ", ".join(["?"] * len(wanted))
-        return dict(
-            cast(
-                list[tuple[int, str | None]],
-                self.conn.execute(
-                    f"SELECT thread_id, cover_url FROM lc_threads WHERE thread_id IN ({marks}) "
-                    + "AND tier = 'Premium'",
-                    wanted,
-                ).fetchall(),
-            )
+        found = cast(
+            list[tuple[int, str, str | None]],
+            self.conn.execute(
+                f"SELECT thread_id, tier, cover_url FROM lc_threads WHERE thread_id IN ({marks})",
+                wanted,
+            ).fetchall(),
         )
+        return {
+            thread_id: (tier == "Premium", cover) for thread_id, tier, cover in found
+        }
 
     def _write_lc_details(
         self, thread_id: int, thread_ts: int, now: str, details: Mapping[str, object]
@@ -1003,11 +1538,14 @@ class CatalogStore:
             )
             if kept.rowcount:
                 return
+        labels = _label_values(LC_LABEL_COLUMNS, details)
+        names = "".join(f", {name}" for name in labels)
+        marks = ", ?" * len(labels)
         _ = self.conn.execute(
             "INSERT OR REPLACE INTO lc_thread_details (thread_id, thread_ts, fetched_at, "
             + "status, overview, developer, release_text, released_at, language, "
-            + "languages, os, external_ids, origin, ids_version) "
-            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+            + f"languages, os, external_ids, origin, ids_version{names}) "
+            + f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?{marks})",
             (
                 thread_id,
                 thread_ts,
@@ -1022,6 +1560,7 @@ class CatalogStore:
                 json.dumps(details.get("os") or [], ensure_ascii=False),
                 json.dumps(details.get("external_ids") or {}, ensure_ascii=False),
                 IDS_VERSION,
+                *labels.values(),
             ),
         )
 
@@ -1257,6 +1796,264 @@ class StateStore:
             ).fetchall(),
         )
         return {key: cast(object, json.loads(value)) for key, value in rows}
+
+    def record_outcome(
+        self,
+        source: str,
+        generation: str,
+        path: str,
+        item: str,
+        outcome: str,
+        at: str,
+    ) -> None:
+        """Keep `outcome` as the last one of `item` on `path` in this sweep."""
+        with self.conn:
+            _ = self.conn.execute(
+                "INSERT INTO sweep_outcomes (source, generation, path, item, outcome, at) "
+                + "VALUES (?, ?, ?, ?, ?, ?) "
+                + "ON CONFLICT(source, generation, path, item) DO UPDATE SET "
+                + "outcome = excluded.outcome, at = excluded.at",
+                (source, generation, path, item, outcome, at),
+            )
+
+    def outcomes(self, source: str, generation: str, path: str) -> dict[str, str]:
+        """The last outcome of each item on `path` in this sweep."""
+        rows = cast(
+            list[tuple[str, str]],
+            self.conn.execute(
+                "SELECT item, outcome FROM sweep_outcomes "
+                + "WHERE source = ? AND generation = ? AND path = ?",
+                (source, generation, path),
+            ).fetchall(),
+        )
+        return dict(rows)
+
+    def outcome_counts(self, source: str, generation: str) -> dict[str, dict[str, int]]:
+        """How many items ended with each outcome, by path, in this sweep."""
+        counts: dict[str, dict[str, int]] = {}
+        for path, outcome, count in cast(
+            list[tuple[str, str, int]],
+            self.conn.execute(
+                "SELECT path, outcome, COUNT(*) FROM sweep_outcomes "
+                + "WHERE source = ? AND generation = ? GROUP BY path, outcome",
+                (source, generation),
+            ).fetchall(),
+        ):
+            counts.setdefault(path, {})[outcome] = count
+        return counts
+
+    def clear_outcomes(self, source: str, keep: str | None = None) -> None:
+        """Drop the source's sweep outcomes, except those of generation `keep`."""
+        with self.conn:
+            _ = self.conn.execute(
+                "DELETE FROM sweep_outcomes WHERE source = ? AND generation IS NOT ?",
+                (source, keep),
+            )
+
+    def put_itch_gallery(
+        self, game_id: str, revision: str, screenshots: Sequence[str], at: str
+    ) -> None:
+        with self.conn:
+            _ = self.conn.execute(
+                "INSERT INTO itch_gallery (game_id, revision, screenshots, observed_at) "
+                + "VALUES (?, ?, ?, ?) ON CONFLICT(game_id) DO UPDATE SET "
+                + "revision = excluded.revision, screenshots = excluded.screenshots, "
+                + "observed_at = excluded.observed_at",
+                (game_id, revision, json.dumps(list(screenshots)), at),
+            )
+
+    def put_provider_gallery(
+        self,
+        provider: str,
+        listing_id: str,
+        revision: str,
+        assets: Sequence[tuple[str, str]],
+        at: str,
+        facts: Mapping[str, Mapping[str, object]] | None = None,
+    ) -> None:
+        """Stage one listing's references. An empty list keeps stored ones:
+        a partial answer never clears richer evidence. `facts` holds optional
+        asset facts by URL (VNDB: dimensions, content votes, release)."""
+        if not assets:
+            return
+        items: list[list[object]] = []
+        for role, url in assets:
+            known = (facts or {}).get(url)
+            items.append([role, url, dict(known)] if known else [role, url])
+        with self.conn:
+            _ = self.conn.execute(
+                "INSERT INTO provider_gallery (provider, listing_id, revision, assets, "
+                + "observed_at) VALUES (?, ?, ?, ?, ?) "
+                + "ON CONFLICT(provider, listing_id) DO UPDATE SET "
+                + "revision = excluded.revision, assets = excluded.assets, "
+                + "observed_at = excluded.observed_at",
+                (
+                    provider,
+                    listing_id,
+                    revision,
+                    json.dumps(items, ensure_ascii=False),
+                    at,
+                ),
+            )
+
+    def provider_gallery(
+        self, provider: str
+    ) -> dict[str, tuple[str, list[tuple[str, str]]]]:
+        """Staged references by listing ID, as (revision, [(role, url)])."""
+        rows = cast(
+            list[tuple[str, str, str]],
+            self.conn.execute(
+                "SELECT listing_id, revision, assets FROM provider_gallery "
+                + "WHERE provider = ? ORDER BY listing_id",
+                (provider,),
+            ).fetchall(),
+        )
+        found: dict[str, tuple[str, list[tuple[str, str]]]] = {}
+        for listing_id, revision, raw in rows:
+            assets: list[tuple[str, str]] = []
+            for item in cast(list[object], json.loads(raw)):
+                if isinstance(item, list):
+                    pair = cast(list[object], item)
+                    if len(pair) in (2, 3):
+                        assets.append((str(pair[0]), str(pair[1])))
+            found[listing_id] = (revision, assets)
+        return found
+
+    def provider_gallery_facts(
+        self, provider: str
+    ) -> dict[str, dict[str, dict[str, object]]]:
+        """Staged asset facts by listing ID, then by URL."""
+        rows = cast(
+            list[tuple[str, str]],
+            self.conn.execute(
+                "SELECT listing_id, assets FROM provider_gallery WHERE provider = ?",
+                (provider,),
+            ).fetchall(),
+        )
+        found: dict[str, dict[str, dict[str, object]]] = {}
+        for listing_id, raw in rows:
+            for item in cast(list[object], json.loads(raw)):
+                if not isinstance(item, list):
+                    continue
+                entry = cast(list[object], item)
+                if len(entry) == 3 and isinstance(entry[2], dict):
+                    found.setdefault(listing_id, {})[str(entry[1])] = cast(
+                        dict[str, object], entry[2]
+                    )
+        return found
+
+    # --- VNDB release evidence (enrich-vndb-metadata) ----------------------
+
+    def stage_vndb_releases(
+        self, records: Sequence[Mapping[str, object]], at: str
+    ) -> int:
+        """Add one page of a running evidence pass. A release read on two
+        pages (shared by several works) is kept once, the later read winning."""
+        with self.conn:
+            _ = self.conn.executemany(
+                "INSERT INTO vndb_release_staging (release_id, data, observed_at) "
+                + "VALUES (?, ?, ?) ON CONFLICT(release_id) DO UPDATE SET "
+                + "data = excluded.data, observed_at = excluded.observed_at",
+                [
+                    (
+                        str(record["release_id"]),
+                        json.dumps(record, ensure_ascii=False, sort_keys=True),
+                        at,
+                    )
+                    for record in records
+                ],
+            )
+        return len(records)
+
+    def clear_vndb_release_staging(self) -> None:
+        with self.conn:
+            _ = self.conn.execute("DELETE FROM vndb_release_staging")
+
+    def staged_vndb_release_count(self) -> int:
+        row = cast(
+            tuple[int],
+            self.conn.execute("SELECT COUNT(*) FROM vndb_release_staging").fetchone(),
+        )
+        return row[0]
+
+    def promote_vndb_release_staging(self, generation: Mapping[str, object]) -> int:
+        """Commit rows, metadata and completion cursor together. A restart
+        before the runner resets the sweep must not replay only its last page."""
+        with self.conn:
+            _ = self.conn.execute("DELETE FROM vndb_release_evidence")
+            count = self.conn.execute(
+                "INSERT INTO vndb_release_evidence (release_id, data, observed_at) "
+                + "SELECT release_id, data, observed_at FROM vndb_release_staging"
+            ).rowcount
+            _ = self.conn.execute("DELETE FROM vndb_release_staging")
+            _ = self.conn.execute(
+                "DELETE FROM kv WHERE source='vndb' AND key='evidence_progress'"
+            )
+            _ = self.conn.executemany(
+                "INSERT OR REPLACE INTO kv (source,key,value) VALUES ('vndb',?,?)",
+                [
+                    (
+                        "evidence_generation",
+                        json.dumps({**generation, "releases": count}),
+                    ),
+                    ("sweep_cursor", json.dumps(["complete", None])),
+                ],
+            )
+        return count
+
+    def vndb_release_evidence(self) -> list[dict[str, object]]:
+        """The last complete generation, by release ID."""
+        rows = cast(
+            list[tuple[str]],
+            self.conn.execute(
+                "SELECT data FROM vndb_release_evidence ORDER BY release_id"
+            ).fetchall(),
+        )
+        records: list[dict[str, object]] = []
+        for (raw,) in rows:
+            value = cast(object, json.loads(raw))
+            if isinstance(value, dict):
+                records.append(cast(dict[str, object], value))
+        return records
+
+    def put_provider_text(
+        self, provider: str, listing_id: str, language: str, text: str, at: str
+    ) -> None:
+        with self.conn:
+            _ = self.conn.execute(
+                "INSERT INTO provider_texts (provider, listing_id, language, text, "
+                + "observed_at) VALUES (?, ?, ?, ?, ?) "
+                + "ON CONFLICT(provider, listing_id, language) DO UPDATE SET "
+                + "text = excluded.text, observed_at = excluded.observed_at",
+                (provider, listing_id, language, text, at),
+            )
+
+    def provider_texts(self, provider: str, listing_id: str) -> dict[str, str]:
+        rows = cast(
+            list[tuple[str, str]],
+            self.conn.execute(
+                "SELECT language, text FROM provider_texts "
+                + "WHERE provider = ? AND listing_id = ? ORDER BY language",
+                (provider, listing_id),
+            ).fetchall(),
+        )
+        return dict(rows)
+
+    def itch_gallery(self) -> dict[str, tuple[str, list[str]]]:
+        """Staged screenshot links by game ID, as (revision, links in page order)."""
+        rows = cast(
+            list[tuple[str, str, str]],
+            self.conn.execute(
+                "SELECT game_id, revision, screenshots FROM itch_gallery ORDER BY game_id"
+            ).fetchall(),
+        )
+        return {
+            game_id: (
+                revision,
+                [str(url) for url in cast(list[object], json.loads(urls))],
+            )
+            for game_id, revision, urls in rows
+        }
 
     # Request log, read by the pacer so budgets hold across runs.
     def log_request(

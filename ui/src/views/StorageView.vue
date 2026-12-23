@@ -342,8 +342,8 @@ function restoreGameFocus(row: Pick<StorageGameRow, "game_id">) {
   );
 }
 
-async function handleOpenGameFolder(row: StorageGameRow) {
-  await handleOpenLocation(`game:${row.game_id}`);
+async function handleOpenGameFolder(row: StorageGameRow, targetId?: number) {
+  await handleOpenLocation(targetId ? `version:${row.game_id}:${targetId}` : `game:${row.game_id}`);
 }
 
 async function handlePickGameFolder(row: StorageGameRow) {
@@ -387,7 +387,9 @@ async function handleClearGameFolder(row: StorageGameRow) {
   }
 }
 
-async function handleUninstallGame(row: StorageGameRow) {
+const uninstallVersion = ref<number>();
+async function handleUninstallGame(row: StorageGameRow, targetId?: number) {
+  uninstallVersion.value = targetId;
   const loaded = await gamesStore.refresh();
   const match = gamesStore.games.value.find((g) => g.id === row.game_id);
   // A saved report can name a game that has left the library since the scan.
@@ -432,14 +434,14 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="pageEl" class="storage-page allow-text-selection mx-auto w-full max-w-5xl space-y-6">
+  <div ref="pageEl" class="storage-page ui-page-column allow-text-selection space-y-6">
     <header class="storage-header">
       <div class="storage-header-text min-w-0">
         <h2 class="ui-page-heading text-3xl font-bold mb-2 tracking-tight" style="color: var(--text-primary)">
           <IconChartPie class="ui-page-heading-icon" />
           <span>Storage</span>
         </h2>
-        <p class="text-sm pl-3" style="color: var(--text-secondary); border-left: 2px solid var(--brand)">
+        <p class="text-sm" style="color: var(--text-secondary)">
           See how much disk space your games and wLib's files use, and free the space you do not need.
         </p>
       </div>
@@ -659,6 +661,7 @@ onBeforeUnmount(() => {
     <UninstallDialog
       v-model="uninstallOpen"
       :games="uninstallTargets"
+      :target-id="uninstallVersion"
       @confirm="confirmUninstall"
     />
   </div>
@@ -667,11 +670,9 @@ onBeforeUnmount(() => {
 <style scoped>
 /* The page is the container its sections measure: the sidebar takes a varying
    width (and the interface scale zooms everything), so the window width says
-   little about the room the page has. Side padding is a share of the main
-   area, so it shrinks with the room too. */
+   little about the room the page has. */
 .storage-page {
   container: storage-page / inline-size;
-  padding: clamp(1rem, 4%, 2rem) clamp(1rem, 4%, 2rem) 3rem;
 }
 .storage-header {
   display: flex;

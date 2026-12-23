@@ -52,7 +52,17 @@ test("a game not in the library offers Add to wishlist and Download game, and sa
   assert.equal(actions.libraryLabel, "");
 });
 
-test("a DLsite or VNDB game offers Add to wishlist and no Download", () => {
+test("an owned DLsite work offers Download game like a forum thread", () => {
+  const actions = discoverActions({
+    library: null,
+    download: { available: true, reason: "", site: "dlsite", identity: "dlsite:RJ01" },
+  });
+  assert.equal(actions.download.shown, true);
+  assert.equal(actions.download.enabled, true);
+  assert.equal(actions.download.label, "Download game");
+});
+
+test("a DLsite or VNDB game without a purchase offers Add to wishlist and no Download", () => {
   const actions = discoverActions({ library: null, download: { available: false, reason: "" } });
   assert.equal(actions.wishlist, true);
   assert.equal(actions.download.shown, false);
@@ -70,17 +80,27 @@ test("an LC Plus thread without LC Plus shows a disabled Download that explains 
   assert.equal(discoverActions({ library: null, download: { available: false, reason: "Other" } }).download.reason, "Other");
 });
 
-test("a library game uses the Library's words: Wishlist or Installed", () => {
+test("a library game uses Wishlisted for wishlist and In library otherwise", () => {
   const wishlisted = discoverActions({ library: { game_id: 4, state: "wishlisted" }, download: { available: true, reason: "" } });
   assert.equal(wishlisted.wishlist, false);
   assert.equal(wishlisted.openInLibrary, true);
-  assert.equal(wishlisted.libraryLabel, "Wishlist");
+  assert.equal(wishlisted.libraryLabel, "Wishlisted");
   assert.equal(wishlisted.download.label, "Download game");
   assert.equal(wishlisted.download.kind, "first");
   assert.equal(wishlisted.download.note, "");
   assert.equal(wishlisted.update, null);
+  const ownedPathless = discoverActions(
+    { library: { game_id: 5, state: "in_library" }, download: { available: true, reason: "" } },
+    { exe_path: "", version: "0.4", latest_version: "0.5", skipped_version: "", play_status: "Completed" },
+  );
+  assert.equal(ownedPathless.libraryLabel, "In library");
+  assert.equal(ownedPathless.openInLibrary, true);
+  assert.equal(ownedPathless.wishlist, false);
+  assert.equal(ownedPathless.download.label, "Download game");
+  assert.equal(ownedPathless.download.kind, "first");
+  assert.equal(ownedPathless.update, null);
   const installed = discoverActions({ library: { game_id: 4, state: "installed" }, download: { available: true, reason: "" } });
-  assert.equal(installed.libraryLabel, "Installed");
+  assert.equal(installed.libraryLabel, "In library");
   assert.equal(installed.download.note, "");
 });
 
@@ -115,6 +135,7 @@ test("the Library's own update state wins over the catalog version", () => {
 
 test("skipped versions, archived games and versions wLib cannot order show no update", () => {
   assert.equal(discoverUpdate(installedRow({ latest_version: "0.5", skipped_version: "0.5" }), "0.5").state, "unknown");
+  assert.equal(discoverUpdate(installedRow({ update_checks_off: true }), "0.5").state, "unknown");
   assert.equal(discoverUpdate(installedRow({ play_status: "Archived" }), "0.5").state, "unknown");
   assert.equal(discoverUpdate(installedRow({ play_status: "Archived", latest_version: "0.5" }), "").state, "unknown");
   assert.equal(discoverUpdate(installedRow(), "Season 2").state, "unknown");

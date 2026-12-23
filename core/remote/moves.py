@@ -60,20 +60,25 @@ def _on_worker(path: str) -> bool:
     return known is not None and protocol.within(path, known[0])
 
 
+def serves_move(root: str, dest: str) -> bool:
+    """Whether the worker served both folders when it was last reached."""
+    return _on_worker(root) and _on_worker(dest)
+
+
 def move_on_worker(
     job: MoveJob,
     root: str,
     dest: str,
     cancel: threading.Event,
     on_bytes: Callable[[int], None],
-    set_total: Callable[[int], None],
+    add_total: Callable[[int], None],
     ctx: FilesContext | None = None,
     *,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> MoveOutcome | None:
     """Move `root` into `dest` on the worker; None to move it here."""
-    if not _on_worker(root) or not _on_worker(dest):
+    if not serves_move(root, dest):
         return None
     client = remote_settings.configured_client()
     if client is None:
@@ -96,7 +101,7 @@ def move_on_worker(
             return None
         return MoveOutcome("failed", f"The NAS could not move the game: {exc}")
     outcome = _run(
-        client, job, root, dest, status, cancel, on_bytes, set_total, sleep, clock
+        client, job, root, dest, status, cancel, on_bytes, add_total, sleep, clock
     )
     if outcome.status == "moved" and status.get("mode") != "rename":
         # The old folder: to the trash, which the worker deletes as well.
@@ -112,7 +117,7 @@ def _run(
     status: dict[str, object],
     cancel: threading.Event,
     on_bytes: Callable[[int], None],
-    set_total: Callable[[int], None],
+    add_total: Callable[[int], None],
     sleep: Callable[[float], None],
     clock: Callable[[], float],
 ) -> MoveOutcome:
@@ -131,7 +136,7 @@ def _run(
     keep_record = False
     try:
         outcome = _wait_ready(
-            client, move_id, cancel, on_bytes, set_total, sleep, clock
+            client, move_id, cancel, on_bytes, add_total, sleep, clock
         )
         if outcome is not None:
             # The copy goes now, or at a next start by its record.
@@ -187,13 +192,13 @@ def _wait_ready(
     move_id: str,
     cancel: threading.Event,
     on_bytes: Callable[[int], None],
-    set_total: Callable[[int], None],
+    add_total: Callable[[int], None],
     sleep: Callable[[float], None],
     clock: Callable[[], float],
 ) -> MoveOutcome | None:
     """None once the copy is ready, else how the move ended."""
     done = 0
-    total = -1
+    total = 0
     failing_since: float | None = None
     while True:
         if cancel.is_set():
@@ -214,9 +219,9 @@ def _wait_ready(
             continue
         failing_since = None
         new_total = as_int(status.get("total"))
-        if new_total != total and new_total > 0:
+        if new_total > total:
+            add_total(new_total - total)
             total = new_total
-            set_total(total)
         new_done = as_int(status.get("done"))
         if new_done > done:
             on_bytes(new_done - done)

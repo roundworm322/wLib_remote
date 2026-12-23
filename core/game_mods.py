@@ -32,12 +32,13 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Protocol, cast
 
+from core.host_platform import MOD_CHANGES_FILE as CHANGES_FILE
+
 _log = logging.getLogger(__name__)
 
 MODS_DIR = ".wlib-mods"
 STATE_FILE = "state.json"
 JOURNAL_FILE = "journal.json"
-CHANGES_FILE = "mod-changes.json"
 STATE_FORMAT = 1
 
 # Ren'Py source extension -> the extension of the file the game compiles from it.
@@ -1689,6 +1690,30 @@ def remove_mod(root: str, game_id: int, mod_id: str) -> ModState:
 # ── Interface payloads ──
 
 
+def made_for_mismatch(made_for: object, folder_version: object) -> bool:
+    """True when both versions are set and differ by version-order equality."""
+    from core.versions import normalize_version, same_version
+
+    if not normalize_version(made_for) or not normalize_version(folder_version):
+        return False
+    return not same_version(made_for, folder_version)
+
+
+def mismatched_enabled_mods(root: str, new_version: object) -> list[dict[str, str]]:
+    """Enabled mods in `root` whose Made for differs from `new_version`. Read-only."""
+    if not root or not has_mod_state(root):
+        return []
+    try:
+        state = read_state(root)
+    except (ModError, OSError):
+        return []
+    return [
+        {"id": mod.id, "name": mod.name, "made_for": mod.made_for.strip()}
+        for mod in state.mods
+        if mod.enabled and made_for_mismatch(mod.made_for, new_version)
+    ]
+
+
 def shared_files(state: ModState) -> dict[str, dict[str, list[str]]]:
     """mod id -> {other mod id: game paths both give}."""
     owners: dict[str, list[tuple[str, str]]] = {}
@@ -1763,6 +1788,30 @@ def restore_changed(state: ModState) -> list[str]:
         and mod.note is not None
         and mod.note.changed
     ]
+
+
+def restore_warnings(
+    state: ModState, folder_version: object
+) -> list[dict[str, object]]:
+    """Mods of the restore set that replace changed files or target another version."""
+    wanted = set(state.restore_set)
+    result: list[dict[str, object]] = []
+    for mod in state.mods:
+        if mod.id not in wanted:
+            continue
+        changed_files = bool(mod.note is not None and mod.note.changed)
+        version_mismatch = made_for_mismatch(mod.made_for, folder_version)
+        if not changed_files and not version_mismatch:
+            continue
+        result.append(
+            {
+                "id": mod.id,
+                "name": mod.name,
+                "changed_files": changed_files,
+                "made_for": mod.made_for.strip() if version_mismatch else "",
+            }
+        )
+    return result
 
 
 def restore_after_update(root: str, game_id: int) -> ModState:
@@ -1960,6 +2009,27 @@ def move_mods_folder(src_root: str, dst_root: str) -> None:
         delete_tree(partial)
         raise ModError(_describe(exc, src), src) from exc
     delete_tree(src)
+
+
+def copy_mods_folder(src_root: str, dst_root: str) -> None:
+    """Copy `.wlib-mods` from one game folder to another, leaving the source intact.
+
+    Copies to a temporary name then renames into place. A failed copy leaves
+    the source untouched and removes the partial destination.
+    """
+    src = mods_dir(src_root)
+    dst = mods_dir(dst_root)
+    if os.path.lexists(dst):
+        raise ModError(f"{dst} already exists.", dst)
+    partial = f"{dst}-partial"
+    try:
+        if os.path.lexists(partial):
+            delete_tree(partial)
+        _ = shutil.copytree(src, partial, symlinks=True)
+        _rename(partial, dst)
+    except OSError as exc:
+        delete_tree(partial)
+        raise ModError(_describe(exc, src), src) from exc
 
 
 def finish_update(

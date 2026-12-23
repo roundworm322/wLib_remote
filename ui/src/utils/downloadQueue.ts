@@ -12,6 +12,7 @@ import type {
   UpdateDownloadJob,
 } from "../services/api";
 import { formatEta, formatSize, formatSpeed } from "./torrentDownloads.ts";
+import { sameVersion } from "./versionOrder.ts";
 
 export type SectionId = "needs" | "downloading" | "upnext" | "paused" | "browser" | "ready" | "seeding";
 
@@ -29,7 +30,11 @@ export const SECTION_TITLES: Record<SectionId, string> = {
 
 /** A finished torrent whose seeding question is still open. */
 export const awaitsSeedAnswer = (job: DownloadQueueJob): boolean =>
-  job.state === "ready" && job.kind === "torrent" && job.details.seed_state === "awaiting_answer";
+  job.state === "ready" &&
+  job.kind === "torrent" &&
+  job.details.seed_state === "awaiting_answer" &&
+  // Local only: no sharing starts, so installation needs no seeding answer.
+  job.details.seed_prompt_suppressed !== true;
 
 export const isUnfinished = (job: DownloadQueueJob): boolean => job.state !== "ready";
 
@@ -115,7 +120,13 @@ export function formatSeconds(seconds: number): string {
   return rest ? `${hours} h ${rest} min` : `${hours} h`;
 }
 
-const HOLD_WORDS = { game: "while a game runs", battery: "while on battery" } as const;
+const HOLD_WORDS = { game: "while a game runs", battery: "while on battery", local_only: "because Local only is on" } as const;
+
+function holdWords(reason: string): string {
+  if (reason === "battery") return HOLD_WORDS.battery;
+  if (reason === "local_only") return HOLD_WORDS.local_only;
+  return HOLD_WORDS.game;
+}
 
 /** The state of a download, in words. */
 export function stateText(job: DownloadQueueJob): string {
@@ -129,7 +140,7 @@ export function stateText(job: DownloadQueueJob): string {
     case "retry_wait":
       return job.retry_in !== null && job.retry_in > 0 ? `Retrying in ${formatSeconds(job.retry_in)}` : "Retrying soon";
     case "held":
-      return `Waiting ${job.reason === "battery" ? HOLD_WORDS.battery : HOLD_WORDS.game}`;
+      return `Waiting ${holdWords(job.reason)}`;
     case "running": {
       if (job.details.restarting) return "Torrent engine stopped, restarting";
       if (stage === "resolving") return "Getting the download link";
@@ -372,6 +383,9 @@ export function forecastText(forecast: DownloadForecast): { text: string; warnin
 export function holdText(hold: DownloadQueueSummary["hold"]): string {
   if (hold === "game") return "Downloads wait while a game runs. They continue when the game closes.";
   if (hold === "battery") return "Downloads wait while the computer runs on battery. They continue on mains power.";
+  if (hold === "local_only") {
+    return "Downloads wait because Local only is on for this device. Partial files are kept. Choose Download now or Resume on a download to allow it once, or turn off Local only in Settings.";
+  }
   return "";
 }
 
@@ -470,6 +484,12 @@ export function installRequestForJob(job: DownloadQueueJob): {
   };
 }
 
+/** The finished download holds this version, or does not say which one it holds. */
+export function jobHasVersion(job: DownloadQueueJob, version: string): boolean {
+  const saved = job.version?.trim() || "";
+  return NO_VERSION.has(saved.toLowerCase()) || sameVersion(saved, version);
+}
+
 /** Polyline points for the speed chart; the highest sample touches the top. */
 export function chartPoints(history: number[], width: number, height: number): string {
   if (history.length < 2) return "";
@@ -498,7 +518,7 @@ export function stateChangeAnnouncement(previous: DownloadQueueJob | undefined, 
     case "paused": return `${name} is paused.`;
     case "attention": return sectionOf(job) === "browser" ? `${name} is waiting for your browser download.` : `${name} needs you.`;
     case "ready": return `${name} is ready to install.`;
-    case "held": return `${name} waits ${job.reason === "battery" ? HOLD_WORDS.battery : HOLD_WORDS.game}.`;
+    case "held": return `${name} waits ${holdWords(job.reason)}.`;
     case "retry_wait": return `${name} retries soon.`;
     default: return `${name} is waiting.`;
   }
@@ -545,13 +565,12 @@ export function clampLimitKib(value: unknown): number {
   return Math.min(MAX_LIMIT_KIB, Math.round(number));
 }
 
-/** A KiB/s limit in the MB/s that people know (1024 KiB/s = 1 MB/s). 0 or less is no limit. */
-export function limitInMegabytes(kib: unknown): string {
+/** A KiB/s limit as MiB/s, the unit of the speeds on the Downloads page. 0 or less is no limit. */
+export function limitInMebibytes(kib: unknown): string {
   const value = typeof kib === "number" ? kib : Number(kib);
   if (!Number.isFinite(value) || value <= 0) return "No limit";
-  const mb = value / 1024;
-  const text = mb >= 10 ? String(Math.round(mb)) : mb >= 0.1 ? mb.toFixed(1).replace(/\.0$/, "") : mb.toFixed(2);
-  return `${text} MB/s`;
+  const mebibytes = value / 1024;
+  return `${mebibytes.toFixed(mebibytes >= 0.1 ? 1 : 2).replace(/\.0$/, "")} MiB/s`;
 }
 
 /**

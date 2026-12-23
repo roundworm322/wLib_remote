@@ -77,11 +77,12 @@ flowchart TD
 
 | Area | Modules |
 |------|---------|
-| App shell and bridge | `main.py`, `core/api.py`, `core/api_mixins/`, `core/database.py`, `core/host_platform.py` |
+| App shell and bridge | `main.py`, `core/api.py`, `core/api_mixins/`, `core/database.py`, `core/host_platform.py`, `core/ui_events.py`, `core/native_drop.py` (desktop drops) |
 | Library migration and sync | `core/library_backup.py`, `core/library_sync.py`, `core/external_import.py`, `core/litedb.py`, `core/backup_format.py` |
 | Game files and library tools | `core/archive_install.py`, `core/unpack_memory.py`, `core/game_scan.py`, `core/game_saves.py`, `core/game_attachments.py`, `core/game_covers.py` |
+| Game artwork and tags | `core/image_validation.py` (shared file type and size checks), `core/artwork.py` (gallery choice, content classes, duplicates, the checked `/artwork/` image path, memory-only cache), `core/api_mixins/artwork.py` (gallery choice and cover picker), `core/source_tags.py` and `core/api_mixins/tag_policy.py` (tag policy and edits) |
 | Mod tools and save editors | `core/game_tools.py`, `core/renpy_tools.py`, `core/rpgm_tools.py`, `core/rpgm_plugins.py`, `core/rgss_tools.py`, `core/unity_tools.py`, `core/rpgm_saves.py`, `core/rgss_saves.py`, `core/ruby_marshal.py`, `core/_save_io.py`, `core/lzstring.py` |
-| Launching and updates | `core/launcher.py`, `core/game_sandbox.py`, `core/umu.py`, `core/umu_launch_wrapper.py`, `core/desktop_notify.py` |
+| Launching and updates | `core/launcher.py`, `core/game_sandbox.py`, `core/umu.py`, `core/umu_launch_wrapper.py`, `core/host_jobs.py` (installers that can be cancelled), `core/desktop_notify.py` |
 | Built-in web player | `core/web_launch.py`, `core/web_player.py`, `core/web_video.py`, `core/api_mixins/web_media.py` |
 | Game sources (providers) | `core/sources/` (`registry.py` providers and capabilities, `identity.py` game identities and source use, `state.py` and `legacy_state.py` version and status reconciliation, `state_storage.py` provider state storage, `checkers.py` and `f95_checks.py` update checks (with `VndbChecker` and `SteamChecker`, the live-values checkers), `game_sources.py`, `resolve.py`, `service.py` field resolution) |
 | Live site reads | `core/vndb.py` (VNDB kana API, values and development status), `core/vndb_text.py` (VNDB text and tag rules shared with the catalog builder), `core/steam_store.py` (Steam `GetItems`, values and tags) |
@@ -121,11 +122,12 @@ F95Zone, LewdCorner, DLsite, VNDB, Ryuugames, Steam, itch.io and Anime-Sharing a
 | GPU crash guard (device-local; written by wLib only while its window renders with the GPU) | `~/.local/share/wLib/.gpu_crash_guard` | `%LOCALAPPDATA%\wLib\.gpu_crash_guard` |
 | App log | `~/.local/share/wLib/logs/wlib.log` | `%LOCALAPPDATA%\wLib\logs\wlib.log` |
 | Game catalog cache | `~/.local/share/wLib/catalog.db` + `catalog.json` | `%LOCALAPPDATA%\wLib\catalog.db` + `catalog.json` |
+| Optional catalog data (device-local, off by default; `<kind>-<sha256>.db` and `packages.json`, temporary `.package-*` downloads) | `~/.local/share/wLib/catalog-packages/` | `%LOCALAPPDATA%\wLib\catalog-packages\` |
 | Local covers | `~/.local/share/wLib/covers/` | `%LOCALAPPDATA%\wLib\covers\` |
 | Remote cover cache | `~/.local/share/wLib/covers/cache/` | `%LOCALAPPDATA%\wLib\covers\cache\` |
 | Generated animated-cover card copies | `~/.local/share/wLib/covers/cards/` | `%LOCALAPPDATA%\wLib\covers\cards\` |
 | Sandbox storage | `~/.local/share/wLib/sandbox/<game id>/` | `%LOCALAPPDATA%\wLib\sandbox\<game id>\` |
-| Save backups | `~/.local/share/wLib/save-backups/<game id>/` | `%LOCALAPPDATA%\wLib\save-backups\<game id>\` |
+| Save backups, with hidden `.<name>.info.json` / `.<name>.source.json` notes | `~/.local/share/wLib/save-backups/<game id>/` | `%LOCALAPPDATA%\wLib\save-backups\<game id>\` |
 | PDF, TXT and MD attachments | `~/.local/share/wLib/attachments/<game id>/` | `%LOCALAPPDATA%\wLib\attachments\<game id>\` |
 | Downloaded umu-launcher | `~/.local/share/wLib/umu/umu-run` | Unavailable (Linux only) |
 | BepInEx builds, Unity base libraries and Unity decensor pack archives (device-local download cache) | `~/.local/share/wLib/bepinex-cache/` | `%LOCALAPPDATA%\wLib\bepinex-cache\` |
@@ -163,7 +165,7 @@ Upgrade cleanup removes legacy `browser_session/` and `playwright/` directories 
 
 ## Platform Capabilities
 
-`Api.get_platform_capabilities()` exposes host capabilities and paths through the typed frontend bridge. Windows offers Auto Detect for native `.exe`, `.bat`, `.cmd`, `.jar`, and HTML targets. Linux additionally offers Linux Native, Wine/Proton, and the optional RPGMaker Linux runner, plus runtime installers, Wayland options, and Cheat Engine injection.
+`Api.get_platform_capabilities()` exposes host capabilities and paths through the typed frontend bridge. Windows offers Auto Detect for native `.exe`, `.bat`, `.cmd`, `.jar`, and HTML targets. Linux additionally offers Linux Native, Wine/Proton, and the optional RPG Maker Linux runner, plus runtime installers, Wayland options, and Cheat Engine injection.
 
 The frontend hides unavailable actions, while backend guards reject unsupported runtime operations. Imported per-game Linux launch options remain stored on Windows; users select Auto detect before launching. JSON import skips global path settings written for the other OS and reports them in the inspection warnings.
 
@@ -205,6 +207,15 @@ wLib operates across two distinct contexts that never directly share memory:
 
 `window.evaluate_js()` is not used for events: it waits without a time limit until the page has run the script, so a busy, hidden or closed page stopped the sender (a game monitor missed its exit check). Only the renderer diagnostics probe in `main.py` still calls it, because it needs the result.
 
+### Desktop drop flow
+
+1. `native_drop.install(window)` subscribes to the main window's `shown` and `closed` events. A Qt event filter watches the library WebView and its focus proxy on the GUI thread. It checks the loopback origin against the app URL that PyWebView resolved for the window. Replacing or closing the view removes the old filter and clears pending tokens and cover stages.
+2. The filter intercepts external URL drags before QtWebEngine can navigate. It accepts a copy action only. Text drags and internal drags continue to the page. Qt decodes Unicode and escaped file names. The whole batch is refused for a remote URL, network share, relative path or more than 64 distinct items.
+3. The receiver keeps absolute local paths under random, single-use tokens for up to 120 seconds (16 pending). It immediately posts `wlib-native-drop` through `ui_events.post_event()`. The event carries the capture time, token and base names. Kind hints are empty until the bridge checks the files. Refusals have no token.
+4. The UI chooses the active surface before filesystem access. The bridge worker validates the entire batch and returns one path for the chosen workflow or a staged preview. The UI discards late answers after a change of editor or draft. See [desktop drops](backend.md#desktop-drops-coreapi_mixinsnative_droppy).
+
+The web game player is its own process (`core/web_player.py`) and never imports the receiver. In a normal browser (mock mode) the page only stops the browser from opening a dropped file; mocks model the event with `window.__wlibMockNativeDrop()`.
+
 The same dispatcher keeps the page's visibility in step with minimize. KDE Wayland reports a minimized window only as not exposed (the Qt window state stays normal), and Chromium then keeps the page `visible`, so animations and timers ran on. An event filter on the native window and its `QWindow` checks each `WindowStateChange` and `Expose` and calls `page.setVisible(False)` while the window is minimized or (on Wayland only) not exposed, and `setVisible(True)` first on restore. On X11 the page was already hidden; the call changes nothing there. After 60 s hidden, and only while the UI reports no running user work, the page is frozen (`setLifecycleState(Frozen)`; about 30-36 MiB less renderer memory, design D6). Events posted to a frozen page are held and sent as soon as the page is Active again (wLib sets it Active before visible on restore; on Windows Qt does it first).
 
 ## Process Lifetime
@@ -214,7 +225,7 @@ One wLib process owns a data folder from start to process exit. The rules are in
 - **Single-instance lock**: `main()` takes `.wlib-instance.lock` in the data folder with `acquire_instance_lock()` and keeps the file open in `_instance_lock` until the process ends. It is not released when the window closes, so a process that is still closing counts as a running wLib. The OS frees the lock on any exit, including a hard one.
 - **Second launch**: when the lock is held, `wait_for_instance_lock()` asks the running copy to show its window (`focus_running_instance()`, port 8183) at once and then about every 2 s, and tries the lock every 0.25 s, for up to 45 s (`INSTANCE_WAIT_SECONDS`). A copy that answers ends the wait (also a copy that is still starting). A freed lock starts wLib normally. A timeout shows `STILL_CLOSING_MESSAGE` with `show_fatal_startup_error()` and exits with code 1.
 - **Page server**: pywebview serves the UI from a local `wsgiref` server on the fixed port 42001 (`PYWEBVIEW_HTTP_PORT`), so the page origin and its `localStorage` (UI preferences) stay the same across runs. Before `webview.start()`, `start_webview()` calls `install_page_server_adapter()` (`core/page_server.py`), which replaces `webview.http.ThreadedAdapter`. Its request threads are daemon threads, idle connections close after 30 s, and the port is bound without `SO_REUSEADDR` on Windows. Without this, one idle connection kept the process alive after the window closed, with the WebView profile still locked. If pywebview has no `ThreadedAdapter`, wLib logs one line and goes on.
-- **Bridge call threads**: pywebview runs each JavaScript-to-Python call on a new `webview.util.Thread` and sends the result with `evaluate_js()`, which waits for the Qt GUI thread. A call that ends after the window closed would wait forever on a non-daemon thread. `start_webview()` calls `install_daemon_bridge_threads()` (`core/webview_threads.py`), which puts a daemon `Thread` subclass in `webview.util`. A missing patch point logs one line.
+- **Bridge call threads**: pywebview runs each JavaScript-to-Python call on a new `webview.util.Thread` and sends the result with `evaluate_js()`, which waits for the Qt GUI thread. A call that ends after the window closed would wait forever on a non-daemon thread. `start_webview()` calls `install_daemon_bridge_threads()` (`core/webview_threads.py`), which puts a daemon `Thread` subclass in `webview.util`. A missing patch point logs one line. On the main window, `guard_bridge_replies()` recognizes PyWebView's callback delivery scripts and uses `run_js()` with a callback existence check. Reloading a page can destroy the bridge while a slow call is pending. This skips stale replies without requiring the bridge to serialize a return value. Renderer diagnostics and other scripts keep the normal evaluation path.
 - **Busy page server port**: `start_webview()` waits up to 10 s for port 42001 (`wait_for_port_free()`; the probe uses `SO_REUSEADDR` only on POSIX). If the port stays busy, it raises `PageServerPortBusyError`, and `start_desktop()` shows a startup error that names the port. There is no fallback port: pywebview turns a missing port into 42001, and a window on another process's server cannot read or keep its UI state.
 - **Exit watchdog**: when `start_desktop()` has returned or raised (final sync and playtime flush done) and a staged update has started, `main()` calls `exit_watchdog.arm()` (`core/exit_watchdog.py`). It logs `[wLib] Exit watchdog armed (20 s).` and starts `faulthandler.dump_traceback_later(20, exit=True)` on `logs/wlib.log`. If the process still runs 20 s later, the log gets a `Timeout (0:00:20)!` line and the stack of every thread, and the process ends with code 1. A normal exit takes under a second and writes nothing more.
 - **Updates**: `--after-update <pid>` waits for the old PID (60 s), then for the lock. `finish_app_update_on_exit()` starts the update helper while the lock is still held; the helper waits for this PID.

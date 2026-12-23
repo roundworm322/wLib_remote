@@ -20,11 +20,12 @@ from typing import TYPE_CHECKING, Protocol, cast, override
 from urllib.parse import urlsplit
 
 from core import lewdcorner, ui_events
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from core.api import APP_VERSION
 from core.app_log import RepeatLimiter
 from core.f95zone import extract_thread_id, normalize_thread_url
+from core.ownership import OWNERSHIP_WISHLIST, is_game_wishlisted
 
 if TYPE_CHECKING:
     from webview import Window
@@ -365,7 +366,7 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
 
                 if resolve_page(str(url), ids)["attach_lc_available"]:
                     payload["attach_lc_available"] = True
-            payload["wishlisted"] = not str(matching_game.get("exe_path") or "").strip()
+            payload["wishlisted"] = is_game_wishlisted(matching_game)
             play_status = matching_game.get("play_status")
             if isinstance(play_status, str) and play_status.strip():
                 payload["playStatus"] = play_status.strip()
@@ -397,11 +398,20 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
                 "An F95 or LewdCorner thread URL or store link is required"
             )
 
+        # The page's own identities are saved. Its catalog partner thread is a
+        # suggestion (the Add dialog offers it) and duplicate evidence only.
+        page_supplied = list(links)
         partner = lookup_lc_partner(lc_url or f95_url) if lc_url or f95_url else {}
-        payload["url"] = f95_url or partner.get("f95_url", "")
-        payload["lc_url"] = lc_url or partner.get("lc_url", "")
-        if partner.get("lc_url"):
-            payload["lc_suggested"] = partner["lc_url"]
+        partner_f95 = "" if f95_url else partner.get("f95_url", "")
+        partner_lc = "" if lc_url else partner.get("lc_url", "")
+        payload["url"] = f95_url
+        payload["lc_url"] = lc_url
+        _ = payload.pop("lc_suggested", None)
+        _ = payload.pop("f95_suggested", None)
+        if partner_lc:
+            payload["lc_suggested"] = partner_lc
+        if partner_f95:
+            payload["f95_suggested"] = partner_f95
         resolved = resolve_page(
             page_url, [f"{link['source']}:{link['id']}" for link in links]
         )
@@ -429,13 +439,13 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
                 if prefixes:
                     payload["thread_onhold"] = flags.onhold
                     payload["thread_abandoned"] = flags.abandoned
-            f95_id = extract_thread_id(payload["url"])
+            f95_id = extract_thread_id(partner_f95)
             entry = combined_thread_entry(
                 f95_thread_entries([f95_id]).get(f95_id, {}), resolved["catalog_entry"]
             )
             expanded = coerce_store_links(entry.get("links"))
-        elif payload["lc_url"]:
-            lc_id = lewdcorner.extract_thread_id(payload["lc_url"])
+        elif partner_lc:
+            lc_id = lewdcorner.extract_thread_id(partner_lc)
             f95_id = extract_thread_id(f95_url)
             fallback = combined_thread_entry(
                 f95_thread_entries([f95_id]).get(f95_id, {}),
@@ -449,8 +459,13 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
                 ):
                     payload[key] = value
             entry = resolved["catalog_entry"]
-            if not links:
-                links = coerce_store_links(fallback.get("links"))
+            expanded = coerce_store_links(
+                [*expanded, *cast(list[object], fallback.get("links") or [])]
+            )
+            if not page_supplied:
+                # The F95 post's own store links, as a thread add reads them.
+                own = f95_thread_entries([f95_id]).get(f95_id, {})
+                page_supplied = coerce_store_links(own.get("links"))
         else:
             entry = resolved["catalog_entry"]
         if not lc_url:
@@ -475,7 +490,17 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
             for key in _THREAD_STATE_KEYS:
                 payload[key] = entry.get(key)
         payload["pageUrl"] = page_url
-        payload["links"] = coerce_store_links([*links, *expanded])
+        # Saved: what the page supplied or states itself. Catalog-only IDs
+        # are suggestions for the Add dialog and duplicate evidence for
+        # Wishlist, never saved without a choice.
+        page_links = coerce_store_links([*page_supplied, *resolved["page_ids"]])
+        page_keys = {(link["source"], link["id"]) for link in page_links}
+        payload["links"] = page_links
+        payload["suggested_links"] = [
+            link
+            for link in coerce_store_links([*links, *expanded])
+            if (link["source"], link["id"]) not in page_keys
+        ]
         if not str(payload.get("title") or "").strip():
             raise ValueError(
                 "A title and an F95 or LewdCorner thread URL or store link are required"
@@ -683,6 +708,7 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
         failed fetch is a 404. A URL that LC answered with no usable image is
         a 404 with no request for 24 hours."""
         from core.extension_bridge import BridgeFailed, BridgeUnavailable
+        from core.network_policy import NetworkPolicyBlockedError, request_allowed
         from core.game_covers import (
             COVER_TYPES,
             LC_COPY_TOUCH_AFTER_SECONDS,
@@ -714,6 +740,10 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
             elif api.lc_image_failures.active(url):
                 self.send_error(404)
                 return
+            elif not request_allowed(site="lc", url=url)[0]:
+                # Local only or LewdCorner turned off: only kept copies are served.
+                self.send_error(404)
+                return
             else:
                 try:
                     data = fetch_lc_image(url, background=False)
@@ -724,13 +754,22 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
                     if str(exc) in LC_FAILURE_CODES:
                         api.lc_image_failures.add(url)
                     raise
+                if not request_allowed(site="lc", url=url)[0]:
+                    self.send_error(404)
+                    return
                 stored = api.cover_cache.store_lc_screenshot(key, data)
                 content_type = COVER_TYPES[
                     stored.suffix[1:]
                     if stored is not None
                     else validate_image_bytes(data)
                 ]
-        except (OSError, ValueError, BridgeFailed, BridgeUnavailable) as exc:
+        except (
+            OSError,
+            ValueError,
+            BridgeFailed,
+            BridgeUnavailable,
+            NetworkPolicyBlockedError,
+        ) as exc:
             logging.getLogger(__name__).info(
                 "LewdCorner screenshot %s not served: %s", key, exc
             )
@@ -741,6 +780,46 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "private, max-age=31536000, immutable")
+        self.end_headers()
+        _ = self.wfile.write(data)
+
+    def _serve_artwork(self, key: str) -> None:
+        """A store image by the key a bridge answer handed out.
+
+        The site, Local only and this device's content switches are checked
+        on every request, a cached copy included, so a change made after the
+        address was handed out wins. A fetch follows redirects only to the
+        provider's own image hosts (core/artwork.py). Copies stay in memory.
+        """
+        from http.client import HTTPException
+        from core.artwork import ArtworkBlocked, check_artwork_allowed, fetch_artwork
+
+        api = api_ref
+        ref = api.artwork_keys.get(key) if api is not None else None
+        if api is None or ref is None:
+            self.send_error(404)
+            return
+        try:
+            check_artwork_allowed(ref)
+            cached = api.artwork_cache.get(ref.url)
+            if cached is None:
+                data, content_type = fetch_artwork(ref)
+                api.artwork_cache.put(ref.url, data, content_type)
+            else:
+                data, content_type = cached
+            check_artwork_allowed(ref)
+        except (ArtworkBlocked, OSError, ValueError, HTTPException) as exc:
+            logging.getLogger(__name__).info(
+                "Store artwork %s not served: %s", key, exc
+            )
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        # The rules are read again for each request: no browser cache.
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         _ = self.wfile.write(data)
 
@@ -772,6 +851,10 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "private, max-age=31536000, immutable")
             self.end_headers()
             _ = self.wfile.write(data)
+            return
+
+        if _urlparse(self.path).path.startswith("/artwork/"):
+            self._serve_artwork(_urlparse(self.path).path.removeprefix("/artwork/"))
             return
 
         if _urlparse(self.path).path.startswith("/lc-images/"):
@@ -1146,6 +1229,7 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
                         wishlist_response = self._attach_lc(body.get("url"))
                     else:
                         from core.sources.base import SourceValues
+                        from core.sources.fields import AcquisitionPath
                         from core.sources.resolve import (
                             extract_f95_page_values,
                             extract_lc_page_values,
@@ -1165,37 +1249,62 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
                             else {}
                         )
                         payload = self._prepare_game_payload(body)
-                        wishlist_response = api_ref.add_game(
-                            title=str(payload.get("title") or ""),
-                            exe_path="",
-                            f95_url=str(payload.get("url") or ""),
-                            version=str(payload.get("version") or ""),
-                            cover_image=str(payload.get("coverImage") or ""),
-                            tags=", ".join(
-                                str(item)
-                                for item in cast(list[object], payload["tags"])
+                        from core.database import (
+                            find_game_by_lc_url as find_lc_game,
+                        )
+
+                        partner_game = (
+                            find_lc_game(payload["lc_suggested"])
+                            if payload.get("lc_suggested")
+                            else None
+                        )
+                        # The page's catalog partner thread is already a
+                        # library game: it is this game.
+                        wishlist_response = (
+                            {
+                                "success": False,
+                                "error": "Game is already in wLib",
+                                "error_code": "duplicate_url",
+                                "existing_game_id": partner_game["id"],
+                            }
+                            if partner_game
+                            else api_ref.add_game(
+                                title=str(payload.get("title") or ""),
+                                exe_path="",
+                                f95_url=str(payload.get("url") or ""),
+                                version=str(payload.get("version") or ""),
+                                cover_image=str(payload.get("coverImage") or ""),
+                                tags=", ".join(
+                                    str(item)
+                                    for item in cast(list[object], payload["tags"])
+                                )
+                                if isinstance(payload.get("tags"), list)
+                                else str(payload.get("tags") or ""),
+                                rating=str(payload.get("rating") or ""),
+                                developer=str(payload.get("developer") or ""),
+                                engine=str(payload.get("engine") or ""),
+                                links=payload.get("links"),
+                                lc_url=str(payload.get("lc_url") or ""),
+                                thread_completed=cast(
+                                    bool | None, payload.get("thread_completed")
+                                ),
+                                screenshots=payload.get("screenshots"),
+                                thread_onhold=cast(
+                                    bool | None, payload.get("thread_onhold")
+                                ),
+                                thread_abandoned=cast(
+                                    bool | None, payload.get("thread_abandoned")
+                                ),
+                                thread_states_seen_at=str(
+                                    payload.get("thread_states_seen_at") or ""
+                                ),
+                                original_title=str(payload.get("original_title") or ""),
+                                ownership=OWNERSHIP_WISHLIST,
+                                match_links=cast(
+                                    list[Mapping[str, str]],
+                                    payload.get("suggested_links") or [],
+                                ),
                             )
-                            if isinstance(payload.get("tags"), list)
-                            else str(payload.get("tags") or ""),
-                            rating=str(payload.get("rating") or ""),
-                            developer=str(payload.get("developer") or ""),
-                            engine=str(payload.get("engine") or ""),
-                            links=payload.get("links"),
-                            lc_url=str(payload.get("lc_url") or ""),
-                            thread_completed=cast(
-                                bool | None, payload.get("thread_completed")
-                            ),
-                            screenshots=payload.get("screenshots"),
-                            thread_onhold=cast(
-                                bool | None, payload.get("thread_onhold")
-                            ),
-                            thread_abandoned=cast(
-                                bool | None, payload.get("thread_abandoned")
-                            ),
-                            thread_states_seen_at=str(
-                                payload.get("thread_states_seen_at") or ""
-                            ),
-                            original_title=str(payload.get("original_title") or ""),
                         )
                         added_id = wishlist_response.get("id")
                         if (
@@ -1205,12 +1314,20 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
                         ):
                             if raw_lc_id:
                                 _ = store_page_values_for_game(
-                                    added_id, "lc", raw_lc_id, raw_page_values
+                                    added_id,
+                                    "lc",
+                                    raw_lc_id,
+                                    raw_page_values,
+                                    path=AcquisitionPath.EXTENSION,
                                 )
                                 api_ref.source_resolver.enqueue([added_id])
                             elif raw_f95_id:
                                 _ = store_page_values_for_game(
-                                    added_id, "f95", raw_f95_id, raw_page_values
+                                    added_id,
+                                    "f95",
+                                    raw_f95_id,
+                                    raw_page_values,
+                                    path=AcquisitionPath.EXTENSION,
                                 )
                                 api_ref.source_resolver.enqueue([added_id])
                     if wishlist_response.get("attached") is True and not (

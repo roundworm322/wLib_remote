@@ -8,8 +8,10 @@ import {
   formatInstallError,
   defaultDeleteArchive,
   choicesAfterInspect,
+  resolveOldVersionChoice,
   mergeArchiveFields,
   preselectLibraryFolder,
+  folderSpaceText,
   formatLibraryFreeSpace,
   nasArchiveFacts,
   createInstallPreview,
@@ -126,6 +128,12 @@ test("folder preselection follows inspection until the user chooses a disk", () 
   assert.equal(preselectLibraryFolder("/default", undefined, false), "/default");
   assert.equal(formatLibraryFreeSpace(null), "Unavailable");
   assert.equal(formatLibraryFreeSpace(1024 ** 3), "1.0 GiB free");
+  assert.equal(folderSpaceText(undefined, true), "Checking free space…");
+  assert.equal(folderSpaceText(undefined, false), "Free space unknown");
+  assert.equal(folderSpaceText({ available: true, free_bytes: 1024 ** 3 }, false), "1.0 GiB free");
+  assert.equal(folderSpaceText({ available: true, free_bytes: 0 }, true), "0.0 B free");
+  assert.equal(folderSpaceText({ available: true, free_bytes: null }, true), "Free space unknown");
+  assert.equal(folderSpaceText({ available: false, free_bytes: 5 }, true), "Free space unknown");
 });
 
 test("NAS archives show size, parts and missing parts", () => {
@@ -140,19 +148,20 @@ test("only staged archives default to deletion", () => {
 });
 
 test("a first inspection applies the default choices", () => {
-  assert.deepEqual(choicesAfterInspect(null, true, false), { removeOld: true, deleteArchive: true });
-  assert.deepEqual(choicesAfterInspect(null, false, false), { removeOld: true, deleteArchive: false });
-  assert.deepEqual(choicesAfterInspect(null, true, true), { removeOld: true, deleteArchive: false });
+  assert.deepEqual(choicesAfterInspect(null, true, false), { removeOld: true, oldVersionChoice: "remove", deleteArchive: true });
+  assert.deepEqual(choicesAfterInspect(null, false, false), { removeOld: true, oldVersionChoice: "remove", deleteArchive: false });
+  assert.deepEqual(choicesAfterInspect(null, true, true), { removeOld: true, oldVersionChoice: "remove", deleteArchive: false });
 });
 
 test("re-inspecting the same source keeps the user's choices", () => {
-  // The user unchecked both boxes, then changed the library folder or launch target.
-  const kept = { removeOld: false, deleteArchive: false };
+  // The user unchecked both boxes or chose keep, then changed the library folder or launch target.
+  const kept = { removeOld: false, oldVersionChoice: "keep" as const, deleteArchive: false };
   assert.deepEqual(choicesAfterInspect(kept, true, false), kept);
   assert.notEqual(choicesAfterInspect(kept, true, false), kept);
   // A user who checked deletion of a non-staged archive keeps it too.
-  assert.deepEqual(choicesAfterInspect({ removeOld: true, deleteArchive: true }, false, false), {
+  assert.deepEqual(choicesAfterInspect({ removeOld: true, oldVersionChoice: "remove", deleteArchive: true }, false, false), {
     removeOld: true,
+    oldVersionChoice: "remove",
     deleteArchive: true,
   });
 });
@@ -180,4 +189,26 @@ test("a queued download's version wins over the game's newer latest version", ()
   assert.equal(knownInstallVersion(undefined, " 3.0 "), "3.0");
   assert.equal(knownInstallVersion("  ", "3.0"), "3.0");
   assert.equal(knownInstallVersion("", ""), "");
+});
+
+test("the old version choice never keeps a version the user did not pick", () => {
+  const base = { canKeep: true, choice: "remove" as const, removable: true, removeOld: true };
+  assert.equal(resolveOldVersionChoice(base), "remove");
+  assert.equal(resolveOldVersionChoice({ ...base, choice: "keep" }), "keep");
+  // A folder that cannot be removed stays on disk; it becomes a version only on the user's pick.
+  assert.equal(resolveOldVersionChoice({ ...base, removable: false }), "leave");
+  assert.equal(resolveOldVersionChoice({ ...base, removable: false, choice: "keep" }), "keep");
+  // Without keep (in place, ordinary target) the checkbox decides.
+  const box = { ...base, canKeep: false };
+  assert.equal(resolveOldVersionChoice(box), "remove");
+  assert.equal(resolveOldVersionChoice({ ...box, removeOld: false }), "leave");
+  assert.equal(resolveOldVersionChoice({ ...box, removable: false }), "leave");
+  assert.equal(resolveOldVersionChoice({ ...box, choice: "keep" }), "remove");
+});
+
+test("a collection that is gone sends the user back to Add game", () => {
+  assert.equal(
+    formatInstallError({ error: "The collection 'Backlog' does not exist.", error_code: "unknown_collection" }),
+    "The collection 'Backlog' does not exist. Close this window to choose the collections again.",
+  );
 });

@@ -906,7 +906,9 @@ def test_api_sync_methods(tmp_path, monkeypatch):
     assert api.set_sync_passphrase("phrase")["success"]
     assert api.unlock_sync("phrase")["success"]
     api.library_sync.server_available = True
-    monkeypatch.setattr(api, "open_in_browser", lambda url: {"success": True})
+    monkeypatch.setattr(
+        api, "open_in_browser", lambda url, kind="page": {"success": True}
+    )
     assert api.connect_dropbox()["success"]
     monkeypatch.setenv("WLIB_GDRIVE_CLIENT_SECRET", "test-secret")
     assert api.connect_gdrive()["success"]
@@ -1004,7 +1006,8 @@ def test_collections_and_presets_sync_between_data_directories(tmp_path, monkeyp
     assert synced_presets[0]["filterTagMatch"] == "any"
     assert synced_presets[0]["filterSourceMatch"] == "all"
     assert len(synced_presets[0]["orGroups"]) == 1
-    assert synced_presets[0]["orGroups"][0]["filterInstallState"] == "wishlist"
+    assert synced_presets[0]["orGroups"][0]["filterOwnership"] == "wishlist"
+    assert synced_presets[0]["orGroups"][0]["filterInstallState"] == ""
     assert synced_presets[0]["orGroups"][0]["filterStatuses"] == ["Not started"]
     assert synced_presets[0]["orGroups"][0]["filterTagMatch"] == "any"
     assert database.get_tag_colors() == {"sandbox": "green"}
@@ -2254,7 +2257,16 @@ def test_synced_lc_dismissal_prevents_automatic_fill(tmp_path, monkeypatch):
     assert manager(MemoryLocation(remote)).run("merge-once")["state"] == "idle"
     assert database.get_game(local_id)["lc_dismissed"] == "21"
     assert database.get_game(local_id)["lc_url"] == ""
-    assert database.fill_lc_threads({"101": ("21", "Free")}) == 0
+    # The cleared thread is not suggested again on this device.
+    from core.sources.game_sources import sources_for_games_detailed
+
+    monkeypatch.setattr(
+        "core.game_lookup.catalog_group_partners",
+        lambda identities: {("f95", "101"): [("lc", "21")]},
+    )
+    game = database.get_game(local_id)
+    detail = sources_for_games_detailed([game])[local_id]
+    assert all(ref.site != "lc" for ref in detail.sources)
 
 
 def test_thread_states_sync_between_data_directories(tmp_path, monkeypatch):
@@ -2428,6 +2440,57 @@ def test_source_choices_survive_sync_merge_and_exclude_state(tmp_path, monkeypat
     pushed = json.loads(location.data)
     assert pushed["games"][0]["metadata"]["primary_source"] == "lc"
     assert pushed["games"][0]["metadata"]["ignored_sources"] == ["vndb:v100"]
+
+
+def test_match_review_choices_sync_and_survive_files_without_them(
+    tmp_path, monkeypatch
+):
+    location = MemoryLocation()
+    sync = manager(location)
+    game_id = database.add_game("Local Choice", "/games/local.exe")
+    assert game_id is not None
+    database.update_game(
+        game_id, {"match_excluded": True, "match_rejections": ["f95:1001"]}
+    )
+    assert sync.run()["state"] == "idle"
+    pushed = json.loads(location.data)
+    assert pushed["games"][0]["metadata"]["match_excluded"] is True
+    assert pushed["games"][0]["metadata"]["match_rejections"] == ["f95:1001"]
+
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "device-b.db"))
+    database.init_db()
+    database.add_game("Local Choice", "/games/other.exe")
+    other = manager(location)
+    assert other.run()["state"] == "needs_choice"
+    assert other.run("merge-once")["state"] == "idle"
+    merged = database.get_all_games()[0]
+    assert merged["match_excluded"] is True
+    assert merged["match_rejections"] == ["f95:1001"]
+
+    # A rejection on device B is a change that syncs.
+    database.update_game(
+        int(str(merged["id"])), {"match_rejections": ["f95:1001", "dlsite:RJ01"]}
+    )
+    assert other.local_changed()
+    assert other.run()["state"] == "idle"
+    assert json.loads(location.data)["games"][0]["metadata"]["match_rejections"] == [
+        "f95:1001",
+        "dlsite:RJ01",
+    ]
+
+    # An older wLib writes the file without the keys: local choices stay.
+    older = json.loads(location.data)
+    for game in older["games"]:
+        del game["metadata"]["match_excluded"]
+        del game["metadata"]["match_rejections"]
+        game["metadata"]["title"] = "Local Choice Renamed"
+    older["sync"]["modified_at"] = "2099-01-01T00:00:00Z"
+    location.change(older)
+    assert other.run()["state"] == "idle"
+    kept = database.get_all_games()[0]
+    assert kept["title"] == "Local Choice Renamed"
+    assert kept["match_excluded"] is True
+    assert kept["match_rejections"] == ["f95:1001", "dlsite:RJ01"]
 
 
 _RJ01 = "https://www.dlsite.com/maniax/work/=/product_id/RJ01000001.html"
@@ -2641,3 +2704,302 @@ def test_sync_merge_propagates_migrated_unlink_and_replace(tmp_path, monkeypatch
         by_title["Replace Target"]["f95_url"]
         == "https://f95zone.to/threads/new-thread.2002/"
     )
+
+
+def test_sync_ownership_round_trip_both_directions_with_existing_uids(
+    tmp_path, monkeypatch
+):
+    from contextlib import closing
+    from core.library_backup import apply_library_backup, build_sync_backup
+
+    db_a = str(tmp_path / "device_a.db")
+    db_b = str(tmp_path / "device_b.db")
+
+    # Device A has a finished legacy installed game (raw ownership = '') and an Unknown game.
+    monkeypatch.setattr(database, "DB_PATH", db_a)
+    database.init_db()
+    finished_id = database.add_game(
+        "Finished Legacy",
+        "/games/finished/game.exe",
+        "https://f95zone.to/threads/finished-sync.8001/",
+    )
+    assert finished_id is not None
+    database.update_game(finished_id, {"play_status": "Completed"})
+    with closing(database.get_connection()) as conn:
+        conn.execute("UPDATE games SET ownership = '' WHERE id = ?", (finished_id,))
+        conn.commit()
+    unknown_id = database.add_game(
+        "Unknown Sync",
+        "/games/unknown-sync/game.exe",
+        "https://f95zone.to/threads/unknown-sync.8002/",
+        ownership="unknown",
+    )
+    assert unknown_id is not None
+
+    payload_from_a = build_sync_backup("2026-12-01T00:00:00Z", "device-a")
+    exported_by_title = {g["metadata"]["title"]: g for g in payload_from_a["games"]}
+    assert exported_by_title["Finished Legacy"]["user_state"]["ownership"] == "owned"
+    assert exported_by_title["Unknown Sync"]["user_state"]["ownership"] == "unknown"
+
+    # Device B pulls without executables: Finished Legacy is Owned + Not installed + Completed,
+    # Unknown Sync stays Unknown + Not installed.
+    monkeypatch.setattr(database, "DB_PATH", db_b)
+    database.init_db()
+    apply_library_backup(
+        payload_from_a, {"sections": ["metadata", "user_state"]}, sync=True
+    )
+    b_games = {str(g["title"]): g for g in database.get_all_games()}
+    assert b_games["Finished Legacy"]["ownership"] == "owned"
+    assert b_games["Finished Legacy"]["exe_path"] == ""
+    assert b_games["Finished Legacy"]["play_status"] == "Completed"
+    assert b_games["Unknown Sync"]["ownership"] == "unknown"
+    assert b_games["Unknown Sync"]["exe_path"] == ""
+
+    # Older client sync payload (missing ownership key) leaves Device B's Owned and Unknown intact.
+    older_payload = {
+        **payload_from_a,
+        "games": [
+            {
+                **g,
+                "user_state": {
+                    k: v for k, v in g["user_state"].items() if k != "ownership"
+                },
+            }
+            for g in payload_from_a["games"]
+        ],
+    }
+    apply_library_backup(
+        older_payload, {"sections": ["metadata", "user_state"]}, sync=True
+    )
+    b_after_old = {str(g["title"]): g for g in database.get_all_games()}
+    assert b_after_old["Finished Legacy"]["ownership"] == "owned"
+    assert b_after_old["Unknown Sync"]["ownership"] == "unknown"
+
+    # Device B changes Finished Legacy to Unknown and syncs back to Device A (same UID).
+    b_finished_id = int(str(b_after_old["Finished Legacy"]["id"]))
+    database.update_game(b_finished_id, {"ownership": "unknown"})
+    payload_from_b = build_sync_backup("2026-12-02T00:00:00Z", "device-b")
+
+    monkeypatch.setattr(database, "DB_PATH", db_a)
+    result = apply_library_backup(
+        payload_from_b, {"sections": ["metadata", "user_state"]}, sync=True
+    )
+    assert result["updated"] == 2
+    a_after = {str(g["title"]): g for g in database.get_all_games()}
+    # Ownership follows sync; Device A keeps its local executables.
+    assert a_after["Finished Legacy"]["ownership"] == "unknown"
+    assert a_after["Finished Legacy"]["exe_path"] == "/games/finished/game.exe"
+    assert a_after["Unknown Sync"]["ownership"] == "unknown"
+    assert a_after["Unknown Sync"]["exe_path"] == "/games/unknown-sync/game.exe"
+
+
+def test_sync_manual_details_round_trip_absent_keys_and_repeated_titles(
+    tmp_path, monkeypatch
+):
+    from core.library_backup import apply_library_backup, build_sync_backup
+
+    db_a = str(tmp_path / "manual_a.db")
+    db_b = str(tmp_path / "manual_b.db")
+
+    monkeypatch.setattr(database, "DB_PATH", db_a)
+    database.init_db()
+    first = database.add_game("Shared Name", "/games/a1/run.sh", ownership="owned")
+    second = database.add_game("Shared Name", "", ownership="wishlist")
+    assert first is not None and second is not None
+    database.update_game(
+        first,
+        {
+            "publisher": "Pub One",
+            "release_date": "2024-02-29",
+            "translation_status": "official",
+            "development_status": "completed",
+            "user_screenshots": ["https://cdn.example.com/a1.png"],
+            "progress": "First copy note",
+        },
+    )
+    database.update_game(
+        second,
+        {
+            "publisher": "Pub Two",
+            "release_date": "2026-01-15",
+            "translation_status": "untranslated",
+            "development_status": "ongoing",
+            "user_screenshots": ["https://cdn.example.com/a2.png"],
+            "progress": "Second copy note",
+        },
+    )
+    a_rows = {int(str(g["id"])): g for g in database.get_all_games()}
+    uid_first = str(a_rows[first]["sync_uid"])
+    uid_second = str(a_rows[second]["sync_uid"])
+
+    payload = build_sync_backup("2026-12-16T10:00:00Z", "device-a")
+    monkeypatch.setattr(database, "DB_PATH", db_b)
+    database.init_db()
+    pull1 = apply_library_backup(
+        payload, {"sections": ["metadata", "user_state"]}, sync=True
+    )
+    assert (pull1["created"], pull1["updated"], pull1["ambiguous"]) == (2, 0, 0)
+    b_by_uid = {str(g["sync_uid"]): g for g in database.get_all_games()}
+    assert b_by_uid[uid_first]["publisher"] == "Pub One"
+    assert b_by_uid[uid_first]["release_date"] == "2024-02-29"
+    assert b_by_uid[uid_first]["translation_status"] == "official"
+    assert b_by_uid[uid_first]["development_status"] == "completed"
+    assert b_by_uid[uid_first]["user_screenshots"] == ["https://cdn.example.com/a1.png"]
+    assert b_by_uid[uid_first]["exe_path"] == ""
+    assert b_by_uid[uid_second]["publisher"] == "Pub Two"
+    assert b_by_uid[uid_second]["progress"] == "Second copy note"
+
+    # Older client sync payload without the five new keys preserves Device B's manual details.
+    older_sync = {
+        **payload,
+        "games": [
+            {
+                **g,
+                "metadata": {
+                    k: v
+                    for k, v in g["metadata"].items()
+                    if k
+                    not in {
+                        "publisher",
+                        "release_date",
+                        "translation_status",
+                        "development_status",
+                        "user_screenshots",
+                    }
+                },
+            }
+            for g in payload["games"]
+        ],
+    }
+    pull2 = apply_library_backup(
+        older_sync, {"sections": ["metadata", "user_state"]}, sync=True
+    )
+    assert (pull2["created"], pull2["updated"], pull2["ambiguous"]) == (0, 2, 0)
+    b_after_old = {str(g["sync_uid"]): g for g in database.get_all_games()}
+    assert b_after_old[uid_first]["publisher"] == "Pub One"
+    assert b_after_old[uid_first]["user_screenshots"] == [
+        "https://cdn.example.com/a1.png"
+    ]
+    assert b_after_old[uid_second]["development_status"] == "ongoing"
+
+
+def test_source_listing_sync_distinguishes_older_omission_from_clear(
+    tmp_path, monkeypatch
+):
+    location = MemoryLocation()
+    game_id = database.add_game(
+        "Editions", "", f95_url="https://f95zone.to/threads/fixture.75/"
+    )
+    choices = {"animesharing": "2100000", "dlsite": "RJ01748604"}
+    database.update_game(game_id, {"source_listings": choices})
+    assert manager(location).run()["state"] == "idle"
+    assert (
+        json.loads(location.data)["games"][0]["metadata"]["source_listings"] == choices
+    )
+
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "second.db"))
+    database.init_db()
+    other = manager(location)
+    assert other.run()["state"] == "idle"
+    assert database.get_all_games()[0]["source_listings"] == choices
+
+    older = json.loads(location.data)
+    del older["games"][0]["metadata"]["source_listings"]
+    older["games"][0]["metadata"]["title"] = "Renamed on older device"
+    older["sync"]["modified_at"] = "2099-01-01T00:00:00Z"
+    location.change(older)
+    assert other.run()["state"] == "idle"
+    game = database.get_all_games()[0]
+    assert game["title"] == "Renamed on older device"
+    assert game["source_listings"] == choices
+    assert database.get_game_links(game["id"]) == []
+
+    older["games"][0]["metadata"]["source_listings"] = {}
+    older["sync"]["modified_at"] = "2099-01-02T00:00:00Z"
+    location.change(older)
+    assert other.run()["state"] == "idle"
+    assert database.get_all_games()[0]["source_listings"] == {}
+
+
+def test_update_checks_off_sync(tmp_path, monkeypatch):
+    location = MemoryLocation()
+    first = manager(location)
+    original = database.DB_PATH
+    game_id = database.add_game("Choice", "/game")
+    database.update_game(game_id, {"update_checks_off": True})
+    assert first.run()["state"] == "idle"
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "second.db"))
+    database.init_db()
+    database.add_game("Choice", "/other")
+    second = manager(location)
+    assert second.run()["state"] == "needs_choice"
+    assert second.run("merge-once")["state"] == "idle"
+    game = database.get_all_games()[0]
+    assert game["update_checks_off"] is True
+    database.update_game(game["id"], {"update_checks_off": False})
+    assert second.run()["state"] == "idle"
+    monkeypatch.setattr(database, "DB_PATH", original)
+    assert first.run()["state"] == "idle"
+    assert database.get_all_games()[0]["update_checks_off"] is False
+    database.update_game(game_id, {"update_checks_off": True})
+    assert first.run()["state"] == "idle"
+    older = json.loads(location.data)
+    del older["games"][0]["user_state"]["update_checks_off"]
+    older["games"][0]["metadata"]["title"] = "Renamed"
+    older["sync"]["modified_at"] = "2099-01-01T00:00:00Z"
+    location.change(older)
+    assert first.run()["state"] == "idle"
+    kept = database.get_all_games()[0]
+    assert kept["title"] == "Renamed"
+    assert kept["update_checks_off"] is True
+
+
+def test_new_game_collection_syncs_between_data_directories(tmp_path, monkeypatch):
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    paths = {name: tmp_path / name / "wlib.db" for name in ("a", "b")}
+    managers = {name: SyncManager() for name in paths}
+
+    def use(name):
+        monkeypatch.setattr(database, "DB_PATH", str(paths[name]))
+        return managers[name]
+
+    def sync(name):
+        assert use(name).run()["success"]
+
+    for name, path in paths.items():
+        path.parent.mkdir()
+        manager = use(name)
+        database.init_db()
+        manager.set_folder(str(folder))
+    _ = use("a")
+    database.create_collection("Backlog", database.add_game("Sorted", ""))
+    database.create_collection("Inbox")
+    database.update_setting("new_game_collection", "Inbox")
+    sync("a")
+    sync("b")
+    assert database.get_new_game_collection() == "Inbox"
+    # A game that sync brings keeps its own collections.
+    assert database.get_all_games()[0]["collections"] == ["Backlog"]
+    database.add_game("From B", "", collections=[])
+    sync("b")
+    sync("a")
+    games = {game["title"]: game["collections"] for game in database.get_all_games()}
+    assert games == {"Sorted": ["Backlog"], "From B": []}
+
+    # None on one device reaches the other.
+    assert Api().save_settings({"new_game_collection": ""})["success"]
+    sync("a")
+    sync("b")
+    assert database.get_setting("new_game_collection") == ""
+
+    # A file of an older wLib does not carry the choice.
+    database.update_setting("new_game_collection", "Inbox")
+    sync("b")
+    payload = build_sync_backup("2099-01-01T00:00:00Z", "older-device")
+    del payload["settings"]["general"]["new_game_collection"]
+    (sync_file,) = folder.glob("*.json")
+    sync_file.write_text(json.dumps(payload), encoding="utf-8")
+    sync("b")
+    assert database.get_setting("sync_last_device") == "older-device"
+    assert database.get_new_game_collection() == "Inbox"

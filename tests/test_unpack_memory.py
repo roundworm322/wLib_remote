@@ -7,7 +7,6 @@ from __future__ import annotations
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -74,7 +73,6 @@ def test_a_dictionary_is_never_larger_than_its_block():
     )
     # Block 0 unpacks 150 MiB, so the decoder never takes more.
     assert um.dictionary_size(listing) == 150 * MiB
-    assert um.window_size(listing) == 384 * MiB
 
 
 def test_ppmd_takes_its_whole_model():
@@ -173,15 +171,6 @@ def test_switches_by_version():
     assert um.seven_zip_switches(None, 100 * MiB) == []
 
 
-def test_estimated_use():
-    window = 192 * MiB
-    single = window + um.OVERHEAD
-    assert um.estimated_use(window, window, 300 * MiB, 8) == single
-    two = um.estimated_use(window, window, 1100 * MiB, 8)
-    assert 1000 * MiB < two <= 1100 * MiB
-    assert um.estimated_use(window, window, 64 * 1024 * MiB, 1) == single
-
-
 # --- Measuring -------------------------------------------------------------
 
 
@@ -197,9 +186,37 @@ def test_meminfo(tmp_path):
         "MemTotal: 2048000 kB\nMemAvailable: 1024000 kB\n"
         + "SwapTotal: 512000 kB\nSwapFree: 256000 kB\n",
     )
-    room, swap = um._meminfo(str(meminfo), str(tmp_path / "none"))  # pyright: ignore[reportPrivateUsage]
+    arcstats = tmp_path / "arcstats"
+    room, swap = um._meminfo(str(meminfo), str(arcstats))  # pyright: ignore[reportPrivateUsage]
     assert room == um.Room(1024000 * 1024, 1280000 * 1024, container=False)
     assert swap == 256000 * 1024
+
+
+def test_zfs_cache_keeps_an_archive_from_being_refused(tmp_path):
+    """MemAvailable leaves out ZFS's cache, which shrinks on demand."""
+    meminfo = tmp_path / "meminfo"
+    _write(meminfo, f"MemAvailable: {500 * 1024} kB\nSwapFree: 0 kB\n")
+    arcstats = tmp_path / "arcstats"
+    _write(
+        arcstats,
+        "13 1 0x01 147 39984 8210915349 906311586\n"
+        + "name                            type data\n"
+        + f"c_min                           4    {512 * MiB}\n"
+        + f"size                            4    {4608 * MiB}\n",
+    )
+    room, swap = um._meminfo(str(meminfo), str(arcstats))  # pyright: ignore[reportPrivateUsage]
+    assert room == um.Room(500 * MiB, 4596 * MiB, container=False)
+    assert swap == 0
+    # Not refused, and one thread: the cache is not planned on.
+    assert um.budget_for(1536 * MiB, room) == 1536 * MiB + um.OVERHEAD
+
+
+def test_the_tighter_bound_takes_the_least_of_each_figure():
+    host = um.Room(1024 * MiB, 20480 * MiB, container=False)
+    container = um.Room(8192 * MiB, 10240 * MiB, container=True)
+    expected = um.Room(1024 * MiB, 10240 * MiB, container=True)
+    assert host.tighter(container) == container.tighter(host) == expected
+    assert host.tighter(None) == host
 
 
 def test_cgroup_v2_limit_counts_cache_and_swap(tmp_path):
@@ -217,20 +234,6 @@ def test_cgroup_v2_limit_counts_cache_and_swap(tmp_path):
     _write(root / "memory.swap.max", "max")
     room = um._cgroup_room(GIB, str(proc), str(root))  # pyright: ignore[reportPrivateUsage]
     assert room == um.Room(250 * MiB, 250 * MiB + GIB, container=True)
-
-
-def test_zfs_cache_counts_as_free(tmp_path):
-    meminfo = tmp_path / "meminfo"
-    _write(meminfo, "MemAvailable: 1024000 kB\nSwapFree: 0 kB\n")
-    arcstats = tmp_path / "arcstats"
-    _write(
-        arcstats,
-        "13 1 0x01 123 33456 1 2\nname type data\n"
-        + f"size 4 {3000 * MiB}\nc_min 4 {1000 * MiB}\n",
-    )
-    room, _swap = um._meminfo(str(meminfo), str(arcstats))  # pyright: ignore[reportPrivateUsage]
-    assert room is not None
-    assert room.free == 1024000 * 1024 + 2000 * MiB
 
 
 def test_cgroup_cache_read_twice_is_free_too(tmp_path):
@@ -292,12 +295,6 @@ def test_cgroup_v1(tmp_path):
     assert room == um.Room(524 * MiB, 1036 * MiB, container=True)
 
 
-def test_a_container_cannot_use_ram_the_machine_lacks():
-    machine = um.Room(100 * MiB, 10 * 1024 * MiB, container=False)
-    limit = um.Room(1024 * MiB, 1024 * MiB, container=True)
-    assert machine.tighter(limit) == um.Room(100 * MiB, 1024 * MiB, container=True)
-
-
 def test_no_limit_means_no_cgroup_room(tmp_path):
     proc = tmp_path / "cgroup"
     _write(proc, "4:memory:/\n")
@@ -311,47 +308,44 @@ def test_measure_is_unknown_off_linux_and_windows():
     assert um.measure("darwin") is None
 
 
-# --- The gate --------------------------------------------------------------
+# --- Taking turns ----------------------------------------------------------
 
 
 class _Cancelled(Exception):
     pass
 
 
-def _room(free: int, possible: int | None = None):
-    return lambda: um.Room(free, free if possible is None else possible, container=True)
+def _room(free: int, possible: int | None = None) -> um.Room:
+    return um.Room(free, free if possible is None else possible, container=True)
 
 
 def test_alone_it_gets_most_of_the_free_memory():
-    gate = um._Gate()  # pyright: ignore[reportPrivateUsage]
-    with gate.budget(100 * MiB, None, _Cancelled, room=_room(1000 * MiB)) as budget:
-        # An eighth stays free for the rest, at least 128 MiB.
-        assert budget == 872 * MiB
+    # An eighth stays free for the rest, at least 128 MiB.
+    assert um.budget_for(100 * MiB, _room(1000 * MiB)) == 872 * MiB
+    assert um.budget_for(100 * MiB, _room(8192 * MiB)) == 7168 * MiB
 
 
 def test_too_big_for_the_machine_is_refused_before_it_starts():
-    gate = um._Gate()  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(um.NotEnoughMemory) as caught:
-        with gate.budget(1024 * MiB, None, _Cancelled, room=_room(300 * MiB)):
-            pass
+        _ = um.budget_for(1024 * MiB, _room(300 * MiB))
     assert "about 1.0 GiB" in str(caught.value)
     assert "this container can give about 300 MiB" in str(caught.value)
 
 
 def test_swap_lets_it_run_on_one_thread():
-    gate = um._Gate()  # pyright: ignore[reportPrivateUsage]
-    room = _room(300 * MiB, 2048 * MiB)
-    with gate.budget(1024 * MiB, None, _Cancelled, room=room) as budget:
-        assert budget == 1024 * MiB + um.OVERHEAD
+    budget = um.budget_for(1024 * MiB, _room(300 * MiB, 2048 * MiB))
+    assert budget == 1024 * MiB + um.OVERHEAD
 
 
 def test_windows_is_never_refused_up_front():
     """Windows fails the allocation instead of killing 7-Zip, and can grow
     its page file: too little memory means one thread, not a refusal."""
-    gate = um._Gate()  # pyright: ignore[reportPrivateUsage]
-    room = lambda: um.Room(300 * MiB, 300 * MiB, container=False, kills=False)  # noqa: E731
-    with gate.budget(1024 * MiB, None, _Cancelled, room=room) as budget:
-        assert budget == 1024 * MiB + um.OVERHEAD
+    room = um.Room(300 * MiB, 300 * MiB, container=False, kills=False)
+    assert um.budget_for(1024 * MiB, room) == 1024 * MiB + um.OVERHEAD
+
+
+def test_unknown_memory_gives_no_budget():
+    assert um.budget_for(1024 * MiB, None) is None
 
 
 @pytest.mark.skipif(
@@ -365,42 +359,49 @@ def test_measure_this_machine():
     assert room.kills is (sys.platform != "win32")
 
 
-def test_unknown_memory_gives_no_budget():
-    gate = um._Gate()  # pyright: ignore[reportPrivateUsage]
-    with gate.budget(1024 * MiB, None, _Cancelled, room=lambda: None) as budget:
-        assert budget is None
-
-
-def test_next_to_another_it_takes_one_thread_or_waits():
-    gate = um._Gate()  # pyright: ignore[reportPrivateUsage]
-    room = _room(600 * MiB)
+def test_extractions_take_turns_and_each_measures_after_the_one_before():
+    measured: list[str] = []
     order: list[str] = []
-    with gate.budget(200 * MiB, None, _Cancelled, room=room):
-        # Fits next to the first: one thread, the least it needs.
-        with gate.budget(100 * MiB, None, _Cancelled, room=room) as budget:
-            assert budget == 100 * MiB + um.OVERHEAD
 
-        def big() -> None:
-            with gate.budget(400 * MiB, None, _Cancelled, room=room):
-                order.append("big")
+    def room() -> um.Room:
+        measured.append("measure")
+        return _room(1000 * MiB)
 
-        thread = threading.Thread(target=big)
+    with um.budget(400 * MiB, None, _Cancelled, room=room):
+
+        def second() -> None:
+            with um.budget(400 * MiB, None, _Cancelled, room=room):
+                order.append("second")
+
+        thread = threading.Thread(target=second)
         thread.start()
-        time.sleep(0.2)
+        thread.join(0.3)
+        # Still waiting, and it has not measured yet.
+        assert thread.is_alive() and measured == ["measure"]
         order.append("first done")
     thread.join(5)
-    assert order == ["first done", "big"]
+    assert order == ["first done", "second"]
+    assert measured == ["measure", "measure"]
 
 
 def test_a_waiting_extraction_can_be_cancelled():
-    gate = um._Gate()  # pyright: ignore[reportPrivateUsage]
-    room = _room(600 * MiB)
     cancel = threading.Event()
-    with gate.budget(400 * MiB, None, _Cancelled, room=room):
+    with um.budget(400 * MiB, None, _Cancelled, room=lambda: _room(1000 * MiB)):
         cancel.set()
         with pytest.raises(_Cancelled):
-            with gate.budget(400 * MiB, cancel, _Cancelled, room=room):
+            with um.budget(400 * MiB, cancel, _Cancelled, room=lambda: None):
                 pass
+    # The turn was given back: the next one runs at once.
+    with um.budget(1, None, _Cancelled, room=lambda: None) as budget:
+        assert budget is None
+
+
+def test_a_refusal_gives_the_turn_back():
+    with pytest.raises(um.NotEnoughMemory):
+        with um.budget(1024 * MiB, None, _Cancelled, room=lambda: _room(100 * MiB)):
+            pass
+    with um.budget(1, None, _Cancelled, room=lambda: None) as budget:
+        assert budget is None
 
 
 # --- In extract_with_tool --------------------------------------------------
@@ -410,6 +411,7 @@ def test_a_waiting_extraction_can_be_cancelled():
 def seven_zip(monkeypatch):
     calls: list[list[str]] = []
     state = {
+        "extract_code": 0,
         "listing": _seven_zip_listing(("Game.exe", 1024 * MiB, "LZMA2:192m", "0")),
     }
 
@@ -417,6 +419,9 @@ def seven_zip(monkeypatch):
         calls.append(list(args))
         if args[:2] == ["l", "-slt"]:
             return subprocess.CompletedProcess([tool, *args], 0, state["listing"], "")
+        code = state["extract_code"]
+        if code and any(arg.startswith("-mmemuse") for arg in args):
+            return subprocess.CompletedProcess([tool, *args], code, "", "bad switch")
         return subprocess.CompletedProcess([tool, *args], 0, "", "")
 
     monkeypatch.setattr(ai, "_run_tool", run)
@@ -424,7 +429,6 @@ def seven_zip(monkeypatch):
     monkeypatch.setattr(
         um, "measure", lambda platform=None: um.Room(800 * MiB, 800 * MiB, True)
     )
-    monkeypatch.setattr(um.GATE, "budget", um._Gate().budget)  # pyright: ignore[reportPrivateUsage]
     return calls, state
 
 
@@ -434,10 +438,18 @@ def _extract_args(calls: list[list[str]]) -> list[list[str]]:
 
 def test_seven_zip_gets_a_memory_budget(tmp_path, seven_zip, monkeypatch):
     calls, _state = seven_zip
-    monkeypatch.setattr(um.GATE, "budget", um._Gate().budget)  # pyright: ignore[reportPrivateUsage]
     _ = ai.extract_with_tool("7z", str(tmp_path / "game.7z"), str(tmp_path / "out"))
     (args,) = _extract_args(calls)
     assert "-mmemuse=672m" in args
+
+
+def test_a_seven_zip_without_the_switch_runs_as_before(tmp_path, seven_zip):
+    calls, state = seven_zip
+    state["extract_code"] = 7
+    _ = ai.extract_with_tool("7z", str(tmp_path / "game.7z"), str(tmp_path / "out"))
+    first, second = _extract_args(calls)
+    assert "-mmemuse=672m" in first
+    assert not any(arg.startswith("-mmemuse") for arg in second)
 
 
 def test_an_archive_too_big_is_refused_with_a_message(tmp_path, seven_zip):
@@ -499,7 +511,6 @@ def test_real_seven_zip_takes_the_budget(tmp_path, real_archive, monkeypatch):
     """This machine's memory and 7-Zip, end to end."""
     tool, archive, version, _dictionary = real_archive
     seen = _spy_memory_args(monkeypatch)
-    monkeypatch.setattr(um.GATE, "budget", um._Gate().budget)  # pyright: ignore[reportPrivateUsage]
     out = tmp_path / "out"
     assert ai.extract_with_tool(tool, str(archive), str(out)) >= 1
     assert (out / "Game" / "readme.txt").read_text() == "words " * 50_000
@@ -519,20 +530,7 @@ def test_real_seven_zip_unpacks_with_the_least_budget(
     monkeypatch.setattr(
         um, "measure", lambda platform=None: um.Room(20 * MiB, 20 * MiB, True)
     )
-    monkeypatch.setattr(um.GATE, "budget", um._Gate().budget)  # pyright: ignore[reportPrivateUsage]
     out = tmp_path / "out"
     assert ai.extract_with_tool(tool, str(archive), str(out)) >= 1
     assert (out / "Game" / "readme.txt").read_text() == "words " * 50_000
     assert seen[-1] == [f"-mmemuse={(um.OVERHEAD + dictionary) // MiB}m"]
-
-
-def test_memory_a_running_extraction_already_took_counts_once():
-    gate = um._Gate()  # pyright: ignore[reportPrivateUsage]
-    free = [4000 * MiB]
-    room = lambda: um.Room(free[0], free[0], container=False, kills=True)  # noqa: E731
-    with gate.budget(2000 * MiB, None, _Cancelled, room=room):
-        free[0] = 1900 * MiB  # It has its dictionary now.
-        cancel = threading.Event()
-        cancel.set()  # Waiting would raise.
-        with gate.budget(100 * MiB, cancel, _Cancelled, room=room) as budget:
-            assert budget is not None

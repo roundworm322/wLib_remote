@@ -2,16 +2,16 @@
 """Where a game's mods are read and changed.
 
 The API (core/api_mixins/mods.py) and recipes (core/recipe_apply.py) call the
-mod operations through mod_operations(). The remote worker fills in
-`remote_operations` (core/remote/hooks.py) with a subclass that runs each one
-on the machine that holds the game folder when that folder is on its share.
+mod operations through mod_operations(). With a remote worker that is a
+subclass (core/remote/mods.py) that runs each one on the machine that holds
+the game folder when that folder is on its share.
 """
 
 from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Iterable, Sequence
-from typing import Required, TypedDict, Unpack
+from typing import Required, TypedDict, Unpack, cast
 
 from core import game_mods, game_mods_staging
 from core.game_mods import (
@@ -22,6 +22,7 @@ from core.game_mods import (
     RecoveredChange,
     RootDetection,
 )
+from core.remote import hooks as remote_hooks
 
 
 class ModDetails(TypedDict, total=False):
@@ -152,9 +153,8 @@ class ModOperations:
 
 
 _LOCAL_OPERATIONS = ModOperations()
-# Filled in by core/remote/hooks.py; None runs every operation here.
-remote_operations: ModOperations | None = None
 
 
 def mod_operations() -> ModOperations:
-    return remote_operations or _LOCAL_OPERATIONS
+    remote = cast(ModOperations | None, remote_hooks.find("mod_operations"))
+    return remote or _LOCAL_OPERATIONS

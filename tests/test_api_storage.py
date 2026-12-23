@@ -52,7 +52,7 @@ def test_storage_bridge_scan_cleanup_pick_clear_and_open(
     # Start scan & wait.
     start_res = api.start_storage_scan()
     assert start_res["success"] is True
-    assert api.storage.wait_idle(timeout=5.0)
+    assert api._storage.wait_idle(timeout=5.0)
 
     state1 = api.get_storage_state()
     assert state1["success"] is True
@@ -114,3 +114,32 @@ def test_storage_bridge_scan_cleanup_pick_clear_and_open(
     assert api.open_storage_location(f"game:{gid}")["success"] is True
     assert opened and Path(opened[-1]).is_dir()
     assert api.open_storage_location("download_archives")["success"] is True
+    old = lib / "old"
+    old.mkdir()
+    (old / "old.exe").touch()
+    tid = database.add_game_launch_target(
+        gid, "old", str(old / "old.exe"), version_kind="kept", install_root=str(old)
+    )["id"]
+    assert api.open_storage_location(f"version:{gid}:{tid}")["success"]
+    assert Path(opened[-1]) == old
+    assert not api.open_storage_location(f"version:{gid + 1}:{tid}")["success"]
+
+
+def test_concurrent_first_requests_share_services(isolated_api):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    api, _ = isolated_api
+    assert api._storage_pair is None
+    assert api._move_queue is None
+    barrier = Barrier(4)
+
+    def first_request():
+        barrier.wait(timeout=5)
+        return api._storage, api._storage_cleanup, api._game_moves
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        requests = [executor.submit(first_request) for _ in range(4)]
+        services = [request.result(timeout=10) for request in requests]
+    for instances in zip(*services, strict=True):
+        assert all(instance is instances[0] for instance in instances)

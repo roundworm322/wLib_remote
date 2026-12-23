@@ -184,7 +184,7 @@ def test_open_browser_tracks_wishlist_only_after_open(
         api._download_queue.add("browser", game_id, "Wanted", "", {})
     opened = []
 
-    def open_url(url):
+    def open_url(url, kind="page"):
         opened.append(url)
         return (
             {"success": False, "error": "Browser unavailable"}
@@ -221,7 +221,9 @@ def test_open_browser_from_choose_another_replaces_the_row(
 ):
     api, game_id, link_id, _ = browser_download_api
     old = api._download_queue.add("browser", game_id, "Wanted", "v1", {})
-    monkeypatch.setattr(api, "open_in_browser", lambda _url: {"success": True})
+    monkeypatch.setattr(
+        api, "open_in_browser", lambda _url, kind="page": {"success": True}
+    )
 
     result = api.open_update_download_in_browser(game_id, link_id, old.id)
 
@@ -264,7 +266,7 @@ def test_f95_browser_window_uses_extension_or_falls_back_once(
     monkeypatch.setattr(
         api,
         "open_in_browser",
-        lambda link: opened.append(link) or {"success": True},
+        lambda link, kind="page": opened.append(link) or {"success": True},
     )
     try:
         result = api.open_update_download_in_browser(game_id, link_id)
@@ -286,6 +288,77 @@ def test_f95_browser_window_uses_extension_or_falls_back_once(
     finally:
         if mode != "no_extension":
             bridge._remove_connection(conn)
+
+
+@pytest.mark.parametrize("mode", ["older_extension", "accepted", "refused"])
+def test_non_f95_mirror_uses_can_open_downloads_and_closes_when_ready(
+    monkeypatch, browser_download_api, tmp_path, mode
+):
+    import json
+    import os
+    import time
+
+    bridge = update_downloads.extension_bridge
+    api, game_id, _, response = browser_download_api
+    url = "https://lewdcorner.com/masked/out?t=demo"
+    response["builds"][0]["mirrors"][0]["url"] = url
+    links = api._update_downloads.get_links(game_id)
+    link_id = links["builds"][0]["mirrors"][0]["link_id"]
+    sent: list[dict[str, object]] = []
+    opened: list[tuple[str, object]] = []
+
+    def send(payload):
+        request = json.loads(payload)
+        sent.append(request)
+        if request["type"] == "open_download":
+            bridge._handle_message(
+                conn,
+                {
+                    "type": "open_download_result",
+                    "id": request["id"],
+                    "ok": mode == "accepted",
+                },
+            )
+
+    conn = bridge.BridgeConnection(send)
+    bridge._register_connection(conn)
+    conn.note_hello(
+        2,
+        True,
+        f95_user_handoff=True,
+        can_open_downloads=(mode != "older_extension"),
+    )
+    monkeypatch.setattr(
+        api,
+        "open_in_browser",
+        lambda link, kind="page": opened.append((link, kind)) or {"success": True},
+    )
+    try:
+        database.update_setting("downloads_folder", str(tmp_path))
+        result = api.open_update_download_in_browser(game_id, link_id)
+        assert result["success"] is True
+        if mode == "older_extension":
+            assert sent == []
+            assert opened == [(url, "download")]
+        elif mode == "refused":
+            assert [m["url"] for m in sent] == [url]
+            assert opened == [(url, "download")]
+        else:
+            assert [m["url"] for m in sent] == [url]
+            assert opened == []
+            open_id = sent[0]["id"]
+            assert api._update_downloads._browser_windows[result["job_id"]] == open_id
+            # When the browser row finds its archive and becomes ready, wLib closes the window
+            archive = tmp_path / "Wanted-v2.zip"
+            archive.write_bytes(b"archive")
+            old = time.time() - 25
+            os.utime(archive, (old, old))
+            api.find_download_offers()
+            row = api._download_queue.get(result["job_id"])
+            assert row is not None and row.state == "ready"
+            assert {"type": "close_download", "id": open_id} in sent
+    finally:
+        bridge._remove_connection(conn)
 
 
 def test_find_download_offers_checks_three_browser_rows_in_one_folder_read(
@@ -401,7 +474,9 @@ def test_answer_browser_download(monkeypatch, browser_download_api, tmp_path, ch
     import time
 
     api, game_id, link_id, _ = browser_download_api
-    monkeypatch.setattr(api, "open_in_browser", lambda _: {"success": True})
+    monkeypatch.setattr(
+        api, "open_in_browser", lambda _, kind="page": {"success": True}
+    )
     database.update_setting("downloads_folder", str(tmp_path))
     job_id = api.open_update_download_in_browser(game_id, link_id)["job_id"]
     path = tmp_path / "Mystery.zip"
@@ -428,7 +503,9 @@ def test_choose_browser_download_file(
     monkeypatch, browser_download_api, tmp_path, selected
 ):
     api, game_id, link_id, _ = browser_download_api
-    monkeypatch.setattr(api, "open_in_browser", lambda _: {"success": True})
+    monkeypatch.setattr(
+        api, "open_in_browser", lambda _, kind="page": {"success": True}
+    )
     job_id = api.open_update_download_in_browser(game_id, link_id)["job_id"]
     path = tmp_path / selected
     if selected:
@@ -456,7 +533,7 @@ def test_reopen_browser_download_reads_current_mirror(
     api, game_id, link_id, response = browser_download_api
     opened = []
 
-    def open_url(url):
+    def open_url(url, kind="page"):
         opened.append(url)
         return {"success": True}
 
@@ -942,10 +1019,9 @@ def test_default_download_site(latest_site, expected):
     sites = update_downloads.download_sites(game, lc_enabled=True, lc_plus=False)
     assert update_downloads.default_download_site(game, sites) == expected
     assert [item["version"] for item in sites] == ["v1", "v2"]
-    assert [item["older"] for item in sites] == [
-        latest_site == "lc",
-        latest_site == "f95",
-    ]
+    # Older only by evidence: F95 v1 is lower than the tracked LC v2, but LC
+    # v2 is not older than a tracked F95 v1 (configure-game-download-sources).
+    assert [item["older"] for item in sites] == [latest_site == "lc", False]
     unknown = update_downloads.download_sites(
         {**game, "lc_latest_version": ""}, lc_enabled=True, lc_plus=False
     )
@@ -991,8 +1067,9 @@ class _FakeBuildProvider:
         (("dlsite",), "", "", {}, "dlsite", []),
         # F95 and Ryuugames, F95 latest: neither older.
         (("f95", "ryuugames"), "f95", "", {"f95": "0.9"}, "f95", []),
-        # F95 and Ryuugames, Ryuugames latest: F95 older, opens on Ryuugames.
-        (("f95", "ryuugames"), "ryuugames", "", {"f95": "0.9"}, "ryuugames", ["f95"]),
+        # F95 and Ryuugames, Ryuugames latest: opens on Ryuugames. F95 is not
+        # older: Ryuugames numbers its own releases, so they do not compare.
+        (("f95", "ryuugames"), "ryuugames", "", {"f95": "0.9"}, "ryuugames", []),
         # Latest site not offered: the primary source's site, else the first.
         (("dlsite", "ryuugames"), "vndb", "ryuugames", {}, "ryuugames", []),
         (("dlsite", "ryuugames"), "vndb", "vndb", {}, "dlsite", []),
@@ -1354,7 +1431,9 @@ def test_mod_mirror_in_browser_adds_a_mod_row_for_an_installed_game(
 ):
     api, game_id, link_id, _ = browser_download_api
     database.update_game(game_id, {"exe_path": "/games/Wanted/game.exe"})
-    monkeypatch.setattr(api, "open_in_browser", lambda _url: {"success": True})
+    monkeypatch.setattr(
+        api, "open_in_browser", lambda _url, kind="page": {"success": True}
+    )
 
     result = api.open_mod_download_in_browser(game_id, link_id)
 
@@ -1605,3 +1684,274 @@ def test_saved_job_fallback_does_not_guess_between_two_candidates(monkeypatch):
         _ = service.relink(
             _saved_full_job("Win", "buzzheavier", "BZZHR"), user_action=True
         )
+
+
+def test_browser_pickup_and_install_labels_follow_installation_not_ownership(
+    monkeypatch,
+):
+    from core import database
+    from core.api import Api
+
+    api = Api()
+    owned_pathless_id = database.add_game(
+        "Owned Uninstalled",
+        "",
+        "https://f95zone.to/threads/owned-dl.7001/",
+        version="0.5",
+        ownership="owned",
+    )
+    wish_installed_id = database.add_game(
+        "Wishlist Installed",
+        "/games/wish-dl/game.exe",
+        "https://f95zone.to/threads/wish-dl.7002/",
+        version="0.5",
+        ownership="wishlist",
+    )
+    assert owned_pathless_id is not None and wish_installed_id is not None
+    database.update_game(wish_installed_id, {"latest_version": "0.6"})
+
+    monkeypatch.setattr(
+        update_downloads.scraper,
+        "fetch_thread_download_links",
+        lambda _url: {
+            "success": True,
+            "version": "0.9",
+            "builds": [
+                _build(
+                    "Win/Linux",
+                    "Download",
+                    "windows/linux",
+                    "full",
+                    "https://gofile.io/d/abc123",
+                    host="gofile",
+                )
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        api, "open_in_browser", lambda _url, kind="page": {"success": True}
+    )
+
+    # Pathless Owned game: browser pickup row created, latest_version recorded, install label uses Install game (game_wishlisted=True).
+    owned_links = api.get_update_download_links(owned_pathless_id)
+    assert owned_links["success"] is True
+    owned_link_id = owned_links["builds"][0]["mirrors"][0]["link_id"]
+    owned_open = api.open_update_download_in_browser(owned_pathless_id, owned_link_id)
+    assert owned_open["success"] is True and owned_open.get("job_id")
+    assert database.get_game(owned_pathless_id)["latest_version"] == "0.9"
+    queue = api.get_download_queue()
+    owned_jobs = [j for j in queue["jobs"] if j["game_id"] == owned_pathless_id]
+    assert len(owned_jobs) == 1 and owned_jobs[0]["game_wishlisted"] is True
+
+    # Installed Wishlist game: opening in browser adds NO browser pickup row and does not change latest_version.
+    wish_links = api.get_update_download_links(wish_installed_id)
+    assert wish_links["success"] is True
+    wish_link_id = wish_links["builds"][0]["mirrors"][0]["link_id"]
+    wish_open = api.open_update_download_in_browser(wish_installed_id, wish_link_id)
+    assert wish_open["success"] is True and not wish_open.get("job_id")
+    assert database.get_game(wish_installed_id)["latest_version"] == "0.6"
+    # Even if a download is queued for an installed Wishlist game, queue reports game_wishlisted=False ("Install update").
+    api._download_queue.add("host", wish_installed_id, "Wishlist Installed", "0.9", {})
+    queue_after = api.get_download_queue()
+    wish_jobs = [j for j in queue_after["jobs"] if j["game_id"] == wish_installed_id]
+    assert len(wish_jobs) == 1 and wish_jobs[0]["game_wishlisted"] is False
+
+
+# --- configure-game-download-sources: one ranking for picker and bulk -------
+
+
+def _two_forum_game(f95_version="1.2", lc_version="1.2", latest="both"):
+    database.init_db()
+    database.update_setting("lc_enabled", "1")
+    game_id = database.add_game(
+        "Both",
+        "/game",
+        f"https://f95zone.to/threads/game.{next(_FORUM_IDS)}/",
+        "1.0",
+        lc_url=f"https://lewdcorner.com/threads/{next(_FORUM_IDS)}/",
+        lc_mode="on",
+    )
+    assert game_id is not None
+    database.update_game(
+        game_id,
+        {
+            "f95_latest_version": f95_version,
+            "lc_latest_version": lc_version,
+            "latest_version": lc_version if latest == "lc" else f95_version,
+            "latest_site": latest,
+        },
+    )
+    return game_id
+
+
+_FORUM_IDS = iter(range(5000, 90_000))
+
+
+def _forum_reads(monkeypatch):
+    reads = []
+
+    def fetch(url, site="f95"):
+        reads.append(site)
+        return {
+            "success": True,
+            "version": "1.2",
+            "builds": [
+                {
+                    "label": label,
+                    "section": "",
+                    "platform": platform,
+                    "kind": "full",
+                    "mirrors": [
+                        {
+                            "url": f"https://pixeldrain.com/u/{site}{platform}",
+                            "host": "pixeldrain",
+                            "label": "PD",
+                            "part": "",
+                            "split": False,
+                        },
+                        {
+                            "url": f"https://mega.nz/folder/{site}",
+                            "host": "mega",
+                            "label": "MEGA",
+                            "part": "",
+                            "split": False,
+                        },
+                    ],
+                }
+                for label, platform in (("Win", "windows"), ("Mac", "mac"))
+            ],
+        }
+
+    monkeypatch.setattr(update_downloads.scraper, "fetch_thread_download_links", fetch)
+    return reads
+
+
+def test_game_order_beats_global_order_and_reads_only_the_chosen_site(monkeypatch):
+    game_id = _two_forum_game()
+    database.update_setting("download_policy", '{"order":["f95"]}')
+    database.update_game(game_id, {"download_policy": {"order": ["lc"]}})
+    reads = _forum_reads(monkeypatch)
+    service = UpdateDownloads(DownloadManager())
+    picker = service.get_links(game_id)
+    bulk = service.get_links(game_id, picker=False)
+    assert picker["site"] == bulk["site"] == "lc"
+    assert picker["ranking"] == bulk["ranking"]
+    assert picker["ranking"]["reason_code"] == "game_order"
+    assert picker["review"] is None
+    # Lazy: only the chosen site's thread is read.
+    assert reads == ["lc", "lc"]
+    # Platform and mirror rules stay inside the site: every build and mirror
+    # comes back, and only a single-file link is downloadable in the app.
+    builds = picker["builds"]
+    assert [build["platform"] for build in builds] == ["windows", "mac"]
+    assert [m["in_app"] for m in builds[0]["mirrors"]] == [True, False]
+    # Without a game order, the global order decides.
+    database.update_game(game_id, {"download_policy": None})
+    assert service.get_links(game_id)["site"] == "f95"
+
+
+def test_legacy_default_and_a_turned_off_preferred_site(monkeypatch):
+    game_id = _two_forum_game("1.1", "1.2", latest="lc")
+    _ = _forum_reads(monkeypatch)
+    service = UpdateDownloads(DownloadManager())
+    automatic = service.get_links(game_id)
+    assert automatic["site"] == "lc"
+    assert automatic["ranking"]["reason_code"] == "tracked"
+    assert [(s["site"], s["older"], s["review"]) for s in automatic["sites"]] == [
+        ("f95", True, "older_version"),
+        ("lc", False, ""),
+    ]
+    database.update_setting("download_policy", '{"order":["lc"]}')
+    database.update_setting("sources_off", '["lc"]')
+    fallback = service.get_links(game_id)
+    assert [s["site"] for s in fallback["sites"]] == ["f95"]
+    assert fallback["site"] == "f95"
+    assert fallback["review"]["code"] == "older_version"
+    assert (
+        "LewdCorner is first in your download order, but it is turned off"
+        in (fallback["ranking"]["fallback"])
+    )
+    # Nothing turned LC back on.
+    assert database.get_setting("sources_off") == '["lc"]'
+
+
+def test_queued_job_keeps_its_site_after_the_order_changes(monkeypatch):
+    game_id = _two_forum_game()
+    database.update_game(game_id, {"download_policy": {"order": ["lc"]}})
+    reads = _forum_reads(monkeypatch)
+    service = UpdateDownloads(DownloadManager())
+    assert service.get_links(game_id)["site"] == "lc"
+    service.clear(game_id)
+    lc_job = _saved_job()
+    lc_job.game_id = game_id
+    lc_job.version = "1.2"
+    lc_job.source["site"] = "lc"
+    database.update_game(game_id, {"download_policy": {"order": ["f95"]}})
+    resolve = service.relink(lc_job)
+    assert resolve(lambda _: None, None)["url"].endswith("/lcwindows")
+    # A job saved before sites existed (restart with a v1 job) stays on F95.
+    legacy = _saved_job()
+    legacy.game_id = game_id
+    legacy.version = "1.2"
+    database.update_game(game_id, {"download_policy": {"order": ["lc"]}})
+    assert service.relink(legacy)(lambda _: None, None)["url"].endswith("/f95windows")
+    assert reads == ["lc", "lc", "f95"]
+
+
+def test_bulk_batch_gets_one_review_per_game(monkeypatch):
+    """A safe game proceeds and an uncertain one carries its reason (Download selected)."""
+    safe = _two_forum_game("1.2", "1.2", latest="both")
+    uncertain = _two_forum_game("1.2", "1.1", latest="lc")
+    database.update_setting("sources_off", '["lc"]')
+    _ = _forum_reads(monkeypatch)
+    service = UpdateDownloads(DownloadManager())
+    first = service.get_links(safe, picker=False)
+    second = service.get_links(uncertain, picker=False)
+    assert (first["site"], first["review"]) == ("f95", None)
+    assert second["site"] == "f95"
+    assert second["review"] == {
+        "code": "different_version",
+        "message": "F95Zone has 1.2, not the tracked version 1.1.",
+    }
+    assert (
+        "LewdCorner has the tracked version, but it is turned off"
+        in (second["ranking"]["fallback"])
+    )
+
+
+def test_live_version_change_requires_review_in_picker_and_bulk(monkeypatch):
+    gid = _two_forum_game("1.1", "1.1", latest="both")
+    _forum_reads(monkeypatch)
+    service = UpdateDownloads(DownloadManager())
+    for picker in (True, False):
+        result = service.get_links(gid, picker=picker)
+        assert result["review"]["code"] == "different_version"
+        assert result["ranking"]["target_version"] == "1.1"
+        assert result["sites"][0]["version"] == "1.2"
+
+
+@pytest.mark.parametrize("change", ["target", "thread", "tier"])
+def test_queue_refuses_changed_source_or_target(monkeypatch, change):
+    from core.downloads.transfer import DownloadError
+    from unittest.mock import MagicMock
+
+    gid = _two_forum_game()
+    _forum_reads(monkeypatch)
+    service = UpdateDownloads(DownloadManager())
+    service.queue = MagicMock()
+    response = service.get_links(gid, "lc")
+    link_id = response["builds"][0]["mirrors"][0]["link_id"]
+    if change == "target":
+        database.update_game(gid, {"latest_version": "1.3"})
+    elif change == "thread":
+        database.update_game(gid, {"lc_mode": "off"})
+    else:
+        monkeypatch.setattr(
+            update_downloads.game_lookup,
+            "lc_thread_entries",
+            lambda ids: {ids[0]: {"tier": "premium"}},
+        )
+        monkeypatch.setattr(database, "lc_plus_effective", lambda: False)
+    with pytest.raises(DownloadError, match="Reload the download list"):
+        service.start(gid, link_id)
+    service.queue.add.assert_not_called()

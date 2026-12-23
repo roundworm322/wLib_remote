@@ -1045,3 +1045,142 @@ def test_storage_scan_counts_multiple_download_roots_and_skips_missing(tmp_path:
     assert cats["download_archives"]["bytes"] < 65536
     assert cats["torrent_data"]["files"] >= 4
     assert cats["torrent_data"]["bytes"] >= 8192 + 16384
+
+
+def test_optional_catalog_data_is_its_own_category(tmp_path: Path):
+    """On Linux and Windows the optional packages are counted apart from the
+    core catalog, its index and the cover cache, and only when they exist."""
+    from core.storage_usage import PlanInput, build_scan_plan
+
+    data_dir = tmp_path / "data"
+    (data_dir / "covers" / "cache").mkdir(parents=True)
+    _ = (data_dir / "covers" / "cache" / "1.jpg").write_bytes(b"c" * 4096)
+    _ = (data_dir / "catalog.db").write_bytes(b"k" * 4096)
+    _ = (data_dir / "discover-index.db").write_bytes(b"i" * 4096)
+
+    def plan():
+        return build_scan_plan(
+            PlanInput(
+                games=[],
+                library_folders=[],
+                pattern="",
+                wine_prefix_path="",
+                data_dir=str(data_dir),
+                picked_roots={},
+                home_dir=str(tmp_path / "Home"),
+            )
+        )
+
+    assert not [u for u in plan().units if u.category == "catalog_optional"]
+    packages = data_dir / "catalog-packages"
+    packages.mkdir()
+    _ = (packages / ".package-tmp.xz").write_bytes(b"x" * 4096)
+    _ = (packages / "packages.json").write_text("{}")
+    assert not [u for u in plan().units if u.category == "catalog_optional"]
+    _ = (packages / "gallery.db").write_bytes(b"g" * 8192)
+    by_category: dict[str, list[str]] = {}
+    for unit in plan().units:
+        by_category.setdefault(unit.category, []).append(os.path.basename(unit.path))
+    assert by_category["catalog_optional"] == ["gallery.db"]
+    assert sorted(by_category["catalog"]) == ["catalog.db", "discover-index.db"]
+    assert by_category["cover_cache"] == ["cache"]
+
+
+def test_version_storage(tmp_path):
+    from core.database import init_db
+
+    from core.storage_usage import PlanInput, StorageScanService
+
+    init_db()
+    lib = tmp_path / "library"
+    current = lib / "Game" / "current"
+    old = current.parent / "old"
+    for folder in (old, current):
+        folder.mkdir(parents=True)
+        (folder / "game.exe").write_bytes(b"x" * 8192)
+    games = [
+        {
+            "id": 1,
+            "title": "Game",
+            "version": "current",
+            "exe_path": str(current / "game.exe"),
+            "launch_targets": [
+                {
+                    "id": 7,
+                    "label": "v1",
+                    "version": "1",
+                    "version_kind": "kept",
+                    "exe_path": str(old / "game.exe"),
+                    "install_root": str(old),
+                }
+            ],
+        },
+        {"id": 2, "title": "Other", "exe_path": str(lib / "other" / "game.exe")},
+    ]
+    data = str(tmp_path / "data")
+    service = StorageScanService(
+        load_plan_input=lambda: PlanInput(
+            games, [str(lib)], "{title}/{version}", "", data, {}
+        ),
+        data_dir=lambda: data,
+    )
+    assert service.start_scan()["success"] and service.wait_idle(timeout=5)
+    rows = service.get_report()["games"]
+    assert rows["1"]["versions"][0]["bytes"] == measure(old).bytes
+    assert rows["1"]["total_bytes"] == measure(old).bytes + measure(current).bytes
+    assert "versions" not in rows["2"]
+    old_size = measure(old).bytes
+    os.link(current / "game.exe", old / "shared.bin")
+    assert service.start_scan()["success"] and service.wait_idle(timeout=5)
+    row = service.get_report()["games"]["1"]
+    assert row["versions"][0]["bytes"] == old_size
+    assert row["total_bytes"] == old_size + measure(current).bytes
+
+
+def test_version_that_holds_another_version_is_counted(tmp_path):
+    from core.database import init_db
+
+    from core.storage_usage import PlanInput, StorageScanService
+
+    init_db()
+    lib = tmp_path / "library"
+    current = lib / "Game" / "current"
+    old = current.parent / "old"
+    sub = old / "sub"
+    for folder in (sub, current):
+        folder.mkdir(parents=True)
+        (folder / "game.exe").write_bytes(b"x" * 8192)
+    (old / "game.exe").write_bytes(b"x" * 8192)
+
+    def target(tid, folder):
+        return {
+            "id": tid,
+            "label": folder.name,
+            "version": folder.name,
+            "version_kind": "kept",
+            "exe_path": str(folder / "game.exe"),
+            "install_root": str(folder),
+        }
+
+    games = [
+        {
+            "id": 1,
+            "title": "Game",
+            "version": "current",
+            "exe_path": str(current / "game.exe"),
+            "launch_targets": [target(7, old), target(8, sub)],
+        }
+    ]
+    data = str(tmp_path / "data")
+    service = StorageScanService(
+        load_plan_input=lambda: PlanInput(
+            games, [str(lib)], "{title}/{version}", "", data, {}
+        ),
+        data_dir=lambda: data,
+    )
+    assert service.start_scan()["success"] and service.wait_idle(timeout=5)
+    row = service.get_report()["games"]["1"]
+    by_label = {v["label"]: v for v in row["versions"]}
+    assert by_label["old"]["bytes"] == measure(old).bytes
+    assert by_label["sub"]["bytes"] == 0 and by_label["sub"]["nested"]
+    assert row["total_bytes"] == measure(old).bytes + measure(current).bytes

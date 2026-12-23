@@ -1,11 +1,14 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
 import { refreshEventGameIds } from "./utils/libraryRefresh";
-import { computed, ref, useTemplateRef, watch, onMounted, onUnmounted } from "vue";
+import { computed, ref, useTemplateRef, watch, onMounted, onUnmounted, type ComponentPublicInstance } from "vue";
 import { useEventListener } from "./composables/useEventListener";
 import { modalStack } from "./utils/modalKeyboard";
+import { interfaceScale } from "./utils/interfaceScalePreference";
+import { useToastPlacement } from "./composables/useToastPlacement";
 import { inputModality, listenForPointer, setInputModality } from "./utils/inputModality";
 import { gamingMode, tvModeActive } from "./utils/tvMode";
+import AppLogo from "./components/AppLogo.vue";
 import ControllerHints from "./components/ControllerHints.vue";
 import ControllerSelect from "./components/ControllerSelect.vue";
 import { startControllerInput } from "./utils/controllerInput";
@@ -37,6 +40,8 @@ import {
 import { api, onWebviewReady, type DownloadOffer, type GameRecord } from "./services/api";
 import { isNewerVersion } from "./utils/appVersion";
 import { decideWhatsNew } from "./utils/whatsNew";
+import { loadSitesOff, policyLoaded } from "./composables/useSitesOff";
+import { providerForMediaUrl, setNetworkPolicyState } from "./utils/networkPolicy";
 import { bundledNoteVersions } from "./utils/bundledReleaseNotes";
 import type { OnboardingStateResponse } from "./services/api";
 import { motionEnabled } from "./utils/motionPreference";
@@ -53,13 +58,14 @@ import { trackSyncProblem } from "./utils/syncProblem";
 import { gamesStore } from "./composables/useGamesStore";
 import { useOpenGameMods } from "./composables/useOpenGameMods";
 import { answerPairingRequests, EXTENSION_PAIRING_EVENT } from "./utils/extensionPairing";
-import { dismissToast, notify, notifyUndo, runNewestUndo, runUndo, setToastHeld, toasts } from "./utils/toast";
+import { dismissToast, notify, notifyError, notifyUndo, runNewestUndo, runUndo, setToastHeld, toasts } from "./utils/toast";
 import { isPendingRemoval } from "./utils/pendingRemovals";
 import { hasAvailableUpdate } from "./utils/libraryGames";
 import { changedInfoOfFinishedRefresh, libraryRefreshAfterPoll, shouldScanDownloadsAfterCheck } from "./utils/updateCheck";
 import { waitForStartupGate } from "./utils/startupGate";
 import {
   INSTALL_ARCHIVE_EVENT,
+  endAddGameHandoff,
   type InstallArchiveRequest,
   type InstallArchiveSeed,
 } from "./utils/installArchive";
@@ -68,6 +74,7 @@ import ConfirmDialog from "./components/ConfirmDialog.vue";
 import OnboardingOverlay from "./components/onboarding/OnboardingOverlay.vue";
 import UpdateDownloadModal from "./components/modals/UpdateDownloadModal.vue";
 import { useOnboarding } from "./composables/useOnboarding";
+import { openModalCount, takeDropFor, useNativeDropListener } from "./composables/useNativeDrop";
 import {useUpdateDownloads} from "./composables/useUpdateDownloads";
 import {useBackgroundInstalls} from "./composables/useBackgroundInstalls";
 import {backgroundInstallsLabel} from "./utils/backgroundInstalls";
@@ -75,6 +82,11 @@ import type {BackgroundInstallEnded} from "./services/api";
 const updateDownloads = useUpdateDownloads();
 const backgroundInstalls = useBackgroundInstalls();
 const onboarding = useOnboarding();
+// Keep remote media out of the renderer until both startup reads finish.
+void loadSitesOff();
+watch([onboarding.setupHeld, policyLoaded], ([held, loaded]) => {
+  setNetworkPolicyState({ setupHold: held || !loaded });
+}, { immediate: true });
 
 import { extensionAddQuery, extensionOpenQuery, type ExtensionGameDetail } from "./utils/storeLinks";
 import { convertSteamCovers } from "./utils/steamCovers";
@@ -82,6 +94,17 @@ import { convertSteamCovers } from "./utils/steamCovers";
 const router = useRouter();
 const route = useRoute();
 const openGameMods = useOpenGameMods();
+
+const openFooterLink = async (url: string) => {
+  try {
+    const result = await api.openInBrowser(url);
+    if (!result.success) {
+      notifyError(result.error || "Could not open link in your browser.");
+    }
+  } catch (error) {
+    notifyError(error instanceof Error ? error.message : "Could not open link in your browser.");
+  }
+};
 
 // Mod changes that a crash stopped were undone at start (core/game_mods.py).
 const showModRepairNotices = async () => {
@@ -135,6 +158,8 @@ watch(() => [...toasts].reverse().find((toast) => toast.undo)?.id, (id, previous
   if (!button) return;
   const before = document.activeElement;
   if (before instanceof HTMLElement && before !== document.body) undoFocusReturn = { id, element: before };
+  // The new toast replaced the focused one: keep the place focus came from.
+  else if (undoFocusReturn) undoFocusReturn = { id, element: undoFocusReturn.element };
   button.focus();
 }, { flush: "post" });
 watch(() => toasts.map((toast) => toast.id), (ids) => {
@@ -144,6 +169,13 @@ watch(() => toasts.map((toast) => toast.id), (ids) => {
   const active = document.activeElement;
   if ((!active || active === document.body) && element.isConnected) element.focus();
 }, { flush: "post" });
+
+const toastStack = useTemplateRef<ComponentPublicInstance>("toastStack");
+const toastStyle = useToastPlacement(
+  computed(() => (toastStack.value?.$el as HTMLElement | undefined) ?? null),
+  () => toasts.length > 0,
+  [() => toasts.map((toast) => toast.id).join(), inputModality, tvModeActive, interfaceScale],
+);
 
 const hasAppUpdate = ref(false);
 const currentVersion = ref("");
@@ -201,6 +233,55 @@ const downloadsNavTitle = computed(() => {
   if (installing) parts.push(backgroundInstallsLabel(installing));
   return parts.join(', ');
 });
+const sourceHealthPending = ref(false);
+const updatesNavTitle = computed(() => {
+  const parts = ["Updates"];
+  if (availableUpdateCount.value > 0) parts.push(`${availableUpdateCount.value} available`);
+  if (sourceHealthPending.value) parts.push("a source check failed");
+  return parts.join(", ");
+});
+const markUpdatesHealthSeenIfOpen = async () => {
+  if (route.path !== "/updates") return;
+  sourceHealthPending.value = false;
+  try {
+    await api.markSourceHealthSeen();
+  } catch (error) {
+    console.error("Failed to mark source health seen", error);
+  }
+};
+const syncSourceHealth = async () => {
+  try {
+    const res = await api.getSourceHealth();
+    if (!res || res.success === false) return;
+    if (route.path === "/updates") {
+      if (res.pending) await markUpdatesHealthSeenIfOpen();
+      else sourceHealthPending.value = false;
+      return;
+    }
+    sourceHealthPending.value = !!res.pending;
+  } catch (error) {
+    console.error("Failed to read source health", error);
+  }
+};
+const handleSourceHealthEvent = (event: Event) => {
+  const detail = (event as CustomEvent<{ pending?: boolean }>).detail;
+  const pending = !!detail?.pending;
+  if (route.path === "/updates") {
+    sourceHealthPending.value = false;
+    if (pending) void markUpdatesHealthSeenIfOpen();
+    return;
+  }
+  sourceHealthPending.value = pending;
+};
+watch(
+  () => route.path,
+  (path) => {
+    if (path === "/updates") {
+      if (sourceHealthPending.value) void markUpdatesHealthSeenIfOpen();
+      else void syncSourceHealth();
+    }
+  },
+);
 const syncNavTitle = computed(() => {
   if (navCollapsed.value) return "Sync";
   if (syncAttention.value) return "Sync needs attention";
@@ -237,17 +318,31 @@ const pollSyncStatus = async () => {
 
 // Install-from-archive dialog (global so any view or toast can open it).
 const showInstallModal = ref(false);
+// The open install came from the Add Game dialog, which waits for its draft back.
+let installReturnsToAddGame = false;
+const finishAddGameHandoff = (installed: boolean) => {
+  if (!installReturnsToAddGame) return;
+  installReturnsToAddGame = false;
+  endAddGameHandoff(installed);
+};
 watch(showInstallModal, value => {
   updateDownloads.setInstallDialogOpen(value);
   if (!value) {
     installArchivePassword.value = "";
     installVersion.value = "";
+    // Closed without an install: the Add Game dialog opens again with its edits.
+    finishAddGameHandoff(false);
   }
 });
+const onArchiveInstalled = (archivePath: string) => {
+  finishAddGameHandoff(true);
+  updateDownloads.markInstalled(archivePath);
+};
 const installGame = ref<GameRecord | null>(null);
 const installArchivePath = ref("");
 const installArchivePassword = ref("");
 const installVersion = ref("");
+const installAnotherVersion = ref(false);
 const installSeed = ref<InstallArchiveSeed | undefined>();
 
 let installRequestId = 0;
@@ -265,24 +360,48 @@ const runInstallArchiveRequest = async (detail: InstallArchiveRequest) => {
   }
   // A newer request superseded this one while the game was resolving.
   if (requestId !== installRequestId) return;
+  // Another request replaces an Add Game hand-off: that dialog gets its draft back.
+  finishAddGameHandoff(false);
+  installReturnsToAddGame = detail.returnToAddGame === true;
   // Set game and archive together so an open dialog re-seeds once per request.
   installGame.value = game;
   installArchivePath.value = detail.archivePath || "";
   installArchivePassword.value = detail.archivePassword || "";
+  installAnotherVersion.value = detail.anotherVersion === true;
   installVersion.value = detail.version || "";
   installSeed.value = detail.seed;
   showInstallModal.value = true;
 };
 
+// Desktop drops: the open install dialog takes an archive; Library takes the rest.
+const installModal = useTemplateRef<InstanceType<typeof InstallArchiveModal>>("installModal");
+useNativeDropListener({
+  surface: () => {
+    if (onboarding.open.value) return { kind: "busy" };
+    if (!showInstallModal.value) return null;
+    if (openModalCount() > 1) return { kind: "busy" };
+    return { kind: "install_archive", idle: installModal.value?.acceptsDroppedArchive() === true };
+  },
+  handle: async (route, detail) => {
+    const request = installRequestId;
+    const result = await takeDropFor(detail, route);
+    if (result?.path && (request !== installRequestId || !installModal.value?.useDroppedArchive(result.path))) {
+      notify("The installer changed. Drop the archive again.", "error");
+    }
+  },
+});
+
 const handleInstallArchiveRequest = async (event: Event) => {
   const detail = (event as CustomEvent<InstallArchiveRequest>).detail || {};
-  if (onboarding.open.value) {
+  if (onboarding.open.value || (onboarding.handoffPending.value && !detail.returnToAddGame)) {
     const label =
       detail.seed?.title?.trim() ||
       detail.archivePath?.split(/[\\/]/).pop()?.trim() ||
       "Archive";
     notify(`${label} from the browser extension opens when setup ends.`, "info");
-    onboarding.enqueueExtensionRequest(() => runInstallArchiveRequest(detail));
+    const seed = detail.seed;
+    const sites = requestSites([seed?.f95Url, seed?.lcUrl, ...(seed?.links ?? []).map((link) => typeof link === "string" ? link : link.url)]);
+    onboarding.enqueueExtensionRequest({ title: label, sites, run: () => runInstallArchiveRequest(detail) });
     return;
   }
   await runInstallArchiveRequest(detail);
@@ -372,7 +491,17 @@ const handleWindowActivated = () => {
 let stopActivationRefresh: (() => void) | null = null;
 let stopBusyReport: (() => void) | null = null;
 
+// During reload Qt can deliver the outgoing document's focus callback
+// after its bridge has gone away. A normal minimize still reports visibility.
+let pageHidden = false;
+useEventListener(window, "pagehide", () => { pageHidden = true; });
+useEventListener(window, "pageshow", () => {
+  if (!pageHidden) return;
+  pageHidden = false;
+  void reportWindowFocus();
+});
 const reportWindowFocus = async () => {
+  if (pageHidden) return;
   try {
     await api.setWindowFocused(document.visibilityState === "visible" && document.hasFocus(), isUiBusy());
   } catch (error) {
@@ -510,40 +639,49 @@ const toggleNavCollapse = () => {
   }
 };
 
-const runExtensionAdd = (data: ExtensionGameDetail | undefined) => {
+// The sites an extension add comes from. After setup, a queued add whose
+// sites were all turned off meanwhile does not open.
+const requestSites = (urls: (string | undefined)[]): string[] =>
+  [...new Set(urls.map((url) => providerForMediaUrl(url || "")).filter(Boolean))];
+
+const extensionAddSites = (data: ExtensionGameDetail): string[] =>
+  requestSites([data.url, data.lc_url, ...(data.links ?? []).map((link) => link.url)]);
+
+const runExtensionAdd = async (data: ExtensionGameDetail | undefined) => {
   if (data && (data.url || data.lc_url || data.links?.length)) {
-    router.push({ path: "/", query: extensionAddQuery(data) }).catch((err) => console.error("Router error:", err));
+    await router.push({ path: "/", query: extensionAddQuery(data) }).catch((err) => console.error("Router error:", err));
   }
 };
 
 const handleExtensionAdd = (event: Event) => {
   const data = (event as CustomEvent<ExtensionGameDetail>).detail;
   if (!data || !(data.url || data.lc_url || data.links?.length)) return;
-  if (onboarding.open.value) {
+  if (onboarding.open.value || onboarding.handoffPending.value) {
     const title = data.title?.trim() || "A game";
     notify(`${title} from the browser extension opens when setup ends.`, "info");
-    onboarding.enqueueExtensionRequest(() => runExtensionAdd(data));
+    onboarding.enqueueExtensionRequest({ title, sites: extensionAddSites(data), run: () => runExtensionAdd(data) });
     return;
   }
-  runExtensionAdd(data);
+  void runExtensionAdd(data);
 };
 
-const runExtensionOpen = (data: ExtensionGameDetail | undefined) => {
+const runExtensionOpen = async (data: ExtensionGameDetail | undefined) => {
   if (data && (data.url || data.gameId)) {
-    router.push({ path: "/", query: extensionOpenQuery(data) }).catch((err) => console.error("Router error:", err));
+    await router.push({ path: "/", query: extensionOpenQuery(data) }).catch((err) => console.error("Router error:", err));
   }
 };
 
 const handleExtensionOpen = (event: Event) => {
   const data = (event as CustomEvent<ExtensionGameDetail>).detail;
   if (!data || !(data.url || data.gameId)) return;
-  if (onboarding.open.value) {
+  if (onboarding.open.value || onboarding.handoffPending.value) {
     const title = data.title?.trim() || "A game";
     notify(`${title} from the browser extension opens when setup ends.`, "info");
-    onboarding.enqueueExtensionRequest(() => runExtensionOpen(data));
+    // Opening a game already in the library needs no site.
+    onboarding.enqueueExtensionRequest({ title, sites: [], run: () => runExtensionOpen(data) });
     return;
   }
-  runExtensionOpen(data);
+  void runExtensionOpen(data);
 };
 
 const handleSteamCovers = () => { void convertSteamCovers(api); };
@@ -582,7 +720,9 @@ const showWhatsNewNotice = async (
       running: versionInfo?.version || "",
       notedVersions: bundledNoteVersions(),
       seen: settings?.whats_new_seen_version || "",
-      onboardingFinishedAtStart: state.status === "done" || state.status === "skipped",
+      // An existing install without setup status is not a new install.
+      onboardingFinishedAtStart:
+        state.status === "done" || state.status === "skipped" || state.profile === "existing" || state.profile === "finished",
     });
     if (decision.show) {
       await onboardingStarted;
@@ -650,6 +790,7 @@ onMounted(() => {
     if (unmounted) return;
     startupGateOpen = true;
     void api.reportFirstLibraryLoad().catch(() => {});
+    void syncSourceHealth();
     updateDownloads.startPolling();
     backgroundInstalls.start();
     void scanDownloadOffers();
@@ -706,6 +847,7 @@ useEventListener(window, "wlib-background-install", (event) => {
   if (ended.ok) notify(ended.message || "The install is done.", "success", `${ended.title} is installed`);
   else notify(ended.message || "The install failed.", "error", `${ended.title} was not installed`);
 });
+useEventListener(window, "wlib-source-health", handleSourceHealthEvent);
 useEventListener(window, INSTALL_ARCHIVE_EVENT, handleInstallArchiveRequest);
 
 onUnmounted(() => {
@@ -731,25 +873,22 @@ onUnmounted(() => {
       :inert="onboarding.open.value"
       :class="[
         navCollapsed ? 'w-16' : 'w-64',
-        'flex flex-col justify-between shrink-0 overflow-y-auto overflow-x-hidden collapse-width-transition',
+        'flex flex-col shrink-0 overflow-y-auto overflow-x-hidden collapse-width-transition',
       ]"
       style="
         background: var(--bg-surface);
         border-right: 1px solid var(--border);
       "
     >
-      <div>
+      <!-- Takes the free height, so the gap between the page groups can grow. -->
+      <div class="flex flex-1 flex-col">
         <!-- Same top padding in both states, so the logo does not move on collapse. -->
         <div :class="navCollapsed ? 'px-2 pt-8 pb-6' : 'pl-6 pr-4 pt-8 pb-8'">
           <div
             class="flex items-center"
             :class="navCollapsed ? 'justify-center' : 'gap-3'"
           >
-            <img
-              src="/icon.svg"
-              alt="wLib Logo"
-              class="w-8 h-8 drop-shadow-lg shrink-0"
-            />
+            <AppLogo alt="wLib Logo" class="w-8 h-8 drop-shadow-lg" />
             <h1
               class="brand-gradient-text text-2xl font-extrabold bg-clip-text text-transparent whitespace-nowrap transition-opacity duration-150"
               :class="navCollapsed ? 'opacity-0 w-0 overflow-hidden' : 'opacity-100'"
@@ -770,7 +909,7 @@ onUnmounted(() => {
           </p>
         </div>
 
-        <nav :class="navCollapsed ? 'px-2 space-y-1 mt-2' : 'px-4 space-y-1 mt-2'">
+        <nav class="sidebar-nav" :class="navCollapsed ? 'px-2 mt-2' : 'px-4 mt-2'">
           <router-link
             to="/"
             :title="navCollapsed ? 'Library' : ''"
@@ -810,8 +949,8 @@ onUnmounted(() => {
 
           <router-link
             to="/updates"
-            :title="`Updates${availableUpdateCount ? ` (${availableUpdateCount} available)` : ''}`"
-            :aria-label="`Updates, ${availableUpdateCount} available`"
+            :title="updatesNavTitle"
+            :aria-label="updatesNavTitle"
             :class="[
               'nav-link relative flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
               navCollapsed ? 'justify-center' : 'gap-3',
@@ -827,12 +966,20 @@ onUnmounted(() => {
             >
             <span
               v-if="availableUpdateCount"
-              class="rounded-full px-1.5 min-w-5 text-center text-[0.625rem] font-bold"
+              class="nav-count rounded-full px-1.5 min-w-5 text-center font-bold"
               :class="navCollapsed ? 'absolute -top-1 -right-1' : 'ml-auto'"
               style="background: var(--brand); color: var(--on-brand)"
               aria-hidden="true"
               >{{ availableUpdateCount }}</span
             >
+            <span
+              v-if="sourceHealthPending"
+              class="rounded-full w-2 h-2"
+              :class="navCollapsed ? 'absolute top-1 left-1' : availableUpdateCount ? '' : 'ml-auto'"
+              style="background: #ef4444"
+              aria-hidden="true"
+              data-testid="updates-source-warning"
+            ></span>
           </router-link>
 
           <router-link
@@ -854,7 +1001,7 @@ onUnmounted(() => {
             >
             <span
               v-if="updateDownloads.badge.value.count"
-              class="rounded-full px-1.5 min-w-5 text-center text-[0.625rem] font-bold"
+              class="nav-count rounded-full px-1.5 min-w-5 text-center font-bold"
               :class="navCollapsed ? 'absolute -top-1 -right-1' : 'ml-auto'"
               style="background: var(--brand); color: var(--on-brand)"
               aria-hidden="true"
@@ -878,6 +1025,9 @@ onUnmounted(() => {
               data-testid="downloads-warning"
             ></span>
           </router-link>
+
+          <!-- Daily pages above, utility pages below. -->
+          <div class="nav-group-gap" aria-hidden="true"></div>
 
           <router-link
             to="/storage"
@@ -1007,11 +1157,11 @@ onUnmounted(() => {
           <a
             v-if="!navCollapsed"
             href="https://github.com/kirin-3/wLib"
-            target="_blank"
             rel="noopener noreferrer"
             class="nav-link footer-icon flex items-center justify-center rounded-lg p-2"
             title="View Source on GitHub"
             aria-label="View Source on GitHub"
+            @click.prevent="openFooterLink('https://github.com/kirin-3/wLib')"
           >
             <IconBrandGithub :size="18" aria-hidden="true" />
           </a>
@@ -1019,11 +1169,11 @@ onUnmounted(() => {
           <a
             v-if="!navCollapsed"
             href="https://thekirin.net/discord"
-            target="_blank"
             rel="noopener noreferrer"
             class="nav-link footer-icon flex items-center justify-center rounded-lg p-2"
             title="Join the Discord"
             aria-label="Join the Discord"
+            @click.prevent="openFooterLink('https://thekirin.net/discord')"
           >
             <IconBrandDiscord :size="18" aria-hidden="true" />
           </a>
@@ -1031,11 +1181,11 @@ onUnmounted(() => {
           <a
             v-if="!navCollapsed"
             href="https://buymeacoffee.com/thekirin"
-            target="_blank"
             rel="noopener noreferrer"
             class="nav-link footer-icon flex items-center justify-center rounded-lg p-2"
             title="Buy Me a Coffee"
             aria-label="Buy Me a Coffee"
+            @click.prevent="openFooterLink('https://buymeacoffee.com/thekirin')"
           >
             <!-- Buy Me a Coffee logo from Simple Icons (CC0) -->
             <svg class="w-[18px] h-[18px]" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -1061,7 +1211,7 @@ onUnmounted(() => {
           v-if="hasAppUpdate"
           to="/updates"
           class="app-version-update font-mono font-bold rounded-md"
-          :class="navCollapsed ? 'px-1 py-0.5 text-[0.625rem] text-center' : 'self-start px-2 py-0.5 text-xs'"
+          :class="navCollapsed ? '-mx-1.5 py-0.5 text-xs text-center' : 'self-start px-2 py-0.5 text-xs'"
           :title="`${latestVersion} available. Open Updates`"
           :aria-label="`${latestVersion} available. Open Updates`"
           data-testid="sidebar-app-version"
@@ -1070,7 +1220,7 @@ onUnmounted(() => {
           v-else-if="currentVersion"
           to="/whats-new"
           class="app-version app-version-link font-mono font-semibold rounded-md"
-          :class="navCollapsed ? 'px-0.5 text-[0.625rem] text-center' : 'self-start px-2 text-xs'"
+          :class="navCollapsed ? '-mx-1.5 text-xs text-center' : 'self-start px-2 text-xs'"
           :title="`wLib ${currentVersion}. See what's new`"
           :aria-label="`wLib ${currentVersion}. See what's new`"
           data-testid="sidebar-app-version"
@@ -1082,15 +1232,18 @@ onUnmounted(() => {
     <main ref="mainRef" class="flex-1 overflow-y-auto relative">
       <!-- Above every modal layer (z-50 to z-[200]) so a modal's backdrop never hides a toast. -->
       <transition-group
+        ref="toastStack"
         :name="fadeTransitionName"
         tag="div"
+        :style="toastStyle"
+        data-testid="toast-stack"
         class="allow-text-selection fixed bottom-5 right-5 z-[300] flex w-full max-w-sm flex-col gap-2"
       >
         <div
           v-for="toast in toasts"
           :key="toast.id"
           :role="toast.type === 'error' ? 'alert' : 'status'"
-          class="toast flex items-start gap-3 rounded-xl px-4 py-3 shadow-2xl"
+          class="toast flex shrink-0 items-start gap-3 rounded-xl px-4 py-3 shadow-2xl"
           :class="`toast--${toast.type}`"
           @mouseenter="setToastHeld(toast.id, true)"
           @mouseleave="releaseToastPointer(toast.id, $event)"
@@ -1139,11 +1292,13 @@ onUnmounted(() => {
       <OnboardingOverlay />
       <ConfirmDialog />
       <InstallArchiveModal
+        ref="installModal"
         v-model="showInstallModal"
         :game="installGame"
-        @installed="updateDownloads.markInstalled"
+        @installed="onArchiveInstalled"
         :preselected-archive="installArchivePath"
         :archive-password="installArchivePassword"
+        :another-version="installAnotherVersion"
         :download-version="installVersion"
         :seed="installSeed"
       />
@@ -1153,6 +1308,8 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+/* The smallest text in the app, only for counts. */
+.nav-count { font-size: 0.6875rem; line-height: 1rem; }
 .fade-enter-active,
 .fade-leave-active {
   transition: opacity 0.15s ease;
@@ -1193,6 +1350,21 @@ onUnmounted(() => {
 
 .brand-gradient-text {
   background-image: linear-gradient(to right, var(--brand), var(--brand-deep));
+}
+
+/* The gap between the two page groups. It grows from nothing up to 1.5rem with the free height, so in a short window
+   it is gone before any entry is cut off. The negative margin takes back the row gap that the spacer adds. */
+.sidebar-nav {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.sidebar-nav > .nav-link { flex-shrink: 0; }
+.nav-group-gap {
+  flex: 1 1 0;
+  max-height: 1.5rem;
+  margin-top: -0.25rem;
 }
 
 .nav-link {

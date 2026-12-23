@@ -19,6 +19,12 @@ class MigrateUndoSnapshot:
     columns: dict[str, object]
     f95_post_links: tuple[StoreLink, ...]
     added_links: tuple[tuple[str, str], ...]
+    # The `skipped_version` the apply wrote ("" for none). Undo of a change
+    # that kept both threads restores only this value, and only while it
+    # still holds.
+    version_skipped: str = ""
+    # Review Undo must not reset thread details edited after approval.
+    review_after: dict[str, object] | None = None
 
 
 class ProgressStatus(TypedDict):
@@ -27,6 +33,45 @@ class ProgressStatus(TypedDict):
     total: int
     current: str
     error: str
+    # The user asked to stop; the processes are still ending.
+    cancelling: bool
+    # The last run was cancelled. Stays until the next run starts.
+    cancelled: bool
+    # An installer ran, so a cancelled run can leave the prefix partly changed.
+    prefix_changed: bool
+    # The Wine prefix that the run installs to.
+    prefix: str
+
+
+def new_progress_status(
+    *, running: bool = False, total: int = 0, current: str = "", prefix: str = ""
+) -> ProgressStatus:
+    return {
+        "running": running,
+        "done": 0,
+        "total": total,
+        "current": current,
+        "error": "",
+        "cancelling": False,
+        "cancelled": False,
+        "prefix_changed": False,
+        "prefix": prefix,
+    }
+
+
+def proton_download_status(
+    *, running: bool = False, stage: str = "", cancelled: bool = False
+) -> dict[str, object]:
+    return {
+        "running": running,
+        "stage": stage,
+        "done": 0,
+        "total": 0,
+        # Until the new build moves into place.
+        "cancellable": running,
+        "cancelling": False,
+        "cancelled": cancelled,
+    }
 
 
 class ExtensionSyncStatus(TypedDict):
@@ -42,6 +87,7 @@ class ExtensionSyncStatus(TypedDict):
 class OpenPathResult(TypedDict):
     success: bool
     error: NotRequired[str]
+    error_code: NotRequired[str]
 
 
 class PickerCommandResult(TypedDict):
@@ -113,6 +159,9 @@ class GameRecord(TypedDict):
     thread_onhold: NotRequired[int | None]
     thread_abandoned: NotRequired[int | None]
     play_status: NotRequired[str]
+    update_checks_off: NotRequired[bool]
+    update_checked_at: NotRequired[str]
+    update_check_failed_at: NotRequired[str]
     launch_mode: NotRequired[str]
     launch_targets: NotRequired[list[LaunchTargetRecord]]
     thread_main_post_last_edit_at: NotRequired[str | None]

@@ -46,7 +46,9 @@ from core.archive_install import (
     sweep_trash,
     trash_root_for,
     tree_bytes,
+    unique_stamped_path,
 )
+from core.remote import hooks as remote_hooks
 from core.wine_process_names import WINE_BACKGROUND_NAMES
 
 _log = logging.getLogger(__name__)
@@ -310,6 +312,7 @@ class GameHooks:
     running: Callable[[int], bool]
     busy: Callable[[int], str | None]
     saves_folder: Callable[[int], str] = lambda _game_id: ""
+    version_saves: Callable[[int, str], str] | None = None
 
 
 def _proc_arg_path(arg: str) -> str:
@@ -454,6 +457,93 @@ def detect_root(game: Mapping[str, object], ctx: FilesContext) -> tuple[str, str
     return exe_dir, "exe_dir"
 
 
+@dataclass
+class GameRoot:
+    root: str
+    source: str
+    exe: str
+    target_id: int | None = None
+    label: str = ""
+    # Why this version cannot be uninstalled alone ("" when it can).
+    nested: str = ""
+    # Inside the default folder or another version folder: actions on the
+    # whole game handle it with that folder, never on its own.
+    covered: bool = False
+    # Holds the default folder: actions on the whole game refuse it.
+    holds_default: bool = False
+
+
+def game_roots(
+    game: Mapping[str, object],
+    ctx: FilesContext,
+    *,
+    override: str = "",
+    target_id: int | None = None,
+) -> list[GameRoot]:
+    """Keep overlapping entries for display, never act on them separately."""
+    from core.database import LaunchTarget, list_game_launch_targets
+
+    root, source = (
+        (override, "override")
+        if override and target_id is None
+        else detect_root(game, ctx)
+    )
+    roots = [GameRoot(root, source, absolute_game_path(game.get("exe_path")))]
+    gid = _game_id(game)
+    if gid is None:
+        return roots
+    targets = (
+        cast(list[LaunchTarget], game["launch_targets"])
+        if "launch_targets" in game
+        else list_game_launch_targets(gid)
+    )
+    for target in targets:
+        if not target["version_kind"]:
+            continue
+        exe = absolute_game_path(target["exe_path"])
+        folder = absolute_game_path(target["install_root"])
+        origin = "stored"
+        if not (folder and exe and is_within_real(real_path(exe), real_path(folder))):
+            folder, origin = detect_root(
+                {**game, "exe_path": exe, "version": target["version"]}, ctx
+            )
+        if override and target_id == target["id"]:
+            folder, origin = override, "override"
+        roots.append(GameRoot(folder, origin, exe, target["id"], target["label"]))
+    keys = [
+        os.path.normcase(real_path(item.root)) if item.root else "" for item in roots
+    ]
+    for index, item in enumerate(roots[1:], start=1):
+        key = keys[index]
+        if not key:
+            continue
+        if keys[0] and is_within_real(key, keys[0]):
+            item.covered = True
+            item.nested = (
+                "This folder holds the default version."
+                if key == keys[0]
+                else "This folder is inside the default version's folder."
+            )
+            continue
+        if keys[0] and is_within_real(keys[0], key):
+            item.holds_default = True
+            item.nested = "This folder holds the default version."
+            continue
+        for other_index, other_key in enumerate(keys[1:], start=1):
+            if other_index == index or not other_key:
+                continue
+            # Of two versions in one folder, the first one stands for both.
+            if is_within_real(key, other_key) and (
+                key != other_key or other_index < index
+            ):
+                item.covered = True
+                item.nested = "This folder is inside the folder of another version."
+                break
+            if is_within_real(other_key, key):
+                item.nested = "This folder holds another version."
+    return roots
+
+
 def coerce_overrides(value: object) -> dict[int, str]:
     """Root overrides from the bridge: {game id: folder}."""
     result: dict[int, str] = {}
@@ -476,6 +566,7 @@ def _plan_entry(
     override: str,
     running_reason: str,
     warning_verb: str,
+    target_id: int | None = None,
 ) -> dict[str, object]:
     from core.database import get_game
 
@@ -499,14 +590,68 @@ def _plan_entry(
         entry["blocked_reason"] = NOT_FOUND
         return entry
     entry["title"] = str(game.get("title") or "")
-    exe = absolute_game_path(game.get("exe_path"))
+    roots = game_roots(game, ctx, override=override, target_id=target_id)
+    if target_id is not None:
+        roots = [item for item in roots if item.target_id == target_id]
+        if not roots:
+            entry["blocked_reason"] = "Version not found."
+            return entry
+        entry["title"] = f"{entry['title']} · {roots[0].label}"
+
+    protected = other_game_paths(game_id)
+    main, *versions = [
+        _plan_folder(
+            game_id,
+            entry.copy(),
+            item,
+            ctx,
+            hooks,
+            protected,
+            running_reason,
+            warning_verb,
+            alone=target_id is not None,
+        )
+        for item in roots
+    ]
+    if versions:
+        main["versions"] = versions
+        for part in plan_parts(main)[1:]:
+            problem = entry_problem(part)
+            if problem and not main["blocked_reason"]:
+                main["blocked_reason"] = f"{part['label']}: {problem}"
+            if part["in_use_warning"]:
+                main["in_use_warning"] = (
+                    f"{main['in_use_warning']} {part['in_use_warning']}".strip()
+                )
+    return main
+
+
+def _plan_folder(
+    game_id: int,
+    entry: dict[str, object],
+    selected: GameRoot,
+    ctx: FilesContext,
+    hooks: GameHooks,
+    protected: list[str],
+    running_reason: str,
+    warning_verb: str,
+    *,
+    alone: bool,
+) -> dict[str, object]:
+    root, source, exe = selected.root, selected.source, selected.exe
+    entry.update(
+        target_id=selected.target_id,
+        label=selected.label,
+        nested=selected.nested,
+        covered=selected.covered,
+    )
+    # A whole-game action takes a covered version with its outer folder.
+    if selected.nested and (alone or selected.holds_default):
+        entry.update(root=root, root_source=source, blocked_reason=selected.nested)
+        return entry
     if not exe:
         entry["blocked_reason"] = NOT_INSTALLED
         return entry
-    if override:
-        root, source = override, "override"
-    else:
-        root, source = detect_root(game, ctx)
     entry["root"] = root
     entry["root_source"] = source
     guard = can_remove_old_folder(
@@ -514,7 +659,7 @@ def _plan_entry(
         "",
         ctx.library_folders,
         ctx.downloads_folder,
-        other_game_paths(game_id),
+        protected,
         exe,
     )
     entry["removable"] = bool(guard["removable"])
@@ -526,7 +671,17 @@ def _plan_entry(
         entry["reason"] = (
             f"This folder is a link to {real_path(root)}. Choose that folder instead."
         )
-    saves = hooks.saves_folder(game_id)
+    saves = (
+        hooks.version_saves(game_id, exe)
+        if selected.target_id and hooks.version_saves
+        else hooks.saves_folder(game_id)
+    )
+    if (
+        selected.target_id
+        and saves
+        and not is_within_real(real_path(saves), real_path(root))
+    ):
+        saves = ""
     if saves and os.path.isdir(saves):
         entry["saves_folder"] = saves
         entry["saves_inside_root"] = is_within_real(real_path(saves), real_path(root))
@@ -573,11 +728,27 @@ def entry_problem(entry: Mapping[str, object]) -> str:
     return str(entry.get("move_reason") or "")
 
 
+def plan_parts(
+    entry: dict[str, object], *, with_covered: bool = False
+) -> list[dict[str, object]]:
+    """The folders a whole-game action works on, default first.
+
+    A covered version goes with the folder that holds it, so it is left out
+    unless `with_covered` (its saves are still backed up).
+    """
+    versions = cast(list[dict[str, object]], entry.get("versions", []))
+    return [
+        entry,
+        *(part for part in versions if with_covered or not part.get("covered")),
+    ]
+
+
 def plan_uninstall(
     ids: Sequence[int],
     root_overrides: Mapping[int, str],
     hooks: GameHooks,
     ctx: FilesContext | None = None,
+    target_id: int | None = None,
 ) -> list[dict[str, object]]:
     context = ctx or load_context()
     return [
@@ -588,6 +759,7 @@ def plan_uninstall(
             root_overrides.get(game_id, ""),
             UNINSTALL_RUNNING,
             "delete",
+            target_id,
         )
         for game_id in ids
     ]
@@ -662,7 +834,8 @@ def plan_move(
         )
         for game_id in ids
     ]
-    for entry in entries:
+    parts = [part for game in entries for part in plan_parts(game)]
+    for entry in parts:
         root = str(entry["root"])
         entry["target"] = (
             os.path.join(dest, os.path.basename(real_path(root)))
@@ -675,7 +848,7 @@ def plan_move(
     if with_sizes:
         sized = [
             entry
-            for entry in entries
+            for entry in parts
             if entry["root"] and os.path.isdir(str(entry["root"]))
         ]
         if sized:
@@ -683,19 +856,30 @@ def plan_move(
                 sizes = list(pool.map(tree_bytes, [str(e["root"]) for e in sized]))
             for entry, size in zip(sized, sizes, strict=True):
                 entry["size_bytes"] = size
-        free = _free_bytes(dest) if dest else None
-        for entry in entries:
-            size = entry["size_bytes"]
-            if (
-                not entry["move_reason"]
-                and not entry["same_device"]
-                and isinstance(size, int)
-                and free is not None
-                and size > free
-            ):
-                entry["move_reason"] = (
-                    f"Not enough free space: need {_gb(size)}, have {_gb(free)}."
-                )
+    free = _free_bytes(dest) if dest and with_sizes else None
+    for entry in entries:
+        folders = plan_parts(entry)
+        targets: set[str] = set()
+        total = needed = 0
+        for folder in folders:
+            key = os.path.normcase(str(folder["target"]))
+            problem = entry_problem(folder)
+            if key and key in targets:
+                problem = TARGET_EXISTS
+            targets.add(key)
+            if problem and not entry_problem(entry):
+                entry["move_reason"] = problem
+            size = folder["size_bytes"]
+            if isinstance(size, int):
+                total += size
+                if not folder["same_device"]:
+                    needed += size
+        if with_sizes and len(folders) > 1:
+            entry["size_bytes"] = total
+        if free is not None and needed > free and not entry_problem(entry):
+            entry["move_reason"] = (
+                f"Not enough free space: need {_gb(needed)}, have {_gb(free)}."
+            )
     return entries
 
 
@@ -708,29 +892,6 @@ _record_in_flight: set[str] = set()
 _active_records: set[str] = set()
 
 
-# Set by core/remote/hooks.py. remote_move moves a game
-# between folders the remote worker serves, on the worker; it returns None
-# to move it here. remote_move_discard hands a recorded move copy to the
-# worker: True when it took it, False to delete it here, None to keep the
-# record for a later start (the worker's folder, but the worker is away).
-remote_move: (
-    Callable[
-        [
-            MoveJob,
-            str,
-            str,
-            threading.Event,
-            Callable[[int], None],
-            Callable[[int], None],
-            FilesContext,
-        ],
-        MoveOutcome | None,
-    ]
-    | None
-) = None
-remote_move_discard: Callable[[str], bool | None] | None = None
-
-
 def _start_recorded_delete(kind: str, path: str) -> None:
     """Delete a recorded folder on a daemon thread, then drop its record."""
     with _record_lock:
@@ -740,7 +901,12 @@ def _start_recorded_delete(kind: str, path: str) -> None:
 
     def _delete() -> None:
         try:
-            hook = remote_move_discard if kind == "move" else None
+            # True: the worker took it. False: delete it here. None: keep the
+            # record for a later start (its folder, but the worker is away).
+            hook = cast(
+                Callable[[str], bool | None] | None,
+                remote_hooks.find("discard_move") if kind == "move" else None,
+            )
             if hook is not None:
                 try:
                     taken = hook(path)
@@ -785,7 +951,7 @@ def trash_root(root: str, library_folders: Sequence[str]) -> str:
     if library_trash and defer_remove_tree(root, library_trash):
         return "library"
     parent = os.path.dirname(os.path.abspath(root).rstrip(os.sep))
-    trash = os.path.join(parent, f"{TRASH_PREFIX}{time.time_ns()}")
+    trash = unique_stamped_path(parent, TRASH_PREFIX)
     # The sweep must not drop the record while the folder is not there yet.
     with _record_lock:
         _active_records.add(trash)
@@ -836,7 +1002,7 @@ def stage_removal(root: str, library_folders: Sequence[str]) -> StagedRemoval:
     for folder in (library_trash, parent):
         if not folder:
             continue
-        staged = os.path.join(folder, f"{UNINSTALL_PREFIX}{time.time_ns()}")
+        staged = unique_stamped_path(folder, UNINSTALL_PREFIX)
         try:
             os.rename(root, staged)
         except OSError as exc:
@@ -873,6 +1039,186 @@ def finish_removal(staged: StagedRemoval) -> str:
     add_job("trash", staged.staged)
     _start_recorded_delete("trash", staged.staged)
     return "recorded"
+
+
+def plan_kept_versions_to_prune(
+    targets: Sequence[Mapping[str, object]],
+    limit: int | None,
+    *,
+    adding: int = 1,
+) -> list[dict[str, object]]:
+    """Oldest `kept` version targets that exceed `limit` (ordered oldest first).
+
+    Never includes `installed` or ordinary targets. Returns `[]` when `limit`
+    is None ("Keep all") or the total stays within `limit`.
+    """
+    if limit is None:
+        return []
+    kept = [
+        target
+        for target in targets
+        if str(target.get("version_kind") or "").strip() == "kept"
+    ]
+    kept.sort(
+        key=lambda t: (
+            str(t.get("created_at") or ""),
+            int(str(t.get("id") or 0)),
+        )
+    )
+    overflow = len(kept) + adding - limit
+    if overflow <= 0:
+        return []
+    planned: list[dict[str, object]] = []
+    for target in kept[:overflow]:
+        exe = absolute_game_path(target.get("exe_path"))
+        root = absolute_game_path(target.get("install_root")) or (
+            os.path.dirname(exe) if exe else ""
+        )
+        planned.append(
+            {
+                "id": int(str(target.get("id") or 0)),
+                "label": str(target.get("label") or ""),
+                "version": str(target.get("version") or ""),
+                "exe_path": str(target.get("exe_path") or ""),
+                "install_root": root,
+            }
+        )
+    return planned
+
+
+def prune_kept_versions(
+    game_id: int,
+    limit: int | None,
+    *,
+    exclude_target_id: int | None = None,
+    ctx: FilesContext | None = None,
+) -> tuple[list[dict[str, object]], list[str]]:
+    """Remove the oldest `kept` version targets beyond `limit` through the trash flow.
+
+    Checks all existing folder-removal guards, refuses symlinks and folders in
+    use by a running process, never removes `installed` or ordinary targets, and
+    returns `(pruned, notes)`.
+    """
+    if limit is None:
+        return [], []
+
+    from core.database import (
+        delete_game_launch_target,
+        get_game,
+        list_game_launch_targets,
+        record_version_event,
+    )
+
+    context = ctx or load_context()
+    game = get_game(game_id)
+    if game is None:
+        return [], []
+
+    targets = list_game_launch_targets(game_id)
+    candidates = [
+        item
+        for item in plan_kept_versions_to_prune(targets, limit, adding=0)
+        if exclude_target_id is None or item["id"] != exclude_target_id
+    ]
+    if not candidates:
+        return [], []
+
+    other_games = other_game_paths(game_id)
+    pruned: list[dict[str, object]] = []
+    notes: list[str] = []
+
+    for cand in candidates:
+        tid = int(str(cand["id"]))
+        label = str(cand.get("label") or "Previous version")
+        exe = absolute_game_path(cand.get("exe_path"))
+        root = absolute_game_path(cand.get("install_root")) or (
+            os.path.dirname(exe) if exe else ""
+        )
+        if not root:
+            notes.append(f"Kept {label}: the version folder is unknown.")
+            continue
+
+        current_targets = list_game_launch_targets(game_id)
+        protected: list[str] = list(other_games)
+        for column in ("exe_path", "save_path_override", "custom_prefix"):
+            val = str(game.get(column) or "").strip()
+            if val:
+                protected.append(val)
+        for other in current_targets:
+            if other["id"] == tid:
+                continue
+            if other["exe_path"]:
+                protected.append(other["exe_path"])
+            if other["install_root"]:
+                protected.append(other["install_root"])
+
+        guard = can_remove_old_folder(
+            root,
+            "",
+            context.library_folders,
+            context.downloads_folder,
+            protected,
+            exe,
+        )
+        if not guard.get("removable"):
+            reason = str(guard.get("reason") or "This folder cannot be removed.")
+            notes.append(f"Kept {label} ({root}): {reason}")
+            continue
+
+        if os.path.islink(root.rstrip(os.sep)):
+            notes.append(
+                f"Kept {label} ({root}): this folder is a link to {real_path(root)}."
+            )
+            continue
+
+        users = folder_users(root)
+        if users:
+            reason = folder_in_use_reason([user.name for user in users])
+            notes.append(f"Kept {label} ({root}): {reason}")
+            continue
+
+        staged = stage_removal(root, context.library_folders)
+        if not staged.staged:
+            notes.append(
+                f"Kept {label} ({root}): could not move folder to the trash ({staged.error})."
+            )
+            continue
+
+        try:
+            _ = delete_game_launch_target(tid)
+        except Exception as exc:
+            _log.exception(
+                "Pruning version target %s of game %s failed to update the library",
+                tid,
+                game_id,
+            )
+            kept_err = undo_removal(staged)
+            detail = str(exc) or type(exc).__name__
+            suffix = f" {kept_err}" if kept_err else ""
+            notes.append(
+                f"Kept {label} ({root}): the library could not be updated ({detail}).{suffix}"
+            )
+            continue
+
+        _ = record_version_event(game_id, str(cand.get("version") or ""), "removed")
+
+        try:
+            _ = finish_removal(staged)
+        except Exception as exc:
+            _log.exception(
+                "Pruning version target %s of game %s could not start deleting %s",
+                tid,
+                game_id,
+                staged.staged or staged.root,
+            )
+            detail = str(exc) or type(exc).__name__
+            notes.append(
+                f"Removed {label} from the library, but its files could not be deleted ({detail}). "
+                + f"They were kept in {staged.staged or staged.root}."
+            )
+        pruned.append(cand)
+
+    return pruned, notes
 
 
 def sweep_leftovers(library_folders: Sequence[str]) -> int:
@@ -1014,6 +1360,9 @@ class UninstallHooks(GameHooks):
     backup_save_files: Callable[[int, str, Sequence[str]], str | None] = (
         lambda _game_id, _folder, _files: "Loose save files cannot be backed up here."
     )
+    backup_version: Callable[[int, str], str | None] = lambda _gid, _folder: (
+        "Cannot back up this version."
+    )
     # The "Remove from library" body, without its running/busy checks.
     remove_entry: Callable[[int], None] = lambda _game_id: None
 
@@ -1025,6 +1374,7 @@ def run_uninstall(
     backup: bool,
     remove_from_library: bool,
     hooks: UninstallHooks,
+    target_id: int | None = None,
     ctx: FilesContext | None = None,
 ) -> list[dict[str, object]]:
     """Uninstall each game; one result per game. Each game fails on its own."""
@@ -1044,6 +1394,7 @@ def run_uninstall(
                 root_overrides.get(game_id, ""),
                 UNINSTALL_RUNNING,
                 "delete",
+                target_id,
             )
             problem = entry_problem(entry)
             if problem:
@@ -1054,64 +1405,78 @@ def run_uninstall(
                 result["error"] = busy
                 continue
             reserved = True
-            if backup and entry["saves_folder"]:
-                save_files = cast(list[str], entry["save_files"])
+            parts = plan_parts(entry)
+            backed_up: set[str] = set()
+            for part in plan_parts(entry, with_covered=True):
+                folder = str(part["saves_folder"])
+                if not backup or not folder or folder in backed_up:
+                    continue
+                backed_up.add(folder)
+                save_files = cast(list[str], part["save_files"])
                 if save_files:
-                    error = hooks.backup_save_files(
-                        game_id, str(entry["saves_folder"]), save_files
-                    )
+                    error = hooks.backup_save_files(game_id, folder, save_files)
+                elif part.get("target_id"):
+                    error = hooks.backup_version(game_id, folder)
                 else:
                     error = hooks.backup_saves(game_id)
                 if error:
                     result["error"] = (
                         f"Save backup failed, so nothing was deleted: {error}"
                     )
-                    continue
-            # Nothing is deleted until the library change is saved: a failed
-            # save puts the folder back.
-            staged = stage_removal(str(entry["root"]), context.library_folders)
-            if not staged.staged:
-                # Deleting in place could fail halfway (a read-only folder, a
-                # file in use) after the library already forgot the game.
-                result["error"] = (
-                    "The game folder could not be moved to the trash, so nothing"
-                    f" was deleted: {staged.error}"
-                )
+                    break
+            if result["error"]:
                 continue
+            batch: list[StagedRemoval] = []
             try:
-                if remove_from_library:
+                for part in parts:
+                    staged = stage_removal(str(part["root"]), context.library_folders)
+                    if not staged.staged:
+                        raise OSError(
+                            f"The game folder could not be moved to the trash, so nothing was deleted: {staged.error}"
+                        )
+                    batch.append(staged)
+                removed_target_version: str | None = None
+                if target_id is not None:
+                    from core.database import (
+                        delete_game_launch_target,
+                        get_game_launch_target,
+                    )
+
+                    removed_target = get_game_launch_target(target_id)
+                    if not delete_game_launch_target(target_id):
+                        raise ValueError("Version not found.")
+                    if removed_target is not None:
+                        removed_target_version = str(
+                            removed_target.get("version") or ""
+                        )
+                elif remove_from_library:
                     hooks.remove_entry(game_id)
                 else:
                     clear_game_install(game_id)
             except Exception as exc:
-                _log.exception(
-                    "Uninstall of game %s could not update the library", game_id
+                kept = " ".join(
+                    filter(None, (undo_removal(item) for item in reversed(batch)))
                 )
                 error = str(exc) or type(exc).__name__
-                kept = undo_removal(staged)
-                result["error"] = (
-                    f"The library could not be updated, so nothing was deleted: {error}"
-                    + (f" {kept}" if kept else "")
-                )
+                if len(batch) == len(parts):
+                    error = f"The library could not be updated, so nothing was deleted: {error}"
+                result["error"] = f"{error} {kept}".strip()
                 continue
-            # The library change is saved: from here the uninstall is done,
-            # and a failed cleanup (the jobs file cannot be written, the
-            # delete thread cannot start) only keeps the hidden folder.
             result["success"] = True
-            try:
-                result["trash"] = finish_removal(staged)
-            except Exception as exc:
-                _log.exception(
-                    "Uninstall of game %s could not start deleting %s",
-                    game_id,
-                    staged.staged or staged.root,
-                )
-                result["trash"] = "kept"
-                result["warning"] = (
-                    "The game was uninstalled, but its files could not be"
-                    f" deleted: {str(exc) or type(exc).__name__}. They were kept"
-                    f" in {staged.staged or staged.root}. Delete that folder."
-                )
+            if removed_target_version is not None:
+                from core.database import record_version_event
+
+                _ = record_version_event(game_id, removed_target_version, "removed")
+            for staged in batch:
+                try:
+                    trash = finish_removal(staged)
+                    _ = result.setdefault("trash", trash)
+                except Exception as exc:
+                    _log.exception("Could not finish uninstall of %s", staged.staged)
+                    result["trash"] = "kept"
+                    result["warning"] = (
+                        f"{result.get('warning', '')} The game was uninstalled, but its files could not be deleted: {exc}. They were kept in {staged.staged}. Delete that folder.".strip()
+                    )
         except Exception as exc:
             _log.exception("Uninstall of game %s failed", game_id)
             result["error"] = str(exc) or type(exc).__name__
@@ -1167,8 +1532,7 @@ def run_move_job(
     hooks: MoveHooks,
     ctx: FilesContext | None = None,
 ) -> MoveOutcome:
-    """Move one game. The game stays at its old place unless this returns "moved"."""
-    from core.database import repoint_game_paths
+    """Validate every folder before moving the first one."""
 
     context = ctx or load_context()
     entries = plan_move(
@@ -1186,12 +1550,81 @@ def run_move_job(
         return MoveOutcome("skipped", problem)
     if cancel.is_set():
         return MoveOutcome("cancelled")
+    folders = plan_parts(entry)
+    serves_move = cast(
+        Callable[[str, str], bool] | None, remote_hooks.find("serves_move")
+    )
+
+    def size_of(root: str) -> int | None:
+        """None: the remote worker moves the folder, checks its size itself
+        and reports it (add_total)."""
+        if serves_move is not None and serves_move(root, job.dest_parent):
+            return None
+        return tree_bytes(root)
+
+    sizes = [
+        0 if part["same_device"] else size_of(str(part["root"])) for part in folders
+    ]
+    total = sum(size or 0 for size in sizes)
+
+    def add_total(size: int) -> None:
+        nonlocal total
+        total += size
+        set_total(total)
+
+    set_total(total)
+    if total:
+        try:
+            ensure_free_space(job.dest_parent, total)
+        except ArchiveInstallError as exc:
+            return MoveOutcome("skipped", str(exc))
+    warnings: list[str] = []
+    for folder, size in zip(folders, sizes, strict=True):
+        if cancel.is_set():
+            return MoveOutcome("cancelled")
+        outcome = _move_folder(
+            job, folder, size, cancel, on_bytes, add_total, hooks, context
+        )
+        if outcome.status != "moved":
+            return outcome
+        if outcome.warning:
+            warnings.append(outcome.warning)
+    return MoveOutcome("moved", warning=" ".join(warnings))
+
+
+# Moves a game between folders the remote worker serves, on the worker. None:
+# move it here. Status "here": the same, as the worker is away, with a warning.
+RemoteMove = Callable[
+    [
+        MoveJob,
+        str,
+        str,
+        threading.Event,
+        Callable[[int], None],
+        Callable[[int], None],
+        FilesContext,
+    ],
+    MoveOutcome | None,
+]
+
+
+def _move_folder(
+    job: MoveJob,
+    entry: dict[str, object],
+    size: int | None,
+    cancel: threading.Event,
+    on_bytes: Callable[[int], None],
+    add_total: Callable[[int], None],
+    hooks: MoveHooks,
+    context: FilesContext,
+) -> MoveOutcome:
+    from core.database import repoint_game_paths
+
     root = real_path(str(entry["root"]))
     dest = os.path.abspath(os.path.expanduser(job.dest_parent))
     final = os.path.join(dest, os.path.basename(root))
 
     if _same_device(root, dest):
-        set_total(0)
         if os.path.lexists(final):
             return MoveOutcome("skipped", TARGET_EXISTS)
         # The record lets the next start finish the library update when wLib
@@ -1228,11 +1661,10 @@ def run_move_job(
         hooks.moved(job.game_id)
         return MoveOutcome("moved")
 
-    # Between two folders of the remote worker the copy runs there.
     slow = ""
-    hook = remote_move
-    if hook is not None:
-        outcome = hook(job, root, dest, cancel, on_bytes, set_total, context)
+    if size is None:
+        remote_move = cast(RemoteMove, remote_hooks.find("move"))
+        outcome = remote_move(job, root, dest, cancel, on_bytes, add_total, context)
         if outcome is not None and outcome.status != "here":
             if outcome.status == "moved":
                 hooks.moved(job.game_id)
@@ -1240,14 +1672,13 @@ def run_move_job(
         # "here": the worker is away; the move runs here, with its warning.
         if outcome is not None:
             slow = outcome.warning
-
-    size = tree_bytes(root)
-    set_total(size)
-    try:
-        ensure_free_space(dest, size)
-    except ArchiveInstallError as exc:
-        return MoveOutcome("skipped", str(exc))
-    temp = os.path.join(dest, f"{MOVE_PREFIX}{time.time_ns()}")
+        size = tree_bytes(root)
+        add_total(size)
+        try:
+            ensure_free_space(dest, size)
+        except ArchiveInstallError as exc:
+            return MoveOutcome("skipped", str(exc))
+    temp = unique_stamped_path(dest, MOVE_PREFIX)
     with _record_lock:
         _active_records.add(temp)
     add_job("move", temp)

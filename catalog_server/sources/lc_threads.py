@@ -12,9 +12,20 @@ login cookie. A page must be LC's own guest page (`data-logged-in="false"`);
 anything else, such as a Cloudflare challenge or a page with a login, stops
 LC for the pause and stores nothing.
 
-No feed gives a Plus (`Premium`) thread's version, tags and screenshots to the
-builder, so for those threads this step also stores the page's Version field,
-tags and first-post images.
+Optional fields (enrich-community-provider-metadata): the OS list's known
+platform names, the "Latest Update" date (`dateversionrelease`), the
+`warning` custom field as shown (its label and value; fixtures label it
+"Allow others to update?") and a translation hint from the language text.
+A field the page does not show stays unknown.
+
+For a Plus (`Premium`) thread this step also stores the page's Version field,
+tags and first-post images: without a Plus account no feed gives them. A page
+without a version or tags keeps the stored ones.
+
+The feed has no full-size images since 2026-12-02. So a `Free` thread without
+a cover gets the first attachment image of its first post, and one without
+screenshots gets the others. Stored images of a `Free` thread are never
+replaced. Threads stored without a cover are read once more for this.
 """
 
 import logging
@@ -27,6 +38,7 @@ from ..net import RateLimited
 from ..store import QUEUE_BACKFILL, QUEUE_CHANGED
 from .base import SourceContext
 from .lc import lc_pause
+from .forum_fields import normalize_platforms, translation_hint
 from .post_ids import SECTION_LABELS, external_ids, parse_languages
 
 log = logging.getLogger(__name__)
@@ -46,6 +58,7 @@ _TAG_SLUG_RE = re.compile(r'\bclass="tagItem tagItem--tag_([^"\s]+)')
 _FIRST_POST_RE = re.compile(r"<article\b[^>]*\bmessage--post\b[^>]*>", re.S)
 _FIELD_RE = re.compile(r'<dl\b[^>]*\bdata-field="([^"]+)"[^>]*>(.*?)</dl>', re.S)
 _DD_RE = re.compile(r"<dd\b[^>]*>(.*)</dd>", re.S)
+_DT_RE = re.compile(r"<dt\b[^>]*>(.*?)</dt>", re.S)
 _LI_RE = re.compile(r"<li\b[^>]*>(.*?)</li>", re.S)
 _BODY_RE = re.compile(r"<article\b[^>]*\bmessage-body\b[^>]*>", re.S)
 _HREF_RE = re.compile(r'<a\b[^>]*\shref="([^"]+)"', re.S)
@@ -129,19 +142,33 @@ def first_post_html(page: str) -> str:
     return page[match.end() :]
 
 
-def _fields(post: str) -> dict[str, str]:
-    """`data-field` name to the inner HTML of its <dd>; the first of each counts."""
+def _field_blocks(post: str) -> list[tuple[str, str]]:
+    """(`data-field` name, inner HTML of its <dl>) above the post body."""
     start = post.find("message-fields--before")
     body = _BODY_RE.search(post)
     if start < 0:
-        return {}
+        return []
     end = body.start() if body is not None and body.start() > start else len(post)
+    return cast(list[tuple[str, str]], _FIELD_RE.findall(post[start:end]))
+
+
+def _fields(post: str) -> dict[str, str]:
+    """`data-field` name to the inner HTML of its <dd>; the first of each counts."""
     found: dict[str, str] = {}
-    for name, block in cast(list[tuple[str, str]], _FIELD_RE.findall(post[start:end])):
+    for name, block in _field_blocks(post):
         dd = _DD_RE.search(block)
         if dd is not None and name not in found:
             found[name] = dd.group(1)
     return found
+
+
+def _field_label(post: str, name: str) -> str | None:
+    """The <dt> text of the first `name` field."""
+    for field, block in _field_blocks(post):
+        if field == name:
+            dt = _DT_RE.search(block)
+            return (_text(dt.group(1)) or None) if dt is not None else None
+    return None
 
 
 def _release_date(text: str | None) -> str | None:
@@ -206,9 +233,11 @@ def page_tags(page: str) -> list[str]:
     return tags
 
 
-def page_screenshots(post: str, cover_url: str | None) -> list[str]:
+def page_screenshots(
+    post: str, cover_url: str | None, limit: int = MAX_SCREENSHOTS
+) -> list[str]:
     """Full attachment links that wrap an image in the first post's message,
-    in page order, each once, at most `MAX_SCREENSHOTS`, without the cover."""
+    in page order, each once, at most `limit`, without the cover."""
     body = _message_body(post)
     if body is None:
         return []
@@ -220,9 +249,18 @@ def page_screenshots(post: str, cover_url: str | None) -> list[str]:
         url = href.group(1)
         if _ATTACHMENT_URL_RE.fullmatch(url) and url != cover_url and url not in urls:
             urls.append(url)
-            if len(urls) >= MAX_SCREENSHOTS:
+            if len(urls) >= limit:
                 break
     return urls
+
+
+def page_images(post: str, cover_url: str | None) -> tuple[str | None, list[str]]:
+    """The cover and the screenshots the first post gives a thread that has
+    `cover_url`; without one, the first image is the cover."""
+    if cover_url:
+        return None, page_screenshots(post, cover_url)
+    images = page_screenshots(post, None, MAX_SCREENSHOTS + 1)
+    return (images[0] if images else None), images[1:]
 
 
 def page_version(post: str) -> str | None:
@@ -245,6 +283,19 @@ def parse_first_post(post: str) -> dict[str, object]:
         href.replace("&amp;", "&")
         for href in cast(list[str], _HREF_RE.findall(fields.get("donations", "")))
     ]
+    version_date_text = (
+        _text(fields["dateversionrelease"]) if "dateversionrelease" in fields else ""
+    )
+    warning = fields.get("warning")
+    warning_items = (
+        [_text(item) for item in cast(list[str], _LI_RE.findall(warning))]
+        if warning is not None
+        else []
+    )
+    warning_text = ", ".join(item for item in warning_items if item) or (
+        _text(warning) if warning is not None else ""
+    )
+    os_names = [name for name in os_list if name]
     return {
         "overview": _overview(post),
         "developer": developer or None,
@@ -252,8 +303,14 @@ def parse_first_post(post: str) -> dict[str, object]:
         "released_at": _release_date(release_text),
         "language": language or None,
         "languages": parse_languages(language),
-        "os": [name for name in os_list if name],
+        "os": os_names,
         "external_ids": external_ids(links),
+        "platforms": normalize_platforms(os_names),
+        "version_date_text": version_date_text or None,
+        "version_date": _release_date(version_date_text),
+        "warning_label": _field_label(post, "warning") if warning_text else None,
+        "warning_text": warning_text or None,
+        "translation_hint": translation_hint(language),
     }
 
 
@@ -304,7 +361,7 @@ class LcThreadsSource:
             # A login on a guest request means a cookie was sent; store nothing.
             raise self._stop(ctx, "LC answered a guest request with a logged-in page")
         elif response.status in MISSING_STATUSES:
-            # LC's "no permission" page, e.g. a Plus thread for a Standard account.
+            # LC's "no permission" page.
             details = {"status": "missing"}
         else:
             try:
@@ -315,8 +372,11 @@ class LcThreadsSource:
                 log.warning("lc_threads: no first post on thread %s", thread_id)
                 details = {"status": "unreadable"}
         if not premium:
+            cover, others = (
+                page_images(post, cover_url) if post is not None else (None, [])
+            )
             ctx.rows += ctx.catalog.upsert_lc_details(
-                thread_id, thread_ts, ctx.now(), details
+                thread_id, thread_ts, ctx.now(), details, cover, others
             )
             return False
         screens = page_screenshots(post, cover_url) if post is not None else []
@@ -342,8 +402,9 @@ class LcThreadsSource:
             raise RateLimited(self.name, paused)
 
     def incremental(self, ctx: SourceContext) -> None:
-        """Read every thread whose page changed since it was read, and the
-        Plus threads whose screenshots were never taken from their page."""
+        """Read every thread whose page changed since it was read, then the
+        Plus threads and the threads without a cover whose images were never
+        taken from their page."""
         self._check_pause(ctx)
         since = self._since(ctx)
         without_images = 0
@@ -351,17 +412,11 @@ class LcThreadsSource:
             while queue := ctx.catalog.lc_details_queue(
                 since, QUEUE_CHUNK, QUEUE_CHANGED
             ):
-                covers = ctx.catalog.lc_premium_covers(
+                targets = ctx.catalog.lc_page_targets(
                     thread_id for thread_id, _ts in queue
                 )
                 for thread_id, thread_ts in queue:
-                    if self._read(
-                        ctx,
-                        thread_id,
-                        thread_ts,
-                        thread_id in covers,
-                        covers.get(thread_id),
-                    ):
+                    if self._read(ctx, thread_id, thread_ts, *targets[thread_id]):
                         without_images += 1
                     ctx.checkpoint()
         finally:
@@ -378,10 +433,8 @@ class LcThreadsSource:
         if not queue:
             return True
         thread_id, thread_ts = queue[0]
-        covers = ctx.catalog.lc_premium_covers([thread_id])
-        if self._read(
-            ctx, thread_id, thread_ts, thread_id in covers, covers.get(thread_id)
-        ):
+        targets = ctx.catalog.lc_page_targets([thread_id])
+        if self._read(ctx, thread_id, thread_ts, *targets[thread_id]):
             self._log_without_images(1)
         return False
 

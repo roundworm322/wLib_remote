@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import logging
 import sqlite3
 import shlex
 import stat
@@ -11,15 +12,25 @@ import re
 import time
 import os
 import json
-from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from contextlib import closing, contextmanager, suppress
+from collections.abc import (
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Mapping,
+    Sequence,
+)
+from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime
-from typing import NamedTuple, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, TypedDict, cast
 from urllib.parse import urlsplit
 
+if TYPE_CHECKING:
+    from core.field_evidence import FieldOrigin, Observation
+
 from core.f95_rating import parse_f95_rating_text_count
-from core.f95zone import normalize_thread_url, thread_urls_match
+from core.f95zone import extract_thread_id, normalize_thread_url, thread_urls_match
 from core.host_platform import (
     WINDOWS_FOLDER_DOWNLOADS,
     get_data_dir,
@@ -27,10 +38,55 @@ from core.host_platform import (
     windows_known_folder,
 )
 from core.source_choices import (
+    ALL_POLICY_SETTINGS,
     SOURCES_OFF_SETTING,
-    forget_sites_off,
+    forget_policy,
     normalize_ignored_sources as normalize_ignored_sources,
-    register_reader,
+    normalize_source_listings as normalize_source_listings,
+    source_listings_chosen as source_listings_chosen,
+    SOURCE_LISTINGS_COLUMN as SOURCE_LISTINGS_COLUMN,
+    register_policy_reader,
+)
+from core.metadata_preferences import (
+    FIELD_CHOICES_COLUMN as FIELD_CHOICES_COLUMN,
+    FIELD_ORDER_SETTING,
+    ORDERABLE_FIELDS,
+    PERSONAL_FIELDS_COLUMN as PERSONAL_FIELDS_COLUMN,
+    field_choices_written,
+    normalize_field_choices,
+    normalize_personal_fields,
+    personal_fields_written,
+    register_setting_io,
+)
+from core.download_policy import (
+    DOWNLOAD_POLICY_COLUMN as DOWNLOAD_POLICY_COLUMN,
+    DOWNLOAD_POLICY_SETTING as DOWNLOAD_POLICY_SETTING,
+    download_policy_payload,
+    download_policy_written,
+    encode_download_policy,
+    normalize_download_policy,
+)
+from core.tracking_policy import (
+    TRACKING_POLICY_COLUMN as TRACKING_POLICY_COLUMN,
+    RolePolicy,
+    TRACKING_POLICY_SETTING as TRACKING_POLICY_SETTING,
+    encode_tracking_policy,
+    normalize_tracking_policy,
+    tracking_policy_payload,
+    tracking_policy_written,
+)
+from core.gallery_choice import (
+    gallery_choice_payload,
+    gallery_choice_written,
+    normalize_gallery_choice,
+)
+from core.source_tags import (
+    normalize_tag_edits,
+    normalize_tag_policy,
+    tag_edits_payload,
+    tag_edits_written,
+    tag_policy_payload,
+    tag_policy_written,
 )
 from core.store_links import (
     LINK_ORIGINS,
@@ -42,6 +98,51 @@ from core import display_server, gamescope, lewdcorner
 from core.versions import normalize_version
 from core.series import normalize_series_name, normalize_series_order
 from core.launch_commands import normalize_command
+from core.manual_details import (
+    MANUAL_DETAIL_FIELDS as MANUAL_DETAIL_FIELDS,
+    ManualDetailError as ManualDetailError,
+    coerce_manual_field as coerce_manual_field,
+    decode_user_screenshots as decode_user_screenshots,
+    validate_manual_fields as validate_manual_fields,
+)
+from core.metadata_locks import (
+    LOCKABLE_FIELDS as LOCKABLE_FIELDS,
+    LOCKED_FIELDS_COLUMN as LOCKED_FIELDS_COLUMN,
+    METADATA_LOCKED_COLUMN as METADATA_LOCKED_COLUMN,
+    MetadataLockError as MetadataLockError,
+    coerce_metadata_locked as coerce_metadata_locked,
+    effective_locked_fields as effective_locked_fields,
+    encode_locked_fields as encode_locked_fields,
+    is_field_locked as is_field_locked,
+    is_valid_imported_metadata_locked as is_valid_imported_metadata_locked,
+    normalize_locked_fields as normalize_locked_fields,
+    validate_locked_fields as validate_locked_fields,
+    validate_metadata_locked as validate_metadata_locked,
+)
+from core.personal_bookmarks import (
+    PersonalBookmark as PersonalBookmark,
+    PersonalBookmarkError as PersonalBookmarkError,
+    coerce_personal_bookmarks as coerce_personal_bookmarks,
+    decode_personal_bookmarks as decode_personal_bookmarks,
+    validate_personal_bookmarks as validate_personal_bookmarks,
+)
+from core.ownership import (
+    CANONICAL_OWNERSHIP_VALUES as CANONICAL_OWNERSHIP_VALUES,
+    OWNERSHIP_OWNED as OWNERSHIP_OWNED,
+    OWNERSHIP_UNKNOWN as OWNERSHIP_UNKNOWN,
+    OWNERSHIP_UNSET as OWNERSHIP_UNSET,
+    OWNERSHIP_WISHLIST as OWNERSHIP_WISHLIST,
+    Ownership as Ownership,
+    StoredOwnership as StoredOwnership,
+    game_ownership as game_ownership,
+    is_game_installed as is_game_installed,
+    is_game_owned as is_game_owned,
+    is_game_ownership_unknown as is_game_ownership_unknown,
+    is_game_wishlisted as is_game_wishlisted,
+    is_installed_path as is_installed_path,
+    parse_ownership as parse_ownership,
+    resolve_ownership as resolve_ownership,
+)
 from core.thread_details import (
     BASELINE_COLUMN,
     LIST_FIELDS,
@@ -69,6 +170,11 @@ DEFAULT_LAUNCH_MODE = "auto"
 RPGMAKER_LINUX_LAUNCH_MODE = "rpgmaker_linux"
 RPGMAKER_LINUX_RUNNER_SETTING = "rpgmaker_linux_runner_path"
 DEFAULT_LIBRARY_FOLDER_PATTERN = "{creator}/{title}/{version}"
+# Device-local legacy ownership upgrade review state (never exported or synced).
+OWNERSHIP_REVIEW_CAPTURED_SETTING = "ownership_review_captured"
+OWNERSHIP_REVIEW_CANDIDATES_SETTING = "ownership_review_candidates"
+OWNERSHIP_REVIEW_DISMISSED_SETTING = "ownership_review_dismissed"
+NEW_GAME_COLLECTION_SETTING = "new_game_collection"
 GENERAL_SETTINGS_KEYS = (
     *lewdcorner.LC_SETTINGS,
     lewdcorner.LC_PLUS_MODE,
@@ -77,9 +183,13 @@ GENERAL_SETTINGS_KEYS = (
     "update_notifications",
     "custom_play_statuses",
     "collections",
+    # The collection that new games join: one name of `collections`, blank: none.
+    # wLib 1.3 and older ignore it.
+    NEW_GAME_COLLECTION_SETTING,
     "library_filter_presets",
     "tag_colors",
     "save_backup_keep",
+    "backup_saves_on_version_switch",
     "sandbox_new_games",
     "gamemode_enabled",
     "mangohud_enabled",
@@ -103,11 +213,45 @@ GENERAL_SETTINGS_KEYS = (
     "onboarding",
     # Sites turned off in Settings, a JSON list of provider ids (design D11).
     # wLib 1.1.0 ignores it and keeps using every site.
+    # Device-local policy keys (`sources_override_enabled`, `sources_off_override`,
+    # `local_only`) stay out of GENERAL_SETTINGS_KEYS so they are never exported
+    # or synced and never bump sync timestamps.
     SOURCES_OFF_SETTING,
+    # Field orders (core/metadata_preferences.py), a JSON object; blank: never
+    # set, "{}": reset. wLib 1.1.0 ignores it.
+    FIELD_ORDER_SETTING,
+    # Version and status tracking policies (core/tracking_policy.py), a JSON
+    # object; blank: never set, "{}": reset. wLib 1.1.0 ignores it.
+    TRACKING_POLICY_SETTING,
+    # Download source order and purchase preference (core/download_policy.py),
+    # a JSON object; blank: never set, "{}": reset. wLib 1.1.0 ignores it.
+    DOWNLOAD_POLICY_SETTING,
 )
 ONBOARDING_FINISHED_STATES = frozenset({"done", "skipped"})
-ONBOARDING_STEPS = ("welcome", "catalog", "lc", "import", "extension", "done")
+# Setup steps: Welcome, Information sources ("catalog") and Build your library
+# ("import"). The ids are the ones the six-step setup of wLib 1.1 to 1.3 used
+# for the nearest step, so an older wLib resumes there.
+ONBOARDING_STEPS = ("welcome", "catalog", "import")
+# Every step id ever saved in `onboarding_step`, mapped to its step now.
+LEGACY_ONBOARDING_STEPS: dict[str, str] = {
+    "welcome": "welcome",
+    "catalog": "catalog",
+    "lc": "catalog",
+    "import": "import",
+    "extension": "import",
+    "done": "import",
+}
+# Device-local: "pending" while the one-time feature introduction of an
+# existing install waits, "seen" once dismissed or after setup on this device.
+# Never exported or synced (not in GENERAL_SETTINGS_KEYS).
+ONBOARDING_INTRO_SETTING = "onboarding_intro"
 SAVE_BACKUP_KEEP_MAX = 99
+BACKUP_SAVES_ON_VERSION_SWITCH_SETTING = "backup_saves_on_version_switch"
+# Device-local: how many kept previous versions to retain per game ("all" or
+# "1"-"99", default 1). Never exported or synced (not in GENERAL_SETTINGS_KEYS).
+PREVIOUS_VERSIONS_KEEP_SETTING = "previous_versions_keep"
+PREVIOUS_VERSIONS_KEEP_MAX = 99
+PREVIOUS_VERSIONS_KEEP_DEFAULT = 1
 TAG_COLOR_SWATCHES = (
     "red",
     "orange",
@@ -118,6 +262,35 @@ TAG_COLOR_SWATCHES = (
     "purple",
     "pink",
 )
+# Catalog match review (core/match_review.py). Portable user choices: exported
+# with the game metadata and synced.
+MATCH_EXCLUDED_COLUMN = "match_excluded"
+UPDATE_CHECKS_OFF_COLUMN = "update_checks_off"
+# When the last update check of the game read its version sources, and when a
+# check last failed to read one (UTC, '' never). Device-local: a check on
+# another device says nothing about this one, so never exported or synced.
+UPDATE_CHECKED_AT_COLUMN = "update_checked_at"
+UPDATE_CHECK_FAILED_AT_COLUMN = "update_check_failed_at"
+MATCH_REJECTIONS_COLUMN = "match_rejections"
+MATCH_REJECTIONS_MAX = 200
+
+
+def normalize_match_rejections(value: object) -> list[str]:
+    """Deduplicated `kind:id` keys of catalog identities rejected for one game.
+
+    Kinds are lowercase; IDs keep their case but compare casefolded. The list
+    keeps the newest `MATCH_REJECTIONS_MAX` keys.
+    """
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for key in normalize_ignored_sources(value):
+        folded = key.casefold()
+        if folded not in seen:
+            seen.add(folded)
+            cleaned.append(key)
+    return cleaned[-MATCH_REJECTIONS_MAX:]
+
+
 SYNC_GAME_COLUMNS = (
     "block_network",
     "html_player",
@@ -130,6 +303,11 @@ SYNC_GAME_COLUMNS = (
     "f95_tags",
     "user_f95_tags",
     "source_tags",
+    "tag_policy",
+    "tag_edits",
+    "gallery_choice",
+    TRACKING_POLICY_COLUMN,
+    DOWNLOAD_POLICY_COLUMN,
     "f95_url",
     "lc_url",
     "lc_mode",
@@ -147,6 +325,7 @@ SYNC_GAME_COLUMNS = (
     # Not `thread_states_at`: every live read writes it, so watching it would
     # mark each checked game as changed for sync. It travels with the states.
     "cover_image_path",
+    "ownership",
     "play_status",
     "finished_version",
     "last_played_version",
@@ -167,9 +346,19 @@ SYNC_GAME_COLUMNS = (
     "date_added",
     "collections",
     *THREAD_DETAIL_FIELDS,
+    *MANUAL_DETAIL_FIELDS,
+    "personal_bookmarks",
+    METADATA_LOCKED_COLUMN,
+    LOCKED_FIELDS_COLUMN,
     BASELINE_COLUMN,
     "primary_source",
     "ignored_sources",
+    SOURCE_LISTINGS_COLUMN,
+    FIELD_CHOICES_COLUMN,
+    PERSONAL_FIELDS_COLUMN,
+    MATCH_EXCLUDED_COLUMN,
+    UPDATE_CHECKS_OFF_COLUMN,
+    MATCH_REJECTIONS_COLUMN,
     "series",
     "series_order",
 )
@@ -212,14 +401,55 @@ _LEGACY_RECOVERABLE_PLAY_STATUSES = {
 _CANONICAL_LAUNCH_MODE_SET = set(CANONICAL_LAUNCH_MODES)
 
 
+LAUNCH_TARGET_VERSION_COLUMNS = ("version", "install_root", "version_kind")
+LAUNCH_TARGET_VERSION_KINDS = ("", "kept", "installed")
+VERSION_EVENT_KINDS = ("installed", "kept", "added", "made_default", "removed")
+
+_log = logging.getLogger(__name__)
+
+
+class VersionEvent(TypedDict):
+    id: int
+    game_id: int
+    version: str
+    kind: str
+    at: str
+
+
 class LaunchTarget(TypedDict):
     id: int
     game_id: int
     label: str
     exe_path: str
     sort_order: int
+    version: str
+    install_root: str
+    version_kind: str
     created_at: str
     updated_at: str
+
+
+class SourceHealthRow(TypedDict):
+    site: str
+    operation: str
+    state: str
+    code: str
+    first_failed_at: str
+    last_failed_at: str
+    last_success_at: str
+    retry_at: str
+    game_ids: list[int]
+    pending: bool
+
+
+class SourceHealthOutcome(TypedDict):
+    site: str
+    operation: str
+    state: str
+    code: str
+    retry_at: str
+    game_ids: list[int]
+    at: str
 
 
 def local_now_iso() -> str:
@@ -345,6 +575,10 @@ ARCHIVED_PLAY_STATUS = "Archived"
 def is_archived(game: Mapping[str, object]) -> bool:
     """Whether a game has the Archived play status (or the former "Abandoned")."""
     return normalize_play_status(game.get("play_status")) == ARCHIVED_PLAY_STATUS
+
+
+def updates_muted(game: Mapping[str, object]) -> bool:
+    return is_archived(game) or bool(game.get(UPDATE_CHECKS_OFF_COLUMN))
 
 
 def _normalize_game_play_statuses(
@@ -478,7 +712,7 @@ def find_matching_game_row(
     if not lookup_url:
         return None
 
-    query = "SELECT id, title, f95_url, play_status, exe_path FROM games WHERE f95_url IS NOT NULL AND TRIM(f95_url) != ''"
+    query = "SELECT id, title, f95_url, play_status, exe_path, ownership FROM games WHERE f95_url IS NOT NULL AND TRIM(f95_url) != ''"
     params: list[int] = []
     if exclude_id is not None:
         query += " AND id != ?"
@@ -492,13 +726,76 @@ def find_matching_game_row(
     return None
 
 
+def normalize_launch_target_version_kind(value: object) -> str:
+    """Normalize a stored launch target version_kind on read.
+
+    Unknown non-empty kinds read as 'installed' so a value written by a newer
+    wLib never turns a version target into an ordinary tool target.
+    """
+    normalized = str(value or "").strip()
+    if not normalized:
+        return ""
+    if normalized in ("kept", "installed"):
+        return normalized
+    return "installed"
+
+
+def validate_launch_target_version_kind(value: object) -> str:
+    """Validate a launch target version_kind being written."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("Launch target version kind must be text")
+    normalized = value.strip()
+    if normalized not in LAUNCH_TARGET_VERSION_KINDS:
+        raise ValueError(
+            "Launch target version kind must be empty, 'kept', or 'installed'"
+        )
+    return normalized
+
+
+def is_version_launch_target(target: Mapping[str, object]) -> bool:
+    """Whether a launch target represents an installed or kept game version."""
+    return bool(normalize_launch_target_version_kind(target.get("version_kind")))
+
+
+def format_version_target_label(version: object) -> str:
+    """Default visible label for a version target: 'v<version>' or 'Previous version'."""
+    text = str(version or "").strip()
+    if not text:
+        return "Previous version"
+    if len(text) >= 2 and text[0] in ("v", "V") and text[1].isdigit():
+        return f"v{text[1:]}"
+    return f"v{text}"
+
+
+def _normalize_launch_target_optional_text(value: object, field_name: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"Launch target {field_name} must be text")
+    return value.strip()
+
+
 def _row_to_launch_target(row: sqlite3.Row) -> LaunchTarget:
+    keys = row.keys()
     return {
         "id": int(str(cast(object, row["id"]))),
         "game_id": int(str(cast(object, row["game_id"]))),
         "label": str(cast(object, row["label"])),
         "exe_path": str(cast(object, row["exe_path"])),
         "sort_order": int(str(cast(object, row["sort_order"]))),
+        "version": str(cast(object, row["version"] or "")) if "version" in keys else "",
+        "install_root": (
+            str(cast(object, row["install_root"] or ""))
+            if "install_root" in keys
+            else ""
+        ),
+        "version_kind": (
+            normalize_launch_target_version_kind(cast(object, row["version_kind"]))
+            if "version_kind" in keys
+            else ""
+        ),
         "created_at": str(cast(object, row["created_at"] or "")),
         "updated_at": str(cast(object, row["updated_at"] or "")),
     }
@@ -644,6 +941,36 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+UpdateCheckOutcome = Literal["checked", "partial", "failed"]
+
+
+def record_update_checks(
+    outcomes: Mapping[int, UpdateCheckOutcome], *, at: str = ""
+) -> None:
+    """Store when each game was checked for updates and how the check ended.
+
+    A failed check keeps the time of the last good one. A partial check (one
+    of the game's sources gave a version, another failed) sets both times to
+    the same moment, so the UI can tell the three cases apart.
+    """
+    if not outcomes:
+        return
+    moment = at or utc_now_iso()
+    with closing(get_connection()) as conn, conn:
+        for game_id, outcome in outcomes.items():
+            fields: dict[str, str] = {}
+            if outcome != "failed":
+                fields[UPDATE_CHECKED_AT_COLUMN] = moment
+            fields[UPDATE_CHECK_FAILED_AT_COLUMN] = (
+                "" if outcome == "checked" else moment
+            )
+            assignments = ", ".join(f"{column} = ?" for column in fields)
+            _ = conn.execute(
+                f"UPDATE games SET {assignments} WHERE id = ?",
+                (*fields.values(), game_id),
+            )
+
+
 def caller_thread_states(
     onhold: object, abandoned: object, seen_at: object, *, has_f95: bool
 ) -> tuple[bool, bool, str] | None:
@@ -728,7 +1055,7 @@ def thread_state_fields(
         states.abandoned
         and old_abandoned is not None
         and not old_abandoned
-        and not is_archived(game)
+        and not updates_muted(game)
     )
     return fields, bool(newly_abandoned)
 
@@ -944,6 +1271,70 @@ def prune_game_source_states(
     )
 
 
+def get_field_evidence(
+    game_ids: Sequence[int],
+    *,
+    connection: sqlite3.Connection | None = None,
+) -> dict[int, list[Observation]]:
+    """Stored per-field observations by game id (`source_field_evidence`)."""
+    from core.sources.evidence_storage import read_evidence
+
+    if connection is not None:
+        return read_evidence(game_ids, connection=connection)
+    with closing(get_connection()) as conn:
+        return read_evidence(game_ids, connection=conn)
+
+
+def record_field_evidence(
+    game_id: int,
+    observations: Iterable[Observation],
+    *,
+    connection: sqlite3.Connection | None = None,
+) -> int:
+    """Keep each usable observation that is fresher than the stored one.
+
+    Missing values, failed reads and partial responses never erase a stored
+    observation. Device-local: no sync trigger watches the table.
+    """
+    from core.sources.evidence_storage import record_observations
+
+    if connection is None:
+        with closing(get_connection()) as conn, conn:
+            _ = conn.execute("BEGIN IMMEDIATE")
+            return record_observations(game_id, observations, connection=conn)
+    return record_observations(game_id, observations, connection=connection)
+
+
+def get_field_origins(
+    game_ids: Sequence[int],
+    *,
+    connection: sqlite3.Connection | None = None,
+) -> dict[int, dict[str, FieldOrigin]]:
+    """Where each applied field value came from (`game_field_origins`)."""
+    from core.sources.evidence_storage import read_origins
+
+    if connection is not None:
+        return read_origins(game_ids, connection=connection)
+    with closing(get_connection()) as conn:
+        return read_origins(game_ids, connection=conn)
+
+
+def record_field_origins(
+    game_id: int,
+    origins: Mapping[str, FieldOrigin],
+    *,
+    connection: sqlite3.Connection | None = None,
+) -> int:
+    """Store where newly accepted field values came from (device-local)."""
+    from core.sources.evidence_storage import record_origins
+
+    if connection is None:
+        with closing(get_connection()) as conn, conn:
+            _ = conn.execute("BEGIN IMMEDIATE")
+            return record_origins(game_id, origins, connection=conn)
+    return record_origins(game_id, origins, connection=connection)
+
+
 def find_game_by_f95_url(
     url: object, exclude_id: int | None = None
 ) -> dict[str, object] | None:
@@ -962,7 +1353,7 @@ def _find_lc_game_row(
     return cast(
         sqlite3.Row | None,
         conn.execute(
-            "SELECT id, title, f95_url, lc_url, play_status, exe_path FROM games "
+            "SELECT id, title, f95_url, lc_url, play_status, exe_path, ownership FROM games "
             + "WHERE lc_url = ? AND lc_url != '' AND (? IS NULL OR id != ?) ORDER BY id LIMIT 1",
             (url, exclude_id, exclude_id),
         ).fetchone(),
@@ -981,72 +1372,15 @@ def find_game_by_lc_url(
     return {str(key): cast(object, row[key]) for key in row.keys()} if row else None
 
 
-def fill_lc_threads(partners: Mapping[str, tuple[str, str]]) -> int:
-    """Attach catalog partners atomically without replacing or reviving a thread."""
-    from core.f95zone import extract_thread_id
-
-    if not partners:
-        return 0
-    count = 0
-    with closing(get_connection()) as conn:
-        _ = conn.execute("BEGIN IMMEDIATE")
-        settings = dict(
-            cast(
-                list[tuple[str, str]],
-                conn.execute(
-                    "SELECT key, value FROM settings WHERE key IN ('lc_enabled', ?, ?)",
-                    (lewdcorner.LC_PLUS_MODE, lewdcorner.LC_PLUS_DETECTED),
-                ).fetchall(),
-            )
-        )
-        if not lewdcorner.setting_enabled(settings.get("lc_enabled")):
-            return 0
-        has_plus = lewdcorner.plus_effective(
-            settings.get(lewdcorner.LC_PLUS_MODE),
-            settings.get(lewdcorner.LC_PLUS_DETECTED),
-        )
-        rows = cast(
-            list[tuple[int, str, str]],
-            conn.execute(
-                "SELECT id, f95_url, lc_dismissed FROM games "
-                + "WHERE f95_url != '' AND COALESCE(lc_url, '') = '' ORDER BY id"
-            ).fetchall(),
-        )
-        claimed = {
-            url
-            for (url,) in cast(
-                list[tuple[str]],
-                conn.execute("SELECT lc_url FROM games WHERE lc_url != ''").fetchall(),
-            )
-        }
-        filled: list[int] = []
-        for game_id, f95_url, dismissed in rows:
-            partner = partners.get(extract_thread_id(f95_url))
-            if partner is None:
-                continue
-            thread_id, tier = partner
-            if thread_id == dismissed or (
-                tier.casefold() == "premium" and not has_plus
-            ):
-                continue
-            url = f"https://lewdcorner.com/threads/{thread_id}/"
-            if url not in claimed:
-                _ = conn.execute(
-                    "UPDATE games SET lc_url = ?, lc_mode = ? WHERE id = ?",
-                    (url, lewdcorner.mode_for_write(url), game_id),
-                )
-                claimed.add(url)
-                filled.append(game_id)
-                count += 1
-        if filled:
-            # The LC state rows follow the new threads in the same transaction.
-            _ = _reconcile_source_state(filled, conn)
-        conn.commit()
-    return count
-
-
 def attach_lc_thread(
-    game_id: int, url: str, f95_url: str, *, exe_path: str = "", version: str = ""
+    game_id: int,
+    url: str,
+    f95_url: str,
+    *,
+    exe_path: str = "",
+    version: str = "",
+    ownership: str = "",
+    personal_bookmarks: Sequence[PersonalBookmark] = (),
 ) -> bool:
     """Attach to a still-matching, empty row. A concurrent edit wins.
 
@@ -1062,7 +1396,8 @@ def attach_lc_thread(
         row = cast(
             sqlite3.Row | None,
             conn.execute(
-                "SELECT f95_url, lc_url, exe_path FROM games WHERE id = ?", (game_id,)
+                "SELECT f95_url, lc_url, exe_path, ownership, personal_bookmarks FROM games WHERE id = ?",
+                (game_id,),
             ).fetchone(),
         )
         if (
@@ -1076,10 +1411,29 @@ def attach_lc_thread(
             "lc_url": normalized,
             "lc_mode": lewdcorner.mode_for_write(normalized),
         }
-        if exe_path.strip() and not str(cast(object, row["exe_path"]) or "").strip():
+        if personal_bookmarks:
+            # Validate the combined list before attaching or installing the game.
+            existing = decode_personal_bookmarks(
+                cast(object, row["personal_bookmarks"])
+            )
+            fields["personal_bookmarks"] = json.dumps(
+                validate_personal_bookmarks([*existing, *personal_bookmarks]),
+                ensure_ascii=False,
+            )
+        if exe_path.strip() and not is_installed_path(cast(object, row["exe_path"])):
             fields["exe_path"] = exe_path
             if version.strip():
                 fields["version"] = version
+            parsed_ownership = parse_ownership(ownership)
+            if parsed_ownership:
+                fields["ownership"] = parsed_ownership
+            elif (
+                resolve_ownership(
+                    cast(object, row["ownership"]), cast(object, row["exe_path"])
+                )
+                == OWNERSHIP_WISHLIST
+            ):
+                fields["ownership"] = OWNERSHIP_OWNED
         set_clause = ", ".join(f"{key} = ?" for key in fields)
         _ = conn.execute(
             f"UPDATE games SET {set_clause} WHERE id = ?",
@@ -1364,6 +1718,57 @@ def _ensure_wal_mode(conn: sqlite3.Connection) -> None:
         )
 
 
+def _capture_legacy_ownership_review_candidates(cursor: sqlite3.Cursor) -> None:
+    """Record pre-upgrade pathless games with prior-install evidence once.
+
+    Runs inside ``_migrate_schema()`` when ``games.ownership`` is added so the
+    cohort is frozen before startup sync, imports, or user edits can introduce
+    new pathless entries. All three settings are device-local.
+    """
+    captured = cast(
+        tuple[object] | None,
+        cursor.execute(
+            "SELECT value FROM settings WHERE key = ?",
+            (OWNERSHIP_REVIEW_CAPTURED_SETTING,),
+        ).fetchone(),
+    )
+    if captured is not None and str(captured[0] or "") == "1":
+        return
+
+    # SQLite's default TRIM only removes spaces. Match Python's path
+    # predicate both at migration and when rechecking the saved cohort.
+    cursor.connection.create_function("wlib_installed", 1, is_installed_path)
+    rows = cast(
+        list[tuple[int]],
+        cursor.execute(
+            """
+            SELECT g.id FROM games g
+            WHERE NOT wlib_installed(g.exe_path)
+              AND COALESCE(g.ownership, '') = ''
+              AND (
+                COALESCE(g.playtime_seconds, 0) > 0
+                OR TRIM(COALESCE(g.last_installed_at, '')) != ''
+                OR EXISTS (SELECT 1 FROM play_sessions ps WHERE ps.game_id = g.id)
+              )
+            ORDER BY g.id
+            """
+        ).fetchall(),
+    )
+    candidate_ids = [int(row[0]) for row in rows]
+    _ = cursor.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+        (OWNERSHIP_REVIEW_CANDIDATES_SETTING, json.dumps(candidate_ids)),
+    )
+    _ = cursor.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')",
+        (OWNERSHIP_REVIEW_CAPTURED_SETTING,),
+    )
+    _ = cursor.execute(
+        "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+        (OWNERSHIP_REVIEW_DISMISSED_SETTING, "0" if candidate_ids else "1"),
+    )
+
+
 def _seed_lc_source_tags(cursor: sqlite3.Cursor) -> None:
     """Give each LC-filled game its applied LC tags as its last LC tag list.
 
@@ -1416,12 +1821,10 @@ LEGACY_STATE_COLUMNS = frozenset(
 def _reconcile_source_state(
     game_ids: Sequence[int] | None,
     connection: sqlite3.Connection,
-    *,
-    dry_run: bool = False,
 ) -> int:
     from core.sources.legacy_state import reconcile_legacy_state
 
-    return reconcile_legacy_state(game_ids, connection=connection, dry_run=dry_run)
+    return reconcile_legacy_state(game_ids, connection=connection)
 
 
 def reconcile_source_state_in(
@@ -1440,9 +1843,12 @@ def reconcile_source_state(game_ids: Sequence[int] | None = None) -> int:
     Runs at start and after a sync merge or a backup import: an older wLib
     or a peer may have changed the columns. Never writes the columns.
     """
+    from core.sources.legacy_state import needs_legacy_reconcile
+
     with closing(get_connection()) as conn:
-        # Read first: most starts find nothing to change and take no write lock.
-        if not _reconcile_source_state(game_ids, conn, dry_run=True):
+        # Probe only to the first difference. Re-read under the write lock
+        # because another instance may have changed the library meanwhile.
+        if not needs_legacy_reconcile(game_ids, conn):
             return 0
         with conn:
             _ = conn.execute("BEGIN IMMEDIATE")
@@ -1508,6 +1914,15 @@ def _init_schema() -> None:
 def _migrate_schema(conn: sqlite3.Connection) -> None:
     cursor = conn.cursor()
 
+    # Only a newly created profile should enter setup without a saved step.
+    # Detect older, empty libraries before creating tables or writing defaults.
+    new_profile = (
+        cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('games', 'settings') LIMIT 1"
+        ).fetchone()
+        is None
+    )
+
     # Create the Games table
     # f95_url: the F95Zone thread URL to scrape
     # exe_path: the path to the main game executable
@@ -1534,6 +1949,12 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             value TEXT NOT NULL
         )
     """)
+
+    if new_profile:
+        _ = cursor.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?, 'fresh')",
+            (ONBOARDING_INTRO_SETTING,),
+        )
 
     _ = cursor.execute("""
         CREATE TABLE IF NOT EXISTS steam_shortcuts (
@@ -1565,6 +1986,20 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     _ = cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_game_launch_targets_game_order ON game_launch_targets(game_id, sort_order, id)"
     )
+    # Version target fields (track-launch-target-versions). Additive; older wLib
+    # ignores these columns and treats version targets as ordinary targets.
+    launch_target_columns = {
+        str(row[1])
+        for row in cast(
+            list[tuple[object, ...]],
+            cursor.execute("PRAGMA table_info(game_launch_targets)").fetchall(),
+        )
+    }
+    for column in LAUNCH_TARGET_VERSION_COLUMNS:
+        if column not in launch_target_columns:
+            _ = cursor.execute(
+                f"ALTER TABLE game_launch_targets ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+            )
     _ = cursor.execute("""
         CREATE TABLE IF NOT EXISTS game_links (
             id INTEGER PRIMARY KEY,
@@ -1623,6 +2058,20 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     """)
     _ = cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_play_sessions_game_started ON play_sessions(game_id, started_at)"
+    )
+    # Device-local version install and lifecycle history. Additive, never
+    # exported or synced, and watched by no sync trigger; older wLib ignores it.
+    _ = cursor.execute("""
+        CREATE TABLE IF NOT EXISTS game_version_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+            version TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL,
+            at TEXT NOT NULL
+        )
+    """)
+    _ = cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_game_version_events_game_at ON game_version_events(game_id, at)"
     )
     # Device-local download queue (core/downloads/queue.py). No foreign key:
     # the queue deletes a removed game's jobs together with their data. The
@@ -1686,12 +2135,37 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
                 f"ALTER TABLE game_source_state ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
             )
 
+    # Device-local per-field source evidence and applied origins
+    # (metadata-resolution foundations). Additive, never exported or synced,
+    # and watched by no sync trigger; older wLib ignores both tables.
+    from core.sources.evidence_storage import create_tables as create_evidence_tables
+
+    create_evidence_tables(cursor)
+
     # Device-local cache of the signed-in DLsite account's game purchases
     # (design D2). Never exported, synced or backed up; older wLib ignores it.
     _ = cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS dlsite_purchases (
             {", ".join(f"{name} {kind}" for name, kind in DLSITE_PURCHASE_COLUMNS)},
             PRIMARY KEY (workno)
+        )
+    """)
+
+    # Device-local record of provider update-check outcomes (core/sources/health.py).
+    # Additive, never exported or synced, and watched by no sync trigger; older wLib ignores it.
+    _ = cursor.execute("""
+        CREATE TABLE IF NOT EXISTS source_health (
+            site TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT '',
+            code TEXT NOT NULL DEFAULT '',
+            first_failed_at TEXT NOT NULL DEFAULT '',
+            last_failed_at TEXT NOT NULL DEFAULT '',
+            last_success_at TEXT NOT NULL DEFAULT '',
+            retry_at TEXT NOT NULL DEFAULT '',
+            game_ids TEXT NOT NULL DEFAULT '[]',
+            pending INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (site, operation)
         )
     """)
 
@@ -1795,6 +2269,22 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         ("user_f95_tags", "TEXT DEFAULT ''"),
         # The last LC, DLsite and VNDB tag lists (JSON object, NULL = none yet).
         ("source_tags", "TEXT"),
+        # Tag contributor policy and explicit personal tag edits
+        # (core/source_tags.py), portable. Blank: never written.
+        ("tag_policy", "TEXT NOT NULL DEFAULT ''"),
+        ("tag_edits", "TEXT NOT NULL DEFAULT ''"),
+        # The game's gallery choice (core/artwork.py), portable. Blank: never
+        # written; `{}`: an explicit return to automatic.
+        ("gallery_choice", "TEXT NOT NULL DEFAULT ''"),
+        # Version and status tracking policy (core/tracking_policy.py),
+        # portable intent only. Blank: never written; `{}`: an explicit clear.
+        # What each source reported stays device-local in game_source_state.
+        (TRACKING_POLICY_COLUMN, "TEXT NOT NULL DEFAULT ''"),
+        # Download source order and purchase preference
+        # (core/download_policy.py), portable intent only. Blank: never
+        # written; `{}`: an explicit clear. DLsite sign-in and purchases stay
+        # on the device.
+        (DOWNLOAD_POLICY_COLUMN, "TEXT NOT NULL DEFAULT ''"),
         ("rating", "TEXT DEFAULT ''"),
         ("rating_count", "INTEGER"),
         ("rating_updated_at", "TEXT DEFAULT ''"),
@@ -1865,6 +2355,22 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         ("thread_details_baseline", "TEXT"),
         ("primary_source", "TEXT DEFAULT ''"),
         ("ignored_sources", "TEXT DEFAULT '[]'"),
+        # The listing chosen as each provider's default (core/source_choices.py).
+        # Blank: never chosen. Portable: exported and synced.
+        (SOURCE_LISTINGS_COLUMN, "TEXT NOT NULL DEFAULT ''"),
+        # Field preferences (core/metadata_preferences.py), portable: the
+        # source each field follows and the fields copied as personal values.
+        # Blank: never written; `{}` / `[]`: an explicit clear.
+        (FIELD_CHOICES_COLUMN, "TEXT NOT NULL DEFAULT ''"),
+        (PERSONAL_FIELDS_COLUMN, "TEXT NOT NULL DEFAULT ''"),
+        # Catalog match review (core/match_review.py): 1 keeps the game out of
+        # unsolicited suggestions; the JSON list holds rejected "kind:id" keys.
+        (MATCH_EXCLUDED_COLUMN, "INTEGER NOT NULL DEFAULT 0"),
+        (UPDATE_CHECKS_OFF_COLUMN, "INTEGER NOT NULL DEFAULT 0"),
+        # Written by record_update_checks(). Device-local: never exported or synced.
+        (UPDATE_CHECKED_AT_COLUMN, "TEXT NOT NULL DEFAULT ''"),
+        (UPDATE_CHECK_FAILED_AT_COLUMN, "TEXT NOT NULL DEFAULT ''"),
+        (MATCH_REJECTIONS_COLUMN, "TEXT NOT NULL DEFAULT '[]'"),
         # One series per game and its position label (core/series.py).
         ("series", "TEXT NOT NULL DEFAULT ''"),
         ("series_order", "TEXT NOT NULL DEFAULT ''"),
@@ -1880,11 +2386,28 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         # launch mode: wLib 1.1.0 resets unknown launch modes. Exported in
         # launch_config, not synced.
         ("easyrpg_mode", "TEXT NOT NULL DEFAULT ''"),
+        # Independent ownership classification: '' (legacy unset), 'owned',
+        # 'wishlist', or 'unknown'. Exported and synced in user_state.
+        ("ownership", "TEXT NOT NULL DEFAULT ''"),
+        # Portable user-authored game details (core/manual_details.py).
+        ("publisher", "TEXT NOT NULL DEFAULT ''"),
+        ("release_date", "TEXT NOT NULL DEFAULT ''"),
+        ("translation_status", "TEXT NOT NULL DEFAULT ''"),
+        ("development_status", "TEXT NOT NULL DEFAULT ''"),
+        ("user_screenshots", "TEXT NOT NULL DEFAULT '[]'"),
+        # Portable user-managed web bookmarks (core/personal_bookmarks.py).
+        ("personal_bookmarks", "TEXT NOT NULL DEFAULT '[]'"),
+        # Portable per-game and per-field metadata locks (core/metadata_locks.py).
+        (METADATA_LOCKED_COLUMN, "BOOLEAN DEFAULT 0"),
+        (LOCKED_FIELDS_COLUMN, "TEXT NOT NULL DEFAULT '[]'"),
     ]
 
     for col_name, col_type in new_columns:
         if col_name not in existing_columns:
             _ = cursor.execute(f"ALTER TABLE games ADD COLUMN {col_name} {col_type}")
+
+    if "ownership" not in existing_columns:
+        _capture_legacy_ownership_review_candidates(cursor)
 
     if "f95_latest_version" not in existing_columns:
         _ = cursor.execute(
@@ -2052,7 +2575,15 @@ def add_game(
     original_title: str = "",
     last_installed_at: str | None = None,
     user_links: Sequence[Mapping[str, object]] = (),
+    personal_bookmarks: object = None,
+    ownership: str = "",
+    collections: Sequence[str] | None = None,
 ) -> int | None:
+    """Insert a game and return its ID.
+
+    ``collections``: None puts the game in the collection chosen for new games,
+    a list in exactly those collections. Names that no longer exist are left
+    out, so a long archive install still finishes."""
     # tags might be a list, so convert to comma-separated string if needed
     if isinstance(tags, list):
         tags = ", ".join(str(tag) for tag in tags)
@@ -2081,12 +2612,22 @@ def add_game(
         ):
             raise sqlite3.IntegrityError("duplicate f95_url")
 
+        stored_ownership = resolve_ownership(ownership, exe_path)
+        stored_bookmarks = (
+            json.dumps(
+                validate_personal_bookmarks(personal_bookmarks), ensure_ascii=False
+            )
+            if personal_bookmarks is not None
+            else "[]"
+        )
+        stored_collections = json.dumps(_new_row_collections(cursor, collections))
         _ = cursor.execute(
-            "INSERT INTO games (title, original_title, exe_path, f95_url, lc_url, lc_mode, lc_dismissed, version, cover_image_path, tags, rating, developer, engine, run_japanese_locale, run_wayland, auto_inject_ce, custom_prefix, proton_version, launch_mode, date_added, last_installed_at, play_status, command_line_args, sandbox_enabled, block_network, screenshots) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO games (title, original_title, exe_path, ownership, f95_url, lc_url, lc_mode, lc_dismissed, version, cover_image_path, tags, rating, developer, engine, run_japanese_locale, run_wayland, auto_inject_ce, custom_prefix, proton_version, launch_mode, date_added, last_installed_at, play_status, command_line_args, sandbox_enabled, block_network, screenshots, personal_bookmarks, collections) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 title,
                 thread_detail_column_value("original_title", original_title),
                 exe_path,
+                stored_ownership,
                 normalized_url,
                 normalized_lc,
                 mode,
@@ -2110,6 +2651,8 @@ def add_game(
                 _coerce_bool_int(sandbox_enabled),
                 _coerce_bool_int(block_network),
                 json.dumps(list(screenshots)),
+                stored_bookmarks,
+                stored_collections,
             ),
         )
         game_id = cursor.lastrowid
@@ -2149,11 +2692,13 @@ def insert_wishlist_game(
     extra_tags: Sequence[str] = (),
     rating: str = "",
     thread_completed: bool | None = None,
+    ownership: Ownership = OWNERSHIP_WISHLIST,
 ) -> int:
-    """Insert a wishlisted game (empty executable) inside the caller's transaction.
+    """Insert a pathless game (empty executable) inside the caller's transaction.
 
     ``f95_tags`` (the thread's tags, possibly empty) is the game's F95 tag
     baseline, so ``extra_tags`` count as user-added tags on later refreshes.
+    The game joins the collection chosen for new games.
     Raises ``sqlite3.IntegrityError`` when the thread is already in the library."""
     normalized_url = normalize_thread_url(f95_url)
     if normalized_url and find_matching_game_row(cursor, normalized_url) is not None:
@@ -2164,10 +2709,12 @@ def insert_wishlist_game(
     _ = cursor.execute("SELECT value FROM settings WHERE key = 'sandbox_new_games'")
     sandbox_row = cast(tuple[object, ...] | None, cursor.fetchone())
     sandbox_enabled = _coerce_bool_int(sandbox_row[0] if sandbox_row else None)
+    stored_ownership = parse_ownership(ownership) or OWNERSHIP_WISHLIST
     _ = cursor.execute(
-        "INSERT INTO games (title, exe_path, f95_url, lc_url, lc_mode, version, cover_image_path, tags, f95_tags, rating, developer, engine, launch_mode, date_added, play_status, sandbox_enabled, thread_completed, screenshots) VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]')",
+        "INSERT INTO games (title, exe_path, ownership, f95_url, lc_url, lc_mode, version, cover_image_path, tags, f95_tags, rating, developer, engine, launch_mode, date_added, play_status, sandbox_enabled, thread_completed, collections, screenshots) VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]')",
         (
             title,
+            stored_ownership,
             normalized_url,
             normalized_lc,
             lewdcorner.mode_for_write(normalized_lc),
@@ -2183,6 +2730,7 @@ def insert_wishlist_game(
             DEFAULT_PLAY_STATUS,
             sandbox_enabled,
             1 if thread_completed else 0,
+            json.dumps(_new_row_collections(cursor, None)),
         ),
     )
     game_id = cursor.lastrowid
@@ -2269,9 +2817,15 @@ def seed_tag_colors_once(
     return True
 
 
-def get_game_links(game_id: int) -> list[StoreLink]:
+def get_game_links(
+    game_id: int, *, connection: sqlite3.Connection | None = None
+) -> list[StoreLink]:
     """Return portable link metadata in stable insertion order."""
-    with closing(get_connection()) as conn:
+    with (
+        nullcontext(connection)
+        if connection is not None
+        else closing(get_connection()) as conn
+    ):
         rows = cast(
             list[tuple[str, str, str]],
             conn.execute(
@@ -2528,39 +3082,81 @@ def list_launch_targets_for_games(
         return _list_launch_targets_for_games(conn, game_ids)
 
 
+def _insert_game_launch_target(
+    conn: sqlite3.Connection,
+    game_id: int,
+    label: object,
+    exe_path: object,
+    sort_order: object | None = None,
+    *,
+    version: object = "",
+    install_root: object = "",
+    version_kind: object = "",
+) -> LaunchTarget:
+    target_label = _normalize_launch_target_label(label)
+    target_path = _normalize_launch_target_path(exe_path)
+    target_version = _normalize_launch_target_optional_text(version, "version")
+    target_install_root = _normalize_launch_target_optional_text(
+        install_root, "install folder"
+    )
+    target_version_kind = validate_launch_target_version_kind(version_kind)
+    now_iso = local_now_iso()
+
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    if sort_order is None:
+        _ = cursor.execute(
+            "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM game_launch_targets WHERE game_id = ?",
+            (game_id,),
+        )
+        row = cast(tuple[object, ...] | None, cursor.fetchone())
+        target_order = int(str(row[0] if row is not None else 0))
+    else:
+        target_order = _coerce_sort_order(sort_order)
+
+    _ = cursor.execute(
+        "INSERT INTO game_launch_targets (game_id, label, exe_path, sort_order, version, install_root, version_kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            game_id,
+            target_label,
+            target_path,
+            target_order,
+            target_version,
+            target_install_root,
+            target_version_kind,
+            now_iso,
+            now_iso,
+        ),
+    )
+    target_id = cursor.lastrowid
+    _ = cursor.execute(
+        "SELECT * FROM game_launch_targets WHERE id = ?",
+        (target_id,),
+    )
+    return _row_to_launch_target(cast(sqlite3.Row, cursor.fetchone()))
+
+
 def add_game_launch_target(
     game_id: int,
     label: object,
     exe_path: object,
     sort_order: object | None = None,
+    *,
+    version: object = "",
+    install_root: object = "",
+    version_kind: object = "",
 ) -> LaunchTarget:
-    target_label = _normalize_launch_target_label(label)
-    target_path = _normalize_launch_target_path(exe_path)
-    now_iso = local_now_iso()
-
     with closing(get_connection()) as conn:
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        if sort_order is None:
-            _ = cursor.execute(
-                "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM game_launch_targets WHERE game_id = ?",
-                (game_id,),
-            )
-            row = cast(tuple[object, ...] | None, cursor.fetchone())
-            target_order = int(str(row[0] if row is not None else 0))
-        else:
-            target_order = _coerce_sort_order(sort_order)
-
-        _ = cursor.execute(
-            "INSERT INTO game_launch_targets (game_id, label, exe_path, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (game_id, target_label, target_path, target_order, now_iso, now_iso),
+        target = _insert_game_launch_target(
+            conn,
+            game_id,
+            label,
+            exe_path,
+            sort_order,
+            version=version,
+            install_root=install_root,
+            version_kind=version_kind,
         )
-        target_id = cursor.lastrowid
-        _ = cursor.execute(
-            "SELECT * FROM game_launch_targets WHERE id = ?",
-            (target_id,),
-        )
-        target = _row_to_launch_target(cast(sqlite3.Row, cursor.fetchone()))
         conn.commit()
     return target
 
@@ -2575,6 +3171,18 @@ def update_game_launch_target(
         safe_fields["exe_path"] = _normalize_launch_target_path(fields["exe_path"])
     if "sort_order" in fields:
         safe_fields["sort_order"] = _coerce_sort_order(fields["sort_order"])
+    if "version" in fields:
+        safe_fields["version"] = _normalize_launch_target_optional_text(
+            fields["version"], "version"
+        )
+    if "install_root" in fields:
+        safe_fields["install_root"] = _normalize_launch_target_optional_text(
+            fields["install_root"], "install folder"
+        )
+    if "version_kind" in fields:
+        safe_fields["version_kind"] = validate_launch_target_version_kind(
+            fields["version_kind"]
+        )
 
     if not safe_fields:
         return get_game_launch_target(target_id)
@@ -2608,6 +3216,84 @@ def delete_game_launch_target(target_id: int) -> bool:
         deleted = cursor.rowcount > 0
         conn.commit()
     return deleted
+
+
+def swap_default_with_launch_target(
+    game_id: int,
+    target_id: int,
+    *,
+    new_default_exe: object,
+    new_default_version: object,
+    new_default_label: object,
+    new_target_label: object,
+    new_target_exe: object,
+    new_target_version: object,
+    new_target_install_root: object,
+    new_target_version_kind: object,
+    relocated_targets: Sequence[tuple[int, str]] = (),
+) -> tuple[dict[str, object] | None, LaunchTarget | None]:
+    """Atomically swap a game's default executable/version/label with a version target.
+
+    Leaves latest_version, skipped_version, and finished_version untouched.
+    """
+    default_exe = _normalize_launch_target_path(new_default_exe)
+    default_version = _normalize_launch_target_optional_text(
+        new_default_version, "version"
+    )
+    default_label = _normalize_launch_target_optional_text(
+        new_default_label, "default label"
+    )
+    target_label = _normalize_launch_target_label(new_target_label)
+    target_exe = _normalize_launch_target_path(new_target_exe)
+    target_version = _normalize_launch_target_optional_text(
+        new_target_version, "version"
+    )
+    target_install_root = _normalize_launch_target_optional_text(
+        new_target_install_root, "install folder"
+    )
+    target_version_kind = validate_launch_target_version_kind(new_target_version_kind)
+    relocated = [
+        (int(tid), _normalize_launch_target_path(path))
+        for tid, path in relocated_targets
+    ]
+    now_iso = local_now_iso()
+
+    with closing(get_connection()) as conn:
+        cursor = conn.cursor()
+        _ = cursor.execute(
+            "UPDATE games SET exe_path = ?, version = ?, default_target_label = ? WHERE id = ?",
+            (default_exe, default_version, default_label, game_id),
+        )
+        if cursor.rowcount == 0:
+            conn.rollback()
+            return None, None
+        _ = cursor.execute(
+            "UPDATE game_launch_targets SET label = ?, exe_path = ?, version = ?, install_root = ?, version_kind = ?, updated_at = ? WHERE id = ? AND game_id = ?",
+            (
+                target_label,
+                target_exe,
+                target_version,
+                target_install_root,
+                target_version_kind,
+                now_iso,
+                target_id,
+                game_id,
+            ),
+        )
+        if cursor.rowcount == 0:
+            conn.rollback()
+            return None, None
+        for rel_id, rel_path in relocated:
+            _ = cursor.execute(
+                "UPDATE game_launch_targets SET exe_path = ?, updated_at = ? WHERE id = ? AND game_id = ?",
+                (rel_path, now_iso, rel_id, game_id),
+            )
+        conn.commit()
+        _ = record_version_event(
+            game_id, default_version, "made_default", at=now_iso, conn=conn
+        )
+
+    return get_game(game_id), get_game_launch_target(target_id)
 
 
 def reorder_game_launch_targets(
@@ -2644,6 +3330,37 @@ def get_all_game_ids() -> set[int]:
     with closing(get_connection()) as conn:
         rows = cast(list[tuple[int]], conn.execute("SELECT id FROM games").fetchall())
         return {int(row[0]) for row in rows}
+
+
+def get_claimed_game_link_keys(
+    keys: Collection[tuple[str, str]],
+) -> set[tuple[str, str]]:
+    """The `(site, id)` store links any library game holds, casefolded IDs."""
+    by_site: dict[str, set[str]] = {}
+    for site, external_id in keys:
+        by_site.setdefault(site, set()).add(external_id.casefold())
+    claimed: set[tuple[str, str]] = set()
+    if not by_site:
+        return claimed
+    try:
+        with closing(get_connection()) as conn:
+            for site, wanted in by_site.items():
+                ids = sorted(wanted)
+                for offset in range(0, len(ids), 500):
+                    chunk = ids[offset : offset + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    for (external_id,) in cast(
+                        list[tuple[str]],
+                        conn.execute(
+                            "SELECT external_id FROM game_links WHERE source = ? "
+                            + f"AND lower(external_id) IN ({marks})",
+                            [site, *chunk],
+                        ).fetchall(),
+                    ):
+                        claimed.add((site, str(external_id).casefold()))
+    except sqlite3.Error:
+        return claimed
+    return claimed
 
 
 def get_library_thread_keys() -> set[tuple[str, str]]:
@@ -2740,26 +3457,107 @@ def _read_game_records(game_ids: Sequence[int] | None) -> list[dict[str, object]
         links_by_game.setdefault(game_id, []).append(
             {"source": source, "id": identity, "url": url}
         )
+    # Most games store the literal SQL default '[]' in every list column.
+    # Allocate a fresh list per field without decoding that JSON thousands
+    # of times. All other input, including older formats, uses its decoder.
+    list_decoders: dict[str, Callable[[object], object]] = {
+        "note_links": normalize_note_links,
+        "screenshots": _decode_game_screenshots,
+        "user_screenshots": decode_user_screenshots,
+        "personal_bookmarks": decode_personal_bookmarks,
+        LOCKED_FIELDS_COLUMN: normalize_locked_fields,
+        "ignored_sources": normalize_ignored_sources,
+        MATCH_REJECTIONS_COLUMN: normalize_match_rejections,
+    }
     result: list[dict[str, object]] = []
     for row in game_rows:
         game_dict: dict[str, object] = dict(zip(names, row, strict=True))
-        game_dict["launch_mode"] = normalize_launch_mode(game_dict.get("launch_mode"))
-        game_dict["collections"] = [
-            canonical_collections[name.casefold()]
-            for name in _decode_game_collections(game_dict.get("collections"))
-            if name.casefold() in canonical_collections
-        ]
-        game_dict["note_links"] = normalize_note_links(game_dict.get("note_links"))
-        game_dict["screenshots"] = _decode_game_screenshots(
-            game_dict.get("screenshots")
+        game_dict["ownership"] = resolve_ownership(
+            game_dict.get("ownership"), game_dict.get("exe_path")
         )
+        game_dict["launch_mode"] = normalize_launch_mode(game_dict.get("launch_mode"))
+        collections = game_dict.get("collections")
+        game_dict["collections"] = (
+            []
+            if collections == "[]"
+            else [
+                canonical_collections[name.casefold()]
+                for name in _decode_game_collections(collections)
+                if name.casefold() in canonical_collections
+            ]
+        )
+        for key, decode in list_decoders.items():
+            raw = game_dict.get(key)
+            game_dict[key] = [] if raw == "[]" else decode(raw)
+        game_dict[METADATA_LOCKED_COLUMN] = int(
+            coerce_metadata_locked(game_dict.get(METADATA_LOCKED_COLUMN))
+        )
+        for text_field in (
+            "publisher",
+            "release_date",
+            "translation_status",
+            "development_status",
+        ):
+            game_dict[text_field] = str(game_dict.get(text_field) or "")
         for field in LIST_FIELDS:
-            game_dict[field] = normalize_detail(field, game_dict.get(field))
+            raw = game_dict.get(field)
+            game_dict[field] = [] if raw == "[]" else normalize_detail(field, raw)
         game_dict["primary_source"] = normalize_primary_source(
             game_dict.get("primary_source")
         )
-        game_dict["ignored_sources"] = normalize_ignored_sources(
-            game_dict.get("ignored_sources")
+        # None: never chosen (an export then carries no choice to clear).
+        game_dict[SOURCE_LISTINGS_COLUMN] = (
+            normalize_source_listings(game_dict.get(SOURCE_LISTINGS_COLUMN))
+            if source_listings_chosen(game_dict.get(SOURCE_LISTINGS_COLUMN))
+            else None
+        )
+        game_dict[FIELD_CHOICES_COLUMN] = (
+            normalize_field_choices(game_dict.get(FIELD_CHOICES_COLUMN))
+            if field_choices_written(game_dict.get(FIELD_CHOICES_COLUMN))
+            else None
+        )
+        game_dict[PERSONAL_FIELDS_COLUMN] = (
+            normalize_personal_fields(game_dict.get(PERSONAL_FIELDS_COLUMN))
+            if personal_fields_written(game_dict.get(PERSONAL_FIELDS_COLUMN))
+            else None
+        )
+        # None: never written (an export then carries nothing to replace).
+        game_dict["tag_policy"] = (
+            tag_policy_payload(normalize_tag_policy(game_dict.get("tag_policy")))
+            if tag_policy_written(game_dict.get("tag_policy"))
+            else None
+        )
+        game_dict["gallery_choice"] = (
+            gallery_choice_payload(
+                normalize_gallery_choice(game_dict.get("gallery_choice"))
+            )
+            if gallery_choice_written(game_dict.get("gallery_choice"))
+            else None
+        )
+        game_dict[TRACKING_POLICY_COLUMN] = (
+            tracking_policy_payload(
+                normalize_tracking_policy(game_dict.get(TRACKING_POLICY_COLUMN))
+            )
+            if tracking_policy_written(game_dict.get(TRACKING_POLICY_COLUMN))
+            else None
+        )
+        game_dict[DOWNLOAD_POLICY_COLUMN] = (
+            download_policy_payload(
+                normalize_download_policy(game_dict.get(DOWNLOAD_POLICY_COLUMN))
+            )
+            if download_policy_written(game_dict.get(DOWNLOAD_POLICY_COLUMN))
+            else None
+        )
+        game_dict["tag_edits"] = (
+            tag_edits_payload(normalize_tag_edits(game_dict.get("tag_edits")))
+            if tag_edits_written(game_dict.get("tag_edits"))
+            else None
+        )
+        game_dict[MATCH_EXCLUDED_COLUMN] = bool(
+            _coerce_bool_int(game_dict.get(MATCH_EXCLUDED_COLUMN))
+        )
+        game_dict[UPDATE_CHECKS_OFF_COLUMN] = bool(
+            _coerce_bool_int(game_dict.get(UPDATE_CHECKS_OFF_COLUMN))
         )
         game_id = int(cast(int, row[id_index]))
         game_dict["launch_targets"] = targets_by_game.get(game_id, [])
@@ -2768,17 +3566,209 @@ def _read_game_records(game_ids: Sequence[int] | None) -> list[dict[str, object]
     return result
 
 
-def get_game(game_id: int) -> dict[str, object] | None:
+def get_game(
+    game_id: int, *, connection: sqlite3.Connection | None = None
+) -> dict[str, object] | None:
     """The raw games row for one id, or None."""
+    with (
+        nullcontext(connection)
+        if connection is not None
+        else closing(get_connection()) as conn
+    ):
+        cursor = conn.execute("SELECT * FROM games WHERE id = ?", (game_id,))
+        row = cast(tuple[object, ...] | None, cursor.fetchone())
+        if row is None:
+            return None
+        return dict(zip((column[0] for column in cursor.description), row, strict=True))
+
+
+@contextmanager
+def game_with_settings(game_id: int) -> Generator[dict[str, object] | None]:
+    """Read one raw game, its links and settings from one library snapshot."""
+    with closing(get_connection()) as conn:
+        _ = conn.execute("BEGIN")
+        with settings_snapshot(connection=conn):
+            game = get_game(game_id, connection=conn)
+            if game is not None:
+                game["links"] = get_game_links(game_id, connection=conn)
+            conn.rollback()
+            yield game
+
+
+def get_game_ownership(game_id: int) -> Ownership | None:
+    """Effective ownership of one game, or None when the game does not exist."""
     with closing(get_connection()) as conn:
         conn.row_factory = sqlite3.Row
         row = cast(
             sqlite3.Row | None,
-            conn.execute("SELECT * FROM games WHERE id = ?", (game_id,)).fetchone(),
+            conn.execute(
+                "SELECT ownership, exe_path FROM games WHERE id = ?", (game_id,)
+            ).fetchone(),
         )
     if row is None:
         return None
-    return {str(key): cast(object, row[key]) for key in row.keys()}
+    return resolve_ownership(
+        cast(object, row["ownership"]), cast(object, row["exe_path"])
+    )
+
+
+def set_game_ownership(game_id: int, ownership: object) -> Ownership | None:
+    """Persist an explicit ownership value on a game without touching its files."""
+    parsed = parse_ownership(ownership)
+    if not parsed:
+        return None
+    with closing(get_connection()) as conn, conn:
+        cursor = conn.execute(
+            "UPDATE games SET ownership = ? WHERE id = ?",
+            (parsed, game_id),
+        )
+        if cursor.rowcount == 0:
+            return None
+    return parsed
+
+
+def _parse_review_candidate_ids(raw: object) -> list[int]:
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = cast(object, json.loads(raw))
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    ids: list[int] = []
+    seen: set[int] = set()
+    for item in cast(list[object], parsed):
+        if (
+            isinstance(item, int)
+            and not isinstance(item, bool)
+            and item > 0
+            and item not in seen
+        ):
+            seen.add(item)
+            ids.append(item)
+    return ids
+
+
+def get_ownership_review_candidates() -> dict[str, object]:
+    """Return remaining eligible pre-upgrade pathless games for the one-time review.
+
+    Rechecks each frozen candidate row against the database so entries that the
+    user already installed, deleted, or explicitly classified drop out cleanly.
+    """
+    with closing(get_connection()) as conn:
+        conn.row_factory = sqlite3.Row
+        settings_rows = cast(
+            list[tuple[str, str]],
+            conn.execute(
+                "SELECT key, value FROM settings WHERE key IN (?, ?)",
+                (
+                    OWNERSHIP_REVIEW_DISMISSED_SETTING,
+                    OWNERSHIP_REVIEW_CANDIDATES_SETTING,
+                ),
+            ).fetchall(),
+        )
+        settings = dict(settings_rows)
+        if settings.get(OWNERSHIP_REVIEW_DISMISSED_SETTING) == "1":
+            return {"dismissed": True, "candidates": []}
+        candidate_ids = _parse_review_candidate_ids(
+            settings.get(OWNERSHIP_REVIEW_CANDIDATES_SETTING)
+        )
+        if not candidate_ids:
+            return {"dismissed": True, "candidates": []}
+        conn.create_function("wlib_installed", 1, is_installed_path)
+        placeholders = ", ".join("?" for _ in candidate_ids)
+        rows = cast(
+            list[sqlite3.Row],
+            conn.execute(
+                f"""
+                SELECT g.id, g.title, g.developer, g.play_status, g.version,
+                       g.playtime_seconds, g.last_installed_at,
+                       (SELECT COUNT(*) FROM play_sessions ps WHERE ps.game_id = g.id) AS session_count
+                FROM games g
+                WHERE g.id IN ({placeholders})
+                  AND NOT wlib_installed(g.exe_path)
+                  AND COALESCE(g.ownership, '') = ''
+                ORDER BY g.title COLLATE NOCASE ASC, g.id ASC
+                """,
+                tuple(candidate_ids),
+            ).fetchall(),
+        )
+        if not rows:
+            with conn:
+                _ = conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')",
+                    (OWNERSHIP_REVIEW_DISMISSED_SETTING,),
+                )
+            return {"dismissed": True, "candidates": []}
+        candidates: list[dict[str, object]] = [
+            {
+                "id": int(cast(int, row["id"])),
+                "title": str(row["title"] or ""),
+                "developer": str(row["developer"] or ""),
+                "play_status": normalize_play_status(cast(object, row["play_status"])),
+                "version": str(row["version"] or ""),
+                "playtime_seconds": int(cast(int | None, row["playtime_seconds"]) or 0),
+                "session_count": int(cast(int | None, row["session_count"]) or 0),
+                "last_installed_at": str(row["last_installed_at"] or ""),
+            }
+            for row in rows
+        ]
+        return {"dismissed": False, "candidates": candidates}
+
+
+def apply_ownership_review(accepted_ids: Sequence[int]) -> dict[str, object]:
+    """Mark only checked, still-eligible legacy review candidates as Owned and close review."""
+    wanted = {int(gid) for gid in accepted_ids if not isinstance(gid, bool) and gid > 0}
+    updated_ids: list[int] = []
+    with closing(get_connection()) as conn, conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        settings_rows = cast(
+            list[tuple[str, str]],
+            conn.execute(
+                "SELECT key, value FROM settings WHERE key IN (?, ?)",
+                (
+                    OWNERSHIP_REVIEW_DISMISSED_SETTING,
+                    OWNERSHIP_REVIEW_CANDIDATES_SETTING,
+                ),
+            ).fetchall(),
+        )
+        settings = dict(settings_rows)
+        if settings.get(OWNERSHIP_REVIEW_DISMISSED_SETTING) == "1":
+            return {"updated": 0, "updated_ids": []}
+        cohort = set(
+            _parse_review_candidate_ids(
+                settings.get(OWNERSHIP_REVIEW_CANDIDATES_SETTING)
+            )
+        )
+        conn.create_function("wlib_installed", 1, is_installed_path)
+        eligible_wanted = sorted(wanted & cohort)
+        for game_id in eligible_wanted:
+            cursor = conn.execute(
+                """
+                UPDATE games SET ownership = ?
+                WHERE id = ?
+                  AND NOT wlib_installed(exe_path)
+                  AND COALESCE(ownership, '') = ''
+                """,
+                (OWNERSHIP_OWNED, game_id),
+            )
+            if cursor.rowcount > 0:
+                updated_ids.append(game_id)
+        _ = conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')",
+            (OWNERSHIP_REVIEW_DISMISSED_SETTING,),
+        )
+    return {"updated": len(updated_ids), "updated_ids": updated_ids}
+
+
+def dismiss_ownership_review() -> None:
+    """Close the one-time legacy ownership review on this device without changing any game."""
+    with closing(get_connection()) as conn, conn:
+        _ = conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')",
+            (OWNERSHIP_REVIEW_DISMISSED_SETTING,),
+        )
 
 
 def _latest_for_game(
@@ -3001,9 +3991,7 @@ def store_thread_update(
         if catalog_completed:
             completed, lc_completed = True, True
         newly_finished = (
-            completed
-            and not game.get("thread_completed")
-            and not str(game.get("exe_path") or "").strip()
+            completed and not game.get("thread_completed") and is_game_wishlisted(game)
         )
         if completed:
             fields["thread_completed"] = 1
@@ -3068,10 +4056,10 @@ def _moved_path(value: object, old_root: str, new_root: str) -> str | None:
         return None
     path_real = _resolved_path(raw)
     root_real = _resolved_path(old_root)
-    if path_real == root_real:
+    if os.path.normcase(path_real) == os.path.normcase(root_real):
         return new_root
     prefix = root_real.rstrip(os.sep) + os.sep
-    if not path_real.startswith(prefix):
+    if not os.path.normcase(path_real).startswith(os.path.normcase(prefix)):
         return None
     return os.path.join(new_root, os.path.relpath(path_real, root_real))
 
@@ -3119,7 +4107,7 @@ def repoint_game_paths(game_id: int, old_root: str, new_root: str) -> dict[str, 
         targets = cast(
             list[sqlite3.Row],
             conn.execute(
-                "SELECT id, exe_path FROM game_launch_targets WHERE game_id = ?",
+                "SELECT id, exe_path, install_root, version_kind FROM game_launch_targets WHERE game_id = ?",
                 (game_id,),
             ).fetchall(),
         )
@@ -3128,26 +4116,65 @@ def repoint_game_paths(game_id: int, old_root: str, new_root: str) -> dict[str, 
             moved = _moved_path(cast(object, target["exe_path"]), old_root, new_root)
             if moved is None:
                 continue
+            install_root = str(cast(object, target["install_root"]) or "")
+            if cast(object, target["version_kind"]):
+                install_root = _moved_path(install_root, old_root, new_root) or new_root
             _ = conn.execute(
-                "UPDATE game_launch_targets SET exe_path = ?, updated_at = ? WHERE id = ?",
-                (moved, now_iso, cast(object, target["id"])),
+                "UPDATE game_launch_targets SET exe_path = ?, install_root = ?, updated_at = ? WHERE id = ?",
+                (moved, install_root, now_iso, cast(object, target["id"])),
             )
             moved_targets += 1
     return {"game": changed, "targets": moved_targets}
 
 
 def clear_game_install(game_id: int) -> None:
-    """Make a game wishlisted: empty its executable and delete its launch targets.
+    """Clear a game's installation and keep it as Owned: empty its executable and delete its launch targets.
 
-    Playtime, notes, status, collections and every other field stay.
+    Playtime, journal sessions, version events, notes, status, collections and every other field stay.
     """
-    with closing(get_connection()) as conn, conn:
-        _ = conn.execute("BEGIN IMMEDIATE")
-        cursor = conn.execute("UPDATE games SET exe_path = '' WHERE id = ?", (game_id,))
-        if cursor.rowcount == 0:
-            raise sqlite3.IntegrityError("The game was not found.")
-        _ = conn.execute(
-            "DELETE FROM game_launch_targets WHERE game_id = ?", (game_id,)
+    with closing(get_connection()) as conn:
+        conn.row_factory = sqlite3.Row
+        with conn:
+            _ = conn.execute("BEGIN IMMEDIATE")
+            game_row = cast(
+                sqlite3.Row | None,
+                conn.execute(
+                    "SELECT version FROM games WHERE id = ?", (game_id,)
+                ).fetchone(),
+            )
+            if game_row is None:
+                raise sqlite3.IntegrityError("The game was not found.")
+            version_target_rows = cast(
+                list[sqlite3.Row],
+                conn.execute(
+                    "SELECT version FROM game_launch_targets WHERE game_id = ? AND version_kind != '' ORDER BY sort_order ASC, id ASC",
+                    (game_id,),
+                ).fetchall(),
+            )
+            cursor = conn.execute(
+                "UPDATE games SET exe_path = '', ownership = ? WHERE id = ?",
+                (OWNERSHIP_OWNED, game_id),
+            )
+            if cursor.rowcount == 0:
+                raise sqlite3.IntegrityError("The game was not found.")
+            _ = conn.execute(
+                "DELETE FROM game_launch_targets WHERE game_id = ?", (game_id,)
+            )
+        now_iso = local_now_iso()
+        for row in version_target_rows:
+            _ = record_version_event(
+                game_id,
+                str(cast(object, row["version"]) or ""),
+                "removed",
+                at=now_iso,
+                conn=conn,
+            )
+        _ = record_version_event(
+            game_id,
+            str(cast(object, game_row["version"]) or ""),
+            "removed",
+            at=now_iso,
+            conn=conn,
         )
 
 
@@ -3186,7 +4213,7 @@ def get_cover_cache_work() -> list[dict[str, object]]:
         rows = cast(
             list[sqlite3.Row],
             conn.execute(
-                "SELECT id, cover_image_path, cover_cache, cover_cache_url FROM games WHERE COALESCE(cover_image_path, '') != '' OR cover_cache IS NOT NULL"
+                "SELECT id, cover_image_path, cover_cache, cover_cache_url, ignored_sources, lc_mode FROM games WHERE COALESCE(cover_image_path, '') != '' OR cover_cache IS NOT NULL"
             ).fetchall(),
         )
         return [
@@ -3255,16 +4282,35 @@ def referenced_cover_local_names() -> set[str]:
         return {row[0] for row in rows}
 
 
-def set_sandbox_for_all_games(enabled: bool) -> int:
-    """Set the next-launch sandbox preference and count only changed games."""
+def set_sandbox_for_all_games(enabled: bool) -> list[int]:
+    """Set the next-launch sandbox preference; return the IDs of the changed games.
+
+    The preference is on or off, so these games had the opposite value before:
+    `set_sandbox_for_games(ids, not enabled)` restores exactly the old choices.
+    """
     value = _coerce_bool_int(enabled)
     with closing(get_connection()) as conn:
-        cursor = conn.execute(
-            "UPDATE games SET sandbox_enabled = ? WHERE sandbox_enabled IS NOT ?",
-            (value, value),
+        rows = cast(
+            list[tuple[int]],
+            conn.execute(
+                "UPDATE games SET sandbox_enabled = ? WHERE sandbox_enabled IS NOT ? RETURNING id",
+                (value, value),
+            ).fetchall(),
         )
         conn.commit()
-        return cursor.rowcount
+    return [row[0] for row in rows]
+
+
+def set_sandbox_for_games(game_ids: Sequence[int], enabled: bool) -> int:
+    """Set the next-launch sandbox preference of these games; return how many changed."""
+    value = _coerce_bool_int(enabled)
+    with closing(get_connection()) as conn:
+        cursor = conn.executemany(
+            "UPDATE games SET sandbox_enabled = ? WHERE id = ? AND sandbox_enabled IS NOT ?",
+            [(value, game_id, value) for game_id in game_ids],
+        )
+        conn.commit()
+        return max(cursor.rowcount, 0)
 
 
 def normalize_note_links(value: object) -> list[dict[str, str]]:
@@ -3532,6 +4578,276 @@ def normalize_easyrpg_mode(value: object) -> str:
     return text if text in ("on", "off") else ""
 
 
+def _decode_baseline_dict(raw: object) -> dict[str, object]:
+    if isinstance(raw, str) and raw.strip():
+        try:
+            decoded = cast(object, json.loads(raw))
+        except ValueError:
+            return {}
+        if isinstance(decoded, dict):
+            return {
+                str(key): value
+                for key, value in cast(dict[object, object], decoded).items()
+            }
+    return {}
+
+
+def _restore_unlocked_baseline(
+    snapshot: object, current: object, locks: Mapping[str, object]
+) -> str | None:
+    """Undo only the baseline entries for fields the undo can restore."""
+    merged = {
+        key: value
+        for key, value in _decode_baseline_dict(snapshot).items()
+        if not is_field_locked(locks, key)
+    }
+    merged.update(
+        {
+            key: value
+            for key, value in _decode_baseline_dict(current).items()
+            if is_field_locked(locks, key)
+        }
+    )
+    return json.dumps(merged, ensure_ascii=False) if merged else None
+
+
+class FieldSnapshot(NamedTuple):
+    game_id: int
+    fields: frozenset[str]
+    values: dict[str, object]
+    baseline: dict[str, object]
+    choices: dict[str, str]
+    personal: frozenset[str]
+    locked: frozenset[str]
+    origins: dict[str, FieldOrigin]
+
+
+def field_snapshot(
+    game: Mapping[str, object],
+    names: Iterable[str],
+    *,
+    connection: sqlite3.Connection | None = None,
+) -> FieldSnapshot:
+    """Only the fields a Follow, Copy, Inherit or Reset can undo."""
+    gid = int(str(game["id"]))
+    fields = frozenset(ORDERABLE_FIELDS).intersection(names)
+    columns = fields | (
+        {"rating_count", "rating_updated_at"} if "rating" in fields else set[str]()
+    )
+    baseline = _decode_baseline_dict(game.get(BASELINE_COLUMN))
+    choices = normalize_field_choices(game.get(FIELD_CHOICES_COLUMN))
+    origins = get_field_origins([gid], connection=connection)[gid]
+    return FieldSnapshot(
+        gid,
+        fields,
+        {key: game.get(key) for key in columns},
+        {key: baseline[key] for key in fields if key in baseline},
+        {key: choices[key] for key in fields if key in choices},
+        fields.intersection(
+            normalize_personal_fields(game.get(PERSONAL_FIELDS_COLUMN))
+        ),
+        frozenset(key for key in fields if is_field_locked(game, key)),
+        {key: origins[key] for key in fields if key in origins},
+    )
+
+
+# The columns a tag policy change reads and may write (core/source_tags.py).
+TAG_STATE_COLUMNS = (
+    "tags",
+    "tags_user_edited",
+    "f95_tags",
+    "user_f95_tags",
+    "source_tags",
+    "tag_policy",
+    "tag_edits",
+)
+
+
+def games_with_tracking_overrides() -> set[int]:
+    """Include games that gained a policy while a check was in flight."""
+    with closing(get_connection()) as conn:
+        rows = cast(
+            list[tuple[int]],
+            conn.execute(
+                "SELECT id FROM games WHERE tracking_policy NOT IN ('', '{}')"
+            ).fetchall(),
+        )
+    return {row[0] for row in rows}
+
+
+def change_tracking_role(
+    game_id: int, role: str, policy: RolePolicy | None
+) -> tuple[str, bool] | None:
+    """Change only one role, preserving concurrent edits to the other role."""
+    with closing(get_connection()) as conn, conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        row = cast(
+            tuple[str] | None,
+            conn.execute(
+                "SELECT tracking_policy FROM games WHERE id=?", (game_id,)
+            ).fetchone(),
+        )
+        if row is None:
+            return None
+        current = normalize_tracking_policy(row[0])
+        if current.get(role) == policy:
+            return row[0], False
+        if policy is None:
+            del current[role]
+        else:
+            current[role] = policy
+        _ = conn.execute(
+            "UPDATE games SET tracking_policy=? WHERE id=?",
+            (encode_tracking_policy(current), game_id),
+        )
+        return row[0], True
+
+
+def change_download_policy(
+    game_id: int, change: Callable[[str], str | None]
+) -> tuple[str, str] | None:
+    """Rewrite one game's download policy in one write transaction.
+
+    `change` gets the stored text and returns the text to store, or None to
+    keep it. Returns `(before, after)`, or None when the game is missing.
+    """
+    with closing(get_connection()) as conn, conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        row = cast(
+            tuple[str] | None,
+            conn.execute(
+                "SELECT download_policy FROM games WHERE id=?", (game_id,)
+            ).fetchone(),
+        )
+        if row is None:
+            return None
+        before = row[0] or ""
+        after = change(before)
+        if after is None or after == before:
+            return before, before
+        _ = conn.execute(
+            "UPDATE games SET download_policy=? WHERE id=?", (after, game_id)
+        )
+        return before, after
+
+
+def change_gallery_choice(
+    game_id: int, value: str, *, expected: str | None = None
+) -> tuple[str, str] | None:
+    """Apply a choice or conditional undo under the same write lock as the read."""
+    with closing(get_connection()) as conn, conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        row = cast(
+            tuple[str] | None,
+            conn.execute(
+                "SELECT gallery_choice FROM games WHERE id=?", (game_id,)
+            ).fetchone(),
+        )
+        if row is None:
+            return None
+        before = str(row[0] or "")
+        if expected is not None and expected != before:
+            return before, before
+        if expected is None and not before and value == "{}":
+            return before, before
+        if before != value:
+            _ = conn.execute(
+                "UPDATE games SET gallery_choice=? WHERE id=?", (value, game_id)
+            )
+        return before, value
+
+
+def change_game_tags(
+    game_id: int,
+    change: Callable[[dict[str, object]], Mapping[str, object] | None],
+) -> tuple[dict[str, object], dict[str, object]] | None:
+    """Run ``change`` on one game's raw tag columns in one write transaction.
+
+    ``change`` gets the stored values (with the lock columns) and returns the
+    tag columns to write, or None to write nothing. Returns the values before
+    and after, or None when the game does not exist.
+    """
+    columns = ", ".join(
+        (*TAG_STATE_COLUMNS, METADATA_LOCKED_COLUMN, LOCKED_FIELDS_COLUMN)
+    )
+    with closing(get_connection()) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        _ = conn.execute("BEGIN IMMEDIATE")
+        row = cast(
+            sqlite3.Row | None,
+            conn.execute(
+                f"SELECT {columns} FROM games WHERE id = ?", (game_id,)
+            ).fetchone(),
+        )
+        if row is None:
+            return None
+        before = {str(key): cast(object, row[key]) for key in row.keys()}
+        updates = {
+            key: value
+            for key, value in (change(dict(before)) or {}).items()
+            if key in TAG_STATE_COLUMNS
+        }
+        if updates:
+            assignments = ", ".join(f"{key} = ?" for key in updates)
+            _ = conn.execute(
+                f"UPDATE games SET {assignments} WHERE id = ?",
+                (*updates.values(), game_id),
+            )
+        return before, {**before, **updates}
+
+
+def undo_field_change(before: FieldSnapshot, expected: FieldSnapshot) -> bool:
+    """Compare and restore one action without reverting other fields or their origins."""
+    from core.sources.evidence_storage import ORIGINS_TABLE
+
+    with closing(get_connection()) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        _ = conn.execute("BEGIN IMMEDIATE")
+        gid = before.game_id
+        row = cast(
+            sqlite3.Row | None,
+            conn.execute("SELECT * FROM games WHERE id = ?", (gid,)).fetchone(),
+        )
+        if row is None:
+            return False
+        game = {str(k): cast(object, row[k]) for k in row.keys()}
+        fields = before.fields
+        if field_snapshot(game, fields, connection=conn) != expected:
+            return False
+        values = dict(before.values)
+        if before.baseline != expected.baseline:
+            baseline = _decode_baseline_dict(game.get(BASELINE_COLUMN))
+            for name in fields:
+                _ = baseline.pop(name, None)
+            baseline.update(before.baseline)
+            values[BASELINE_COLUMN] = (
+                json.dumps(baseline, ensure_ascii=False) if baseline else None
+            )
+        # Empty containers explicitly clear a choice on other devices too.
+        if before.choices != expected.choices:
+            choices = normalize_field_choices(game.get(FIELD_CHOICES_COLUMN))
+            for name in fields:
+                _ = choices.pop(name, None)
+            choices.update(before.choices)
+            values[FIELD_CHOICES_COLUMN] = json.dumps(choices)
+        if before.personal != expected.personal:
+            personal = set(normalize_personal_fields(game.get(PERSONAL_FIELDS_COLUMN)))
+            values[PERSONAL_FIELDS_COLUMN] = json.dumps(
+                sorted((personal - fields) | before.personal)
+            )
+        assignments = ", ".join(f"{key} = ?" for key in values)
+        _ = conn.execute(
+            f"UPDATE games SET {assignments} WHERE id = ?", (*values.values(), gid)
+        )
+        for name in expected.origins.keys() - before.origins.keys():
+            _ = conn.execute(
+                f"DELETE FROM {ORIGINS_TABLE} WHERE game_id = ? AND field = ?",
+                (gid, name),
+            )
+        _ = record_field_origins(gid, before.origins, connection=conn)
+        return True
+
+
 def update_game(
     game_id: int,
     fields: Mapping[str, object],
@@ -3540,6 +4856,10 @@ def update_game(
     f95_post_links: Sequence[Mapping[str, object]] = (),
     expected_lc_thread_id: str = "",
     user_links: Sequence[Mapping[str, object]] | None = None,
+    respect_locks: bool = False,
+    snapshot_screenshots: Sequence[str] | None = None,
+    kept_version_target: Mapping[str, object] | None = None,
+    kept_target_out: list[LaunchTarget] | None = None,
 ) -> dict[str, object]:
     """Update arbitrary fields on a game row. `fields` is a dict of column->value.
 
@@ -3566,6 +4886,11 @@ def update_game(
         "f95_tags",
         "user_f95_tags",
         "source_tags",
+        "tag_policy",
+        "tag_edits",
+        "gallery_choice",
+        TRACKING_POLICY_COLUMN,
+        DOWNLOAD_POLICY_COLUMN,
         "rating",
         "rating_count",
         "rating_updated_at",
@@ -3597,6 +4922,7 @@ def update_game(
         "save_path_override",
         "default_target_label",
         "launch_mode",
+        "ownership",
         "play_status",
         "finished_version",
         "skipped_version",
@@ -3606,9 +4932,19 @@ def update_game(
         *THREAD_STATE_COLUMNS,
         THREAD_STATES_AT_COLUMN,
         *THREAD_DETAIL_FIELDS,
+        *MANUAL_DETAIL_FIELDS,
+        "personal_bookmarks",
+        METADATA_LOCKED_COLUMN,
+        LOCKED_FIELDS_COLUMN,
         BASELINE_COLUMN,
         "primary_source",
         "ignored_sources",
+        SOURCE_LISTINGS_COLUMN,
+        FIELD_CHOICES_COLUMN,
+        PERSONAL_FIELDS_COLUMN,
+        MATCH_EXCLUDED_COLUMN,
+        UPDATE_CHECKS_OFF_COLUMN,
+        MATCH_REJECTIONS_COLUMN,
         "series",
         "series_order",
         "easyrpg_mode",
@@ -3617,15 +4953,24 @@ def update_game(
     # Only allow known columns
     # `f95_tags` may be set back to NULL ("no baseline yet"), as an undo does,
     # `rating_count` back to NULL ("unknown"), `thread_details_baseline` back
-    # to NULL ("never filled"), and the thread states back to unknown.
+    # to NULL ("never filled"), the thread states back to unknown, and the
+    # listing choices back to "never chosen".
     safe_fields: dict[str, object] = {
         k: v
         for k, v in fields.items()
         if k in allowed
         and (
             v is not None
+            or k == SOURCE_LISTINGS_COLUMN
+            or k == FIELD_CHOICES_COLUMN
+            or k == PERSONAL_FIELDS_COLUMN
             or k == "f95_tags"
             or k == "source_tags"
+            or k == "tag_policy"
+            or k == "tag_edits"
+            or k == "gallery_choice"
+            or k == TRACKING_POLICY_COLUMN
+            or k == DOWNLOAD_POLICY_COLUMN
             or k == "rating_count"
             or k == BASELINE_COLUMN
             or k in THREAD_STATE_COLUMNS
@@ -3646,6 +4991,55 @@ def update_game(
         from core.source_tags import normalize_source_tags
 
         safe_fields["source_tags"] = normalize_source_tags(safe_fields["source_tags"])
+
+    if "tag_policy" in safe_fields:
+        from core.source_tags import encode_tag_policy, normalize_tag_policy
+
+        # None restores "never written" (undo); anything else is a policy.
+        raw_policy = safe_fields["tag_policy"]
+        safe_fields["tag_policy"] = (
+            encode_tag_policy(normalize_tag_policy(raw_policy))
+            if raw_policy is not None and raw_policy != ""
+            else ""
+        )
+
+    if "gallery_choice" in safe_fields:
+        from core.gallery_choice import encode_gallery_choice, normalize_gallery_choice
+
+        raw_gallery = safe_fields["gallery_choice"]
+        safe_fields["gallery_choice"] = (
+            encode_gallery_choice(normalize_gallery_choice(raw_gallery))
+            if raw_gallery is not None and raw_gallery != ""
+            else ""
+        )
+
+    if TRACKING_POLICY_COLUMN in safe_fields:
+        # None restores "never written" (undo); anything else is a policy.
+        raw_tracking = safe_fields[TRACKING_POLICY_COLUMN]
+        safe_fields[TRACKING_POLICY_COLUMN] = (
+            encode_tracking_policy(normalize_tracking_policy(raw_tracking))
+            if raw_tracking is not None and raw_tracking != ""
+            else ""
+        )
+
+    if DOWNLOAD_POLICY_COLUMN in safe_fields:
+        # None restores "never written" (undo); anything else is a policy.
+        raw_download = safe_fields[DOWNLOAD_POLICY_COLUMN]
+        safe_fields[DOWNLOAD_POLICY_COLUMN] = (
+            encode_download_policy(normalize_download_policy(raw_download))
+            if raw_download is not None and raw_download != ""
+            else ""
+        )
+
+    if "tag_edits" in safe_fields:
+        from core.source_tags import encode_tag_edits, normalize_tag_edits
+
+        raw_edits = safe_fields["tag_edits"]
+        safe_fields["tag_edits"] = (
+            encode_tag_edits(normalize_tag_edits(raw_edits))
+            if raw_edits is not None and raw_edits != ""
+            else ""
+        )
 
     if "note_links" in safe_fields:
         safe_fields["note_links"] = json.dumps(
@@ -3690,6 +5084,21 @@ def update_game(
     for field in THREAD_DETAIL_FIELDS:
         if field in safe_fields:
             safe_fields[field] = thread_detail_column_value(field, safe_fields[field])
+    if any(field in safe_fields for field in MANUAL_DETAIL_FIELDS):
+        safe_fields.update(validate_manual_fields(safe_fields))
+    if "personal_bookmarks" in safe_fields:
+        safe_fields["personal_bookmarks"] = json.dumps(
+            validate_personal_bookmarks(safe_fields["personal_bookmarks"]),
+            ensure_ascii=False,
+        )
+    if METADATA_LOCKED_COLUMN in safe_fields:
+        safe_fields[METADATA_LOCKED_COLUMN] = int(
+            validate_metadata_locked(safe_fields[METADATA_LOCKED_COLUMN])
+        )
+    if LOCKED_FIELDS_COLUMN in safe_fields:
+        safe_fields[LOCKED_FIELDS_COLUMN] = encode_locked_fields(
+            validate_locked_fields(safe_fields[LOCKED_FIELDS_COLUMN])
+        )
     if BASELINE_COLUMN in safe_fields:
         safe_fields[BASELINE_COLUMN] = normalize_baseline(safe_fields[BASELINE_COLUMN])
     if "primary_source" in safe_fields:
@@ -3700,6 +5109,49 @@ def update_game(
         safe_fields["ignored_sources"] = json.dumps(
             normalize_ignored_sources(safe_fields["ignored_sources"])
         )
+    if SOURCE_LISTINGS_COLUMN in safe_fields:
+        # None restores "never chosen" (undo); anything else is a choice.
+        safe_fields[SOURCE_LISTINGS_COLUMN] = (
+            json.dumps(normalize_source_listings(safe_fields[SOURCE_LISTINGS_COLUMN]))
+            if safe_fields[SOURCE_LISTINGS_COLUMN] is not None
+            else ""
+        )
+    if FIELD_CHOICES_COLUMN in safe_fields:
+        # None restores "never chosen" (undo); anything else is a choice.
+        safe_fields[FIELD_CHOICES_COLUMN] = (
+            json.dumps(normalize_field_choices(safe_fields[FIELD_CHOICES_COLUMN]))
+            if safe_fields[FIELD_CHOICES_COLUMN] is not None
+            else ""
+        )
+    if PERSONAL_FIELDS_COLUMN in safe_fields:
+        safe_fields[PERSONAL_FIELDS_COLUMN] = (
+            json.dumps(normalize_personal_fields(safe_fields[PERSONAL_FIELDS_COLUMN]))
+            if safe_fields[PERSONAL_FIELDS_COLUMN] is not None
+            else ""
+        )
+    if MATCH_REJECTIONS_COLUMN in safe_fields:
+        safe_fields[MATCH_REJECTIONS_COLUMN] = json.dumps(
+            normalize_match_rejections(safe_fields[MATCH_REJECTIONS_COLUMN])
+        )
+    if MATCH_EXCLUDED_COLUMN in safe_fields:
+        safe_fields[MATCH_EXCLUDED_COLUMN] = _coerce_bool_int(
+            safe_fields[MATCH_EXCLUDED_COLUMN]
+        )
+    if UPDATE_CHECKS_OFF_COLUMN in safe_fields:
+        safe_fields[UPDATE_CHECKS_OFF_COLUMN] = _coerce_bool_int(
+            safe_fields[UPDATE_CHECKS_OFF_COLUMN]
+        )
+
+    if "ownership" in safe_fields:
+        parsed_ownership = parse_ownership(safe_fields["ownership"])
+        if parsed_ownership:
+            safe_fields["ownership"] = parsed_ownership
+        else:
+            _ = safe_fields.pop("ownership")
+            if not safe_fields:
+                if user_links is not None:
+                    replace_game_links(game_id, "user", user_links, replace_all=True)
+                return {}
 
     if "play_status" in safe_fields:
         safe_fields["play_status"] = normalize_play_status(safe_fields["play_status"])
@@ -3751,6 +5203,52 @@ def update_game(
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         _ = conn.execute("BEGIN IMMEDIATE")
+        if respect_locks or snapshot_screenshots:
+            lock_row = cast(
+                sqlite3.Row | None,
+                conn.execute(
+                    f"SELECT {METADATA_LOCKED_COLUMN}, {LOCKED_FIELDS_COLUMN}, {BASELINE_COLUMN} FROM games WHERE id = ?",
+                    (game_id,),
+                ).fetchone(),
+            )
+            if lock_row is not None:
+                lock_map: dict[str, object] = {
+                    METADATA_LOCKED_COLUMN: cast(
+                        object, lock_row[METADATA_LOCKED_COLUMN]
+                    ),
+                    LOCKED_FIELDS_COLUMN: cast(object, lock_row[LOCKED_FIELDS_COLUMN]),
+                }
+                if (
+                    snapshot_screenshots
+                    and "screenshots" not in safe_fields
+                    and not is_field_locked(lock_map, "screenshots")
+                    and is_field_locked({**lock_map, **safe_fields}, "screenshots")
+                ):
+                    safe_fields["screenshots"] = json.dumps(
+                        snapshot_screenshots, ensure_ascii=False
+                    )
+                if respect_locks and BASELINE_COLUMN in safe_fields:
+                    safe_fields[BASELINE_COLUMN] = _restore_unlocked_baseline(
+                        safe_fields[BASELINE_COLUMN],
+                        cast(object, lock_row[BASELINE_COLUMN]),
+                        lock_map,
+                    )
+                for key in list(safe_fields):
+                    if respect_locks and is_field_locked(lock_map, key):
+                        _ = safe_fields.pop(key, None)
+                if not safe_fields:
+                    if user_links is not None:
+                        replace_game_links(
+                            game_id,
+                            "user",
+                            user_links,
+                            connection=conn,
+                            replace_all=True,
+                        )
+                        conn.commit()
+                    else:
+                        conn.rollback()
+                    return {}
         if expected_lc_thread_id:
             row = cast(
                 tuple[object] | None,
@@ -3777,12 +5275,22 @@ def update_game(
             row = cast(
                 sqlite3.Row | None,
                 conn.execute(
-                    "SELECT lc_url, screenshots, f95_url FROM games WHERE id = ?",
+                    f"SELECT lc_url, screenshots, f95_url, {METADATA_LOCKED_COLUMN}, {LOCKED_FIELDS_COLUMN} FROM games WHERE id = ?",
                     (game_id,),
                 ).fetchone(),
             )
             old_id = lewdcorner.extract_thread_id(cast(object, row[0])) if row else ""
             new_id = lewdcorner.extract_thread_id(lc_url)
+            lc_lock_row: dict[str, object] = {
+                METADATA_LOCKED_COLUMN: safe_fields.get(
+                    METADATA_LOCKED_COLUMN,
+                    cast(object, row[METADATA_LOCKED_COLUMN]) if row else 0,
+                ),
+                LOCKED_FIELDS_COLUMN: safe_fields.get(
+                    LOCKED_FIELDS_COLUMN,
+                    cast(object, row[LOCKED_FIELDS_COLUMN]) if row else "[]",
+                ),
+            }
             if old_id != new_id or "lc_mode" in safe_fields:
                 safe_fields["lc_mode"] = lewdcorner.mode_for_write(
                     lc_url, safe_fields.get("lc_mode") == "off"
@@ -3794,6 +5302,11 @@ def update_game(
                 safe_fields["lc_thread_completed"] = None
                 safe_fields["lc_thread_completed_at"] = None
                 refresh_winner = True
+                if not new_id:
+                    _ = conn.execute(
+                        "DELETE FROM game_source_state WHERE game_id = ? AND source = 'lc' AND external_id = ?",
+                        (game_id, old_id),
+                    )
                 # Without an F95 thread the states came from the old LC thread.
                 f95_after = safe_fields.get("f95_url", row[2] if row else "")
                 if not str(f95_after or "").strip():
@@ -3802,7 +5315,11 @@ def update_game(
                     if "thread_completed" not in safe_fields:
                         safe_fields["thread_completed"] = 0
                 # LC screenshots show the old thread; F95 and other ones stay.
-                if row is not None and "screenshots" not in safe_fields:
+                if (
+                    row is not None
+                    and "screenshots" not in safe_fields
+                    and not is_field_locked(lc_lock_row, "screenshots")
+                ):
                     stored = _decode_game_screenshots(cast(object, row[1]))
                     kept = [url for url in stored if not lewdcorner.hosts_url(url)]
                     if kept != stored:
@@ -3830,11 +5347,28 @@ def update_game(
             raise sqlite3.IntegrityError("duplicate f95_url")
 
         if "f95_url" in safe_fields:
-            _ = cursor.execute("SELECT f95_url FROM games WHERE id = ?", (game_id,))
+            _ = cursor.execute(
+                f"SELECT f95_url, {METADATA_LOCKED_COLUMN}, {LOCKED_FIELDS_COLUMN}, {BASELINE_COLUMN} FROM games WHERE id = ?",
+                (game_id,),
+            )
             stored_url_row = cast(sqlite3.Row | None, cursor.fetchone())
             stored_url = (
                 str(stored_url_row[0] or "") if stored_url_row is not None else ""
             )
+            f95_lock_row: dict[str, object] = {
+                METADATA_LOCKED_COLUMN: safe_fields.get(
+                    METADATA_LOCKED_COLUMN,
+                    cast(object, stored_url_row[METADATA_LOCKED_COLUMN])
+                    if stored_url_row is not None
+                    else 0,
+                ),
+                LOCKED_FIELDS_COLUMN: safe_fields.get(
+                    LOCKED_FIELDS_COLUMN,
+                    cast(object, stored_url_row[LOCKED_FIELDS_COLUMN])
+                    if stored_url_row is not None
+                    else "[]",
+                ),
+            }
             # The stored thread metadata, latest/skipped versions, completion
             # flag, and screenshots describe the old thread, not a new one.
             # Keep them when the URL is only an equivalent variant of the
@@ -3852,11 +5386,37 @@ def update_game(
                 safe_fields["thread_main_post_checked_at"] = None
                 safe_fields["thread_completed"] = 0
                 _reset_thread_states(safe_fields, force=True)
-                safe_fields["screenshots"] = "[]"
+                if not normalize_thread_url(safe_fields["f95_url"]):
+                    old_f95_id = extract_thread_id(stored_url)
+                    if old_f95_id:
+                        _ = conn.execute(
+                            "DELETE FROM game_source_state WHERE game_id = ? AND source = 'f95' AND external_id = ?",
+                            (game_id, old_f95_id),
+                        )
+                if "screenshots" not in safe_fields and not is_field_locked(
+                    f95_lock_row, "screenshots"
+                ):
+                    safe_fields["screenshots"] = "[]"
                 # The old thread's details too; the catalog fills the new ones.
                 for field in THREAD_DETAIL_FIELDS:
-                    safe_fields[field] = thread_detail_column_value(field, "")
-                safe_fields[BASELINE_COLUMN] = None
+                    if field not in safe_fields and not is_field_locked(
+                        f95_lock_row, field
+                    ):
+                        safe_fields[field] = thread_detail_column_value(field, "")
+                if BASELINE_COLUMN not in safe_fields:
+                    existing_base = _decode_baseline_dict(
+                        cast(object, stored_url_row[BASELINE_COLUMN])
+                        if stored_url_row is not None
+                        else None
+                    )
+                    kept_base = {
+                        key: val
+                        for key, val in existing_base.items()
+                        if is_field_locked(f95_lock_row, key)
+                    }
+                    safe_fields[BASELINE_COLUMN] = (
+                        json.dumps(kept_base, ensure_ascii=False) if kept_base else None
+                    )
                 # Store links read from the old thread's first post.
                 _ = conn.execute(
                     "DELETE FROM game_links WHERE game_id = ? AND origin = 'f95_post'",
@@ -3909,6 +5469,37 @@ def update_game(
                     finished_version = str(stored["version"] or "").strip()
                 safe_fields["finished_version"] = finished_version
 
+        if "exe_path" in safe_fields and "ownership" not in safe_fields:
+            row = cast(
+                sqlite3.Row | None,
+                conn.execute(
+                    "SELECT ownership, exe_path FROM games WHERE id = ?",
+                    (game_id,),
+                ).fetchone(),
+            )
+            if row is not None:
+                previous = parse_ownership(cast(object, row["ownership"]))
+                was_installed = is_installed_path(cast(object, row["exe_path"]))
+                now_installed = is_installed_path(safe_fields["exe_path"])
+                # First setup completes a wish. Clearing a legacy path must
+                # materialize its inferred ownership before losing the path.
+                if (not previous and was_installed != now_installed) or (
+                    previous == OWNERSHIP_WISHLIST
+                    and not was_installed
+                    and now_installed
+                ):
+                    safe_fields["ownership"] = OWNERSHIP_OWNED
+
+        from core.sources.state import version_identities
+
+        sources_change = user_links is not None or bool(
+            _CHECK_SOURCE_COLUMNS & safe_fields.keys()
+        )
+        sources_before = (
+            version_identities(game_id, connection=conn)
+            if sources_change
+            else frozenset[tuple[str, str]]()
+        )
         set_clause = ", ".join([f"{k} = ?" for k in safe_fields.keys()])
         values: tuple[object, ...] = tuple(safe_fields.values()) + (game_id,)
         _ = cursor.execute(f"UPDATE games SET {set_clause} WHERE id = ?", values)
@@ -3924,6 +5515,7 @@ def update_game(
             if (
                 "lc_mode" in safe_fields
                 or "ignored_sources" in safe_fields
+                or SOURCE_LISTINGS_COLUMN in safe_fields
                 or user_links is not None
             ):
                 # A source turned on or off, or a link added or removed, can
@@ -3933,6 +5525,33 @@ def update_game(
                 safe_fields.update(
                     resolve_latest(game_id, connection=conn, lc_choice_changed=True)
                 )
+            if (
+                sources_change
+                and version_identities(game_id, connection=conn) - sources_before
+            ):
+                # No check has read the new source: the old times do not count.
+                never_checked = {
+                    UPDATE_CHECKED_AT_COLUMN: "",
+                    UPDATE_CHECK_FAILED_AT_COLUMN: "",
+                }
+                _ = conn.execute(
+                    f"UPDATE games SET {UPDATE_CHECKED_AT_COLUMN} = '', "
+                    + f"{UPDATE_CHECK_FAILED_AT_COLUMN} = '' WHERE id = ?",
+                    (game_id,),
+                )
+                safe_fields.update(never_checked)
+            if kept_version_target is not None:
+                created_target = _insert_game_launch_target(
+                    conn,
+                    game_id,
+                    kept_version_target.get("label"),
+                    kept_version_target.get("exe_path"),
+                    version=kept_version_target.get("version", ""),
+                    install_root=kept_version_target.get("install_root", ""),
+                    version_kind=kept_version_target.get("version_kind", "kept"),
+                )
+                if kept_target_out is not None:
+                    kept_target_out.append(created_target)
         conn.commit()
     # Callers see the same shapes as get_all_games: lists, no merge state.
     _ = safe_fields.pop(BASELINE_COLUMN, None)
@@ -3943,8 +5562,46 @@ def update_game(
         safe_fields["ignored_sources"] = normalize_ignored_sources(
             safe_fields["ignored_sources"]
         )
+    if SOURCE_LISTINGS_COLUMN in safe_fields:
+        stored = safe_fields[SOURCE_LISTINGS_COLUMN]
+        safe_fields[SOURCE_LISTINGS_COLUMN] = (
+            normalize_source_listings(stored)
+            if source_listings_chosen(stored)
+            else None
+        )
+    if FIELD_CHOICES_COLUMN in safe_fields:
+        stored = safe_fields[FIELD_CHOICES_COLUMN]
+        safe_fields[FIELD_CHOICES_COLUMN] = (
+            normalize_field_choices(stored) if field_choices_written(stored) else None
+        )
+    if PERSONAL_FIELDS_COLUMN in safe_fields:
+        stored = safe_fields[PERSONAL_FIELDS_COLUMN]
+        safe_fields[PERSONAL_FIELDS_COLUMN] = (
+            normalize_personal_fields(stored)
+            if personal_fields_written(stored)
+            else None
+        )
+    if MATCH_REJECTIONS_COLUMN in safe_fields:
+        safe_fields[MATCH_REJECTIONS_COLUMN] = normalize_match_rejections(
+            safe_fields[MATCH_REJECTIONS_COLUMN]
+        )
+    if MATCH_EXCLUDED_COLUMN in safe_fields:
+        safe_fields[MATCH_EXCLUDED_COLUMN] = bool(safe_fields[MATCH_EXCLUDED_COLUMN])
+    if UPDATE_CHECKS_OFF_COLUMN in safe_fields:
+        safe_fields[UPDATE_CHECKS_OFF_COLUMN] = bool(
+            safe_fields[UPDATE_CHECKS_OFF_COLUMN]
+        )
+    if LOCKED_FIELDS_COLUMN in safe_fields:
+        safe_fields[LOCKED_FIELDS_COLUMN] = normalize_locked_fields(
+            safe_fields[LOCKED_FIELDS_COLUMN]
+        )
     return safe_fields
 
+
+# The columns that decide which sources an update check reads.
+_CHECK_SOURCE_COLUMNS = frozenset(
+    {"f95_url", "lc_url", "lc_mode", "ignored_sources", SOURCE_LISTINGS_COLUMN}
+)
 
 # Every column `update_game()` clears when a game's F95 or LC thread changes.
 THREAD_RESET_COLUMNS: tuple[str, ...] = (
@@ -3961,6 +5618,8 @@ THREAD_RESET_COLUMNS: tuple[str, ...] = (
     "skipped_version",
     "thread_main_post_last_edit_at",
     "thread_main_post_checked_at",
+    UPDATE_CHECKED_AT_COLUMN,
+    UPDATE_CHECK_FAILED_AT_COLUMN,
     "thread_completed",
     *THREAD_STATE_COLUMNS,
     THREAD_STATES_AT_COLUMN,
@@ -4006,18 +5665,52 @@ def restore_thread_reset_state(
     columns: Mapping[str, object],
     f95_post_links: Sequence[Mapping[str, object]],
 ) -> bool:
-    """Restore raw thread-reset column values and `f95_post` links after URL restore."""
+    """Restore raw thread-reset column values and `f95_post` links after URL restore.
+
+    Descriptive columns currently protected by a metadata lock keep their
+    stored values and baseline entries rather than being overwritten by the
+    pre-migration snapshot.
+    """
     allowed = [col for col in THREAD_RESET_COLUMNS if col in columns]
     if not allowed:
         return False
-    set_clause = ", ".join(f"{col} = ?" for col in allowed)
-    values = tuple(columns[col] for col in allowed) + (game_id,)
     with closing(get_connection()) as conn:
+        conn.row_factory = sqlite3.Row
         _ = conn.execute("BEGIN IMMEDIATE")
-        cursor = conn.execute(f"UPDATE games SET {set_clause} WHERE id = ?", values)
-        if not cursor.rowcount:
+        current_row = cast(
+            sqlite3.Row | None,
+            conn.execute(
+                f"SELECT {METADATA_LOCKED_COLUMN}, {LOCKED_FIELDS_COLUMN}, {BASELINE_COLUMN} "
+                + "FROM games WHERE id = ?",
+                (game_id,),
+            ).fetchone(),
+        )
+        if current_row is None:
             conn.rollback()
             return False
+        lock_map: dict[str, object] = {
+            METADATA_LOCKED_COLUMN: cast(object, current_row[METADATA_LOCKED_COLUMN]),
+            LOCKED_FIELDS_COLUMN: cast(object, current_row[LOCKED_FIELDS_COLUMN]),
+        }
+        to_write: dict[str, object] = {}
+        for col in allowed:
+            if col == BASELINE_COLUMN:
+                to_write[BASELINE_COLUMN] = _restore_unlocked_baseline(
+                    columns.get(BASELINE_COLUMN),
+                    cast(object, current_row[BASELINE_COLUMN]),
+                    lock_map,
+                )
+                continue
+            if is_field_locked(lock_map, col):
+                continue
+            to_write[col] = columns[col]
+        if to_write:
+            set_clause = ", ".join(f"{col} = ?" for col in to_write)
+            values = tuple(to_write.values()) + (game_id,)
+            cursor = conn.execute(f"UPDATE games SET {set_clause} WHERE id = ?", values)
+            if not cursor.rowcount:
+                conn.rollback()
+                return False
         replace_game_links(
             game_id, "f95_post", f95_post_links, connection=conn, replace_all=False
         )
@@ -4050,7 +5743,14 @@ def start_play_session(game_id: int, version: str) -> int:
         return session_id
 
 
-def record_play_tick(game_id: int, session_id: int, delta: int, is_final: bool) -> str:
+def record_play_tick(
+    game_id: int,
+    session_id: int,
+    delta: int,
+    is_final: bool,
+    *,
+    update_last_played: bool = True,
+) -> str:
     clamped_delta = max(0, int(delta))
     with closing(get_connection()) as conn, conn:
         conn.row_factory = sqlite3.Row
@@ -4084,7 +5784,7 @@ def record_play_tick(game_id: int, session_id: int, delta: int, is_final: bool) 
                 (clamped_delta, now if is_final else None, session_id),
             )
             version = normalize_version(cast(object, session["version"]))
-            if version:
+            if update_last_played and version:
                 rows = cast(
                     list[sqlite3.Row],
                     conn.execute(
@@ -4122,6 +5822,98 @@ def get_play_sessions(game_id: int) -> list[dict[str, object]]:
             ).fetchall(),
         )
         return [dict(row) for row in rows]
+
+
+def get_latest_play_session_version(game_id: int) -> str:
+    """Version of the game's most recent play session, or '' if none."""
+    with closing(get_connection()) as conn:
+        row = cast(
+            tuple[object] | None,
+            conn.execute(
+                "SELECT version FROM play_sessions WHERE game_id = ? ORDER BY started_at DESC, id DESC LIMIT 1",
+                (game_id,),
+            ).fetchone(),
+        )
+        return str(row[0] or "") if row else ""
+
+
+def add_version_event(
+    game_id: int,
+    version: str,
+    kind: str,
+    *,
+    at: str | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> int:
+    """Insert a device-local version event and commit it."""
+    if kind not in VERSION_EVENT_KINDS:
+        raise ValueError(f"Unsupported version event kind: {kind!r}")
+    clean_version = str(version or "").strip()
+    event_at = (at or "").strip() or local_now_iso()
+    if conn is not None:
+        cursor = conn.execute(
+            "INSERT INTO game_version_events (game_id, version, kind, at) VALUES (?, ?, ?, ?)",
+            (game_id, clean_version, kind, event_at),
+        )
+        event_id = int(str(cursor.lastrowid))
+        conn.commit()
+        return event_id
+    with closing(get_connection()) as own_conn:
+        cursor = own_conn.execute(
+            "INSERT INTO game_version_events (game_id, version, kind, at) VALUES (?, ?, ?, ?)",
+            (game_id, clean_version, kind, event_at),
+        )
+        event_id = int(str(cursor.lastrowid))
+        own_conn.commit()
+        return event_id
+
+
+def record_version_event(
+    game_id: int,
+    version: str,
+    kind: str,
+    *,
+    at: str | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> int | None:
+    """Record a device-local version event; log and swallow any error."""
+    try:
+        return add_version_event(game_id, version, kind, at=at, conn=conn)
+    except Exception as exc:
+        if conn is not None:
+            with suppress(sqlite3.Error):
+                conn.rollback()
+        _log.warning(
+            "Failed to record version event %r for game %s (%r): %s",
+            kind,
+            game_id,
+            version,
+            exc,
+        )
+        return None
+
+
+def get_version_events(game_id: int) -> list[VersionEvent]:
+    """Return a game's device-local version events, newest first."""
+    with closing(get_connection()) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = cast(
+            list[sqlite3.Row],
+            conn.execute(
+                "SELECT id, game_id, version, kind, at FROM game_version_events WHERE game_id = ? ORDER BY at DESC, id DESC",
+                (game_id,),
+            ).fetchall(),
+        )
+        return [
+            {
+                "id": int(str(cast(object, row["id"]))),
+                "game_id": int(str(cast(object, row["game_id"]))),
+                "version": str(cast(object, row["version"]) or ""),
+                "kind": str(cast(object, row["kind"]) or ""),
+                "at": str(cast(object, row["at"]) or ""),
+            }
+            for row in rows
+        ]
 
 
 PLAY_TOTAL_FIELDS = ("playtime_seconds", "last_played", "last_played_version")
@@ -4270,13 +6062,19 @@ _settings_snapshot: ContextVar[dict[str, str] | None] = ContextVar(
 
 
 @contextmanager
-def settings_snapshot() -> Generator[dict[str, str]]:
+def settings_snapshot(
+    *, connection: sqlite3.Connection | None = None
+) -> Generator[dict[str, str]]:
     """Read the settings table once for get_setting() calls in this context.
 
     Writes via update_setting() or update_settings() clear the active snapshot
     so later reads inside the block see the database directly.
     """
-    with closing(get_connection()) as conn:
+    with (
+        nullcontext(connection)
+        if connection is not None
+        else closing(get_connection()) as conn
+    ):
         rows = cast(
             list[tuple[object, object]],
             conn.execute("SELECT key, value FROM settings").fetchall(),
@@ -4308,16 +6106,18 @@ def update_setting(key: str, value: str) -> None:
 
 def lc_plus_effective() -> bool:
     """The effective LC Plus state: Yes, or Auto with Plus detected on this device."""
-    with closing(get_connection()) as conn:
-        rows = dict(
-            cast(
-                list[tuple[str, str]],
-                conn.execute(
-                    "SELECT key, value FROM settings WHERE key IN (?, ?)",
-                    (lewdcorner.LC_PLUS_MODE, lewdcorner.LC_PLUS_DETECTED),
-                ).fetchall(),
+    rows = _settings_snapshot.get()
+    if rows is None:
+        with closing(get_connection()) as conn:
+            rows = dict(
+                cast(
+                    list[tuple[str, str]],
+                    conn.execute(
+                        "SELECT key, value FROM settings WHERE key IN (?, ?)",
+                        (lewdcorner.LC_PLUS_MODE, lewdcorner.LC_PLUS_DETECTED),
+                    ).fetchall(),
+                )
             )
-        )
     return lewdcorner.plus_effective(
         rows.get(lewdcorner.LC_PLUS_MODE), rows.get(lewdcorner.LC_PLUS_DETECTED)
     )
@@ -4362,8 +6162,39 @@ def update_settings(
         conn.commit()
     if _settings_snapshot.get() is not None:
         _ = _settings_snapshot.set(None)
-    if SOURCES_OFF_SETTING in values:
-        forget_sites_off()
+    if any(key in values for key in ALL_POLICY_SETTINGS):
+        forget_policy()
+
+
+def modify_setting(
+    key: str, change: Callable[[str | None], str | None]
+) -> tuple[str | None, str | None]:
+    """Read and rewrite one setting in a single write transaction.
+
+    `change` gets the stored value (None when unset) and returns the value to
+    store, or None to leave it unchanged. Returns `(before, after)`; `after`
+    is `before` when nothing was written. A concurrent writer waits, so two
+    saves of different parts of one JSON setting never lose each other.
+    """
+    with closing(get_connection()) as conn, conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        row = cast(
+            tuple[object] | None,
+            conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone(),
+        )
+        before = None if row is None or row[0] is None else str(row[0])
+        after = change(before)
+        if after is None or after == before:
+            return before, before
+        _ = conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, after),
+        )
+    if _settings_snapshot.get() is not None:
+        _ = _settings_snapshot.set(None)
+    if key in ALL_POLICY_SETTINGS:
+        forget_policy()
+    return before, after
 
 
 def get_save_backup_keep() -> int | None:
@@ -4377,6 +6208,29 @@ def get_save_backup_keep() -> int | None:
         # Imported/synced settings can hold an arbitrarily long digit string.
         return None
     return keep if 1 <= keep <= SAVE_BACKUP_KEEP_MAX else None
+
+
+def backup_saves_on_version_switch_enabled() -> bool:
+    """The "Back up saves before a version switch" setting; absent reads as on."""
+    return get_setting(BACKUP_SAVES_ON_VERSION_SWITCH_SETTING) != "false"
+
+
+def get_previous_versions_keep() -> int | None:
+    """How many kept previous versions to retain per game; None keeps all.
+
+    Missing or invalid stored values default to 1.
+    """
+    raw = str(get_setting(PREVIOUS_VERSIONS_KEEP_SETTING) or "").strip()
+    if raw == "all":
+        return None
+    if raw.isascii() and raw.isdigit():
+        try:
+            keep = int(raw)
+        except (ValueError, OverflowError):
+            return PREVIOUS_VERSIONS_KEEP_DEFAULT
+        if 1 <= keep <= PREVIOUS_VERSIONS_KEEP_MAX:
+            return keep
+    return PREVIOUS_VERSIONS_KEEP_DEFAULT
 
 
 def _validated_custom_play_statuses(raw: object) -> list[str]:
@@ -4483,6 +6337,72 @@ def register_collection_names(cursor: sqlite3.Cursor, names: Sequence[str]) -> i
 
 def get_collections() -> list[str]:
     return _validated_collection_list(get_setting("collections"))
+
+
+def registered_collection(name: object, collections: Sequence[str]) -> str:
+    """The name as the collection list writes it, or "" when it is not there."""
+    key = str(name or "").strip().casefold()
+    return next((other for other in collections if other.casefold() == key), "")
+
+
+def get_new_game_collection() -> str:
+    """The collection that new games join; "" for none or a leftover name."""
+    return registered_collection(
+        get_setting(NEW_GAME_COLLECTION_SETTING), get_collections()
+    )
+
+
+def _stored_new_game_collection(cursor: sqlite3.Cursor) -> str:
+    _ = cursor.execute(
+        "SELECT value FROM settings WHERE key = ?", (NEW_GAME_COLLECTION_SETTING,)
+    )
+    row = cast(tuple[object, ...] | None, cursor.fetchone())
+    return "" if row is None else str(row[0] or "").strip()
+
+
+def _follow_new_game_collection(
+    cursor: sqlite3.Cursor, old_key: str, new_name: str
+) -> None:
+    """Keep the choice for new games on a renamed (or, with "", deleted) collection."""
+    if _stored_new_game_collection(cursor).casefold() == old_key:
+        _ = cursor.execute(
+            "UPDATE settings SET value = ? WHERE key = ?",
+            (new_name, NEW_GAME_COLLECTION_SETTING),
+        )
+
+
+def _new_row_collections(
+    cursor: sqlite3.Cursor, names: Sequence[str] | None
+) -> list[str]:
+    """Collections of a new row; None means the collection chosen for new games."""
+    collections = _read_collections(cursor)
+    if names is None:
+        names = [_stored_new_game_collection(cursor)]
+    found = (registered_collection(name, collections) for name in names)
+    return list(dict.fromkeys(name for name in found if name))
+
+
+def add_chosen_collections(game_id: int, names: Sequence[str]) -> None:
+    """Add a library game to the collections ticked for an add that attached to it.
+
+    The collection chosen for new games is left out, because the game is not
+    new. The game stays in every collection it is in."""
+    with closing(get_connection()) as conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        members = _read_game_collections(cursor, game_id)
+        if members is None:
+            return
+        skipped = {name.casefold() for name in members}
+        skipped.update(name.casefold() for name in _new_row_collections(cursor, None))
+        added = [
+            name
+            for name in _new_row_collections(cursor, names)
+            if name.casefold() not in skipped
+        ]
+        if added:
+            _write_game_collections(cursor, game_id, [*members, *added])
+            conn.commit()
 
 
 def _validate_new_collection_name(name: object, collections: Sequence[str]) -> str:
@@ -4639,6 +6559,7 @@ def rename_collection(old_name: object, new_name: object) -> list[str]:
                 new_normalized if name.casefold() == old_key else name for name in names
             ],
         )
+        _follow_new_game_collection(cursor, old_key, new_normalized)
         conn.commit()
     return collections
 
@@ -4658,6 +6579,7 @@ def delete_collection(name: object) -> list[str]:
         _rewrite_game_collection_memberships(
             cursor, lambda names: [name for name in names if name.casefold() != key]
         )
+        _follow_new_game_collection(cursor, key, "")
         conn.commit()
     return remaining
 
@@ -4709,11 +6631,15 @@ def set_game_collections(game_id: int, names: Sequence[object]) -> list[str]:
 
 
 # Filter Preset Operations
-FILTER_PRESET_INSTALL_STATES = ("", "installed", "wishlist")
+FILTER_PRESET_OWNERSHIPS = ("", "owned", "wishlist", "unknown")
+FILTER_PRESET_INSTALL_STATES = ("", "installed", "not_installed")
 FILTER_PRESET_MIN_RATINGS = ("", "3.5", "4.0", "4.5")
 FILTER_PRESET_SORT_DIRECTIONS = ("asc", "desc")
 FILTER_PRESET_THREAD_STATES = ("finished", "onhold", "abandoned", "ongoing")
+# `better_source` is the stored token of "Additional source available"; the
+# alias `additional_source` reads as it, so older wLib keeps reading presets.
 FILTER_PRESET_SOURCE_ISSUES = ("better_source", "source_gone", "source_off")
+FILTER_PRESET_SOURCE_ISSUE_ALIASES = {"additional_source": "better_source"}
 FILTER_PRESET_MATCH_MODES = ("all", "any")
 FILTER_PRESET_MAX_OR_GROUPS = 3
 
@@ -4742,7 +6668,17 @@ def _sanitize_filter_group(source: Mapping[str, object]) -> dict[str, object]:
             return []
         return [item for item in cast(list[object], value) if isinstance(item, str)]
 
-    install_state = str(source.get("filterInstallState") or "")
+    raw_install = str(source.get("filterInstallState") or "").strip().lower()
+    raw_ownership = parse_ownership(source.get("filterOwnership"))
+    if raw_install == "wishlist":
+        # Legacy preset: Wishlist used to live in filterInstallState.
+        install_state = ""
+        ownership = raw_ownership or OWNERSHIP_WISHLIST
+    else:
+        install_state = (
+            raw_install if raw_install in FILTER_PRESET_INSTALL_STATES else ""
+        )
+        ownership = raw_ownership
     raw_min_rating = source.get("filterMinRating")
     min_rating = (
         raw_min_rating
@@ -4768,9 +6704,8 @@ def _sanitize_filter_group(source: Mapping[str, object]) -> dict[str, object]:
         "filterStatuses": _archived_filter_statuses(
             string_list(source.get("filterStatuses"))
         ),
-        "filterInstallState": (
-            install_state if install_state in FILTER_PRESET_INSTALL_STATES else ""
-        ),
+        "filterOwnership": ownership,
+        "filterInstallState": install_state,
         "filterMinRating": min_rating,
         "filterThreadStates": [
             state
@@ -4780,7 +6715,11 @@ def _sanitize_filter_group(source: Mapping[str, object]) -> dict[str, object]:
         "filterSourceIssues": [
             issue
             for issue in FILTER_PRESET_SOURCE_ISSUES
-            if issue in string_list(source.get("filterSourceIssues"))
+            if issue
+            in {
+                FILTER_PRESET_SOURCE_ISSUE_ALIASES.get(value, value)
+                for value in string_list(source.get("filterSourceIssues"))
+            }
         ],
         "filterSources": string_list(source.get("filterSources")),
         "filterEngines": string_list(source.get("filterEngines")),
@@ -5116,6 +7055,22 @@ def list_steam_shortcuts(account_id: str) -> list[dict[str, object]]:
         ]
 
 
+def count_steam_shortcuts(account_id: str) -> tuple[int, int]:
+    """Games with a shortcut in Steam now, and how many of them are not marked."""
+    with closing(get_connection()) as conn:
+        row = cast(
+            tuple[int, int | None],
+            conn.execute(
+                """SELECT COUNT(*), SUM(COALESCE(games.steam_shortcut, 0) = 0)
+                FROM steam_shortcuts JOIN games ON games.id = steam_shortcuts.game_id
+                WHERE account_id = ?
+                AND state IN ('linked', 'pending_update', 'pending_removal')""",
+                (account_id,),
+            ).fetchone(),
+        )
+    return row[0], row[1] or 0
+
+
 def put_steam_shortcut(
     account_id: str, game_id: int, app_id: int | None, state: str, art_key: str = ""
 ) -> None:
@@ -5246,6 +7201,233 @@ def delete_download_job(job_id: str) -> bool:
         return cursor.rowcount > 0
 
 
+def _normalize_health_game_ids(values: Sequence[object]) -> list[int]:
+    seen: set[int] = set()
+    cleaned: list[int] = []
+    for raw in values:
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            if raw not in seen:
+                seen.add(raw)
+                cleaned.append(raw)
+    return cleaned
+
+
+def _decode_health_game_ids(raw: object) -> list[int]:
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = cast(object, json.loads(raw))
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return _normalize_health_game_ids(cast(list[object], parsed))
+
+
+def _read_source_health_conn(
+    conn: sqlite3.Connection, *, prune_missing_games: bool
+) -> list[SourceHealthRow]:
+    rows = cast(
+        list[tuple[str, str, str, str, str, str, str, str, str, int]],
+        conn.execute(
+            """
+            SELECT site, operation, state, code, first_failed_at, last_failed_at,
+                   last_success_at, retry_at, game_ids, pending
+            FROM source_health
+            ORDER BY site, operation
+            """
+        ).fetchall(),
+    )
+    existing_ids: set[int] | None = None
+    if prune_missing_games and rows:
+        existing_ids = {
+            int(row[0])
+            for row in cast(
+                list[tuple[int]], conn.execute("SELECT id FROM games").fetchall()
+            )
+        }
+    result: list[SourceHealthRow] = []
+    for (
+        site,
+        operation,
+        state,
+        code,
+        first_failed_at,
+        last_failed_at,
+        last_success_at,
+        retry_at,
+        game_ids_raw,
+        pending_int,
+    ) in rows:
+        game_ids = _decode_health_game_ids(game_ids_raw)
+        if existing_ids is not None:
+            game_ids = [gid for gid in game_ids if gid in existing_ids]
+        result.append(
+            {
+                "site": str(site),
+                "operation": str(operation),
+                "state": str(state),
+                "code": str(code),
+                "first_failed_at": str(first_failed_at),
+                "last_failed_at": str(last_failed_at),
+                "last_success_at": str(last_success_at),
+                "retry_at": str(retry_at),
+                "game_ids": game_ids,
+                "pending": bool(pending_int),
+            }
+        )
+    return result
+
+
+def get_source_health(
+    *,
+    connection: sqlite3.Connection | None = None,
+    prune_missing_games: bool = True,
+) -> list[SourceHealthRow]:
+    """Read all device-local source health rows, dropping deleted game IDs."""
+    if connection is not None:
+        return _read_source_health_conn(
+            connection, prune_missing_games=prune_missing_games
+        )
+    with closing(get_connection()) as conn:
+        return _read_source_health_conn(conn, prune_missing_games=prune_missing_games)
+
+
+def _write_source_health_conn(
+    conn: sqlite3.Connection,
+    outcomes: Sequence[SourceHealthOutcome],
+    *,
+    bulk: bool,
+) -> bool:
+    for outcome in outcomes:
+        site = outcome["site"].strip().lower()
+        operation = outcome["operation"].strip().lower()
+        if not site or not operation:
+            continue
+        state = outcome["state"].strip()
+        now = outcome["at"].strip() or utc_now_iso()
+        if not state:
+            _ = conn.execute(
+                """
+                INSERT INTO source_health (
+                    site, operation, state, code, first_failed_at,
+                    last_failed_at, last_success_at, retry_at, game_ids, pending
+                )
+                VALUES (?, ?, '', '', '', '', ?, '', '[]', 0)
+                ON CONFLICT(site, operation) DO UPDATE SET
+                    state = '',
+                    code = '',
+                    first_failed_at = '',
+                    last_failed_at = '',
+                    last_success_at = excluded.last_success_at,
+                    retry_at = '',
+                    game_ids = '[]',
+                    pending = 0
+                """,
+                (site, operation, now),
+            )
+            continue
+        existing = cast(
+            tuple[str, str, str, str, int] | None,
+            conn.execute(
+                """
+                SELECT state, first_failed_at, last_failed_at, last_success_at, pending
+                FROM source_health
+                WHERE site = ? AND operation = ?
+                """,
+                (site, operation),
+            ).fetchone(),
+        )
+        from core.sources.health import is_new_failure, next_pending
+
+        prev_state = str(existing[0]) if existing else ""
+        prev_first = str(existing[1]) if existing else ""
+        prev_last_failed = str(existing[2]) if existing else ""
+        prev_last_success = str(existing[3]) if existing else ""
+        prev_pending = bool(existing[4]) if existing else False
+        previous_row: dict[str, object] | None = (
+            {
+                "state": prev_state,
+                "last_failed_at": prev_last_failed,
+                "last_success_at": prev_last_success,
+                "pending": prev_pending,
+            }
+            if existing
+            else None
+        )
+        is_new = is_new_failure(prev_state, prev_last_failed, prev_last_success, state)
+        first_failed_at = now if (is_new or not prev_first) else prev_first
+        pending_int = 1 if next_pending(previous_row, state, bulk=bulk) else 0
+        game_ids_json = json.dumps(_normalize_health_game_ids(outcome["game_ids"]))
+        _ = conn.execute(
+            """
+            INSERT INTO source_health (
+                site, operation, state, code, first_failed_at,
+                last_failed_at, last_success_at, retry_at, game_ids, pending
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(site, operation) DO UPDATE SET
+                state = excluded.state,
+                code = excluded.code,
+                first_failed_at = excluded.first_failed_at,
+                last_failed_at = excluded.last_failed_at,
+                last_success_at = excluded.last_success_at,
+                retry_at = excluded.retry_at,
+                game_ids = excluded.game_ids,
+                pending = excluded.pending
+            """,
+            (
+                site,
+                operation,
+                state,
+                outcome["code"].strip(),
+                first_failed_at,
+                now,
+                prev_last_success,
+                outcome["retry_at"].strip(),
+                game_ids_json,
+                pending_int,
+            ),
+        )
+    pending_row = cast(
+        tuple[int] | None,
+        conn.execute(
+            "SELECT 1 FROM source_health WHERE pending != 0 LIMIT 1"
+        ).fetchone(),
+    )
+    return pending_row is not None
+
+
+def write_source_health(
+    outcomes: Sequence[SourceHealthOutcome],
+    *,
+    bulk: bool = True,
+    connection: sqlite3.Connection | None = None,
+) -> bool:
+    """Write the outcomes of one update check in one transaction.
+
+    Returns whether any row in `source_health` is pending after the write.
+    """
+    if connection is not None:
+        return _write_source_health_conn(connection, outcomes, bulk=bulk)
+    with closing(get_connection()) as conn, conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        return _write_source_health_conn(conn, outcomes, bulk=bulk)
+
+
+def mark_source_health_seen(*, connection: sqlite3.Connection | None = None) -> int:
+    """Clear `pending` on every `source_health` row; returns rows updated."""
+    if connection is not None:
+        cursor = connection.execute(
+            "UPDATE source_health SET pending = 0 WHERE pending != 0"
+        )
+        return cursor.rowcount
+    with closing(get_connection()) as conn, conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.execute("UPDATE source_health SET pending = 0 WHERE pending != 0")
+        return cursor.rowcount
+
+
 def repick_latest_for_sites(sites: Collection[str]) -> list[int]:
     """Write again the legacy columns of games with a thread or link on `sites`.
 
@@ -5275,5 +7457,27 @@ def repick_latest_for_sites(sites: Collection[str]) -> list[int]:
     return changed
 
 
-# `core.sources.identity` reads the sites turned off in Settings through this.
-register_reader(lambda: get_setting(SOURCES_OFF_SETTING), lambda: DB_PATH)
+def _read_policy_settings() -> dict[str, object]:
+    """Read shared and device-local provider/network policy settings in one query."""
+    # Never seed the process-wide policy cache from a caller's older settings snapshot.
+    placeholders = ", ".join("?" for _ in ALL_POLICY_SETTINGS)
+    with closing(get_connection()) as conn:
+        try:
+            rows = cast(
+                list[tuple[str, str]],
+                conn.execute(
+                    f"SELECT key, value FROM settings WHERE key IN ({placeholders})",
+                    ALL_POLICY_SETTINGS,
+                ).fetchall(),
+            )
+        except sqlite3.OperationalError as exc:
+            # Before schema initialization there are no stored preferences.
+            if str(exc) == "no such table: settings":
+                return {}
+            raise
+    return {key: value for key, value in rows}
+
+
+# `core.source_choices` reads the effective provider and network policy here.
+register_policy_reader(_read_policy_settings, lambda: DB_PATH)
+register_setting_io(get_setting, modify_setting)

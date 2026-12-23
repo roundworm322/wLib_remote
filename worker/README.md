@@ -387,9 +387,12 @@ owns it:
 - It finishes with no app running, and continues after a worker restart.
 - It retries network errors itself. A link that expired needs the device
   again: the row says so, and *Retry* resolves a new one.
-- Every device lists all of them. Their rows use none of the device's
+- Every device lists the downloads of games in its own library, whichever
+  device started them. Their rows use none of the device's
   download slots, speed limit or pause while a game runs.
 - A finished archive installs with *From NAS*, on the worker.
+- With **Local only** on (Settings → Sources), starting or resuming one asks
+  first, as for a download on the device. One the worker already has goes on.
 
 Files are in `<downloads folder>/wLib downloads/`: archives and partial
 files, private records in `.wlib-jobs/`, and torrents in `torrents/`.
@@ -490,7 +493,8 @@ the same games:
 
 The worker and the apps must speak the same protocol (`PROTOCOL_VERSION`).
 It changes only when what they send each other changes, and a release that
-changes it says so: update the worker with the apps then. Another wLib
+changes it says so: update the worker with the apps then. The last such
+release is 2.0.0. Another wLib
 version is fine otherwise; *Test connection* names it. To update the worker,
 in the folder of `compose.yaml` (`up` alone keeps the image it has):
 

@@ -6,8 +6,8 @@ import threading
 import time
 
 import pytest
+from api_patching import use_remote_hooks
 
-import core.archive_install as ai
 import core.database
 import core.game_files as gf
 from core.database import add_game, get_game, init_db
@@ -16,6 +16,7 @@ from core.remote import moves as remote_moves
 from core.remote import protocol
 from core.remote.connection import WorkerClient
 from core.remote.protocol import WorkerError
+
 from worker import moves as worker_moves
 from worker.common import JobError, WorkerConfig
 from worker.jobs import JobManager
@@ -30,12 +31,10 @@ def setup(tmp_path, monkeypatch):
     init_db()
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
-    monkeypatch.setattr(gf, "remote_move", remote_moves.move_on_worker)
-    monkeypatch.setattr(gf, "remote_move_discard", remote_moves.discard_on_worker)
     monkeypatch.setattr(remote_moves, "POLL_SECONDS", 0.01)
     # App and worker share this process: the app's hook would hand the
     # worker's own trash back to it, which then takes it as already deleting.
-    monkeypatch.setattr(ai, "remote_trash_delete", None)
+    use_remote_hooks(monkeypatch, delete_trash=lambda _trash: False)
 
 
 @pytest.fixture
@@ -357,6 +356,41 @@ def test_app_move_copies_on_the_worker(libs, worker, two_devices, monkeypatch):
     _wait_gone(one / "Game")
     assert gf.list_jobs("move") == [] and gf.list_renames() == []
     assert [p.name for p in two.iterdir() if p.name.startswith(".wlib-move")] == []
+
+
+def test_every_version_of_a_game_moves_on_the_worker(
+    libs, worker, two_devices, monkeypatch
+):
+    one, two = libs
+    _copying(monkeypatch)
+    _configure(_url(worker), [str(one), str(two)])
+    game_id = _game(one / "Game-2.0")
+    _game_folder(one / "Game-1.0")
+    _ = core.database.add_game_launch_target(
+        game_id,
+        "v1.0",
+        str(one / "Game-1.0" / "Game.exe"),
+        version="1.0",
+        install_root=str(one / "Game-1.0"),
+        version_kind="kept",
+    )
+    totals, copied = [], []
+    outcome = gf.run_move_job(
+        gf.MoveJob(game_id, str(two)),
+        threading.Event(),
+        copied.append,
+        totals.append,
+        _hooks(),
+        _ctx(libs),
+    )
+    assert outcome.status == "moved", outcome
+    assert sorted(p.name for p in two.iterdir() if p.name[0] != ".") == [
+        "Game-1.0",
+        "Game-2.0",
+    ]
+    # The worker reports each folder's size; the total grows, never restarts.
+    assert totals == sorted(totals)
+    assert totals[-1] == sum(copied) == 2 * 50002
 
 
 def test_app_move_renames_on_the_worker(libs, worker, two_devices):

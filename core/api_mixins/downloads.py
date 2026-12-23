@@ -18,13 +18,30 @@ from core.downloads.queue import BROWSER_KIND, READY, QueueError, QueueJob
 _NOT_FOUND = "The download was not found"
 
 
-def _is_wishlisted(game: dict[str, object] | None) -> bool:
-    return game is not None and not str(game.get("exe_path") or "").strip()
+def _is_uninstalled(game: dict[str, object] | None) -> bool:
+    return game is not None and not database.is_game_installed(game)
 
 
 def _save_wishlist_download_version(job: QueueJob) -> None:
-    if job.version.strip() and _is_wishlisted(database.get_game(job.game_id)):
+    if job.version.strip() and _is_uninstalled(database.get_game(job.game_id)):
         _ = database.update_game(job.game_id, {"latest_version": job.version})
+
+
+def _network_gate(
+    action: str, allow_network_once: object, site: str = ""
+) -> tuple[dict[str, object] | None, bool]:
+    """Check an explicit download action against the device's network policy.
+
+    Returns `(blocked_payload, permit)`. `permit` is True only for a confirmed
+    one-time operation under Local only; it never enables a disabled provider.
+    """
+    from core.network_policy import require_explicit_network_action
+    from core.source_choices import local_only
+
+    blocked = require_explicit_network_action(
+        action=action, site=site, allow_network_once=allow_network_once
+    )
+    return blocked, blocked is None and allow_network_once is True and local_only()
 
 
 class DownloadsMixin(ApiBase):
@@ -55,7 +72,13 @@ class DownloadsMixin(ApiBase):
         self, options: Mapping[str, object] | None = None
     ) -> dict[str, object]:
         """Recompute the install path without touching the filesystem."""
-        from core.archive_install import build_destination
+        from core.archive_install import (
+            ArchiveInstallError,
+            build_destination,
+            can_keep_old_version,
+            preview_update_mismatched_mods,
+            version_destination,
+        )
         from core.database import DEFAULT_LIBRARY_FOLDER_PATTERN, get_setting
 
         payload = dict(options or {})
@@ -67,8 +90,8 @@ class DownloadsMixin(ApiBase):
         )
         engine = str(payload.get("engine") or "").strip()
         title = str(payload.get("title") or "").strip()
-        return {
-            "destination": build_destination(
+        destination = (
+            build_destination(
                 folder,
                 pattern,
                 str(payload.get("creator") or ""),
@@ -77,14 +100,81 @@ class DownloadsMixin(ApiBase):
                 engine,
             )
             if folder.strip() and title
-            else "",
+            else ""
+        )
+        if payload.get("mode") == "version":
+            game_id = self._coerce_db_id(payload.get("game_id"))
+            name = payload.get("version_name")
+            if (
+                destination
+                and game_id is not None
+                and isinstance(name, str)
+                and name.strip()
+            ):
+                try:
+                    destination = version_destination(
+                        destination,
+                        game_id,
+                        name,
+                        folder,
+                        pattern,
+                        str(payload.get("creator") or ""),
+                        title,
+                        engine,
+                    )
+                except (ArchiveInstallError, OSError) as exc:
+                    return {
+                        "success": False,
+                        "error": str(exc),
+                        "destination": "",
+                        "engine_pending": False,
+                    }
+            else:
+                destination = ""
+            return {
+                "destination": destination,
+                "engine_pending": False,
+                "can_keep_old_version": False,
+                "mismatched_mods": [],
+            }
+        game_id = self._coerce_db_id(payload.get("game_id"))
+        target_id_raw = payload.get("target_id")
+        target_id: int | None = None
+        if target_id_raw is not None and target_id_raw != "":
+            try:
+                target_id = int(str(target_id_raw))
+            except ValueError:
+                target_id = None
+        old_folder = str(payload.get("old_folder") or "").strip()
+        result: dict[str, object] = {
+            "destination": destination,
             "engine_pending": "{engine}" in pattern and not engine,
         }
+        if "old_folder" in payload:
+            result["can_keep_old_version"] = can_keep_old_version(
+                target_id, old_folder, destination
+            )
+        if "old_folder" in payload or payload.get("mode") == "update":
+            result["mismatched_mods"] = preview_update_mismatched_mods(
+                game_id, target_id, str(payload.get("version") or "")
+            )
+        return result
 
     def get_update_download_links(
-        self, game_id: int, site: str = ""
+        self, game_id: int, site: object = "", allow_network_once: object = False
     ) -> dict[str, object]:
-        return self._update_downloads.get_links(game_id, site)
+        from core.network_policy import explicit_network_scope
+
+        wanted = site if isinstance(site, str) else ""
+        blocked, permit = _network_gate(
+            "download link check", allow_network_once, wanted
+        )
+        if blocked is not None:
+            return blocked
+        if permit:
+            with explicit_network_scope():
+                return self._update_downloads.get_links(game_id, wanted)
+        return self._update_downloads.get_links(game_id, wanted)
 
     def close_update_download_links(self, game_id: int) -> dict[str, object]:
         self._update_downloads.clear(game_id)
@@ -96,6 +186,7 @@ class DownloadsMixin(ApiBase):
         link_id: str,
         replaces: object = None,
         on_nas: object = None,
+        allow_network_once: object = False,
     ) -> dict[str, object]:
         """Add the chosen mirror to the download queue (`replaces`: a failed job's id).
 
@@ -107,10 +198,13 @@ class DownloadsMixin(ApiBase):
                 "success": False,
                 "error": "Close the game before downloading an update",
             }
+        blocked, permit = _network_gate("download", allow_network_once)
+        if blocked is not None:
+            return blocked
         replaced = replaces if isinstance(replaces, str) and replaces else None
         try:
             job = self._update_downloads.start(
-                game_id, link_id, replaced, on_nas=on_nas
+                game_id, link_id, replaced, on_nas=on_nas, allow_network_once=permit
             )
         except (DownloadError, QueueError) as exc:
             return {"success": False, "error": str(exc)}
@@ -123,6 +217,7 @@ class DownloadsMixin(ApiBase):
         link_id: object,
         replaces: object = None,
         on_nas: object = None,
+        allow_network_once: object = False,
     ) -> dict[str, object]:
         """Add a mirror of a mod build to the queue (Mods tab, "Get mod from thread").
 
@@ -134,6 +229,9 @@ class DownloadsMixin(ApiBase):
         wanted = self._coerce_db_id(game_id)
         if wanted is None or not isinstance(link_id, str):
             return {"success": False, "error": "Choose a game and a download link"}
+        blocked, permit = _network_gate("mod download", allow_network_once)
+        if blocked is not None:
+            return blocked
         replaced = replaces if isinstance(replaces, str) and replaces else None
         there = self._mods_on_nas(wanted)
         if on_nas is True and not there:
@@ -143,7 +241,12 @@ class DownloadsMixin(ApiBase):
             }
         try:
             job = self._update_downloads.start(
-                wanted, link_id, replaced, mod=True, on_nas=on_nas if there else False
+                wanted,
+                link_id,
+                replaced,
+                mod=True,
+                on_nas=on_nas if there else False,
+                allow_network_once=permit,
             )
         except (DownloadError, QueueError) as exc:
             return {"success": False, "error": str(exc)}
@@ -181,16 +284,19 @@ class DownloadsMixin(ApiBase):
         from core.downloads.torrents import supervisor
 
         status = self._download_queue.status(include_history is True)
-        wishlisted: dict[int, bool] = {}
+        uninstalled: dict[int, bool] = {}
         for job in cast(list[dict[str, object]], status["jobs"]):
             game_id = cast(int, job["game_id"])
-            if game_id not in wishlisted:
-                wishlisted[game_id] = _is_wishlisted(database.get_game(game_id))
-            job["game_wishlisted"] = wishlisted[game_id]
+            if game_id not in uninstalled:
+                uninstalled[game_id] = _is_uninstalled(database.get_game(game_id))
+            job["game_wishlisted"] = uninstalled[game_id]
         seeding = [
             job
             for job in supervisor.status()
-            if job.get("stage") == "done" and job.get("seed_state") == "seeding"
+            if job.get("stage") == "done"
+            and job.get("seed_state") == "seeding"
+            # Local only stops sharing: a suspended torrent is not seeding.
+            and job.get("seed_suspended") is not True
         ]
         seeding.extend(self._nas_downloads.seeding())
         return {"success": True, **status, "seeding": seeding}
@@ -203,14 +309,21 @@ class DownloadsMixin(ApiBase):
         self._download_queue.reorder(cast(list[str], job_ids))
         return {"success": True}
 
-    def start_download_now(self, job_id: object = None) -> dict[str, object]:
+    def start_download_now(
+        self, job_id: object = None, allow_network_once: object = False
+    ) -> dict[str, object]:
         from core.downloads.queue import QueueError
 
         wanted = self._queue_job_id(job_id)
         if wanted is None:
             return {"success": False, "error": _NOT_FOUND}
+        blocked, permit = _network_gate(
+            "download", allow_network_once, self._download_queue.job_site(wanted)
+        )
+        if blocked is not None:
+            return blocked
         try:
-            outcome = self._download_queue.start_now(wanted)
+            outcome = self._download_queue.start_now(wanted, allow_network_once=permit)
         except QueueError as exc:
             return {"success": False, "error": str(exc)}
         return {"success": True, "outcome": outcome}
@@ -223,25 +336,49 @@ class DownloadsMixin(ApiBase):
             return {"success": False, "error": "This download cannot be paused"}
         return {"success": True}
 
-    def resume_download(self, job_id: object = None) -> dict[str, object]:
+    def resume_download(
+        self, job_id: object = None, allow_network_once: object = False
+    ) -> dict[str, object]:
         wanted = self._queue_job_id(job_id)
         if wanted is None:
             return {"success": False, "error": _NOT_FOUND}
-        if not self._download_queue.resume(wanted):
+        blocked, permit = _network_gate(
+            "download", allow_network_once, self._download_queue.job_site(wanted)
+        )
+        if blocked is not None:
+            return blocked
+        if not self._download_queue.resume(wanted, allow_network_once=permit):
             return {"success": False, "error": "This download is not paused"}
         return {"success": True}
 
     def pause_all_downloads(self) -> dict[str, object]:
         return {"success": True, "count": self._download_queue.pause_all()}
 
-    def resume_all_downloads(self) -> dict[str, object]:
-        return {"success": True, "count": self._download_queue.resume_all()}
+    def resume_all_downloads(
+        self, allow_network_once: object = False
+    ) -> dict[str, object]:
+        blocked, permit = _network_gate(
+            "resume of all paused downloads", allow_network_once
+        )
+        if blocked is not None:
+            return blocked
+        return {
+            "success": True,
+            "count": self._download_queue.resume_all(allow_network_once=permit),
+        }
 
-    def retry_download(self, job_id: object = None) -> dict[str, object]:
+    def retry_download(
+        self, job_id: object = None, allow_network_once: object = False
+    ) -> dict[str, object]:
         wanted = self._queue_job_id(job_id)
         if wanted is None:
             return {"success": False, "error": _NOT_FOUND}
-        if not self._download_queue.retry(wanted):
+        blocked, permit = _network_gate(
+            "download retry", allow_network_once, self._download_queue.job_site(wanted)
+        )
+        if blocked is not None:
+            return blocked
+        if not self._download_queue.retry(wanted, allow_network_once=permit):
             return {"success": False, "error": "This download has not failed"}
         return {"success": True}
 
@@ -464,25 +601,36 @@ class DownloadsMixin(ApiBase):
         return {"success": True}
 
     def find_rpdl_torrents(
-        self, game_id: object = None, version: object = None, refresh: object = None
+        self,
+        game_id: object = None,
+        version: object = None,
+        refresh: object = None,
+        allow_network_once: object = False,
     ) -> dict[str, object]:
         """Search RPDL for a game and score the results; works without an account."""
+        from contextlib import nullcontext
+
         from core.downloads import accounts, rpdl_match
         from core.downloads.hosts import rpdl
         from core.downloads.transfer import DownloadError
+        from core.network_policy import explicit_network_scope
 
         coerced_id = self._coerce_db_id(game_id)
         game = database.get_game(coerced_id) if coerced_id is not None else None
         if not game:
             return {"success": False, "error": "Game not found"}
+        blocked, permit = _network_gate("RPDL search", allow_network_once)
+        if blocked is not None:
+            return blocked
         wanted = refresh is True
         try:
-            found = rpdl_match.find(
-                lambda query: rpdl.search(query, refresh=wanted),
-                str(game.get("title") or ""),
-                str(game.get("developer") or ""),
-                version if isinstance(version, str) else None,
-            )
+            with explicit_network_scope() if permit else nullcontext():
+                found = rpdl_match.find(
+                    lambda query: rpdl.search(query, refresh=wanted),
+                    str(game.get("title") or ""),
+                    str(game.get("developer") or ""),
+                    version if isinstance(version, str) else None,
+                )
         except rpdl.RpdlError as exc:
             return {"success": False, "error": str(exc), "error_code": exc.kind}
         except DownloadError as exc:
@@ -497,6 +645,7 @@ class DownloadsMixin(ApiBase):
         version: object = None,
         replaces: object = None,
         on_nas: object = None,
+        allow_network_once: object = False,
     ) -> dict[str, object]:
         """Add an RPDL torrent to the download queue (`replaces`: a failed job's id)."""
         from core.downloads import credentials
@@ -530,6 +679,9 @@ class DownloadsMixin(ApiBase):
                 "error": rpdl.SIGN_IN_MESSAGE,
                 "error_code": rpdl.KIND_SIGN_IN,
             }
+        blocked, permit = _network_gate("torrent download", allow_network_once)
+        if blocked is not None:
+            return blocked
         wanted_id = torrent_id
 
         def fetch() -> bytes:
@@ -548,6 +700,7 @@ class DownloadsMixin(ApiBase):
                 {"rpdl_id": wanted_id, **({"engine": "torrent"} if nas else {})},
                 TorrentContext(fetch),
                 replaces=replaces if isinstance(replaces, str) and replaces else None,
+                allow_network_once=permit,
             )
         except QueueError as exc:
             return {"success": False, "error": str(exc)}
@@ -560,6 +713,7 @@ class DownloadsMixin(ApiBase):
         kind: str,
         export: Callable[[bytes], dict[str, object]],
         folder: str = "",
+        allow_network_once: object = False,
     ) -> dict[str, object]:
         """Shared sign-in check, checked fetch and error mapping for the RPDL exports.
 
@@ -570,6 +724,10 @@ class DownloadsMixin(ApiBase):
         from core.downloads import credentials
         from core.downloads.hosts import rpdl
         from core.downloads.transfer import DownloadError
+
+        from contextlib import nullcontext
+
+        from core.network_policy import explicit_network_scope
 
         log = logging.getLogger("wlib.torrent_export")
         if (
@@ -587,8 +745,12 @@ class DownloadsMixin(ApiBase):
                 "error": rpdl.SIGN_IN_MESSAGE,
                 "error_code": rpdl.KIND_SIGN_IN,
             }
+        blocked, permit = _network_gate("RPDL torrent fetch", allow_network_once)
+        if blocked is not None:
+            return blocked
         try:
-            data = self._fetch_checked_rpdl_torrent(torrent_id)
+            with explicit_network_scope() if permit else nullcontext():
+                data = self._fetch_checked_rpdl_torrent(torrent_id)
             result = export(data)
         except rpdl.RpdlError as exc:
             log.info("RPDL torrent %s %s failed: %s", torrent_id, kind, exc.kind)
@@ -625,7 +787,10 @@ class DownloadsMixin(ApiBase):
         return {"success": True, "path": write_torrent(folder, name, data)}
 
     def save_rpdl_torrent(
-        self, torrent_id: object = None, folder: object = None
+        self,
+        torrent_id: object = None,
+        folder: object = None,
+        allow_network_once: object = False,
     ) -> dict[str, object]:
         """Write the chosen RPDL torrent's `.torrent` file into a folder the user picked."""
         if (
@@ -640,9 +805,12 @@ class DownloadsMixin(ApiBase):
             "save",
             lambda data: self._write_rpdl_torrent(folder, wanted, data),
             folder,
+            allow_network_once,
         )
 
-    def get_rpdl_magnet(self, torrent_id: object = None) -> dict[str, object]:
+    def get_rpdl_magnet(
+        self, torrent_id: object = None, allow_network_once: object = False
+    ) -> dict[str, object]:
         """A magnet link for the chosen RPDL torrent. It holds the passkey: never log it."""
         from core.downloads.torrent_export import magnet_link
 
@@ -650,10 +818,11 @@ class DownloadsMixin(ApiBase):
             torrent_id,
             "magnet",
             lambda data: {"success": True, "magnet": magnet_link(data)},
+            allow_network_once=allow_network_once,
         )
 
     def send_rpdl_torrent_to_watch_folder(
-        self, torrent_id: object = None
+        self, torrent_id: object = None, allow_network_once: object = False
     ) -> dict[str, object]:
         """Write the `.torrent` file into the watch folder. Never starts an in-app download."""
         from core.downloads import torrent_settings
@@ -674,6 +843,7 @@ class DownloadsMixin(ApiBase):
             "send",
             lambda data: self._write_rpdl_torrent(folder, wanted, data),
             folder,
+            allow_network_once,
         )
         if result.get("success"):
             result["folder"] = folder
@@ -713,7 +883,7 @@ class DownloadsMixin(ApiBase):
     def open_update_download_in_browser(
         self, game_id: object, link_id: object, replaces: object = None
     ) -> dict[str, object]:
-        """Open the mirror in the browser; a wishlisted game also gets a browser row.
+        """Open the mirror in the browser; an uninstalled game also gets a browser row.
 
         `replaces` is the id of the download that "Choose another" started from.
         """
@@ -901,8 +1071,11 @@ class DownloadsMixin(ApiBase):
             archive_format,
             archive_stem,
             build_destination,
+            can_keep_old_version,
             can_remove_old_folder,
             detect_archive_tool,
+            old_install_root,
+            preview_update_mismatched_mods,
         )
         from core.database import DEFAULT_LIBRARY_FOLDER_PATTERN, get_setting
         from core.game_scan import guess_title_and_version
@@ -1001,7 +1174,13 @@ class DownloadsMixin(ApiBase):
                 archive_stem(archive_path)
             )
 
-        from core.database import get_library_folders, list_game_launch_targets
+        from core.database import (
+            get_library_folders,
+            get_previous_versions_keep,
+            is_version_launch_target,
+            list_game_launch_targets,
+        )
+        from core.game_files import plan_kept_versions_to_prune
         from core.game_saves import is_within
 
         folders, default = get_library_folders()
@@ -1018,6 +1197,7 @@ class DownloadsMixin(ApiBase):
         old_folder = ""
         old_exe = ""
         old_title = old_version = ""
+        old_game: dict[str, object] = {}
         if game_id is not None:
             from core.database import get_all_games
 
@@ -1027,12 +1207,16 @@ class DownloadsMixin(ApiBase):
                         continue
                 except (TypeError, ValueError):
                     continue
+                old_game = game
                 old_exe = str(game.get("exe_path") or "").strip()
                 if old_exe:
                     old_exe = os.path.abspath(os.path.expanduser(old_exe))
                 if not title.strip():
                     title = str(game.get("title") or "")
-                latest = str(game.get("latest_version") or "").strip()
+                from core.sources.tracking import effective_game
+
+                tracked = effective_game(int(game_id))
+                latest = str((tracked or game).get("latest_version") or "").strip()
                 if latest:
                     version = latest
                 creator = str(game.get("developer") or "")
@@ -1041,7 +1225,15 @@ class DownloadsMixin(ApiBase):
                 old_version = str(game.get("version") or "")
                 break
             if old_exe:
-                old_folder = os.path.dirname(os.path.abspath(old_exe))
+                old_folder = old_install_root(
+                    old_exe,
+                    old_game,
+                    folders,
+                    pattern,
+                    [(creator, title)],
+                    engine,
+                    game_id,
+                )
 
         targets = list_game_launch_targets(game_id) if game_id is not None else []
         if target_id is not None:
@@ -1050,6 +1242,11 @@ class DownloadsMixin(ApiBase):
                 return {
                     "success": False,
                     "error": "The launch target does not belong to this game.",
+                }
+            if is_version_launch_target(chosen):
+                return {
+                    "success": False,
+                    "error": "Version targets cannot be replaced by an update.",
                 }
             old_exe = os.path.abspath(os.path.expanduser(str(chosen["exe_path"])))
             old_folder = os.path.dirname(old_exe)
@@ -1149,6 +1346,15 @@ class DownloadsMixin(ApiBase):
                 engine,
                 str(get_setting_fn("downloads_folder") or ""),
             )
+        can_keep = can_keep_old_version(target_id, old_folder, destination)
+        mismatched_mods = preview_update_mismatched_mods(
+            int(game_id) if game_id is not None else None, target_id, version
+        )
+        prune_versions = (
+            plan_kept_versions_to_prune(targets, get_previous_versions_keep(), adding=1)
+            if game_id is not None and target_id is None
+            else []
+        )
         return {
             "success": True,
             "source_kind": "folder" if folder_source else "archive",
@@ -1177,6 +1383,9 @@ class DownloadsMixin(ApiBase):
             "own_targets_inside": own_inside,
             "removable": guard.get("removable", False),
             "remove_reason": guard.get("reason", ""),
+            "can_keep_old_version": can_keep,
+            "prune_versions": prune_versions,
+            "mismatched_mods": mismatched_mods,
         }
 
     def release_download_archive(self, path: str) -> dict[str, object]:
@@ -1409,6 +1618,15 @@ class DownloadsMixin(ApiBase):
         source_kind = (
             "folder" if str(payload.get("source_kind") or "") == "folder" else "archive"
         )
+        mode = payload.get("mode")
+        version_name = payload.get("version_name", "")
+        expected_destination = payload.get("expected_destination", "")
+        if not isinstance(expected_destination, str):
+            return {"success": False, "error": "Invalid destination preview."}
+        if (mode is not None and not isinstance(mode, str)) or not isinstance(
+            version_name, str
+        ):
+            return {"success": False, "error": "Invalid install mode or version name."}
         raw_password = payload.get("archive_password")
         archive_password = (
             raw_password
@@ -1426,9 +1644,8 @@ class DownloadsMixin(ApiBase):
         game_id_raw = payload.get("game_id", payload.get("gameId"))
         game_id: int | None = None
         if game_id_raw not in (None, ""):
-            try:
-                game_id = int(str(game_id_raw))
-            except (TypeError, ValueError):
+            game_id = self._coerce_db_id(game_id_raw)
+            if game_id is None:
                 return {"success": False, "error": "Invalid game id."}
 
         if game_id is not None and game_id in self.get_running_games():
@@ -1444,9 +1661,25 @@ class DownloadsMixin(ApiBase):
         # Share normal-add validation without changing the bridge's API surface.
         from core.api_mixins.library import (
             _SiteLinkError,  # pyright: ignore[reportPrivateUsage]
+            _checked_collections,  # pyright: ignore[reportPrivateUsage]
             _existing_site_links,  # pyright: ignore[reportPrivateUsage]
             _manual_site_links,  # pyright: ignore[reportPrivateUsage]
         )
+
+        from core.personal_bookmarks import (
+            PersonalBookmark,
+            PersonalBookmarkError,
+            validate_personal_bookmarks,
+        )
+
+        validated_bookmarks: list[PersonalBookmark] | None = None
+        if game_id is None and payload.get("personal_bookmarks") is not None:
+            try:
+                validated_bookmarks = validate_personal_bookmarks(
+                    payload.get("personal_bookmarks")
+                )
+            except PersonalBookmarkError as exc:
+                return {"success": False, "error": str(exc), "error_code": exc.code}
 
         f95_url = normalize_thread_url(
             str(payload.get("f95_url") or payload.get("url") or "")
@@ -1496,6 +1729,22 @@ class DownloadsMixin(ApiBase):
                 "game_id": existing["id"],
             }
         lc_dismissed = str(payload.get("lc_dismissed") or "")
+        # A draft choice belongs only to a new game. Never overwrite the
+        # ownership of an existing target with the draft's default.
+        raw_ownership = payload.get("ownership") if game_id is None else None
+        ownership = database.parse_ownership(raw_ownership)
+        if raw_ownership is not None and not ownership:
+            return {
+                "success": False,
+                "error": "Ownership must be owned, wishlist, or unknown",
+                "error_code": "invalid_ownership",
+            }
+        # The same goes for the collections of an existing game.
+        collections, problem = _checked_collections(
+            payload.get("collections") if game_id is None else None
+        )
+        if problem:
+            return problem
 
         title = str(payload.get("title") or "").strip()
         version = str(payload.get("version") or "").strip()
@@ -1533,6 +1782,12 @@ class DownloadsMixin(ApiBase):
         remove_old = (
             remove_old_raw is True or str(remove_old_raw).strip().lower() == "true"
         )
+        old_version_raw = payload.get("old_version", payload.get("oldVersion"))
+        old_version_choice: str | None = (
+            str(old_version_raw).strip()
+            if old_version_raw is not None and str(old_version_raw).strip() != ""
+            else None
+        )
         delete_raw = payload.get("delete_archive", payload.get("deleteArchive", False))
         delete_archive = (
             delete_raw is True or str(delete_raw).strip().lower() == "true"
@@ -1544,7 +1799,8 @@ class DownloadsMixin(ApiBase):
 
             guessed_title, guessed_version = _guess(archive_stem(archive_path))
             title = title or guessed_title
-            version = version or guessed_version
+            if mode != "version":
+                version = version or guessed_version
 
         # One install at a time: each install starts by deleting leftover
         # .wlib-staging-* folders, which would include a running install's.
@@ -1599,6 +1855,9 @@ class DownloadsMixin(ApiBase):
             "f95_url": f95_url,
             "lc_url": lc_url,
             "incoming_links": [dict(link) for link in incoming_links],
+            "adding_version": mode == "version",
+            "personal_bookmarks": validated_bookmarks,
+            "dropped_cover_stage": payload.get("dropped_cover_stage"),
             "thread_completed": payload.get("thread_completed"),
             "thread_onhold": payload.get("thread_onhold"),
             "thread_abandoned": payload.get("thread_abandoned"),
@@ -1617,6 +1876,8 @@ class DownloadsMixin(ApiBase):
                 tags=self._normalize_tags_csv(payload.get("tags")),
                 rating=str(payload.get("rating") or ""),
                 lc_url=lc_url,
+                ownership=ownership,
+                collections=collections,
                 lc_dismissed=lc_dismissed
                 if lc_dismissed.isascii() and lc_dismissed.isdigit()
                 else "",
@@ -1625,7 +1886,11 @@ class DownloadsMixin(ApiBase):
                 else [],
                 game_id=game_id,
                 target_id=target_id,
+                mode=mode,
+                version_name=version_name,
+                expected_destination=expected_destination,
                 remove_old=remove_old,
+                old_version=old_version_choice,
                 delete_archive=delete_archive,
                 progress_cb=_on_stage,
                 bytes_cb=_on_bytes,
@@ -1692,6 +1957,9 @@ class DownloadsMixin(ApiBase):
         resume.start()  # When the NAS still has to remove the old version.
         response: dict[str, object] = {"success": True, **result}
         if isinstance(installed_id, int):
+            warning = self._save_dropped_cover(installed_id, after)
+            if warning:
+                response["cover_error"] = warning
             # The installed (or new) game; a new game joins the list by id.
             response["changed_game_ids"] = [installed_id]
         return response

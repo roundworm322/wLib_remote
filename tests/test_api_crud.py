@@ -4,6 +4,7 @@ import pytest
 
 from core.api import Api
 from core.database import add_game, get_all_games, init_db, update_setting
+from core.sources.evidence_storage import FieldOrigin
 from api_patching import patch_api_name
 
 
@@ -289,7 +290,7 @@ def test_saves_api_rejects_unknown_game_and_bad_backup_names(saves_api, tmp_path
 
 def test_saves_api_override_backup_import_restore_flow(saves_api, tmp_path):
     api, root = saves_api
-    game_id = _saves_game(tmp_path)
+    game_id = _saves_game(tmp_path, version="0.9")
     saves = tmp_path / "my-saves"
     _write_save(saves / "1.save", "one")
     _write_save(saves / "2.save", "two-old")
@@ -318,6 +319,10 @@ def test_saves_api_override_backup_import_restore_flow(saves_api, tmp_path):
 
     restored = api.restore_game_saves_backup(game_id, first["backup"])
     assert restored["success"] is True
+    # Newest first, each with its reason and the game version at that time.
+    assert [
+        (b["kind"], b.get("version")) for b in api.get_game_saves(game_id)["backups"]
+    ] == [("restore", "0.9"), ("import", "0.9"), ("manual", "0.9")]
     assert (saves / "2.save").read_text() == "two-old"
     assert (saves / "3.save").read_text() == "three"  # merge keeps other files
 
@@ -456,12 +461,34 @@ def test_additional_target_uses_stored_display_server(monkeypatch):
     assert captured == [("/extra.exe", "x11"), ("/extra.exe", "wayland")]
 
 
+def test_failed_settings_save_keeps_the_raw_cause_in_the_log(monkeypatch, capsys):
+    import sqlite3
+
+    from core import database
+
+    def locked(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    api = Api()
+    monkeypatch.setattr(database, "update_settings", locked)
+    result = api.save_settings({"urm_rpa_path": ""})
+    assert result == {"success": False, "error": "database is locked"}
+    assert "OperationalError: database is locked" in capsys.readouterr().out
+
+
 def test_sandbox_bulk_api_and_custom_path_validation():
     api = Api()
-    add_game("One", "/one")
-    assert api.set_sandbox_for_all_games(True) == {"success": True, "changed": 1}
+    one = add_game("One", "/one")
+    assert api.set_sandbox_for_all_games(True) == {
+        "success": True,
+        "changed": 1,
+        "undo_ids": [one],
+    }
     assert api.set_sandbox_for_all_games(True)["changed"] == 0
     assert not api.set_sandbox_for_all_games("yes")["success"]
+    assert api.set_sandbox_for_games([one], False) == {"success": True, "changed": 1}
+    for bad in (("1", False), ([one], "no"), (["x"], False), (None, True)):
+        assert not api.set_sandbox_for_games(*bad)["success"]
     assert api.save_settings({"sandboxie_custom_path": r"C:\Sandboxie\Start.exe"})[
         "success"
     ]
@@ -786,6 +813,40 @@ def test_gamescope_status_install_hint(monkeypatch):
         "package_manager": "",
         "nixos": False,
     }
+
+
+def test_performance_tool_hints_cover_only_missing_tools(monkeypatch):
+    import core.host_platform as host_platform
+
+    installed = {"dnf"}
+    calls: list[str] = []
+    patch_api_name(monkeypatch, "is_windows", lambda: False)
+    patch_api_name(
+        monkeypatch,
+        "host_which",
+        lambda name: calls.append(name) or (name if name in installed else None),
+    )
+    monkeypatch.setattr(host_platform, "host_system_layout", lambda: (False, {}))
+    api = Api()
+    hints = api.get_performance_tool_hints()
+    assert hints == {
+        tool: {
+            "command": f"sudo dnf install {tool}",
+            "package_manager": "dnf",
+            "nixos": False,
+        }
+        for tool in ("gamemode", "mangohud")
+    }
+    # Each package manager is looked up once for both tools.
+    assert calls.count("dnf") == 1
+    installed.add("gamemoderun")
+    api.get_performance_tools(True)
+    assert list(api.get_performance_tool_hints()) == ["mangohud"]
+    installed.add("mangohud")
+    api.get_performance_tools(True)
+    assert api.get_performance_tool_hints() == {}
+    patch_api_name(monkeypatch, "is_windows", lambda: True)
+    assert Api().get_performance_tool_hints() == {}
 
 
 def test_performance_overrides_passed_to_launcher(monkeypatch):
@@ -1153,6 +1214,16 @@ def test_game_ratings_report_their_source_and_preserve_user_ratings():
     )
     database.update_game(game_id, {"rating": "4.5/5", "rating_count": 120})
     api = Api()
+    # Without a recorded origin, an equal value names no site.
+    assert api.get_games()[0]["rating_site"] == ""
+    database.record_field_origins(
+        game_id,
+        {
+            "rating": FieldOrigin(
+                "rating", "dlsite", "RJ01", "catalog", "", "automatic", "4.5/5"
+            )
+        },
+    )
     assert api.get_games()[0]["rating_site"] == "dlsite"
     assert api.update_game(game_id, {"rating": "2.5/5"})["success"]
     assert api.get_games()[0]["rating_site"] == ""
@@ -1200,7 +1271,7 @@ def test_hand_entered_site_links_route_threads_and_validate_atomically():
     assert database.get_game_links(game_id) == []
 
 
-def test_rating_site_skips_a_source_whose_rating_differs():
+def test_rating_site_follows_the_applied_origin_not_provider_order():
     from core import database
 
     f95 = "https://f95zone.to/threads/100/"
@@ -1225,6 +1296,14 @@ def test_rating_site_skips_a_source_whose_rating_differs():
         game_id, "dlsite", "RJ01", "own", field_values={"rating": "4.5/5"}
     )
     database.update_game(game_id, {"rating": "4.5/5"})
+    database.record_field_origins(
+        game_id,
+        {
+            "rating": FieldOrigin(
+                "rating", "dlsite", "RJ01", "catalog", "", "automatic", "4.5/5"
+            )
+        },
+    )
     assert Api().get_games()[0]["rating_site"] == "dlsite"
 
 
@@ -1258,7 +1337,7 @@ def test_lc_add_is_not_a_duplicate_of_another_f95_thread_with_its_link(monkeypat
     assert len(get_all_games()) == 2
 
 
-def test_hand_entered_link_keeps_the_catalog_links_of_an_lc_add(monkeypatch):
+def test_lc_add_saves_hand_entered_links_and_derives_catalog_links(monkeypatch):
     from core import database, game_lookup
 
     lc = "https://lewdcorner.com/threads/300/"
@@ -1278,4 +1357,85 @@ def test_hand_entered_link_keeps_the_catalog_links_of_an_lc_add(monkeypatch):
     made = Api().add_game("LC game", "", lc_url=lc, links=[vndb], fetch_metadata=False)
     assert made["success"], made
     stored = {link["source"] for link in database.get_game_links(made["id"])}
-    assert stored == {"vndb", "dlsite"}
+    assert stored == {"vndb"}
+
+
+def test_launch_target_version_marking_root_detection_and_unmarking(tmp_path):
+    """Manual version marking detects the install root, keeps kind on edit, unmarks cleanly, and touches no files."""
+    import json
+    import os
+    from core.database import update_setting
+
+    lib_root = tmp_path / "Library"
+    v09_dir = lib_root / "Dev" / "Story" / "0.9"
+    v07_root = lib_root / "Dev" / "Story" / "0.7"
+    v07_bin = v07_root / "bin"
+    v09_dir.mkdir(parents=True)
+    v07_bin.mkdir(parents=True)
+    v09_exe = v09_dir / "Game.sh"
+    v07_exe = v07_bin / "Game.sh"
+    v09_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    v07_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    update_setting("library_folder", str(lib_root))
+    update_setting("library_folders", json.dumps([str(lib_root)]))
+    update_setting("library_folder_pattern", "{creator}/{title}/{version}")
+
+    api = Api()
+    game_id = add_game("Story", str(v09_exe), developer="Dev", version="0.9")
+    assert game_id is not None
+
+    # Preview root detection before saving matches pattern root, not bin/ subfolder.
+    preview = api.detect_launch_target_root(game_id, str(v07_exe), "0.7")
+    assert preview["success"] is True
+    assert os.path.normpath(str(preview["install_root"])) == os.path.normpath(
+        str(v07_root)
+    )
+    assert preview["root_source"] == "pattern"
+
+    # Creating a target with version promotes it to kind 'installed' and detects root.
+    created = api.create_launch_target(game_id, "", str(v07_exe), version="0.7")
+    assert created["success"] is True
+    target = created["target"]
+    assert target["label"] == "v0.7"
+    assert target["version"] == "0.7"
+    assert target["version_kind"] == "installed"
+    assert os.path.normpath(target["install_root"]) == os.path.normpath(str(v07_root))
+
+    # Unmarking with not_a_version clears version, kind, and install_root without moving files.
+    unmarked = api.update_launch_target(target["id"], {"not_a_version": True})
+    assert unmarked["success"] is True
+    assert unmarked["target"]["version"] == ""
+    assert unmarked["target"]["version_kind"] == ""
+    assert unmarked["target"]["install_root"] == ""
+    assert v07_exe.exists()
+
+    # Marking an ordinary target again sets kind 'installed' and detects root.
+    marked = api.update_launch_target(target["id"], {"version": "0.7"})
+    assert marked["success"] is True
+    assert marked["target"]["version"] == "0.7"
+    assert marked["target"]["version_kind"] == "installed"
+    assert os.path.normpath(marked["target"]["install_root"]) == os.path.normpath(
+        str(v07_root)
+    )
+
+    # Editing the version of a 'kept' version target keeps kind 'kept' and explicit root.
+    kept_res = api.create_launch_target(
+        game_id,
+        "v0.8",
+        str(v07_exe),
+        version="0.8",
+        version_kind="kept",
+        install_root=str(v07_root),
+    )
+    assert kept_res["success"] is True
+    kept_id = kept_res["target"]["id"]
+    edited = api.update_launch_target(kept_id, {"version": "0.8.1"})
+    assert edited["success"] is True
+    assert edited["target"]["version"] == "0.8.1"
+    assert edited["target"]["version_kind"] == "kept"
+    assert os.path.normpath(edited["target"]["install_root"]) == os.path.normpath(
+        str(v07_root)
+    )
+    assert v07_exe.exists()
+    assert v09_exe.exists()

@@ -35,7 +35,7 @@ import type {
   LibraryBackupSection,
   LibraryBackupWarning,
 } from "../services/api";
-import { useRoute } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 
 type BackupTab = "export" | "import" | "external" | "f95" | "dlsite";
 
@@ -80,7 +80,7 @@ const sectionOptions: SectionOption[] = [
   {
     id: "settings_paths",
     label: "Machine-specific settings paths",
-    description: "Includes Proton, Wine prefix, and RPGMaker runner paths.",
+    description: "Includes Proton, Wine prefix, and RPG Maker runner paths.",
     icon: IconFolderCog,
   },
 ];
@@ -276,6 +276,9 @@ const openExternalTab = () => {
 // A link such as /import-export#external opens that tab (the Library's
 // first-run state links here).
 const route = useRoute();
+const router = useRouter();
+// Opened from the end of setup: a way back to the Library without importing.
+const fromSetup = computed(() => route.query.from === "setup");
 const followTabHash = () => {
   const tab = route.hash.slice(1);
   if (tab === "external") openExternalTab();
@@ -335,7 +338,7 @@ watch(sitesOff, (off) => {
 </script>
 
 <template>
-  <div class="allow-text-selection backup-page mx-auto w-full p-8 max-w-5xl pb-12">
+  <div class="allow-text-selection backup-page ui-page-column">
     <header class="mb-8">
       <h2
         class="ui-page-heading text-3xl font-bold mb-2 tracking-tight"
@@ -345,11 +348,8 @@ watch(sitesOff, (off) => {
         <span>Import / Export</span>
       </h2>
       <p
-        class="text-sm pl-3"
-        style="
-          color: var(--text-secondary);
-          border-left: 2px solid var(--brand);
-        "
+        class="text-sm"
+        style="color: var(--text-secondary)"
       >
         Move your library and selected settings with one JSON file.
       </p>
@@ -568,7 +568,19 @@ watch(sitesOff, (off) => {
         </div>
       </section>
 
-      <ExternalImportPanel v-else-if="activeTab === 'external'" variant="page" />
+      <template v-else-if="activeTab === 'external'">
+        <div v-if="fromSetup" class="flex justify-end mb-3">
+          <button
+            type="button"
+            class="ui-card-btn"
+            data-testid="external-import-back-to-library"
+            @click="void router.push('/')"
+          >
+            Back to library
+          </button>
+        </div>
+        <ExternalImportPanel variant="page" />
+      </template>
 
       <DlsitePurchasesPanel v-else-if="activeTab === 'dlsite'" />
 
@@ -732,11 +744,9 @@ watch(sitesOff, (off) => {
 .backup-page {
   color: var(--text-primary);
   min-width: 0;
-  width: 100%;
 }
 
 @media (max-width: 640px) {
-  .backup-page { padding: 1rem; }
   .backup-path-row { flex-wrap: wrap; }
   .backup-path-row input { flex-basis: 100%; }
 }
@@ -758,6 +768,8 @@ watch(sitesOff, (off) => {
 
 .backup-tabs {
   display: flex;
+  /* In a phone-width window the tabs take two lines instead of running past the edge. */
+  flex-wrap: wrap;
   gap: 0.5rem;
   padding: 0.75rem 1.25rem 0;
 }
@@ -781,8 +793,8 @@ watch(sitesOff, (off) => {
 }
 
 .backup-tab-active {
-  color: var(--text-primary);
-  border-color: var(--brand);
+  color: var(--brand-text);
+  border-color: var(--brand-mark);
 }
 
 .backup-body {

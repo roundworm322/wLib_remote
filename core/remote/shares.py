@@ -18,7 +18,6 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol, cast
 
-from core.archive_install import is_network_filesystem
 from core.remote.protocol import MARKER_PREFIX, WorkerError
 
 _log = logging.getLogger("wlib.remote")
@@ -168,6 +167,8 @@ def _locate(client: Finder, folder: str, served: Sequence[str]) -> str | None:
 
 def _share_root(folder: str) -> str:
     """Where the network share that holds `folder` is mounted, or ""."""
+    from core.archive_install import is_network_filesystem
+
     if not os.path.isdir(folder) or not is_network_filesystem(folder):
         return ""
     path = os.path.abspath(folder)
@@ -196,6 +197,8 @@ def look(
 
     `before` are the pairs of the last contact: they stay for a folder that is
     not mounted here, or locked there, at the moment."""
+    from core.archive_install import is_network_filesystem
+
     pairs: dict[str, str] = {}
     other: list[str] = []
     known = dict(before)

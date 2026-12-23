@@ -909,7 +909,7 @@ const discoverSiteOptions = computed(() => DISCOVER_SITES.filter((site) => !site
             <IconCompass class="ui-page-heading-icon" />
             <span>Discover</span>
           </h2>
-          <p class="discover-subtitle text-sm pl-3" aria-hidden="true" :title="subtitle">{{ subtitle }}</p>
+          <p class="discover-subtitle text-sm" aria-hidden="true" :title="subtitle">{{ subtitle }}</p>
           <p class="sr-only">{{ subtitle }}</p>
         </div>
       </header>
@@ -919,7 +919,7 @@ const discoverSiteOptions = computed(() => DISCOVER_SITES.filter((site) => !site
         <p class="text-sm mt-2" style="color: var(--text-secondary)">
           {{ catalogOff
             ? "Discover shows the games in the wLib game catalog. Turn on the catalog in Settings to use Discover."
-            : "wLib downloads it in the background. To get it now, open the catalog settings and click Check now." }}
+            : "wLib downloads it in the background. To get it now, open the catalog settings and click Check again." }}
         </p>
         <button type="button" class="ui-setup-btn mt-4 px-4 py-2 rounded-lg text-sm font-semibold" data-controller-primary @click="router.push('/settings#catalog')">Open catalog settings</button>
       </div>
@@ -956,7 +956,7 @@ const discoverSiteOptions = computed(() => DISCOVER_SITES.filter((site) => !site
               type="button"
               class="discover-toolbar-btn ui-action-btn ui-hover-surface"
               :aria-pressed="view.hideLibrary"
-              title="Hide the games in your library: installed and on your wishlist"
+              title="Hide all games already in your library"
               @click="view.hideLibrary = !view.hideLibrary"
             >
               {{ HIDE_LIBRARY_LABEL }}
@@ -1313,7 +1313,7 @@ const discoverSiteOptions = computed(() => DISCOVER_SITES.filter((site) => !site
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   font-weight: 600;
   line-height: 1.2;
   white-space: nowrap;
@@ -1323,8 +1323,8 @@ const discoverSiteOptions = computed(() => DISCOVER_SITES.filter((site) => !site
 }
 .filter-match-option--active,
 .filter-match-option--active:hover {
-  border-color: var(--brand);
-  background: var(--brand-soft);
+  border-color: var(--brand-mark);
+  background: var(--brand-glow);
   color: var(--text-primary);
 }
 .filter-match-option:focus-visible {
@@ -1403,7 +1403,7 @@ const discoverSiteOptions = computed(() => DISCOVER_SITES.filter((site) => !site
   flex-shrink: 0;
   min-height: 2.25rem;
   padding: 0.125rem 0.25rem;
-  border-radius: 0.3rem;
+  border-radius: 0.25rem;
   color: var(--text-secondary);
   font-size: 0.75rem;
   font-weight: 500;
@@ -1529,7 +1529,6 @@ const discoverSiteOptions = computed(() => DISCOVER_SITES.filter((site) => !site
   white-space: nowrap;
   text-overflow: ellipsis;
   color: var(--text-secondary);
-  border-left: 2px solid var(--brand);
 }
 @container (max-width: 36rem) {
   .discover-subtitle {
@@ -1568,14 +1567,8 @@ const discoverSiteOptions = computed(() => DISCOVER_SITES.filter((site) => !site
 .discover-toolbar-btn[aria-pressed="true"],
 .discover-toolbar-btn[aria-expanded="true"] {
   background: var(--brand-glow);
-  border-color: var(--brand-deep);
-  /* The accent on its own glow is about 3.8:1 in the light theme; a step
-     toward the text color keeps it 4.5:1 or more for any accent. */
-  color: color-mix(in oklab, var(--brand) 70%, var(--text-primary));
-}
-.discover-toolbar-btn[aria-pressed="true"]:hover,
-.discover-toolbar-btn[aria-expanded="true"]:hover {
-  border-color: var(--brand);
+  border-color: var(--brand-mark);
+  color: var(--text-primary);
 }
 .discover-filter-count {
   background: var(--brand);
@@ -1591,7 +1584,7 @@ const discoverSiteOptions = computed(() => DISCOVER_SITES.filter((site) => !site
   margin-bottom: 0.5rem;
 }
 .is-tv-mode .discover-header .ui-page-heading {
-  font-size: 1.375rem;
+  font-size: 1.5rem;
   line-height: 1.75rem;
 }
 .is-tv-mode .discover-header .ui-page-heading-icon {
@@ -1678,6 +1671,7 @@ const discoverSiteOptions = computed(() => DISCOVER_SITES.filter((site) => !site
   gap: 0.375rem;
 }
 .discover-cards {
+  row-gap: 1.5rem;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
   transition: opacity var(--motion-fast) ease-out;
 }

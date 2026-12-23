@@ -23,6 +23,7 @@ import {
 } from "@tabler/icons-vue";
 import CoverPlaceholder from "../CoverPlaceholder.vue";
 import ScreenshotLightbox from "../ScreenshotLightbox.vue";
+import { displayScreenshots } from "../../utils/screenshots";
 import { api, type DiscoverGameDetails, type GameRecord } from "../../services/api";
 import { gamesStore } from "../../composables/useGamesStore";
 import { useUpdateDownloads } from "../../composables/useUpdateDownloads";
@@ -32,6 +33,7 @@ import { libraryOpenQuery } from "../../utils/storeLinks";
 import { notify } from "../../utils/toast";
 import { copyLink } from "../../utils/copyLink";
 import { useDiscoverWishlist } from "../../composables/useDiscoverWishlist";
+import MatchIdentityPicker from "../MatchIdentityPicker.vue";
 import {
   DISCOVER_STATUS_LABELS,
   discoverActions,
@@ -56,6 +58,15 @@ const close = () => emit("close");
 useModalKeyboard(dialog, () => isOpen.value, close);
 
 const game = ref<DiscoverGameDetails | null>(null);
+// The identity keys Wishlist saves; the other listings stay catalog partners.
+const wishlistSelection = ref<string[]>([]);
+const toggleWishlistIdentity = (key: string) => {
+  const identities = game.value?.identities ?? [];
+  const next = wishlistSelection.value.includes(key)
+    ? wishlistSelection.value.filter((item) => item !== key)
+    : [...wishlistSelection.value, key];
+  wishlistSelection.value = identities.map((item) => item.key).filter((item) => next.includes(item));
+};
 const screenshots = ref<{ thumb: string; full: string }[]>([]);
 const failedShots = ref(new Set<string>());
 // Thumbnails and the cover fade in once loaded; until then a still frame of the
@@ -91,6 +102,10 @@ async function load(key: string): Promise<void> {
     return;
   }
   game.value = details.game;
+  // Wishlist saves the default identity unless the user picks others.
+  const fallback = details.game.identities?.[0]?.key ?? "";
+  const chosen = details.game.selected ?? fallback;
+  wishlistSelection.value = chosen ? [chosen] : [];
   screenshots.value = shots.success ? (shots.screenshots ?? []) : [];
 }
 
@@ -133,7 +148,8 @@ const downloadDescribedBy = computed(() => {
   return ids.length ? ids.join(" ") : undefined;
 });
 const cover = computed(() => (game.value && !coverFailed.value ? discoverCoverUrl(game.value.cover_url) : ""));
-const shownShots = computed(() => screenshots.value.filter((image) => !failedShots.value.has(image.full)));
+// displayScreenshots: no raw LC URLs, and no remote images under Local only or from a turned-off site.
+const shownShots = computed(() => displayScreenshots(screenshots.value).filter((image) => !failedShots.value.has(image.full)));
 // The wide image at the top: the cover, else the first screenshot. A cover
 // that is still loading keeps the full frame; only a cover that is missing or
 // failed hands the frame to a screenshot. With neither, a thin band of the
@@ -235,7 +251,8 @@ async function wishlist(): Promise<void> {
   busy.value = "wishlist";
   actionError.value = "";
   try {
-    const result = await addToWishlist(value.key, value.title, () => afterUndo(key));
+    const selected = value.identities ? wishlistSelection.value : undefined;
+    const result = await addToWishlist(value.key, value.title, () => afterUndo(key), selected);
     if (!result.added) {
       if (props.gameKey === key) actionError.value = result.error;
       return;
@@ -264,7 +281,10 @@ async function download(): Promise<void> {
   let gameId = value.library?.game_id ?? null;
   let created = false;
   if (gameId === null) {
-    const result = await api.addDiscoverGame(value.key);
+    // Save only the identity whose provider offers the build, so a DLsite
+    // purchase or a Ryuugames post adds no forum partner.
+    const identity = value.download.identity;
+    const result = await api.addDiscoverGame(value.key, identity ? [identity] : undefined);
     if (!result.success || typeof result.game_id !== "number") {
       busy.value = "";
       if (shown()) actionError.value = result.error || "Could not add the game.";
@@ -535,7 +555,7 @@ const retryLoad = () => {
               </section>
 
               <section v-if="game.overview?.trim()" aria-labelledby="discover-overview-label">
-                <h3 id="discover-overview-label" class="discover-label">Overview</h3>
+                <h3 id="discover-overview-label" class="discover-label">Description</h3>
                 <p
                   id="discover-overview-text"
                   ref="overview"
@@ -589,6 +609,19 @@ const retryLoad = () => {
                     </div>
                   </li>
                 </ul>
+                <div
+                  v-if="actions?.wishlist && (game.identities?.length ?? 0) > 1"
+                  class="discover-save-choice"
+                  data-discover-save-choice
+                >
+                  <p class="discover-sublabel">Wishlist saves</p>
+                  <MatchIdentityPicker
+                    :identities="game.identities ?? []"
+                    :selected="wishlistSelection"
+                    @toggle="toggleWishlistIdentity"
+                  />
+                  <p class="discover-save-hint">Unselected sites stay linked through the catalog and are not saved.</p>
+                </div>
               </section>
             </div>
           </div>
@@ -820,7 +853,7 @@ const retryLoad = () => {
   /* The larger title, centered on the 2.375rem buttons. */
   .discover-title {
     padding-top: 0.3rem;
-    font-size: 1.375rem;
+    font-size: 1.25rem;
   }
 }
 .discover-actions {
@@ -955,7 +988,7 @@ const retryLoad = () => {
   align-items: center;
   gap: 0.25rem;
   border: 1px solid var(--border);
-  border-radius: 0.3rem;
+  border-radius: 0.25rem;
   padding: 0.15rem 0.45rem;
   background: var(--bg-raised);
   color: var(--text-primary);
@@ -977,7 +1010,7 @@ const retryLoad = () => {
   display: inline-flex;
   align-items: center;
   border: 1px solid var(--brand-deep);
-  border-radius: 0.3rem;
+  border-radius: 0.25rem;
   padding: 0.05rem 0.35rem;
   background: var(--brand-glow);
   /* The accent alone on its own tint is under 4.5:1 in the light theme; a
@@ -1060,7 +1093,7 @@ const retryLoad = () => {
 }
 .discover-tag {
   border: 1px solid var(--border);
-  border-radius: 999px;
+  border-radius: 9999px;
   padding: 0.15rem 0.55rem;
   background: var(--bg-raised);
   color: var(--text-secondary);
@@ -1139,5 +1172,16 @@ const retryLoad = () => {
   .discover-sections {
     padding: 1rem;
   }
+}
+.discover-save-choice {
+  margin-top: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.discover-save-hint {
+  font-size: 0.75rem;
+  color: var(--text-muted);
 }
 </style>

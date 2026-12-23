@@ -7,12 +7,27 @@
 
 import type { DiagnosticsRendering, GraphicsFallback, GraphicsRendering } from "../utils/renderingMode";
 import type { LaunchMode } from "../utils/launchMode";
+import type { GallerySourceId } from "../utils/galleryChoice";
 import { LibraryChangeCollector, changedGameIds, libraryRefreshEvent } from "../utils/libraryRefresh";
 import { createSharedRequest, shouldInvalidateSharedSettings } from "../utils/sharedRequest";
 import { trackUiWork } from "../utils/uiBusy";
+import { confirmAction } from "../utils/confirm";
+import {
+  declinedNetworkResult,
+  localOnlyConfirmPrompt,
+  needsNetworkConfirm,
+  networkConfirmAction,
+} from "../utils/networkPolicy";
 import type { LibraryFilterPreset } from "../utils/libraryViewState";
 import { hasAvailableUpdate } from "../utils/libraryGames";
 import type { MockBackend } from "./mock/backend";
+import type { GameOwnership } from "../utils/ownership";
+import type { NativeDropKind, NativeDropTarget } from "../utils/nativeDrop";
+export type { GameOwnership } from "../utils/ownership";
+import type { DevelopmentStatus, TranslationStatus } from "../utils/manualDetails";
+export type { DevelopmentStatus, TranslationStatus } from "../utils/manualDetails";
+import type { LockableField } from "../utils/metadataLocks";
+export type { LockableField } from "../utils/metadataLocks";
 export type { LaunchMode } from "../utils/launchMode";
 export { CONSERVATIVE_PLATFORM_CAPABILITIES } from "../utils/platformPolicy";
 
@@ -22,10 +37,110 @@ interface PyWebViewBridge {
   api?: Record<string, ApiInvoker>;
 }
 
+/** A gallery source: forum threads, the saved list, or a store gallery. */
+export type { GallerySourceId };
+/** Store artwork class; "" for forum, saved and personal images. */
+export type ArtworkContent = "all_ages" | "mature" | "unclassified" | "";
+export type GalleryMode = "auto" | "provider" | "combine";
+
+export interface GameGalleryChoice {
+  mode: GalleryMode;
+  sources: GallerySourceId[];
+}
+
+export interface GameScreenshot {
+  thumb: string;
+  full: string;
+  /** The first source credited for the image; "personal" for your links. */
+  source?: GallerySourceId | "personal" | undefined;
+  /** Every source that gives the same image. */
+  credits?: GallerySourceId[] | undefined;
+  content?: ArtworkContent | undefined;
+  personal?: boolean | undefined;
+  width?: number | undefined;
+  height?: number | undefined;
+}
+
+export interface GameGallerySource {
+  id: GallerySourceId;
+  display_name: string;
+  /** Images this source has (before content switches). */
+  count: number;
+  /** Whether the shown gallery has an image from this source. */
+  shown: boolean;
+  /**
+   * The first few images of this source that this device may show, for its
+   * row in "Where screenshots come from". Empty for LewdCorner.
+   */
+  preview?: GameGalleryPreview[] | undefined;
+}
+
+export interface GameGalleryPreview {
+  thumb: string;
+  full: string;
+  content: ArtworkContent;
+}
+
 export interface GameScreenshotsResponse extends ApiBasicResponse {
-  screenshots: { thumb: string; full: string }[];
+  screenshots: GameScreenshot[];
   source: "catalog" | "library";
   in_catalog: boolean;
+  /**
+   * `unavailable`: a store listing is in use and no optional gallery
+   * package matches the installed catalog. `none`: no listing it covers.
+   */
+  optional_gallery?: "available" | "unavailable" | "none";
+  /** The saved gallery shows; a new choice applies after unlock. */
+  locked?: boolean;
+  gallery_choice?: GameGalleryChoice;
+  gallery_choice_default?: boolean;
+  gallery_sources?: GameGallerySource[];
+  /** Store images this device's content switches keep out. */
+  hidden_count?: number;
+  /** Only hidden images: show a placeholder, request nothing. */
+  restricted?: boolean;
+}
+
+export interface GameGalleryChoiceResponse extends GameScreenshotsResponse {
+  changed?: boolean;
+  undo_token?: string;
+  changed_game_ids?: number[];
+  error_code?: string;
+}
+
+export interface GameCoverCandidate {
+  /** The value for setGameFieldChoice("cover_image_path", ...). */
+  choice: string;
+  site: string;
+  external_id: string;
+  display_name: string;
+  /** "cover", or a store artwork role such as "library_capsule". */
+  role: string;
+  role_label: string;
+  content: ArtworkContent;
+  /** A loadable address (store art goes through 127.0.0.1:8183/artwork/). */
+  url: string;
+  /** The cover the game shows now. */
+  current: boolean;
+  /** The game's saved choice. */
+  chosen: boolean;
+  width?: number;
+  height?: number;
+}
+
+export interface GameCoverCandidatesResponse extends ApiBasicResponse {
+  candidates?: GameCoverCandidate[];
+  /** Candidates this device's content switches keep out. */
+  hidden_count?: number;
+  choice?: string;
+  current?: string;
+  locked?: boolean;
+  /** Device-local: a local cover file shows in front of any remote choice. */
+  local_cover?: boolean;
+  local_cover_url?: string;
+  /** The game names a local file that is gone; the remote cover shows. */
+  local_cover_missing?: boolean;
+  error_code?: string;
 }
 
 export interface ApiErrorResult {
@@ -41,6 +156,19 @@ export interface ApiBasicResponse {
   error_code?: string;
   mock?: boolean;
   code?: string;
+}
+
+export type { NativeDropKind, NativeDropTarget } from "../utils/nativeDrop";
+
+/** `use_native_drop`: the path a target may open, or a staged cover. */
+export interface NativeDropUseResponse extends ApiBasicResponse {
+  cancelled?: boolean;
+  kind?: NativeDropKind;
+  path?: string;
+  name?: string;
+  stage_id?: string;
+  preview_url?: string;
+  game_id?: number | null;
 }
 
 export interface UiErrorReport {
@@ -137,11 +265,17 @@ export interface SteamStatus extends ApiBasicResponse {
   found: boolean;
   flatpak_steam: boolean;
   accounts: string[];
+  /** Account ID to the name that Steam shows. An account without a known name is left out. */
+  account_names: Record<string, string>;
   account_id: string;
   running: boolean;
   deck: boolean;
   gaming_mode: boolean;
   mode: SteamMode;
+  /** Games with a wLib shortcut in Steam now (this account). */
+  shortcuts: number;
+  /** The ones of them that are not marked: "Only marked games" removes their shortcuts. */
+  shortcuts_unmarked: number;
   sync: ApiBasicResponse & { running: boolean; added?: number; updated?: number; removed?: number; pending?: number };
 }
 export interface SteamCoverConversion {
@@ -187,12 +321,25 @@ export interface ApiSuccessResponse {
   success: true;
 }
 
+export interface BookmarkCandidate {
+  url: string;
+  host: string;
+}
+
 export interface AddGameResponse extends ApiBasicResponse {
+  cover_error?: string;
   id?: number | null;
   title?: string;
   metadata_pending?: boolean;
   /** The add joined a game already in the library (for example a wishlisted store match). */
   attached?: boolean;
+  /** The existing game when `error_code` is `duplicate_url`. */
+  existing_game_id?: number | undefined;
+  existing_title?: string | undefined;
+  /** Candidate bookmark returned when `error_code` is `unknown_site`. */
+  bookmark_candidate?: BookmarkCandidate | undefined;
+  /** The missing collection when `error_code` is `unknown_collection`. */
+  collection?: string | undefined;
 }
 
 // finished_version is present only when the backend auto-filled it by
@@ -200,6 +347,25 @@ export interface AddGameResponse extends ApiBasicResponse {
 export interface UpdateGameResponse extends ApiBasicResponse {
   finished_version?: string;
   skipped_version?: string;
+  update_checks_off?: boolean;
+  bookmark_candidate?: BookmarkCandidate | undefined;
+}
+
+export type ManualLinkKind =
+  | "thread"
+  | "store_link"
+  | "unknown_host"
+  | "malformed_known_site"
+  | "thread_conflict"
+  | "invalid";
+
+export interface ManualLinkClassificationResponse extends ApiBasicResponse {
+  kind: ManualLinkKind;
+  site?: string | undefined;
+  id?: string | undefined;
+  url?: string | undefined;
+  host?: string | undefined;
+  link?: StoreLink | undefined;
 }
 
 // Title, version and engine guessed from a game's install folder.
@@ -210,7 +376,14 @@ export interface GameGuess {
   exe_path: string;
 }
 
+export interface CatalogMatchSelection {
+  key: string;
+  selected: string[];
+}
+
 export interface ImportGameInput extends GameGuess {
+  catalog_match?: CatalogMatchSelection;
+
   f95_url?: string | undefined;
   lc_url?: string | undefined;
   links?: StoreLink[] | undefined;
@@ -512,14 +685,25 @@ export interface GameModStatus extends ApiBasicResponse {
   result: GameModJobResult | null;
 }
 
+export interface GameModRestoreWarning {
+  id: string;
+  name: string;
+  changed_files: boolean;
+  made_for: string;
+}
+
 export interface GameModsResponse extends ApiBasicResponse {
   game_id?: number;
+  /** Version of the shown folder (chosen version target, or the game's default version). */
+  folder_version?: string;
   mods?: GameMod[];
   badge?: boolean;
   /** Mods that were on before the last update, in their order. */
   restore_set?: string[];
   /** Names of those mods that replace files the update changed. */
   restore_changed?: string[];
+  /** Mods of the restore set that replace changed files or were made for another version. */
+  restore_warnings?: GameModRestoreWarning[];
   status?: GameModStatus;
   path?: string;
   /** The remote worker changes this game's mods on the NAS. */
@@ -529,6 +713,8 @@ export interface GameModsResponse extends ApiBasicResponse {
 export interface GameModRestoreResponse extends ApiBasicResponse {
   /** With error_code "mods_changed_files": the mods to name in the question. */
   mods?: string[];
+  /** With error_code "mods_changed_files": each mod with its reasons. */
+  warnings?: GameModRestoreWarning[];
 }
 
 export interface GameModNotice {
@@ -544,6 +730,7 @@ export interface UpdateCheckResponse extends ApiBasicResponse {
   skipped?: boolean;
   // The game has the Archived play status, so its update is not offered.
   archived?: boolean;
+  checks_off?: boolean;
   success: boolean;
   version?: string;
   has_update?: boolean;
@@ -554,6 +741,49 @@ export interface UpdateCheckResponse extends ApiBasicResponse {
   browser_fallback?: "unavailable" | "failed" | "logged_out";
   // A VNDB-only game: VNDB was read, and it has no version to compare.
   no_version?: boolean;
+  site?: string;
+  source_state?: SourceHealthState;
+}
+
+export type SourceHealthState =
+  | "cooldown"
+  | "sign_in_required"
+  | "extension_required"
+  | "browser_check"
+  | "unreachable"
+  | "server_error";
+
+export interface SourceHealthRow {
+  site: string;
+  operation: string;
+  state: SourceHealthState | "";
+  code: string;
+  first_failed_at: string;
+  last_failed_at: string;
+  last_success_at: string;
+  retry_at: string;
+  game_ids: number[];
+  pending: boolean;
+}
+
+export interface CheckSourceFailure {
+  site: string;
+  operation: string;
+  state: SourceHealthState;
+  code: string;
+  game_ids: number[];
+  retry_at: string;
+  ended_failed: boolean;
+}
+
+export interface SourceHealthResponse extends ApiBasicResponse {
+  rows: SourceHealthRow[];
+  pending: boolean;
+}
+
+export interface MarkSourceHealthSeenResponse extends ApiBasicResponse {
+  updated?: number;
+  pending?: boolean;
 }
 
 export interface BulkUpdateStartResponse extends ApiBasicResponse {
@@ -573,14 +803,19 @@ export interface BulkUpdateResultItem {
   skipped?: boolean;
   // The game has the Archived play status, so its update is not offered.
   archived?: boolean;
+  checks_off?: boolean;
   newly_finished?: boolean;
   newly_abandoned?: boolean;
   error: string;
   error_code: string;
+  site?: string;
+  source_state?: SourceHealthState;
   browser_fallback?: "unavailable" | "failed" | "logged_out";
   // Present on "Refresh F95 info" runs only.
   info_changed?: boolean;
   previous?: RefreshInfoPrevious;
+  /** The effective result of a game with an explicit tracking policy. */
+  tracking?: GameTracking;
 }
 
 // Old values of only the fields that a "Refresh F95 info" run changed.
@@ -602,6 +837,7 @@ export interface UpdateStatusResponse extends ApiBasicResponse {
   checked: number;
   current: string;
   results: BulkUpdateResultItem[];
+  source_failures?: CheckSourceFailure[];
   delay_seconds: number;
   refresh_info?: boolean;
 }
@@ -623,6 +859,12 @@ export interface ProtonDownloadStatus {
   stage: string;
   done: number;
   total: number;
+  /** False once the new build moves into place. */
+  cancellable?: boolean;
+  /** The user asked to stop; the download is still ending. */
+  cancelling?: boolean;
+  /** The last download was cancelled. Stays until the next one starts. */
+  cancelled?: boolean;
 }
 
 export interface InstallProgressStatus {
@@ -633,25 +875,32 @@ export interface InstallProgressStatus {
   error: string;
 }
 
-export interface InstallStatusResponse extends ApiBasicResponse {
-  deps: InstallProgressStatus;
-  rtps: InstallProgressStatus;
-  dlls_installed: boolean;
-  rtps_installed: boolean;
+/** A Winetricks ("deps") or RTP ("rtps") install in a Wine prefix. */
+export interface RuntimeInstallStatus extends InstallProgressStatus {
+  /** The user asked to stop; the installer processes are still ending. */
+  cancelling?: boolean;
+  /** The last run was cancelled. Stays until the next run starts. */
+  cancelled?: boolean;
+  /** An installer ran, so a cancelled run can leave the prefix partly changed. */
+  prefix_changed?: boolean;
+  /** The Wine prefix of this run: a game can have its own. */
+  prefix?: string;
 }
 
-export interface SystemDepsCommandResponse {
-  detected: boolean;
-  package_manager: string;
-  distro: string;
-  command: string;
-  // Hosts without Linux runtime installers report why, with an error code.
-  error?: string;
-  code?: string;
+export type RuntimeInstallJob = "deps" | "rtps";
+
+export interface InstallStatusResponse extends ApiBasicResponse {
+  deps: RuntimeInstallStatus;
+  rtps: RuntimeInstallStatus;
+  dlls_installed: boolean;
+  rtps_installed: boolean;
+  /** The Wine prefix that the installers write to. */
+  prefix?: string;
 }
 
 export interface DownloadProtonResponse extends ApiBasicResponse {
   success: boolean;
+  cancelled?: boolean;
   path?: string;
 }
 
@@ -794,7 +1043,11 @@ export interface GameFilePlanEntry {
   title: string;
   /** The folder that is deleted or moved. */
   root: string;
-  root_source: "pattern" | "exe_dir" | "override" | "";
+  versions?: GameFilePlanEntry[];
+  target_id?: number | null;
+  nested?: string;
+  label?: string;
+  root_source: "stored" | "pattern" | "exe_dir" | "override" | "";
   /** The unsafe-folder guard result for `root`. */
   removable: boolean;
   reason: string;
@@ -816,6 +1069,7 @@ export interface GameFilePlanResponse extends ApiBasicResponse {
   games?: GameFilePlanEntry[];
 }
 export interface UninstallOptions {
+  target_id?: number;
   backup_saves: boolean;
   remove_from_library: boolean;
   /** Folder chosen by the user for a game, keyed by game id. The backend checks it again. */
@@ -866,18 +1120,44 @@ export interface StartMoveResponse extends ApiBasicResponse {
   queued?: number[];
 }
 
-export interface InstallDestinationOptions {
+export type OldVersionChoice = "remove" | "keep" | "leave";
+
+export interface PruneVersionPreview {
+  id: number;
+  label: string;
+  version: string;
+  exe_path: string;
+  install_root: string;
+}
+
+interface InstallModeOptions {
+  mode?: "new" | "update" | "version";
+  version_name?: string;
+}
+
+export interface InstallDestinationOptions extends InstallModeOptions {
   library_folder?: string | undefined;
   title: string;
   version: string;
   creator: string;
   engine: string;
   game_id?: number | undefined;
+  target_id?: number | null | undefined;
+  old_folder?: string | undefined;
+}
+
+export interface UpdateModMismatch {
+  id: string;
+  name: string;
+  made_for: string;
 }
 
 export interface InstallDestinationResponse {
+  error?: string;
   destination: string;
   engine_pending: boolean;
+  can_keep_old_version?: boolean;
+  mismatched_mods?: UpdateModMismatch[];
 }
 
 export interface ArchiveInspectResponse extends ApiBasicResponse {
@@ -892,6 +1172,9 @@ export interface ArchiveInspectResponse extends ApiBasicResponse {
   old_folder?: string;
   removable?: boolean;
   remove_reason?: string;
+  can_keep_old_version?: boolean;
+  prune_versions?: PruneVersionPreview[];
+  mismatched_mods?: UpdateModMismatch[];
   library_folder?: string;
   own_targets_inside?: string[];
   /** The game being updated lies outside every listed library folder. */
@@ -914,10 +1197,43 @@ export interface UpdateMirror { link_id: string; host: string; label: string; pa
 export interface UpdateBuild { label: string; section: string; platform: string; kind: string; mirrors: UpdateMirror[] }
 /** A provider with builds, in provider order (design D5). */
 export type DownloadSite = "f95" | "lc" | "dlsite" | "ryuugames";
-export interface DownloadSiteOption { site: DownloadSite; version: string; older: boolean }
+/**
+ * Why a site's build is not a verified match of the tracked version
+ * (configure-game-download-sources); "" when it is, or no version is tracked.
+ */
+export type DownloadReviewCode = "" | "older_version" | "different_version" | "unknown_version" | "incomparable" | "edition_uncertain";
+export interface DownloadSiteOption {
+  site: DownloadSite;
+  version: string;
+  /** Only a forum version that compares lower than the tracked version. */
+  older: boolean;
+  review?: DownloadReviewCode | undefined;
+  review_message?: string | undefined;
+  /** DLsite only: the game's own listing ("exact") or a related one. */
+  purchase?: "" | "exact" | "related" | undefined;
+}
+export type DownloadRankingReason = "" | "purchase" | "game_order" | "global_order" | "tracked" | "automatic";
+/** The one ranking the picker and Download selected share. */
+export interface DownloadRanking {
+  recommended: DownloadSite | null;
+  reason_code: DownloadRankingReason;
+  reason: string;
+  /** Why the preferred (or tracked) site is not the chosen one; "" when it is. */
+  fallback: string;
+  target_version: string;
+  target_site: string;
+  order: DownloadSite[];
+  order_from: "game" | "global" | "default";
+  prefer_purchases: boolean;
+  purchases_from: "game" | "global" | "default";
+}
+export interface DownloadReview { code: Exclude<DownloadReviewCode, "">; message: string }
 export interface UpdateDownloadLinks extends ApiBasicResponse {
   site?: DownloadSite;
   sites?: DownloadSiteOption[];
+  ranking?: DownloadRanking;
+  /** The shown site needs review before a download; null when it matches. */
+  review?: DownloadReview | null;
   version?: string;
   archive_password?: string;
   builds?: UpdateBuild[];
@@ -946,6 +1262,10 @@ export interface UpdateDownloadJob {
   ratio_target?: number;
   /** "", "awaiting_answer", "seeding" or "ended". */
   seed_state?: string;
+  /** Local only: sharing is stopped; the saved ratio is kept. */
+  seed_suspended?: boolean;
+  /** Local only: the seeding question waits; installation does not. */
+  seed_prompt_suppressed?: boolean;
   paused?: boolean;
   /** What a running torrent is waiting for, such as "Looking for peers". */
   hint?: string;
@@ -970,6 +1290,10 @@ export interface DownloadJobDetails {
   ratio_target?: number;
   /** "", "awaiting_answer", "seeding" or "ended". */
   seed_state?: string;
+  /** Local only: sharing is stopped; the saved ratio is kept. */
+  seed_suspended?: boolean;
+  /** Local only: the seeding question waits; installation does not. */
+  seed_prompt_suppressed?: boolean;
   archive_path?: string;
   folder_path?: string;
   payload_kind?: "archive" | "folder" | "";
@@ -1023,9 +1347,10 @@ export interface DownloadForecast { needed: number; free: number | null; unknown
 export interface DownloadQueueSummary {
   max_active: number;
   active: number;
-  /** The hold in force: "game", "battery", or "" (none, or overridden with Resume now). */
-  hold: "" | "game" | "battery";
-  hold_reason: "" | "game" | "battery";
+  /** The hold in force: "game", "battery", "local_only", or "" (none, or overridden with Resume now). */
+  hold: "" | "game" | "battery" | "local_only";
+  /** "local_only" cannot be overridden with Resume now. */
+  hold_reason: "" | "game" | "battery" | "local_only";
   hold_override: boolean;
   /** Running downloads that cannot continue later, so a hold leaves them running. */
   hold_keeps_running: string[];
@@ -1058,9 +1383,15 @@ export interface DownloadQueueStatus extends ApiBasicResponse {
   seeding?: UpdateDownloadJob[];
 }
 
-export interface ArchiveInstallOptions {
+export interface ArchiveInstallOptions extends InstallModeOptions {
+  expected_destination?: string | undefined;
+  dropped_cover_stage?: string | undefined;
+  ownership?: GameOwnership | undefined;
+  /** Collections of a new game; without it the game joins the collection for new games. */
+  collections?: string[] | undefined;
   target_id?: number | null | undefined;
   links?: (StoreLink | string)[] | undefined;
+  personal_bookmarks?: PersonalBookmark[] | undefined;
   archive_path: string;
   game_id?: number | null | undefined;
   title?: string | undefined;
@@ -1081,6 +1412,7 @@ export interface ArchiveInstallOptions {
   library_folder?: string | undefined;
   pattern?: string | undefined;
   remove_old?: boolean | undefined;
+  old_version?: OldVersionChoice | undefined;
   delete_archive?: boolean | undefined;
   /** "folder" installs a game folder from a finished torrent; archive_path then names that folder. */
   source_kind?: "archive" | "folder" | undefined;
@@ -1091,6 +1423,7 @@ export interface ArchiveInstallOptions {
 }
 
 export interface ArchiveInstallResponse extends ApiBasicResponse {
+  cover_error?: string;
   success: boolean;
   /** Launch files in the archive (paths inside it) when an update could not pick one. */
   launch_candidates?: string[];
@@ -1099,6 +1432,11 @@ export interface ArchiveInstallResponse extends ApiBasicResponse {
   destination?: string;
   unmoved_targets?: Array<Record<string, unknown>>;
   kept_old_folder_reason?: string;
+  installed_target?: LaunchTarget | null;
+  kept_version_target?: LaunchTarget | null;
+  kept_mods_restore_error?: string;
+  pruned_versions?: PruneVersionPreview[];
+  prune_notes?: string[];
   removed_old?: boolean;
   old_folder?: string;
   needs_executable?: boolean;
@@ -1238,14 +1576,25 @@ export interface DownloadOffersResponse extends ApiBasicResponse {
   offers?: DownloadOffer[];
 }
 
+export type LaunchTargetVersionKind = "" | "kept" | "installed";
+
 export interface LaunchTarget {
   id: number;
   game_id: number;
   label: string;
   exe_path: string;
   sort_order: number;
+  version?: string;
+  install_root?: string;
+  version_kind?: LaunchTargetVersionKind;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface LaunchTargetRootResponse extends ApiBasicResponse {
+  success: boolean;
+  install_root?: string;
+  root_source?: string;
 }
 
 export interface LaunchTargetResponse extends ApiBasicResponse {
@@ -1256,6 +1605,14 @@ export interface LaunchTargetResponse extends ApiBasicResponse {
 export interface LaunchTargetsResponse extends ApiBasicResponse {
   success: boolean;
   targets: LaunchTarget[];
+}
+
+export interface MakeVersionDefaultResponse extends ApiBasicResponse {
+  success: boolean;
+  game?: GameRecord;
+  target?: LaunchTarget;
+  targets?: LaunchTarget[];
+  relocated_targets?: number;
 }
 
 export interface GameAttachment {
@@ -1552,6 +1909,12 @@ export type SaveBackupKeep = number | "all";
 
 export interface GameSaveBackup {
   name: string;
+  /** Why wLib made it ("manual", "restore", …); absent on backups from before wLib recorded it. */
+  kind?: string;
+  /** The game version at that time. For a version switch: the one played before. */
+  version?: string;
+  /** Only for a version switch: the version that was started. */
+  next_version?: string;
 }
 
 export interface GameSavesResponse extends ApiBasicResponse {
@@ -1717,6 +2080,11 @@ export interface NoteLink {
   label: string;
 }
 
+export interface PersonalBookmark {
+  label: string;
+  url: string;
+}
+
 export interface CatalogThreadEntry {
   title?: string;
   developer?: string;
@@ -1739,7 +2107,19 @@ export interface LewdCornerPartner {
   catalog_entry?: CatalogThreadEntry;
 }
 
+// `better_source` is the stored token of "Additional source available".
 export type SourceIssue = "better_source" | "source_gone" | "source_off";
+
+// What attaching a catalog partner would add (`core/sources/issues.py`).
+export type SourceBenefit = "version" | "status" | "build" | "artwork" | "gallery" | "metadata";
+
+export interface SourceSuggestion {
+  site: string;
+  external_id: string;
+  benefits: SourceBenefit[];
+  /** The benefits local catalog values back now; the others are potential. */
+  observed?: SourceBenefit[] | undefined;
+}
 
 export interface GameRecord {
   note_links?: NoteLink[];
@@ -1762,9 +2142,29 @@ export interface GameRecord {
   f95_tags?: string | null;
   // User-added tags that the last F95 tag list also has (core/f95_tags.py).
   user_f95_tags?: string;
+  /** Tag contributor policy; null when never written. */
+  tag_policy?: GameTagPolicy | null;
+  /** Explicit personal tag edits; null when never written. */
+  tag_edits?: GameTagEdits | null;
+  /** Gallery sources and order; null when never written. In backups and sync. */
+  gallery_choice?: GameGalleryChoice | null;
+  /** Version and status tracking of this game; null when never written. In backups and sync. */
+  tracking_policy?: GameTrackingPolicy | null;
+  /** Download source order and purchase preference of this game; null when never written. In backups and sync. */
+  download_policy?: DownloadPolicy | null;
+  /**
+   * Present when an explicit tracking policy applies. `latest_version`,
+   * `latest_site` and the thread flags then show the tracked result; the
+   * automatic (legacy) values are in `tracking.<role>.automatic_value`.
+   */
+  tracking?: GameTracking;
+  /** The cover has a class this device hides; no remote or cached copy shows. */
+  cover_restricted?: boolean;
   id: number;
   title: string;
   exe_path: string;
+  /** Independent ownership classification ("owned", "wishlist", "unknown"). */
+  ownership?: GameOwnership | "" | undefined;
   f95_url?: string;
   lc_url?: string;
   lc_catalog_tier?: string;
@@ -1772,6 +2172,7 @@ export interface GameRecord {
   dlsite_owned?: boolean;
   /** Computed device-local source issues; omitted when empty. */
   source_issues?: SourceIssue[] | undefined;
+  source_suggestions?: SourceSuggestion[] | undefined;
   lc_mode?: "" | "on" | "off";
   version?: string;
   latest_version?: string;
@@ -1782,6 +2183,19 @@ export interface GameRecord {
   latest_site?: string;
   primary_source?: string;
   ignored_sources?: string[];
+  /**
+   * The listing chosen as each non-forum provider's default (`{provider: id}`).
+   * `null` when never chosen; `{}` after an explicit clear.
+   */
+  source_listings?: Record<string, string> | null;
+  /** The source each field follows (`{field: "site" | "site:id"}`); null when never chosen. */
+  metadata_field_choices?: Record<string, string> | null;
+  /** Fields copied as personal values; null when never written. */
+  metadata_personal_fields?: string[] | null;
+  /** Local only: no unsolicited catalog suggestions. Explicit search still works. */
+  match_excluded?: boolean;
+  /** Rejected catalog identities (`kind:id`); groups sharing one are never suggested. */
+  match_rejections?: string[];
   // One series per game ("" none) and its free position label.
   series?: string;
   series_order?: string;
@@ -1808,6 +2222,17 @@ export interface GameRecord {
   // When the F95 rating was read (UTC ISO); "" when unknown.
   rating_updated_at?: string;
   developer?: string;
+  // Portable user-authored game details (core/manual_details.py).
+  publisher?: string;
+  release_date?: string;
+  translation_status?: TranslationStatus | "";
+  development_status?: DevelopmentStatus | "";
+  user_screenshots?: string[];
+  // Portable user-managed web bookmarks (core/personal_bookmarks.py).
+  personal_bookmarks?: PersonalBookmark[];
+  // Portable per-game and per-field metadata locks (core/metadata_locks.py).
+  metadata_locked?: boolean | number;
+  locked_fields?: LockableField[];
   // F95 first-post details, filled from the catalog and editable in the Info tab.
   overview?: string;
   original_title?: string;
@@ -1821,6 +2246,10 @@ export interface GameRecord {
   finished_version?: string;
   last_played_version?: string;
   skipped_version?: string;
+  update_checks_off?: boolean;
+  /** When a check of this device last read the version, and when one last failed (UTC, "" never). */
+  update_checked_at?: string;
+  update_check_failed_at?: string;
   playtime_seconds?: number;
   // Timestamps are nullable columns: a game that was never played reports
   // null for last_played, and older rows carry no date_added.
@@ -1867,6 +2296,14 @@ export interface PlaySession {
   started_at: string;
   ended_at: string | null;
   duration_seconds: number;
+}
+
+export interface VersionEvent {
+  id: number;
+  game_id: number;
+  version: string;
+  kind: string;
+  at: string;
 }
 
 export interface PlaytimeTickDetail {
@@ -1984,13 +2421,21 @@ export type GamescopeWindowMode = "fullscreen" | "borderless" | "windowed";
 export type GamescopeScaler = "auto" | "integer" | "fit" | "fill" | "stretch";
 export type GamescopeFilter = "linear" | "nearest" | "fsr" | "nis" | "pixel";
 
-/** Gamescope on the host, and the install command when it is missing. */
-export interface GamescopeStatus {
-  installed: boolean;
-  /** Empty when installed, or when no known package manager was found. */
+/** How to install a missing host tool. */
+export interface ToolInstallHint {
+  /** Empty when no known package manager was found. */
   command: string;
   package_manager: string;
+  /** The command is a line for the NixOS configuration. */
   nixos: boolean;
+}
+
+/** The missing tools only. */
+export type PerformanceToolHints = Partial<Record<"gamemode" | "mangohud", ToolInstallHint>>;
+
+/** Gamescope on the host, and the install command when it is missing (empty when installed). */
+export interface GamescopeStatus extends ToolInstallHint {
+  installed: boolean;
 }
 
 /** Global gamescope settings. Resolutions are `WxH` or "" (Auto); FPS limit "" is Off. */
@@ -2033,6 +2478,7 @@ export interface SettingsPayload extends Partial<GamescopeSettings> {
   torrent_export_warning_accepted?: boolean;
   custom_play_statuses?: string[];
   collections?: string[];
+  new_game_collection?: string;
   library_filter_presets?: LibraryFilterPreset[];
   urm_rpa_path?: string;
   proton_path?: string;
@@ -2048,17 +2494,52 @@ export interface SettingsPayload extends Partial<GamescopeSettings> {
   download_detection_enabled?: boolean;
   storage_recount_after_changes?: boolean;
   save_backup_keep?: SaveBackupKeep;
+  /** Back up saves before launching a different version of a game. In backups and sync. */
+  backup_saves_on_version_switch?: boolean;
+  /** Device-local: how many kept previous versions to retain per game ("all" or 1-99). */
+  previous_versions_keep?: SaveBackupKeep;
   catalog_enabled?: boolean;
+  /** Device-local: download optional catalog packages (gallery references). */
+  catalog_optional_data?: boolean;
   /** Provider ids turned off in Settings. In backups and sync. */
   sources_off?: string[];
+  /** Device-local: override shared sources_off on this device alone. */
+  sources_override_enabled?: boolean;
+  /** Device-local: provider ids turned off when sources_override_enabled is true. */
+  sources_off_override?: string[];
+  /** Device-local: suppress automatic game network activity on this device. */
+  local_only?: boolean;
   /** "Add tags from LC, DLsite, VNDB, Steam and itch.io". In backups and sync. */
   source_tags_enabled?: boolean;
+  /** Device-local store artwork content switches. */
+  artwork_show_mature?: boolean;
+  artwork_show_unclassified?: boolean;
   lc_enabled?: boolean;
   lc_plus_mode?: LcPlusMode;
   /** Device-local: last version whose "wLib updated" notice showed. */
   whats_new_seen_version?: string;
+  /** Device-local: chosen browser id for links ("" for system default). */
+  link_browser?: string;
+  /** Device-local: display name of the chosen browser. */
+  link_browser_name?: string;
+  /** Device-local: open page links in a private window. */
+  link_private_window?: boolean;
   /** Device-local. Applies at the next start; Automatic clears graphics_fallback. */
   graphics_rendering?: GraphicsRendering;
+}
+
+export type LinkKind = "page" | "download" | "account";
+
+export interface BrowserChoice {
+  id: string;
+  name: string;
+  supports_private: boolean;
+}
+
+export interface ListBrowsersResponse extends ApiBasicResponse {
+  browsers: BrowserChoice[];
+  default_id: string;
+  default_name: string;
 }
 
 export interface UrmStatusResponse extends ApiBasicResponse {
@@ -2342,6 +2823,8 @@ export interface SettingsResponse extends GamescopeSettings {
   update_notifications?: boolean;
   custom_play_statuses: string[];
   collections: string[];
+  /** The manual collection that new games join; "" for none. In backups and sync. */
+  new_game_collection: string;
   library_filter_presets: LibraryFilterPreset[];
   urm_rpa_path: string;
   proton_path: string;
@@ -2360,12 +2843,29 @@ export interface SettingsResponse extends GamescopeSettings {
   download_detection_enabled: boolean;
   storage_recount_after_changes: boolean;
   save_backup_keep: SaveBackupKeep;
+  /** Back up saves before launching a different version of a game (on by default). In backups and sync. */
+  backup_saves_on_version_switch: boolean;
+  /** Device-local: how many kept previous versions to retain per game ("all" or 1-99, default 1). */
+  previous_versions_keep: SaveBackupKeep;
   providers: SourceProvider[];
   catalog_enabled: boolean;
-  /** Provider ids the user turned off in Settings, in provider order. */
+  catalog_optional_data: boolean;
+  /** Shared provider ids the user turned off in Settings, in provider order. */
   sources_off: string[];
+  /** Device-local: true when this device overrides shared sources_off. */
+  sources_override_enabled: boolean;
+  /** Device-local: provider ids turned off when sources_override_enabled is true. */
+  sources_off_override: string[];
+  /** Read-only effective provider ids turned off on this device. */
+  effective_sources_off: string[];
+  /** Device-local: true when automatic game network traffic is blocked on this device. */
+  local_only: boolean;
   /** "Add tags from LC, DLsite, VNDB, Steam and itch.io" (on by default). In backups and sync. */
   source_tags_enabled: boolean;
+  /** Device-local: show store artwork classed as mature (on by default). */
+  artwork_show_mature: boolean;
+  /** Device-local: show store artwork with no class (on by default). */
+  artwork_show_unclassified: boolean;
   lc_enabled: boolean;
   /** The effective LC Plus state: Yes, or Auto with Plus detected on this device. */
   lc_plus: boolean;
@@ -2375,6 +2875,12 @@ export interface SettingsResponse extends GamescopeSettings {
   lc_plus_check: LcPlusCheck;
   /** Device-local: last version whose "wLib updated" notice showed; never exported or synced. */
   whats_new_seen_version: string;
+  /** Device-local: chosen browser id for links ("" for system default). */
+  link_browser: string;
+  /** Device-local: display name of the chosen browser. */
+  link_browser_name: string;
+  /** Device-local: open page links in a private window. */
+  link_private_window: boolean;
   /** Device-local: Automatic (GPU) or Software. Applies at the next start. */
   graphics_rendering: GraphicsRendering;
   /** Device-local, read-only: set after a GPU failure switched to Software; null otherwise. */
@@ -2388,7 +2894,8 @@ export type StorageCleanupActionId =
   | "save_backups"
   | "proton_builds"
   | "cover_cache"
-  | "bepinex_cache";
+  | "bepinex_cache"
+  | "catalog_optional";
 
 /**
  * How much a cleanup action can lose: `safe` caches and leftovers come back by
@@ -2414,6 +2921,7 @@ export interface StorageGameParts {
 }
 
 export interface StorageGameRow {
+  versions?: { target_id: number; label: string; root: string; nested: string; bytes: number }[];
   game_id: number;
   title: string;
   root: string;
@@ -2535,6 +3043,24 @@ export interface CatalogSourceStatus {
   updated_at: string | null;
 }
 
+export interface CatalogOptionalPackage {
+  /** Bytes on disk. */
+  size: number;
+  /** Listings the package covers. */
+  rows: number;
+  /** False when it was verified for another catalog build; then it is not read. */
+  active: boolean;
+  installed_at?: string | null;
+}
+
+/** Optional catalog data: device-local, off by default. */
+export interface CatalogOptionalStatus {
+  enabled: boolean;
+  packages: Record<string, CatalogOptionalPackage>;
+  last_check?: string | null;
+  last_error?: string | null;
+}
+
 export interface CatalogStatusResponse extends ApiBasicResponse {
   enabled?: boolean;
   installed?: boolean;
@@ -2544,16 +3070,23 @@ export interface CatalogStatusResponse extends ApiBasicResponse {
   last_error?: string | null;
   checking?: boolean;
   started?: boolean;
+  optional?: CatalogOptionalStatus;
 }
 
 export type OnboardingStatus = "" | "done" | "skipped";
 export type OnboardingFinishStatus = "done" | "skipped";
-export type OnboardingStepId = "welcome" | "catalog" | "lc" | "import" | "extension" | "done";
+/** Welcome, Information sources ("catalog") and Build your library ("import"). */
+export type OnboardingStepId = "welcome" | "catalog" | "import";
+/** fresh and pending open setup; existing and finished get the introduction. */
+export type OnboardingProfile = "fresh" | "pending" | "existing" | "finished";
 
 export interface OnboardingStateResponse extends ApiBasicResponse {
   status?: OnboardingStatus;
   step?: OnboardingStepId | "";
   catalog_held?: boolean;
+  profile?: OnboardingProfile;
+  /** Show the one-time feature introduction on this device. */
+  intro?: boolean;
 }
 
 export interface OnboardingStepResponse extends ApiBasicResponse {
@@ -2576,7 +3109,180 @@ export type DiscoverStatus = "ongoing" | "completed" | "onhold" | "abandoned";
 
 export interface DiscoverLibraryMark {
   game_id: number;
-  state: "installed" | "wishlisted";
+  state: "installed" | "in_library" | "wishlisted";
+}
+
+export interface OwnershipReviewCandidate {
+  id: number;
+  title: string;
+  developer: string;
+  play_status: string;
+  version: string;
+  playtime_seconds: number;
+  session_count: number;
+  last_installed_at: string;
+}
+
+export interface OwnershipReviewResponse extends ApiBasicResponse {
+  dismissed: boolean;
+  candidates: OwnershipReviewCandidate[];
+}
+
+export interface ApplyOwnershipReviewResponse extends ApiBasicResponse {
+  updated?: number;
+  changed_game_ids?: number[];
+}
+
+/**
+ * Optional community evidence of one listing, from the local catalog only
+ * (`catalog_listing_observations`). Absent keys are unknown, never "no".
+ */
+export interface ListingObservations {
+  /** Known platform names: windows, linux, mac, android, ios, web. */
+  platforms?: string[];
+  /** The OS line as the listing writes it. */
+  platform_text?: string;
+  /** The release date the listing states (ISO date). */
+  release_date?: string;
+  /** F95's "Thread Updated" label (ISO date). */
+  thread_updated?: string;
+  /** When the F95 first post was last edited (UTC). */
+  edited_at?: string;
+  /** LC's "Latest Update" field (ISO date). */
+  version_date?: string;
+  censored?: "yes" | "no";
+  translator?: string;
+  /** A hint from the listing's own text, not a verified status. */
+  translation?: "machine" | "fan" | "official";
+  aliases?: string[];
+  original_language?: string;
+  official_languages?: string[];
+  /** Anime-Sharing: the uploader's prefix label. */
+  upload_language?: string;
+  /** Anime-Sharing: language words in the thread title. */
+  title_languages?: string[];
+  /** Anime-Sharing: the number of an explicit version marker. */
+  version?: string;
+  /** A qualified list preview; only given while remote images may load. */
+  preview_url?: string;
+  // Store facts (enrich-store-provider-metadata). None of them means a
+  // purchase, a build version or a managed installation.
+  /** DLsite: languages its verified option codes name. */
+  languages?: string[];
+  /** Steam: each language with the roles Steam lists. */
+  language_support?: SteamLanguageSupport[];
+  /** Steam publishers; never the developer. */
+  publishers?: string[];
+  /** A store series (DLsite series, Steam franchise); never the user's series. */
+  series?: string[];
+  /** DLsite credited roles, such as { scenario: [...], voice: [...] }. */
+  creators?: Record<string, string[]>;
+  /** DLsite: the product numbers of one edition group. Each is its own work. */
+  editions?: StoreEdition[];
+  /** DLsite product links: evidence only, never a group or a purchase. */
+  translation_role?: "original" | "translation";
+  translation_of?: string;
+  translations?: string[];
+  translation_language?: string;
+  /** Steam's own review label and its original scale. */
+  review_label?: string;
+  review_score?: number;
+  review_percent?: number;
+  review_count?: number;
+  /** Steam: how much of the release date is known. */
+  release_precision?: "day" | "month" | "quarter" | "year";
+  /** An upcoming Steam app's planned period ("2032-10", "2032-Q4", "2032"). */
+  release_planned?: string;
+  coming_soon?: boolean;
+  coming_soon_text?: string;
+  original_release_date?: string;
+  early_access?: boolean;
+  /** DLsite: the listing's last edit. Not a file change. */
+  listing_updated?: string;
+  /** DLsite: the content file's own date. */
+  file_date?: string;
+  file_type?: string;
+  /** Bytes. */
+  file_size?: number;
+  /** Steam artwork by role, from optional catalog data. */
+  artwork?: Record<string, string>;
+  // VNDB work and release evidence (enrich-vndb-metadata).
+  /** Each title with its language; `main` is the original language's title. */
+  titles?: VndbTitle[];
+  /** VNDB's platform codes, also those without a wLib name (ps2, psp, ...). */
+  platform_codes?: string[];
+  /** VNDB's units: category 1 (very short) to 5 (very long), average minutes and votes. */
+  length?: { category?: number; minutes?: number; votes?: number };
+  relations?: VndbRelation[];
+  /** The cover's size and content class; "unclassified" means no votes. */
+  cover?: { width?: number; height?: number; content: VndbContent };
+  /** Screenshots per content class, from optional catalog data. */
+  screenshot_content?: Partial<Record<VndbContent, number>>;
+  /** Every release of the work, from optional catalog data. */
+  releases?: VndbRelease[];
+  /** Facts of the releases a linked DLsite or Steam listing names; each only when they agree. */
+  edition?: { release_ids: string[]; engine?: string };
+  /** Known values that differ between releases, with the releases stating each. */
+  release_conflicts?: Partial<Record<"engine", { value: string; release_ids: string[] }[]>>;
+  /** When the release evidence was read. */
+  releases_observed_at?: string;
+  /** The data's source and license. Shown with the values. */
+  attribution?: string;
+  /** When the catalog builder read these values. */
+  observed_at?: string;
+}
+
+export type VndbContent = "safe" | "suggestive" | "explicit" | "violent" | "unclassified";
+
+export interface VndbTitle {
+  lang: string;
+  title: string;
+  latin?: string;
+  official?: boolean;
+  main: boolean;
+}
+
+export interface VndbRelation {
+  vn_id: string;
+  /** VNDB's relation code: seq, preq, fan, side, alt, ... */
+  relation: string;
+  official?: boolean;
+}
+
+/** One VNDB release. Every value belongs to this release, not to the work. */
+export interface VndbRelease {
+  release_id: string;
+  title: string;
+  released?: string;
+  rtype?: "complete" | "partial" | "trial";
+  minage?: number;
+  patch?: boolean;
+  official?: boolean;
+  freeware?: boolean;
+  uncensored?: boolean;
+  has_ero?: boolean;
+  engine?: string;
+  voiced?: 1 | 2 | 3 | 4;
+  platforms?: string[];
+  languages?: { lang: string; main: boolean; mtl?: boolean }[];
+  developers?: string[];
+  publishers?: string[];
+  image_types?: string[];
+  /** A linked DLsite or Steam listing of the same game names this release. */
+  compatible: boolean;
+}
+
+export interface SteamLanguageSupport {
+  language: string;
+  interface: boolean;
+  audio: boolean;
+  subtitles: boolean;
+}
+
+export interface StoreEdition {
+  product_id: string;
+  label?: string;
+  languages?: string[];
 }
 
 /** One Discover card: a catalog game group from the device-local index. */
@@ -2595,20 +3301,411 @@ export interface GameSource {
   rating_count: number | null;
   /** A status source's last status (VNDB): "" when never read. */
   dev_status?: "" | "completed" | "abandoned" | "ongoing";
+  /** A catalog partner (`origin` "group") the user can save to the game. */
+  attachable?: boolean;
+  /** Community evidence of this listing; {} when none or turned off. */
+  observations?: ListingObservations;
 }
 
 export interface GameSourcesResponse extends ApiBasicResponse {
   game_id?: number;
   primary_source?: string;
   effective_primary?: string;
+  /** True only for a primary the user saved; a shown default is never saved. */
+  primary_explicit?: boolean;
   sources?: GameSource[];
   ignored_sources?: GameSource[];
   user_set?: Record<string, string>;
 }
 
+/** Why a shared field shows its value (metadata-resolution foundations). */
+export type FieldDecisionReason = "protected" | "selected" | "inherited" | "ordered" | "automatic" | "retained";
+
+/** How wLib obtained an observation; "unknown" for values stored before field evidence. */
+export type FieldEvidencePath = "" | "catalog" | "page" | "live" | "purchase" | "extension" | "unknown";
+
+export interface FieldOriginInfo {
+  site: string;
+  external_id: string;
+  path: FieldEvidencePath;
+  /** ISO time the value was observed at its source; "" when unknown. */
+  observed_at: string;
+  reason: FieldDecisionReason;
+  /** True while the game's stored value is still the value applied from this origin. */
+  current: boolean;
+}
+
+export interface FieldExplanation {
+  field: string;
+  reason: FieldDecisionReason;
+  /** The value the field shows (the library value when protected or retained). */
+  value: string;
+  rating_count: number | null;
+  /** The winning candidate's value, also when the field is protected. */
+  candidate: string;
+  /** "" when no eligible candidate exists (`retained`). */
+  site: string;
+  display_name: string;
+  external_id: string;
+  path: FieldEvidencePath;
+  observed_at: string;
+  /** Where the stored value was last applied from; null when unknown. */
+  origin: FieldOriginInfo | null;
+  /** The game's choice for this field: a provider id or `site:id`; "" inherits. */
+  choice?: string;
+  /** The same choice when it gives no value now (the fallback is shown). */
+  dormant?: string;
+  /** A saved choice of a site off on this device: kept, but not named. */
+  dormant_policy?: boolean;
+  /** True when the field holds a value copied as personal (Copy). */
+  personal?: boolean;
+  /** True when the value is the user's (edited, cleared or copied). */
+  user_set?: boolean;
+  locked?: boolean;
+  /** The full effective global order of this field. */
+  order?: string[];
+  /** Every listing with a value for this field now. */
+  candidates?: FieldCandidate[];
+}
+
+/** One listing's current value of a field, for the comparison in game details. */
+export interface FieldCandidate {
+  site: string;
+  external_id: string;
+  display_name: string;
+  value: string;
+  rating_count: number | null;
+  path: FieldEvidencePath;
+  observed_at: string;
+  /** The choice that following this listing saves (`f95`, `lc` or `site:id`). */
+  choice: string;
+}
+
+/** A field the global order applies to (`metadata_preferences.ORDERABLE_FIELDS`). */
+export type OrderableField =
+  | "title"
+  | "developer"
+  | "cover_image_path"
+  | "rating"
+  | "engine"
+  | "overview"
+  | "original_title"
+  | "language";
+
+export interface FieldOrderProvider {
+  site: string;
+  display_name: string;
+  /** False when the site is turned off on this device: kept in the order, skipped. */
+  enabled: boolean;
+}
+
+export interface FieldOrderRow {
+  field: OrderableField;
+  /** The stored order (sparse); [] when automatic. */
+  order: string[];
+  automatic: boolean;
+  /** Every provider that can give the field, in effective order. */
+  providers: FieldOrderProvider[];
+}
+
+/** Version and development-status tracking (configure-independent-game-tracking). */
+export type TrackingRole = "version" | "status";
+export type TrackingMode = "automatic" | "preferred" | "multiple";
+
+export interface TrackingRolePolicy {
+  mode: TrackingMode;
+  /** Provider ids in order; empty for automatic. */
+  sources: string[];
+}
+
+export type GameTrackingPolicy = Partial<Record<TrackingRole, TrackingRolePolicy>>;
+
+export interface TrackingObservation {
+  site: string;
+  /** A version, or a status ("" is in development, "completed", "onhold", "abandoned"). */
+  value: string;
+  at: string;
+  /** The source is in use on this device now. */
+  available: boolean;
+}
+
+export interface TrackingRoleResult {
+  mode: TrackingMode;
+  sources: string[];
+  /** Where the policy comes from: this game, the global policy or the default. */
+  from: "game" | "global" | "default";
+  value: string;
+  site: string;
+  at: string;
+  /** A later listed source supplies the value. */
+  fallback: boolean;
+  /** No listed source is in use now; the last value one reported. */
+  stale: boolean;
+  /** Listed sources that disagree and cannot be ordered against the value. */
+  conflicts: TrackingObservation[];
+  automatic_value: string;
+  automatic_site: string;
+}
+
+export interface GameTracking {
+  version: TrackingRoleResult;
+  status: TrackingRoleResult;
+}
+
+export interface TrackingProvider {
+  site: string;
+  display_name: string;
+  /** Off on this device: kept in a policy, skipped here. */
+  enabled: boolean;
+}
+
+export interface TrackingPolicyResponse extends ApiBasicResponse {
+  policy?: Record<TrackingRole, TrackingRolePolicy>;
+  providers?: Record<TrackingRole, TrackingProvider[]>;
+  /** The changed role's earlier policy (set it again to undo); both roles after a reset. */
+  previous?: TrackingRolePolicy | Record<TrackingRole, TrackingRolePolicy>;
+}
+
+export interface GameTrackingRole extends TrackingRoleResult {
+  game_policy: TrackingRolePolicy | null;
+  global_policy: TrackingRolePolicy;
+  observations: TrackingObservation[];
+  providers: TrackingProvider[];
+}
+
+export interface GameTrackingResponse extends ApiBasicResponse {
+  game_id?: number;
+  roles?: Record<TrackingRole, GameTrackingRole>;
+}
+
+export interface GameTrackingChangeResponse extends ApiBasicResponse {
+  changed?: boolean;
+  /** Restores the earlier policy with `updateGame` (Undo). */
+  previous?: { tracking_policy: GameTrackingPolicy | null };
+  changed_game_ids?: number[];
+}
+
+/** A download source preference: a key that is left out inherits (configure-game-download-sources). */
+export interface DownloadPolicy {
+  /** Sites first in this order; empty is automatic (the newest version's site). */
+  order?: DownloadSite[];
+  prefer_purchases?: boolean;
+}
+export interface DownloadPolicySite { site: DownloadSite; display_name: string; /** Off on this device: kept in an order, skipped here. */ enabled: boolean }
+export interface DownloadPolicyResponse extends ApiBasicResponse {
+  policy?: Required<DownloadPolicy>;
+  sites?: DownloadPolicySite[];
+  /** The earlier policy: set it again to undo. */
+  previous?: Required<DownloadPolicy>;
+}
+export interface GameDownloadPolicyResponse extends ApiBasicResponse {
+  game_id?: number;
+  game_policy?: DownloadPolicy;
+  global_policy?: Required<DownloadPolicy>;
+  effective?: { order: DownloadSite[]; order_from: "game" | "global" | "default"; prefer_purchases: boolean; purchases_from: "game" | "global" | "default" };
+  sites?: DownloadPolicySite[];
+}
+export interface GameDownloadPolicyChangeResponse extends ApiBasicResponse {
+  changed?: boolean;
+  /** The earlier game policy (null: never written); pass it back with `replace` to undo. */
+  previous?: DownloadPolicy | null;
+  game_policy?: DownloadPolicy;
+  changed_game_ids?: number[];
+}
+
+export interface FieldOrdersResponse extends ApiBasicResponse {
+  fields?: FieldOrderRow[];
+  field?: string;
+}
+
+export interface FieldOrderChangeResponse extends FieldOrdersResponse {
+  changed?: boolean;
+  /** Pass to `undoMetadataFieldOrder`; "" when nothing changed. */
+  undo_token?: string;
+}
+
+export interface FieldOrderPreviewSample {
+  game_id: number;
+  title: string;
+  before: string;
+  after: string;
+  site: string;
+}
+
+export interface FieldOrderPreviewResponse extends ApiBasicResponse {
+  field?: string;
+  /** Games whose field would change. */
+  changed?: number;
+  /** Games whose field differs but stays (lock, edit, copy, blank). */
+  kept?: number;
+  checked?: number;
+  samples?: FieldOrderPreviewSample[];
+}
+
+export interface CopyFieldResponse extends SourceActionResponse {
+  value?: string;
+}
+
+/** A game's tag contributor policy (`core/source_tags.py`). */
+export interface GameTagPolicy {
+  mode: "all" | "preferred" | "selected";
+  sources: string[];
+  exclude: string[];
+}
+
+/** The user's explicit tag changes of a game, apart from the source lists. */
+export interface GameTagEdits {
+  removed: string[];
+  added: string[];
+  visible?: string[];
+}
+
+export interface GameTagSource {
+  site: string;
+  display_name: string;
+  /** False when the source never gave a list. */
+  has_list: boolean;
+  tags: string[];
+  contributing: boolean;
+  /** Off by the setting "Add tags from other sources". */
+  gated: boolean;
+}
+
+export interface GameTagOrigin {
+  tag: string;
+  /** The contributing sources that list the tag. */
+  sources: string[];
+  /** Added by the user; stays whatever the sources do. */
+  personal: boolean;
+  excluded: boolean;
+}
+
+/** `get_game_tag_sources` and the tag policy actions. Local data only. */
+export interface GameTagSourcesResponse extends ApiBasicResponse {
+  policy?: GameTagPolicy;
+  is_default?: boolean;
+  policy_written?: boolean;
+  others_enabled?: boolean;
+  locked?: boolean;
+  sources?: GameTagSource[];
+  tags?: GameTagOrigin[];
+  /** Tags the user removed that a source still lists. */
+  removed?: string[];
+  changed?: boolean;
+  /** Pass to `undoGameTagChange`; "" when nothing changed. */
+  undo_token?: string;
+  /** The game's tags after the change, as stored. */
+  tags_text?: string;
+  changed_game_ids?: number[];
+}
+
+/** A role a provider has for one game now (`get_game_source_summary`). */
+export type SourceRole = "primary" | "details" | "cover" | "rating" | "version" | "status";
+
+/** One provider in the compact Sources summary. */
+export interface SourceSummaryProvider {
+  site: string;
+  display_name: string;
+  external_id: string;
+  url: string;
+  origin: "own" | "group";
+  primary: boolean;
+  turned_off: boolean;
+  site_off: boolean;
+  rating: string;
+  roles: SourceRole[];
+  /** Resolved fields this provider supplies now. */
+  fields: string[];
+  /** Other usable listings of this provider, grouped under it. */
+  alternates: number;
+  attachable: boolean;
+}
+
+/** A field whose saved choice gives no value now. */
+export interface SourceSummaryFallback {
+  field: string;
+  /** "policy": the chosen site is off on this device and is not named. */
+  reason: "no_value" | "policy";
+  /** The chosen provider's name; "" for "policy". */
+  choice_name: string;
+  /** The source shown instead ("" when none). */
+  site: string;
+  display_name: string;
+}
+
+/** `get_game_source_summary`: local data only, no request. */
+export interface GameSourceSummaryResponse extends ApiBasicResponse {
+  game_id?: number;
+  catalog?: "ready" | "missing";
+  effective_primary?: string;
+  primary_explicit?: boolean;
+  providers?: SourceSummaryProvider[];
+  ignored_count?: number;
+  fallbacks?: SourceSummaryFallback[];
+  /** Suggestions computed again for this review; approve with `revision`. */
+  suggestions?: ReviewedSourceSuggestion[];
+}
+
+export interface ReviewedSourceSuggestion extends SourceSuggestion {
+  /** Pass to `attachGameSource`; a change since the review makes it stale. */
+  revision: string;
+}
+
+export interface GameFieldExplanationsResponse extends ApiBasicResponse {
+  game_id?: number;
+  primary_source?: string;
+  effective_primary?: string;
+  primary_explicit?: boolean;
+  fields?: FieldExplanation[];
+}
+
 export interface SourceActionResponse extends ApiBasicResponse {
+  changed_game_ids?: number[];
   changed?: boolean;
   previous?: Record<string, unknown>;
+}
+
+/** How a listing relates to the game (`get_game_source_listings`). */
+export type SourceListingRelation = "own" | "partner" | "alternative" | "canonical" | "ambiguous";
+
+/** One listing a game can show for a provider. */
+export interface SourceListing {
+  site: string;
+  external_id: string;
+  key: string;
+  url: string;
+  relation: SourceListingRelation;
+  /** "work_code" (code in a thread title), "stated_link" (link in a first post) or "". */
+  evidence: string;
+  /** The listing's language when the catalog knows it, else "". */
+  language: string;
+  own: boolean;
+  ignored: boolean;
+  /** It can be chosen as the provider's default now. */
+  selectable: boolean;
+  /** It is the provider's default now. */
+  default: boolean;
+  /** It is the listing the user chose. */
+  chosen: boolean;
+  /** A forum thread that only Migrate can make the game's thread: its catalog match key. */
+  replace_key: string;
+  /** Community evidence of this listing; {} when none or ignored. */
+  observations?: ListingObservations;
+}
+
+export interface SourceListingProvider {
+  site: string;
+  display_name: string;
+  /** The saved choice, "" when none. */
+  chosen_id: string;
+  /** The saved choice is not available now; another listing is used. */
+  dormant: boolean;
+  listings: SourceListing[];
+}
+
+export interface GameSourceListingsResponse extends ApiBasicResponse {
+  game_id?: number;
+  providers?: SourceListingProvider[];
 }
 
 export interface DiscoverCard {
@@ -2708,7 +3805,15 @@ export interface DiscoverGameDetails extends Omit<DiscoverCard, "sites"> {
   languages?: string[];
   dlsite_genres?: string[];
   /** Download is offered when available; `reason` explains a disabled one. */
-  download: { available: boolean; reason: string };
+  /**
+   * Offered when a provider offers a build (`_download_state()`): `site` is
+   * that provider and `identity` the one identity Download saves.
+   */
+  download: { available: boolean; reason: string; site?: string; identity?: string };
+  /** Identities Wishlist can save (`key` is `site:id`), in site order. */
+  identities?: GameMatchIdentity[];
+  /** The identity Wishlist saves by default ("" for none). */
+  selected?: string;
 }
 
 export interface DiscoverGameResponse extends ApiBasicResponse {
@@ -2734,17 +3839,53 @@ export interface GameMatchConflict {
   title: string;
 }
 
+/** One identity a match can store: `key` is `site:id`. */
+export interface GameMatchIdentity {
+  key: string;
+  site: string;
+  id: string;
+  url: string;
+}
+
+/** What found a candidate: a work ID, a catalog partner, an exact or a similar name. */
+export type GameMatchEvidence = "id" | "group" | "name" | "similar_name";
+
 export interface GameMatchCandidate {
+  /** Active version checkers in catalog priority order, by site. */
+  source_versions?: Record<string, string>;
   key: string;
   title: string;
   version?: string;
+  developer?: string;
+  engine?: string;
   sites: string[];
   score: number;
   f95_url: string;
   lc_url: string;
   links: StoreLink[];
+  /** Eligible identities in site order. Only selected ones are stored. */
+  identities?: GameMatchIdentity[];
+  /** The default selected identity key, "" when none can be added. */
+  selected?: string;
+  evidence?: GameMatchEvidence;
   conflict: GameMatchConflict | null;
+  /** Library migrate only: what each identity on an empty site would add. */
+  benefits?: Record<string, SourceBenefit[]>;
+  /** Library migrate only: not owned elsewhere and adds at least one benefit. */
+  useful?: boolean;
 }
+
+/** Why an unsure match needs review. */
+export type GameMatchReason =
+  | "tie"
+  | "close_score"
+  | "low_score"
+  | "short_name"
+  | "conflict"
+  | "several_ids"
+  | "truncated"
+  | "more_candidates"
+  | "edition";
 
 export type GameMatchStatus = "sure" | "unsure" | "none";
 export type GameMatchMode = "add" | "replace";
@@ -2755,14 +3896,96 @@ export interface GameMatchResult {
   match: GameMatchCandidate | null;
   candidates: GameMatchCandidate[];
   conflict: GameMatchConflict | null;
+  reasons?: GameMatchReason[];
   folder?: string;
   mode?: GameMatchMode;
   removed_sites?: string[];
+  /** A linked game: never linked at once, only after review. */
+  review_required?: boolean;
 }
 
 export interface GameMatchNameInput {
   name?: string | undefined;
   folder?: string | undefined;
+}
+
+/** Optional `add_game` data from the Add game dialog (see docs/backend.md "Add game lookup"). */
+export interface AddGameExtra {
+  dropped_cover_stage?: string | undefined;
+  /** Fields the user emptied on purpose, with the value they hid: never filled at add. */
+  cleared_fields?: Partial<Record<"title" | "developer" | "engine" | "tags" | "coverImage" | "rating" | "version", string>> | undefined;
+  /** The same ID for a repeated submit of one draft or row: a second success adds nothing. */
+  request_id?: string | undefined;
+  /** `site:id` keys the user chose in the shared input; each must still be allowed. */
+  entered_identities?: string[] | undefined;
+  /** The ticked collections, only when they differ from the collection for new games. */
+  collections?: string[] | undefined;
+}
+
+/** How the shared Add game input was read (`lookup_add_game_input`). */
+export type AddGameLookupKind =
+  | "empty"
+  | "text"
+  | "identity"
+  | "bookmark"
+  | "invalid"
+  | "unsupported"
+  | "multi";
+/** Discover search state for the lookup: results need "ready". */
+export type AddGameLookupCatalog = "ready" | "off" | "not_ready";
+
+/** One exact site identity read from a URL or a work code. */
+export interface AddGameLookupIdentity {
+  /** `site:id`, as match candidates and `catalog_match` use it. */
+  key: string;
+  site: string;
+  id: string;
+  url: string;
+  /** Site name for display, such as "DLsite". */
+  label: string;
+  /** False when the site is turned off on this device. */
+  enabled: boolean;
+}
+
+/** The library game that already has an identity. */
+export interface AddGameLookupOwner {
+  id: number;
+  title: string;
+}
+
+/** A Discover title result: a match candidate plus its library state. */
+export interface AddGameLookupResult extends GameMatchCandidate {
+  library: DiscoverLibraryMark | null;
+}
+
+/** One line of a paste of several links. */
+export interface AddGameLookupRow {
+  index: number;
+  text: string;
+  kind: "identity" | "bookmark" | "invalid" | "unsupported" | "repeat";
+  identity?: AddGameLookupIdentity;
+  existing?: AddGameLookupOwner | null;
+  candidate?: GameMatchCandidate | null;
+  bookmark?: BookmarkCandidate;
+  /** The earlier row with the same link (`kind` "repeat"). */
+  repeat_of?: number;
+  error?: string;
+  error_code?: string;
+}
+
+export interface AddGameLookupResponse extends ApiBasicResponse {
+  kind?: AddGameLookupKind;
+  catalog?: AddGameLookupCatalog;
+  identity?: AddGameLookupIdentity;
+  existing?: AddGameLookupOwner | null;
+  /** The catalog group of an identity, when the index has it. */
+  candidate?: GameMatchCandidate | null;
+  results?: AddGameLookupResult[];
+  total?: number;
+  bookmark?: BookmarkCandidate;
+  rows?: AddGameLookupRow[];
+  /** More than 50 lines: the rest were left out. */
+  truncated?: boolean;
 }
 
 export interface MatchGameNamesResponse extends ApiBasicResponse {
@@ -2772,6 +3995,8 @@ export interface MatchGameNamesResponse extends ApiBasicResponse {
 export interface MatchLibraryGamesResponse extends ApiBasicResponse {
   results?: Record<string, GameMatchResult>;
   skipped?: number[];
+  /** Linked games that would gain no useful source. */
+  no_additions?: number[];
 }
 
 export interface AppliedGameMatch {
@@ -2799,6 +4024,79 @@ export interface UndoGameMatchResponse extends ApiBasicResponse {
     lc_url: boolean;
     links: number;
   };
+}
+
+/** `unavailable`: catalog off or its index not ready; `running`: a pass is checking games. */
+export type MatchReviewState = "unavailable" | "running" | "ready";
+
+/** One background suggestion for an unlinked game. Nothing is saved until approval. */
+export interface MatchReviewRow {
+  game_id: number;
+  /** The game values the suggestion was made from; approval checks them again. */
+  revision: string;
+  title: string;
+  folder: string;
+  result: GameMatchResult;
+}
+
+export interface MatchReviewResponse extends ApiBasicResponse {
+  state?: MatchReviewState;
+  count?: number;
+  rows?: MatchReviewRow[];
+}
+
+export interface MatchReviewApproveItem {
+  revision: string;
+  game_id: number;
+  key: string;
+  /** Identity keys to store. */
+  selected: string[];
+}
+
+export type MatchReviewErrorCode =
+  | "not_found"
+  | "stale"
+  | "changed"
+  | "excluded"
+  | "linked"
+  | "conflict"
+  | "nothing_selected"
+  | "not_eligible"
+  | "site_off"
+  | "game_busy"
+  | "unchanged"
+  | "failed";
+
+export interface MatchReviewFailure {
+  game_id: number | null;
+  error: string;
+  error_code: MatchReviewErrorCode | string;
+  conflict?: GameMatchConflict;
+}
+
+export interface ApproveMatchReviewResponse extends ApiBasicResponse {
+  applied?: number[];
+  failed?: MatchReviewFailure[];
+  undo_token?: string;
+}
+
+export interface UndoMatchReviewResponse extends ApiBasicResponse {
+  restored?: number[];
+  /** Games edited since the approval keep their newer links. */
+  kept?: MatchReviewFailure[];
+}
+
+export interface RejectMatchSuggestionResponse extends ApiBasicResponse {
+  revision?: string;
+  rejected?: string[];
+}
+
+export interface SetGameMatchExcludedResponse extends ApiBasicResponse {
+  excluded?: boolean;
+}
+
+export interface ClearGameMatchRejectionsResponse extends ApiBasicResponse {
+  cleared?: number;
 }
 
 export interface CollectionsResponse extends ApiBasicResponse {
@@ -2835,6 +4133,21 @@ export interface GamesByIdsResponse extends ApiBasicResponse {
   missing?: number[];
 }
 
+export interface DiagnosticsSourceStatus {
+  site: string;
+  display_name: string;
+  access: "on" | "off" | "local_only";
+  catalog_only: boolean;
+  /** False for a provider that update checks never read (DLsite). */
+  update_checked: boolean;
+  checked: boolean;
+  last_success_at: string;
+  state: SourceHealthState | "";
+  failed_at: string;
+  retry_at: string;
+  affected_games: number;
+}
+
 export interface DiagnosticsBasic {
   app_version: string;
   extension_version: string;
@@ -2852,6 +4165,7 @@ export interface DiagnosticsBasic {
   log_path: string;
   database_bytes: number;
   game_count: number;
+  source_status?: DiagnosticsSourceStatus[];
 }
 
 export interface DiagnosticsTools {
@@ -2906,7 +4220,8 @@ class ApiService {
 
     // The browser already shows the original error in its console.
     if (method !== "log_ui_error" && !this._mockWarnings.has(method)) {
-      console.warn(`[ApiService] Mocking call to ${method}`, args);
+      // Calls can include credentials or private bookmark query strings.
+      console.warn(`[ApiService] Mocking call to ${method}`);
       this._mockWarnings.add(method);
     }
 
@@ -2950,6 +4265,28 @@ class ApiService {
 
   async clearGameCover(gameId: number): Promise<ApiBasicResponse & { game?: GameRecord }> {
     return this.invokeLibraryChange("clear_game_cover", gameId);
+  }
+
+  /** Pick and stage an image without exposing its path. */
+  async chooseDraftCover(): Promise<NativeDropUseResponse> {
+    return this.invoke<NativeDropUseResponse>("choose_draft_cover");
+  }
+
+  async useNativeDrop(token: string, target: NativeDropTarget, gameId: number | null = null): Promise<NativeDropUseResponse> {
+    return this.invoke<NativeDropUseResponse>("use_native_drop", token, target, gameId);
+  }
+
+  async discardNativeDrop(token: string): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("discard_native_drop", token);
+  }
+
+  /** Write a dropped cover that `useNativeDrop` staged. */
+  async applyDroppedCover(stageId: string, gameId: number): Promise<ApiBasicResponse & { game?: GameRecord }> {
+    return this.invokeLibraryChange("apply_dropped_cover", stageId, gameId);
+  }
+
+  async discardDroppedCover(stageId: string): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("discard_dropped_cover", stageId);
   }
 
   async getSeriesNames(): Promise<SeriesNamesResponse> {
@@ -3062,6 +4399,28 @@ class ApiService {
     return result;
   }
 
+  /**
+   * An explicit game network action. Under Local only the backend answers
+   * `local_only_confirm`; ask once, then repeat the call with
+   * `allow_network_once` (always the last argument). Cancel starts nothing.
+   */
+  private async invokeNetwork<T>(
+    method: string,
+    action: string,
+    args: unknown[],
+    libraryChange = false,
+  ): Promise<T> {
+    const call = (allow: boolean): Promise<T> =>
+      libraryChange
+        ? (this.invokeLibraryChange(method, ...args, allow) as Promise<T>)
+        : this.invoke<T>(method, ...args, allow);
+    const first = await call(false);
+    if (!needsNetworkConfirm(first)) return first;
+    const allowed = await confirmAction(localOnlyConfirmPrompt(networkConfirmAction(first, action)));
+    if (!allowed) return declinedNetworkResult(first);
+    return call(true);
+  }
+
   async addGame(
     title: string,
     exe_path: string,
@@ -3089,6 +4448,10 @@ class ApiService {
     thread_abandoned?: boolean,
     thread_states_seen_at = "",
     original_title = "",
+    ownership: GameOwnership | "" = "",
+    personal_bookmarks?: PersonalBookmark[],
+    catalog_match?: CatalogMatchSelection,
+    extra?: AddGameExtra,
   ): Promise<AddGameResponse> {
     return this.invokeLibraryChange(
       "add_game",
@@ -3118,6 +4481,32 @@ class ApiService {
       thread_abandoned ?? null,
       thread_states_seen_at,
       original_title,
+      ownership,
+      ...(extra
+        ? [
+          personal_bookmarks ?? null,
+          catalog_match ?? null,
+          extra.cleared_fields ?? null,
+          extra.request_id ?? null,
+          extra.entered_identities ?? null,
+          ...(extra.collections ? [extra.dropped_cover_stage || null, extra.collections]
+            : extra.dropped_cover_stage ? [extra.dropped_cover_stage] : []),
+        ]
+        : catalog_match ? [personal_bookmarks ?? null, catalog_match] :
+          personal_bookmarks !== undefined ? [personal_bookmarks] : []),
+    );
+  }
+
+  async classifyManualLink(
+    url: string,
+    f95Url = "",
+    lcUrl = "",
+  ): Promise<ManualLinkClassificationResponse> {
+    return this.invoke<ManualLinkClassificationResponse>(
+      "classify_manual_link",
+      url,
+      f95Url,
+      lcUrl,
     );
   }
 
@@ -3125,7 +4514,10 @@ class ApiService {
     return this.invokeLibraryChange("delete_game", id);
   }
 
-  async updateGame(id: number, fields: Record<string, unknown>): Promise<UpdateGameResponse> {
+  async updateGame(
+    id: number,
+    fields: Partial<Pick<GameRecord, "ownership">> & Record<string, unknown>,
+  ): Promise<UpdateGameResponse> {
     const previous = this.gameSaves.get(id) ?? Promise.resolve();
     const snapshot = { ...fields };
     const request = previous.then(() => this.invokeLibraryChange("update_game", id, snapshot));
@@ -3175,6 +4567,8 @@ class ApiService {
           "",
           game.links || [],
           game.lc_url || "",
+          // Keep the optional match after the existing add_game arguments.
+          ...(game.catalog_match ? ["", "", null, [], null, null, "", "", "", null, game.catalog_match] : []),
         );
         if (result?.success) added++;
         else errors.push(`${game.title}: ${result?.error || "Unknown error"}`);
@@ -3209,7 +4603,7 @@ class ApiService {
   /** Opens the DLsite sign-in window and resolves when it closes. */
   async connectDlsiteAccount(): Promise<ApiBasicResponse> { return this.invoke("connect_dlsite_account"); }
   async disconnectDlsiteAccount(): Promise<ApiBasicResponse> { return this.invoke("disconnect_dlsite_account"); }
-  async startDlsitePurchaseRead(): Promise<DlsitePurchaseReadStart> { return this.invoke("start_dlsite_purchase_read"); }
+  async startDlsitePurchaseRead(): Promise<DlsitePurchaseReadStart> { return this.invokeNetwork<DlsitePurchaseReadStart>("start_dlsite_purchase_read", "DLsite purchase read", []); }
   async getDlsitePurchaseReadStatus(): Promise<DlsitePurchaseReadStatus> { return this.invoke("get_dlsite_purchase_read_status"); }
   async cancelDlsitePurchaseRead(): Promise<ApiBasicResponse> { return this.invoke("cancel_dlsite_purchase_read"); }
   async importDlsitePurchases(readId: string, worknos: string[]): Promise<DlsitePurchaseImportResult> {
@@ -3251,21 +4645,40 @@ class ApiService {
     return this.invoke<ExtensionSyncStatus>("get_startup_extension_sync_status");
   }
 
-  async openInBrowser(url: string): Promise<ApiBasicResponse> {
+  async openInBrowser(url: string, kind?: LinkKind): Promise<ApiBasicResponse> {
+    if (kind !== undefined) {
+      return this.invoke<ApiBasicResponse>("open_in_browser", url, kind);
+    }
     return this.invoke<ApiBasicResponse>("open_in_browser", url);
   }
 
+  async listBrowsers(): Promise<ListBrowsersResponse> {
+    return this.invoke<ListBrowsersResponse>("list_browsers");
+  }
+
   async checkGameForUpdates(id: number): Promise<UpdateCheckResponse> {
-    return this.invokeLibraryChange<UpdateCheckResponse>("check_game_for_updates", id);
+    return this.invokeNetwork<UpdateCheckResponse>("check_game_for_updates", "update check", [id], true);
   }
 
   async checkAllUpdates(gameIds?: number[], options?: { refreshInfo?: boolean }): Promise<BulkUpdateStartResponse> {
-    if (options?.refreshInfo) return this.invoke<BulkUpdateStartResponse>("check_all_updates", gameIds ?? null, true);
-    return gameIds === undefined ? this.invoke<BulkUpdateStartResponse>("check_all_updates") : this.invoke<BulkUpdateStartResponse>("check_all_updates", gameIds);
+    const refreshInfo = options?.refreshInfo === true;
+    return this.invokeNetwork<BulkUpdateStartResponse>(
+      "check_all_updates",
+      refreshInfo ? "F95 info refresh" : "update check",
+      [gameIds ?? null, refreshInfo],
+    );
   }
 
   async getUpdateStatus(): Promise<UpdateStatusResponse> {
     return this.invoke<UpdateStatusResponse>("get_update_status");
+  }
+
+  async getSourceHealth(): Promise<SourceHealthResponse> {
+    return this.invoke<SourceHealthResponse>("get_source_health");
+  }
+
+  async markSourceHealthSeen(): Promise<MarkSourceHealthSeenResponse> {
+    return this.invoke<MarkSourceHealthSeenResponse>("mark_source_health_seen");
   }
 
   /** Games a catalog update found newly abandoned since the last call, once each. */
@@ -3286,7 +4699,9 @@ class ApiService {
     return this.invoke<AutoCheckSettingResponse>("get_auto_check_setting");
   }
 
-  async getGamePlaySessions(gameId: number): Promise<ApiBasicResponse & { sessions?: PlaySession[] }> {
+  async getGamePlaySessions(
+    gameId: number
+  ): Promise<ApiBasicResponse & { sessions?: PlaySession[]; events?: VersionEvent[] }> {
     return this.invoke("get_game_play_sessions", gameId);
   }
 
@@ -3318,7 +4733,13 @@ class ApiService {
     proton_version = "",
     launch_mode: LaunchMode = "auto",
     display_server?: GameDisplayServer,
+    skip_switch_backup = false,
   ): Promise<LaunchGameResponse> {
+    const extraArgs: unknown[] = skip_switch_backup
+      ? [display_server ?? null, true]
+      : display_server === undefined
+        ? []
+        : [display_server];
     return this.invoke(
       "launch_game",
       game_id,
@@ -3330,7 +4751,7 @@ class ApiService {
       custom_prefix,
       proton_version,
       launch_mode,
-      ...(display_server === undefined ? [] : [display_server]),
+      ...extraArgs,
     );
   }
 
@@ -3346,80 +4767,80 @@ class ApiService {
     return this.invoke<number[]>("get_running_games");
   }
 
-  async getUrmStatus(gameId: number): Promise<UrmStatusResponse> {
-    return this.invoke<UrmStatusResponse>("get_urm_status", gameId);
+  async getUrmStatus(gameId: number, targetId?: number): Promise<UrmStatusResponse> {
+    return this.invoke<UrmStatusResponse>("get_urm_status", gameId, targetId ?? null);
   }
 
-  async setUrmInstalled(gameId: number, installed: boolean): Promise<UrmStatusResponse> {
-    return this.invoke<UrmStatusResponse>("set_urm_installed", gameId, installed);
+  async setUrmInstalled(gameId: number, installed: boolean, targetId?: number): Promise<UrmStatusResponse> {
+    return this.invoke<UrmStatusResponse>("set_urm_installed", gameId, installed, targetId ?? null);
   }
 
   async browseUrmFile(startPath = ""): Promise<string> {
     return this.invoke<string>("browse_urm_file", startPath);
   }
 
-  async getGameToolSupport(gameId: number): Promise<GameToolSupportResponse> {
-    return this.invoke<GameToolSupportResponse>("get_game_tool_support", gameId);
+  async getGameToolSupport(gameId: number, targetId?: number): Promise<GameToolSupportResponse> {
+    return this.invoke<GameToolSupportResponse>("get_game_tool_support", gameId, targetId ?? null);
   }
 
-  async getGameTools(gameId: number): Promise<GameToolsResponse> {
-    return this.invoke<GameToolsResponse>("get_game_tools", gameId);
+  async getGameTools(gameId: number, targetId?: number): Promise<GameToolsResponse> {
+    return this.invoke<GameToolsResponse>("get_game_tools", gameId, targetId ?? null);
   }
 
-  async listBepinexVersions(gameId: number): Promise<BepInExVersions> {
-    return this.invoke<BepInExVersions>("list_bepinex_versions", gameId);
+  async listBepinexVersions(gameId: number, targetId?: number): Promise<BepInExVersions> {
+    return this.invoke<BepInExVersions>("list_bepinex_versions", gameId, targetId ?? null);
   }
-  async installBepinex(gameId: number, buildId: string): Promise<GameToolResult> {
-    return this.invoke<GameToolResult>("install_bepinex", gameId, { build_id: buildId });
+  async installBepinex(gameId: number, buildId: string, targetId?: number): Promise<GameToolResult> {
+    return this.invoke<GameToolResult>("install_bepinex", gameId, { build_id: buildId }, targetId ?? null);
   }
-  async uninstallBepinex(gameId: number, removeUserData: boolean): Promise<GameToolResult> {
-    return this.invoke<GameToolResult>("uninstall_bepinex", gameId, { remove_user_data: removeUserData });
+  async uninstallBepinex(gameId: number, removeUserData: boolean, targetId?: number): Promise<GameToolResult> {
+    return this.invoke<GameToolResult>("uninstall_bepinex", gameId, { remove_user_data: removeUserData }, targetId ?? null);
   }
-  async restoreBepinex(gameId: number): Promise<GameToolResult> {
-    return this.invoke<GameToolResult>("restore_bepinex", gameId);
+  async restoreBepinex(gameId: number, targetId?: number): Promise<GameToolResult> {
+    return this.invoke<GameToolResult>("restore_bepinex", gameId, targetId ?? null);
   }
-  async getUnityDecensorState(gameId: number): Promise<UnityDecensorState> {
-    return this.invoke<UnityDecensorState>("get_unity_decensor_state", gameId);
+  async getUnityDecensorState(gameId: number, targetId?: number): Promise<UnityDecensorState> {
+    return this.invoke<UnityDecensorState>("get_unity_decensor_state", gameId, targetId ?? null);
   }
-  async scanUnityDecensor(gameId: number): Promise<DecensorScanResult> {
-    return this.invoke<DecensorScanResult>("scan_unity_decensor", gameId);
+  async scanUnityDecensor(gameId: number, targetId?: number): Promise<DecensorScanResult> {
+    return this.invoke<DecensorScanResult>("scan_unity_decensor", gameId, targetId ?? null);
   }
-  async installUnityDecensor(gameId: number, pack: DecensorPackId): Promise<GameToolResult> {
-    return this.invoke<GameToolResult>("install_unity_decensor", gameId, { pack });
+  async installUnityDecensor(gameId: number, pack: DecensorPackId, targetId?: number): Promise<GameToolResult> {
+    return this.invoke<GameToolResult>("install_unity_decensor", gameId, { pack }, targetId ?? null);
   }
-  async nextUnityDecensorOption(gameId: number): Promise<GameToolResult> {
-    return this.invoke<GameToolResult>("next_unity_decensor_option", gameId);
+  async nextUnityDecensorOption(gameId: number, targetId?: number): Promise<GameToolResult> {
+    return this.invoke<GameToolResult>("next_unity_decensor_option", gameId, targetId ?? null);
   }
-  async removeUnityDecensor(gameId: number): Promise<GameToolResult> {
-    return this.invoke<GameToolResult>("remove_unity_decensor", gameId);
-  }
-
-  async setRenpyConsole(gameId: number, enabled: boolean, developer: boolean): Promise<GameToolResult> {
-    return this.invoke<GameToolResult>("set_renpy_console", gameId, enabled, developer);
+  async removeUnityDecensor(gameId: number, targetId?: number): Promise<GameToolResult> {
+    return this.invoke<GameToolResult>("remove_unity_decensor", gameId, targetId ?? null);
   }
 
-  async extractRenpyArchives(gameId: number, options: RenpyExtractOptions): Promise<GameToolResult> {
-    return this.invoke<GameToolResult>("extract_renpy_archives", gameId, options);
+  async setRenpyConsole(gameId: number, enabled: boolean, developer: boolean, targetId?: number): Promise<GameToolResult> {
+    return this.invoke<GameToolResult>("set_renpy_console", gameId, enabled, developer, targetId ?? null);
   }
 
-  async decryptRpgmAssets(gameId: number): Promise<GameToolResult> {
-    return this.invoke<GameToolResult>("decrypt_rpgm_assets", gameId);
+  async extractRenpyArchives(gameId: number, options: RenpyExtractOptions, targetId?: number): Promise<GameToolResult> {
+    return this.invoke<GameToolResult>("extract_renpy_archives", gameId, options, targetId ?? null);
   }
 
-  async setRpgmUseDecrypted(gameId: number, enabled: boolean): Promise<GameToolResult> {
-    return this.invoke<GameToolResult>("set_rpgm_use_decrypted", gameId, enabled);
+  async decryptRpgmAssets(gameId: number, targetId?: number): Promise<GameToolResult> {
+    return this.invoke<GameToolResult>("decrypt_rpgm_assets", gameId, targetId ?? null);
   }
 
-  async extractRgssArchives(gameId: number, options: RgssExtractOptions): Promise<GameToolResult> {
-    return this.invoke<GameToolResult>("extract_rgss_archives", gameId, options);
+  async setRpgmUseDecrypted(gameId: number, enabled: boolean, targetId?: number): Promise<GameToolResult> {
+    return this.invoke<GameToolResult>("set_rpgm_use_decrypted", gameId, enabled, targetId ?? null);
   }
 
-  async setRgssUseExtracted(gameId: number, enabled: boolean): Promise<GameToolResult> {
-    return this.invoke<GameToolResult>("set_rgss_use_extracted", gameId, enabled);
+  async extractRgssArchives(gameId: number, options: RgssExtractOptions, targetId?: number): Promise<GameToolResult> {
+    return this.invoke<GameToolResult>("extract_rgss_archives", gameId, options, targetId ?? null);
   }
 
-  async getRpgmPlugins(gameId: number): Promise<RpgmPluginsState> {
-    return this.invoke<RpgmPluginsState>("get_rpgm_plugins", gameId);
+  async setRgssUseExtracted(gameId: number, enabled: boolean, targetId?: number): Promise<GameToolResult> {
+    return this.invoke<GameToolResult>("set_rgss_use_extracted", gameId, enabled, targetId ?? null);
+  }
+
+  async getRpgmPlugins(gameId: number, targetId?: number): Promise<RpgmPluginsState> {
+    return this.invoke<RpgmPluginsState>("get_rpgm_plugins", gameId, targetId ?? null);
   }
 
   // `code: "stale"` means the file changed after `revision` was loaded.
@@ -3428,37 +4849,38 @@ class ApiService {
     index: number,
     enabled: boolean,
     revision: string,
+    targetId?: number,
   ): Promise<RpgmPluginsState> {
-    return this.invoke<RpgmPluginsState>("set_rpgm_plugin_enabled", gameId, index, enabled, revision);
+    return this.invoke<RpgmPluginsState>("set_rpgm_plugin_enabled", gameId, index, enabled, revision, targetId ?? null);
   }
 
-  async restoreRpgmPlugins(gameId: number, revision: string, replaceChanged: boolean): Promise<RpgmPluginsState> {
-    return this.invoke<RpgmPluginsState>("restore_rpgm_plugins", gameId, revision, replaceChanged);
+  async restoreRpgmPlugins(gameId: number, revision: string, replaceChanged: boolean, targetId?: number): Promise<RpgmPluginsState> {
+    return this.invoke<RpgmPluginsState>("restore_rpgm_plugins", gameId, revision, replaceChanged, targetId ?? null);
   }
 
-  async getGameToolStatus(gameId: number): Promise<GameToolStatus> {
-    return this.invoke<GameToolStatus>("get_game_tool_status", gameId);
+  async getGameToolStatus(gameId: number, targetId?: number): Promise<GameToolStatus> {
+    return this.invoke<GameToolStatus>("get_game_tool_status", gameId, targetId ?? null);
   }
 
-  async cancelGameTool(gameId: number): Promise<ApiBasicResponse> {
-    return this.invoke<ApiBasicResponse>("cancel_game_tool", gameId);
+  async cancelGameTool(gameId: number, targetId?: number): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("cancel_game_tool", gameId, targetId ?? null);
   }
 
   /** The game's mods; repairs an unfinished mod change first. */
-  async getGameMods(gameId: number): Promise<GameModsResponse> {
-    return this.invoke<GameModsResponse>("get_game_mods", gameId);
+  async getGameMods(gameId: number, targetId?: number): Promise<GameModsResponse> {
+    return this.invoke<GameModsResponse>("get_game_mods", gameId, targetId ?? null);
   }
 
-  async markGameModsSeen(gameId: number): Promise<ApiBasicResponse> {
-    return this.invoke<ApiBasicResponse>("mark_game_mods_seen", gameId);
+  async markGameModsSeen(gameId: number, targetId?: number): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("mark_game_mods_seen", gameId, targetId ?? null);
   }
 
-  async getGameModStatus(gameId: number): Promise<GameModStatus> {
-    return this.invoke<GameModStatus>("get_game_mod_status", gameId);
+  async getGameModStatus(gameId: number, targetId?: number): Promise<GameModStatus> {
+    return this.invoke<GameModStatus>("get_game_mod_status", gameId, targetId ?? null);
   }
 
-  async cancelGameModJob(gameId: number): Promise<ApiBasicResponse> {
-    return this.invoke<ApiBasicResponse>("cancel_game_mod_job", gameId);
+  async cancelGameModJob(gameId: number, targetId?: number): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("cancel_game_mod_job", gameId, targetId ?? null);
   }
 
   /** Extracts or copies a mod in the background; the preview comes in the job result. */
@@ -3466,52 +4888,56 @@ class ApiService {
     gameId: number,
     /** job_id: the download queue job the archive came from ("Add as mod"). */
     options: { kind: "file" | "folder"; path: string; password?: string; job_id?: string },
+    targetId?: number,
   ): Promise<ApiBasicResponse> {
-    return this.invoke<ApiBasicResponse>("inspect_mod_source", gameId, options);
+    return this.invoke<ApiBasicResponse>("inspect_mod_source", gameId, options, targetId ?? null);
   }
 
   async getModPreview(
     gameId: number,
     stagedId: string,
     choice: { root: string; target: string },
+    targetId?: number,
   ): Promise<ApiBasicResponse & { preview?: GameModPreview }> {
-    return this.invoke<ApiBasicResponse & { preview?: GameModPreview }>("get_mod_preview", gameId, stagedId, choice);
+    return this.invoke<ApiBasicResponse & { preview?: GameModPreview }>("get_mod_preview", gameId, stagedId, choice, targetId ?? null);
   }
 
-  async discardModSource(gameId: number, stagedId: string): Promise<ApiBasicResponse> {
-    return this.invoke<ApiBasicResponse>("discard_mod_source", gameId, stagedId);
+  async discardModSource(gameId: number, stagedId: string, targetId?: number): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("discard_mod_source", gameId, stagedId, targetId ?? null);
   }
 
   async addGameMod(
     gameId: number,
     stagedId: string,
     options: { root: string; target: string; name: string; made_for: string; enable: boolean },
+    targetId?: number,
   ): Promise<ApiBasicResponse> {
-    return this.invoke<ApiBasicResponse>("add_game_mod", gameId, stagedId, options);
+    return this.invoke<ApiBasicResponse>("add_game_mod", gameId, stagedId, options, targetId ?? null);
   }
 
-  async setGameModEnabled(gameId: number, modId: string, enabled: boolean): Promise<ApiBasicResponse> {
-    return this.invoke<ApiBasicResponse>("set_game_mod_enabled", gameId, modId, enabled);
+  async setGameModEnabled(gameId: number, modId: string, enabled: boolean, targetId?: number): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("set_game_mod_enabled", gameId, modId, enabled, targetId ?? null);
   }
 
-  async setGameModOrder(gameId: number, order: string[]): Promise<ApiBasicResponse> {
-    return this.invoke<ApiBasicResponse>("set_game_mod_order", gameId, order);
+  async setGameModOrder(gameId: number, order: string[], targetId?: number): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("set_game_mod_order", gameId, order, targetId ?? null);
   }
 
   async updateGameMod(
     gameId: number,
     modId: string,
     fields: { name?: string; made_for?: string },
+    targetId?: number,
   ): Promise<ApiBasicResponse & { name?: string; made_for?: string }> {
-    return this.invoke<ApiBasicResponse & { name?: string; made_for?: string }>("update_game_mod", gameId, modId, fields);
+    return this.invoke<ApiBasicResponse & { name?: string; made_for?: string }>("update_game_mod", gameId, modId, fields, targetId ?? null);
   }
 
-  async removeGameMod(gameId: number, modId: string): Promise<ApiBasicResponse> {
-    return this.invoke<ApiBasicResponse>("remove_game_mod", gameId, modId);
+  async removeGameMod(gameId: number, modId: string, targetId?: number): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("remove_game_mod", gameId, modId, targetId ?? null);
   }
 
-  async restoreModsAfterUpdate(gameId: number, confirmed = false): Promise<GameModRestoreResponse> {
-    return this.invoke<GameModRestoreResponse>("restore_mods_after_update", gameId, confirmed);
+  async restoreModsAfterUpdate(gameId: number, confirmed = false, targetId?: number): Promise<GameModRestoreResponse> {
+    return this.invoke<GameModRestoreResponse>("restore_mods_after_update", gameId, confirmed, targetId ?? null);
   }
 
   async listRecipes(): Promise<ApiBasicResponse & { recipes?: InstallRecipe[] }> {
@@ -3535,13 +4961,14 @@ class ApiService {
   async makeRecipeFromMods(
     gameId: number,
     options: { mod_ids: string[]; name: string; notes: string; require_replaced: boolean },
+    targetId?: number,
   ): Promise<ApiBasicResponse & { recipe?: InstallRecipe; unhashed?: string[] }> {
-    return this.invoke<ApiBasicResponse & { recipe?: InstallRecipe; unhashed?: string[] }>("make_recipe_from_mods", gameId, options);
+    return this.invoke<ApiBasicResponse & { recipe?: InstallRecipe; unhashed?: string[] }>("make_recipe_from_mods", gameId, options, targetId ?? null);
   }
 
   /** Starts the recipe check on the game's mod job; the result comes with getRecipeApplyStatus. */
-  async checkRecipe(gameId: number, recipeId: string): Promise<ApiBasicResponse> {
-    return this.invoke<ApiBasicResponse>("check_recipe", gameId, recipeId);
+  async checkRecipe(gameId: number, recipeId: string, targetId?: number): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("check_recipe", gameId, recipeId, targetId ?? null);
   }
 
   /** "preview" stages the pieces, "apply" adds them as mods, "cancel" drops the staged pieces. */
@@ -3552,12 +4979,13 @@ class ApiService {
       | { step: "preview"; files: string[]; accept_warnings: boolean }
       | { step: "apply"; launch: { run_japanese_locale?: boolean; launch_target?: boolean } }
       | { step: "cancel" },
+    targetId?: number,
   ): Promise<ApiBasicResponse> {
-    return this.invoke<ApiBasicResponse>("apply_recipe", gameId, recipeId, choices);
+    return this.invoke<ApiBasicResponse>("apply_recipe", gameId, recipeId, choices, targetId ?? null);
   }
 
-  async getRecipeApplyStatus(gameId: number): Promise<GameModStatus> {
-    return this.invoke<GameModStatus>("get_recipe_apply_status", gameId);
+  async getRecipeApplyStatus(gameId: number, targetId?: number): Promise<GameModStatus> {
+    return this.invoke<GameModStatus>("get_recipe_apply_status", gameId, targetId ?? null);
   }
 
   async browseRecipeFile(startPath = ""): Promise<string> {
@@ -3617,11 +5045,27 @@ class ApiService {
     return this.invoke<LaunchTarget[]>("get_launch_targets", game_id);
   }
 
+  async detectLaunchTargetRoot(
+    game_id: number,
+    exe_path: string,
+    version = "",
+  ): Promise<LaunchTargetRootResponse> {
+    return this.invoke<LaunchTargetRootResponse>(
+      "detect_launch_target_root",
+      game_id,
+      exe_path,
+      version,
+    );
+  }
+
   async createLaunchTarget(
     game_id: number,
     label: string,
     exe_path: string,
-    sort_order: number | null = null
+    sort_order: number | null = null,
+    version = "",
+    version_kind: LaunchTargetVersionKind = "",
+    install_root = "",
   ): Promise<LaunchTargetResponse> {
     return this.invoke<LaunchTargetResponse>(
       "create_launch_target",
@@ -3629,12 +5073,20 @@ class ApiService {
       label,
       exe_path,
       sort_order,
+      version,
+      version_kind,
+      install_root,
     );
   }
 
   async updateLaunchTarget(
     target_id: number,
-    fields: Partial<Pick<LaunchTarget, "label" | "exe_path" | "sort_order">>
+    fields: Partial<
+      Pick<
+        LaunchTarget,
+        "label" | "exe_path" | "sort_order" | "version" | "version_kind" | "install_root"
+      >
+    > & { not_a_version?: boolean },
   ): Promise<LaunchTargetResponse> {
     return this.invoke<LaunchTargetResponse>("update_launch_target", target_id, fields);
   }
@@ -3651,6 +5103,17 @@ class ApiService {
       "reorder_launch_targets",
       game_id,
       target_ids,
+    );
+  }
+
+  async makeVersionDefault(
+    game_id: number,
+    target_id: number,
+  ): Promise<MakeVersionDefaultResponse> {
+    return this.invokeLibraryChange<MakeVersionDefaultResponse>(
+      "make_version_default",
+      game_id,
+      target_id,
     );
   }
 
@@ -3684,6 +5147,10 @@ class ApiService {
 
   async getPerformanceTools(refresh = false): Promise<{ gamemode: boolean; mangohud: boolean; gamescope: boolean }> {
     return this.invoke("get_performance_tools", refresh);
+  }
+
+  async getPerformanceToolHints(): Promise<PerformanceToolHints> {
+    return this.invoke<PerformanceToolHints>("get_performance_tool_hints");
   }
 
   async getGamescopeStatus(refresh = false): Promise<GamescopeStatus> {
@@ -3723,8 +5190,13 @@ class ApiService {
     return this.invoke<InstallProgressStatus>("get_sandbox_install_status");
   }
 
-  async setSandboxForAllGames(enabled: boolean): Promise<ApiBasicResponse & {changed?: number}> {
+  /** `undo_ids`: the changed games. They had the opposite value, so setSandboxForGames(undo_ids, !enabled) is the exact Undo. */
+  async setSandboxForAllGames(enabled: boolean): Promise<ApiBasicResponse & {changed?: number; undo_ids?: number[]}> {
     return this.invokeLibraryChange("set_sandbox_for_all_games", enabled);
+  }
+
+  async setSandboxForGames(gameIds: number[], enabled: boolean): Promise<ApiBasicResponse & {changed?: number}> {
+    return this.invokeLibraryChange("set_sandbox_for_games", gameIds, enabled);
   }
 
   async openGameSandboxFolder(gameId: number): Promise<ApiBasicResponse> {
@@ -3749,7 +5221,7 @@ class ApiService {
 
   /** "Check now": detect the LC Plus tier through the browser extension. */
   async checkLcPlus(): Promise<CheckLcPlusResponse> {
-    return this.invoke<CheckLcPlusResponse>("check_lc_plus");
+    return this.invokeNetwork<CheckLcPlusResponse>("check_lc_plus", "LC Plus check", []);
   }
 
   /** On a failure, `field` names the setting that was refused (gamescope fields). */
@@ -3761,8 +5233,13 @@ class ApiService {
     return this.invoke<CatalogStatusResponse>("get_catalog_status");
   }
 
+  /** Turns optional catalog data off and deletes it; the core catalog stays. */
+  async removeCatalogOptionalData(): Promise<CatalogStatusResponse> {
+    return this.invoke<CatalogStatusResponse>("remove_catalog_optional_data");
+  }
+
   async checkCatalogNow(): Promise<CatalogStatusResponse> {
-    return this.invoke<CatalogStatusResponse>("check_catalog_now");
+    return this.invokeNetwork<CatalogStatusResponse>("check_catalog_now", "catalog check", []);
   }
 
   async getOnboardingState(): Promise<OnboardingStateResponse> {
@@ -3779,6 +5256,10 @@ class ApiService {
 
   async releaseCatalogHold(): Promise<OnboardingReleaseHoldResponse> {
     return this.invoke<OnboardingReleaseHoldResponse>("release_catalog_hold");
+  }
+
+  async dismissOnboardingIntro(): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("dismiss_onboarding_intro");
   }
 
   async getDiscoverStatus(): Promise<DiscoverStatusResponse> {
@@ -3802,13 +5283,22 @@ class ApiService {
   }
 
   /** Adds the game as wishlisted from catalog data (no F95 request). */
-  async addDiscoverGame(key: string): Promise<DiscoverAddResponse> {
-    return this.invoke<DiscoverAddResponse>("add_discover_game", key);
+  /**
+   * Adds a catalog game as wishlisted. `selected` lists the identity keys to
+   * save (default: the preview's default); catalog partners stay derived.
+   */
+  async addDiscoverGame(key: string, selected?: string[]): Promise<DiscoverAddResponse> {
+    return this.invoke<DiscoverAddResponse>("add_discover_game", key, selected ?? null);
   }
 
   /** Removes a game Discover added for a download that never started; the backend decides. */
   async discardDiscoverGame(gameId: number): Promise<DiscoverDiscardResponse> {
     return this.invoke<DiscoverDiscardResponse>("discard_discover_game", gameId);
+  }
+
+  /** Reads the shared Add game input from local data: links, work codes or a title search. */
+  async lookupAddGameInput(query: string): Promise<AddGameLookupResponse> {
+    return this.invoke<AddGameLookupResponse>("lookup_add_game_input", query);
   }
 
   /** Matches up to 500 `{name, folder}` entries against the local Discover index. */
@@ -3828,12 +5318,17 @@ class ApiService {
     );
   }
 
-  /** Links or replaces a catalog match onto a library game. */
+  /**
+   * Links or replaces a catalog match onto a library game. `selected` lists the
+   * identity keys to store (default: the candidate's default identity; `[]`
+   * stores nothing).
+   */
   async applyGameMatch(
     gameId: number,
     key: string,
     mode?: GameMatchMode,
     allowLive?: boolean,
+    selected?: string[],
   ): Promise<ApplyGameMatchResponse> {
     return this.invokeLibraryChange<ApplyGameMatchResponse>(
       "apply_game_match",
@@ -3841,6 +5336,7 @@ class ApiService {
       key,
       mode ?? "add",
       allowLive ?? false,
+      selected ?? null,
     );
   }
 
@@ -3870,6 +5366,36 @@ class ApiService {
       added ?? null,
       token ?? "",
     );
+  }
+
+  /** Background catalog suggestions for unlinked games; reading changes nothing. */
+  async getMatchReview(includeRows = true): Promise<MatchReviewResponse> {
+    return this.invoke<MatchReviewResponse>("get_match_review", includeRows);
+  }
+
+  /** Never suggest this catalog group, or one sharing an ID with it, for the game. */
+  async rejectMatchSuggestion(gameId: number, key: string, revision: string): Promise<RejectMatchSuggestionResponse> {
+    return this.invokeLibraryChange<RejectMatchSuggestionResponse>("reject_match_suggestion", gameId, key, revision);
+  }
+
+  /** Saves the selected identities of approved suggestions, each checked again. */
+  async approveMatchReview(items: MatchReviewApproveItem[]): Promise<ApproveMatchReviewResponse> {
+    return this.invokeLibraryChange<ApproveMatchReviewResponse>("approve_match_review", items);
+  }
+
+  /** Undoes an approved batch; a game edited since then keeps its newer links. */
+  async undoMatchReview(token: string): Promise<UndoMatchReviewResponse> {
+    return this.invokeLibraryChange<UndoMatchReviewResponse>("undo_match_review", token);
+  }
+
+  /** Local only: keep the game out of unsolicited suggestions. */
+  async setGameMatchExcluded(gameId: number, excluded: boolean): Promise<SetGameMatchExcludedResponse> {
+    return this.invokeLibraryChange<SetGameMatchExcludedResponse>("set_game_match_excluded", gameId, excluded);
+  }
+
+  /** Forgets every catalog match rejected for the game. */
+  async clearGameMatchRejections(gameId: number): Promise<ClearGameMatchRejectionsResponse> {
+    return this.invokeLibraryChange<ClearGameMatchRejectionsResponse>("clear_game_match_rejections", gameId);
   }
 
   async exportLibraryBackup(
@@ -3927,7 +5453,7 @@ class ApiService {
   }
 
   async startF95AccountRead(): Promise<F95AccountReadStartResponse> {
-    return this.invoke<F95AccountReadStartResponse>("start_f95_account_read");
+    return this.invokeNetwork<F95AccountReadStartResponse>("start_f95_account_read", "F95 account read", []);
   }
 
   async getF95AccountReadStatus(): Promise<F95AccountReadStatus> {
@@ -4023,7 +5549,7 @@ class ApiService {
   }
 
   async lookupThreadDetails(url: string): Promise<ThreadDetailsResponse> {
-    return this.invoke<ThreadDetailsResponse>("lookup_thread_details", url);
+    return this.invokeNetwork<ThreadDetailsResponse>("lookup_thread_details", "thread lookup", [url]);
   }
 
   async previewInstallDestination(options: InstallDestinationOptions): Promise<InstallDestinationResponse> {
@@ -4034,8 +5560,8 @@ class ApiService {
     return this.invoke<LibraryFolder[]>("list_library_folders");
   }
 
-  async planGameUninstall(gameIds: number[], rootOverrides: Record<string, string> = {}): Promise<GameFilePlanResponse> {
-    return this.invoke<GameFilePlanResponse>("plan_game_uninstall", gameIds, rootOverrides);
+  async planGameUninstall(gameIds: number[], rootOverrides: Record<string, string> = {}, targetId?: number): Promise<GameFilePlanResponse> {
+    return this.invoke<GameFilePlanResponse>("plan_game_uninstall", gameIds, rootOverrides, targetId ?? null);
   }
 
   async uninstallGames(gameIds: number[], options: UninstallOptions): Promise<UninstallGamesResponse> {
@@ -4061,7 +5587,7 @@ class ApiService {
   }
 
   async getUpdateDownloadLinks(gameId: number, site: DownloadSite | "" = ""): Promise<UpdateDownloadLinks> {
-    return this.invoke<UpdateDownloadLinks>("get_update_download_links", gameId, site);
+    return this.invokeNetwork<UpdateDownloadLinks>("get_update_download_links", "download link check", [gameId, site]);
   }
   async closeUpdateDownloadLinks(gameId: number): Promise<ApiBasicResponse> {
     return this.invoke<ApiBasicResponse>("close_update_download_links", gameId);
@@ -4071,11 +5597,11 @@ class ApiService {
    * `onNas`: true on the NAS, false on this device, null as set in Settings.
    */
   async startUpdateDownload(gameId: number, linkId: string, replaces: string | null = null, onNas: boolean | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
-    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_update_download", gameId, linkId, replaces, onNas);
+    return this.invokeNetwork<ApiBasicResponse & {job_id?: string}>("start_update_download", "download", [gameId, linkId, replaces, onNas]);
   }
   /** A mirror of a mod build ("Get mod from thread"); it may run beside the game's own download. */
   async startModDownload(gameId: number, linkId: string, replaces: string | null = null, onNas: boolean | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
-    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_mod_download", gameId, linkId, replaces, onNas);
+    return this.invokeNetwork<ApiBasicResponse & {job_id?: string}>("start_mod_download", "mod download", [gameId, linkId, replaces, onNas]);
   }
   /** Opens a mod mirror in the browser and adds a mod browser row, also for an installed game. */
   async openModDownloadInBrowser(gameId: number, linkId: string, replaces: string | null = null): Promise<ApiBasicResponse & { job_id?: string }> {
@@ -4089,13 +5615,13 @@ class ApiService {
   }
   /** outcome: "started", "yielded" (a running download gave up its slot) or "first" (next in line). */
   async startDownloadNow(jobId: string): Promise<StartDownloadNowResponse> {
-    return this.invoke<StartDownloadNowResponse>("start_download_now", jobId);
+    return this.invokeNetwork<StartDownloadNowResponse>("start_download_now", "download", [jobId]);
   }
   async pauseDownload(jobId: string): Promise<ApiBasicResponse> { return this.invoke<ApiBasicResponse>("pause_download", jobId); }
-  async resumeDownload(jobId: string): Promise<ApiBasicResponse> { return this.invoke<ApiBasicResponse>("resume_download", jobId); }
+  async resumeDownload(jobId: string): Promise<ApiBasicResponse> { return this.invokeNetwork<ApiBasicResponse>("resume_download", "download", [jobId]); }
   async pauseAllDownloads(): Promise<ApiBasicResponse & {count?: number}> { return this.invoke<ApiBasicResponse & {count?: number}>("pause_all_downloads"); }
-  async resumeAllDownloads(): Promise<ApiBasicResponse & {count?: number}> { return this.invoke<ApiBasicResponse & {count?: number}>("resume_all_downloads"); }
-  async retryDownload(jobId: string): Promise<ApiBasicResponse> { return this.invoke<ApiBasicResponse>("retry_download", jobId); }
+  async resumeAllDownloads(): Promise<ApiBasicResponse & {count?: number}> { return this.invokeNetwork<ApiBasicResponse & {count?: number}>("resume_all_downloads", "resume of all paused downloads", []); }
+  async retryDownload(jobId: string): Promise<ApiBasicResponse> { return this.invokeNetwork<ApiBasicResponse>("retry_download", "download retry", [jobId]); }
   async removeDownload(jobId: string): Promise<ApiBasicResponse> { return this.invoke<ApiBasicResponse>("remove_download", jobId); }
   async getDownloadRootsStatus(): Promise<DownloadRootsStatusResponse> {
     return this.invoke<DownloadRootsStatusResponse>("get_download_roots_status");
@@ -4106,19 +5632,19 @@ class ApiService {
   /** Lets downloads run until the current hold (game or battery) ends. */
   async resumeDownloadsNow(): Promise<ApiBasicResponse> { return this.invoke<ApiBasicResponse>("resume_downloads_now"); }
   async findRpdlTorrents(gameId: number, version = "", refresh = false): Promise<RpdlSearchResponse> {
-    return this.invoke<RpdlSearchResponse>("find_rpdl_torrents", gameId, version, refresh);
+    return this.invokeNetwork<RpdlSearchResponse>("find_rpdl_torrents", "RPDL search", [gameId, version, refresh]);
   }
   async startRpdlDownload(gameId: number, torrentId: number, version = "", replaces: string | null = null, onNas: boolean | null = null): Promise<ApiBasicResponse & {job_id?: string}> {
-    return this.invoke<ApiBasicResponse & {job_id?: string}>("start_rpdl_download", gameId, torrentId, version, replaces, onNas);
+    return this.invokeNetwork<ApiBasicResponse & {job_id?: string}>("start_rpdl_download", "torrent download", [gameId, torrentId, version, replaces, onNas]);
   }
   async saveRpdlTorrent(torrentId: number, folder: string): Promise<RpdlTorrentExportResponse> {
-    return this.invoke<RpdlTorrentExportResponse>("save_rpdl_torrent", torrentId, folder);
+    return this.invokeNetwork<RpdlTorrentExportResponse>("save_rpdl_torrent", "RPDL torrent fetch", [torrentId, folder]);
   }
   async getRpdlMagnet(torrentId: number): Promise<RpdlMagnetResponse> {
-    return this.invoke<RpdlMagnetResponse>("get_rpdl_magnet", torrentId);
+    return this.invokeNetwork<RpdlMagnetResponse>("get_rpdl_magnet", "RPDL torrent fetch", [torrentId]);
   }
   async sendRpdlTorrentToWatchFolder(torrentId: number): Promise<RpdlTorrentExportResponse> {
-    return this.invoke<RpdlTorrentExportResponse>("send_rpdl_torrent_to_watch_folder", torrentId);
+    return this.invokeNetwork<RpdlTorrentExportResponse>("send_rpdl_torrent_to_watch_folder", "RPDL torrent fetch", [torrentId]);
   }
   async answerSeedPrompt(jobId: string, seed: boolean, remember = false): Promise<ApiBasicResponse> {
     return this.invoke<ApiBasicResponse>("answer_seed_prompt", jobId, seed, remember);
@@ -4230,6 +5756,11 @@ class ApiService {
     return this.invoke<ApiBasicResponse>("install_rpgmaker_rtp", prefix_path, proton_path, game_id);
   }
 
+  /** Stops the install. getInstallStatus() reports `cancelled` once its processes ended. */
+  async cancelRuntimeInstall(job: RuntimeInstallJob): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("cancel_runtime_install", job);
+  }
+
   async installRpgmakerLinuxRunner(): Promise<ApiBasicResponse> {
     return this.invoke<ApiBasicResponse>("install_rpgmaker_linux_runner");
   }
@@ -4277,6 +5808,10 @@ class ApiService {
 
   async downloadProtonGe(): Promise<DownloadProtonResponse> {
     return this.invoke<DownloadProtonResponse>("download_proton_ge");
+  }
+
+  async cancelProtonDownload(): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("cancel_proton_download");
   }
 
   async getUmuStatus(): Promise<UmuStatus> { return this.invoke<UmuStatus>("get_umu_status"); }
@@ -4410,10 +5945,6 @@ class ApiService {
     return this.invoke<ApiBasicResponse>("open_game_save_backup", gameId, backupName);
   }
 
-  async getSystemDepsCommand(): Promise<SystemDepsCommandResponse> {
-    return this.invoke<SystemDepsCommandResponse>("get_system_deps_command");
-  }
-
   async getStorageState(): Promise<StorageStateResponse> {
     return this.invoke<StorageStateResponse>("get_storage_state");
   }
@@ -4450,8 +5981,37 @@ class ApiService {
     return this.invoke<GameSourcesResponse>("get_game_sources", gameId);
   }
 
+  /** Why each shared field shows its value. Local data only: never a network request. */
+  /** Each provider of a game and its roles now, for the compact Sources section. */
+  async getGameSourceSummary(gameId: number): Promise<GameSourceSummaryResponse> {
+    return this.invoke<GameSourceSummaryResponse>("get_game_source_summary", gameId);
+  }
+
+  async getGameFieldExplanations(gameId: number): Promise<GameFieldExplanationsResponse> {
+    return this.invoke<GameFieldExplanationsResponse>("get_game_field_explanations", gameId);
+  }
+
   async setGamePrimarySource(gameId: number, site: string): Promise<SourceActionResponse> {
     return this.invokeLibraryChange<SourceActionResponse>("set_game_primary_source", gameId, site);
+  }
+
+  /** Every listing the game can show, grouped by provider. Local data only. */
+  async getGameSourceListings(gameId: number): Promise<GameSourceListingsResponse> {
+    return this.invoke<GameSourceListingsResponse>("get_game_source_listings", gameId);
+  }
+
+  /** Choose the listing a provider uses for the game; "" goes back to automatic. */
+  async setGameSourceListing(
+    gameId: number,
+    site: string,
+    externalId: string,
+  ): Promise<SourceActionResponse> {
+    return this.invokeLibraryChange<SourceActionResponse>(
+      "set_game_source_listing",
+      gameId,
+      site,
+      externalId,
+    );
   }
 
   async setGameSourceIgnored(
@@ -4469,8 +6029,180 @@ class ApiService {
     );
   }
 
+  /**
+   * Saves a catalog partner the game shows as a source to the game itself.
+   * With a reviewed suggestion's `revision`, a stale review is refused
+   * (`error_code: "stale"`) and nothing is saved.
+   */
+  async attachGameSource(
+    gameId: number,
+    site: string,
+    externalId: string,
+    revision = "",
+  ): Promise<ApiBasicResponse> {
+    return this.invokeLibraryChange<ApiBasicResponse>(
+      "attach_game_source",
+      gameId,
+      site,
+      externalId,
+      revision,
+    );
+  }
+
   async resetGameFields(gameId: number, fields: string[]): Promise<SourceActionResponse> {
     return this.invokeLibraryChange<SourceActionResponse>("reset_game_fields", gameId, fields);
+  }
+
+  /** Where each tag of a game comes from, and its tag policy. Local data only. */
+  async getGameTagSources(gameId: number): Promise<GameTagSourcesResponse> {
+    return this.invoke<GameTagSourcesResponse>("get_game_tag_sources", gameId);
+  }
+
+  /** Save a game's tag policy; its tags merge under it now (after unlock when locked). */
+  async setGameTagPolicy(gameId: number, policy: GameTagPolicy): Promise<GameTagSourcesResponse> {
+    return this.invokeLibraryChange<GameTagSourcesResponse>("set_game_tag_policy", gameId, policy);
+  }
+
+  /** Back to all sources and no exclusions; tags the user removed stay removed. */
+  async resetGameTagPolicy(gameId: number): Promise<GameTagSourcesResponse> {
+    return this.invokeLibraryChange<GameTagSourcesResponse>("reset_game_tag_policy", gameId);
+  }
+
+  /** Let a tag the user removed come back from its sources. */
+  async restoreGameTag(gameId: number, tag: string): Promise<GameTagSourcesResponse> {
+    return this.invokeLibraryChange<GameTagSourcesResponse>("restore_game_tag", gameId, tag);
+  }
+
+  async undoGameTagChange(token: string): Promise<GameTagSourcesResponse> {
+    return this.invokeLibraryChange<GameTagSourcesResponse>("undo_game_tag_change", token);
+  }
+
+  /** Save which sources make the game's gallery; returns the new gallery. */
+  async setGameGalleryChoice(gameId: number, choice: GameGalleryChoice): Promise<GameGalleryChoiceResponse> {
+    return this.invokeLibraryChange<GameGalleryChoiceResponse>("set_game_gallery_choice", gameId, choice);
+  }
+
+  async undoGameGalleryChoice(token: string): Promise<GameGalleryChoiceResponse> {
+    return this.invokeLibraryChange<GameGalleryChoiceResponse>("undo_game_gallery_choice", token);
+  }
+
+  /** Covers the game can follow, with source, role, size and class. Local data only. */
+  async getGameCoverCandidates(gameId: number): Promise<GameCoverCandidatesResponse> {
+    return this.invoke<GameCoverCandidatesResponse>("get_game_cover_candidates", gameId);
+  }
+
+  /** The global version and status tracking policies. */
+  async getTrackingPolicy(): Promise<TrackingPolicyResponse> {
+    return this.invoke<TrackingPolicyResponse>("get_tracking_policy");
+  }
+
+  /** Save one role's global policy; `{ mode: "automatic" }` resets it. */
+  async setTrackingPolicy(role: TrackingRole, policy: TrackingRolePolicy): Promise<TrackingPolicyResponse> {
+    return this.invokeLibraryChange<TrackingPolicyResponse>("set_tracking_policy", role, policy);
+  }
+
+  async resetTrackingPolicy(): Promise<TrackingPolicyResponse> {
+    return this.invokeLibraryChange<TrackingPolicyResponse>("reset_tracking_policy");
+  }
+
+  /** One game's tracking: policies, what each source reported and the result. Local data only. */
+  async getGameTracking(gameId: number): Promise<GameTrackingResponse> {
+    return this.invoke<GameTrackingResponse>("get_game_tracking", gameId);
+  }
+
+  /** Set one role's policy for a game; null inherits the global policy again. */
+  async setGameTrackingPolicy(
+    gameId: number,
+    role: TrackingRole,
+    policy: TrackingRolePolicy | null,
+  ): Promise<GameTrackingChangeResponse> {
+    return this.invokeLibraryChange<GameTrackingChangeResponse>("set_game_tracking_policy", gameId, role, policy);
+  }
+
+  /** The global download order and purchase preference. Local data only. */
+  async getDownloadPolicy(): Promise<DownloadPolicyResponse> {
+    return this.invoke<DownloadPolicyResponse>("get_download_policy");
+  }
+
+  /** Change the given keys of the global download policy; an empty order is automatic. */
+  async setDownloadPolicy(policy: DownloadPolicy): Promise<DownloadPolicyResponse> {
+    return this.invoke<DownloadPolicyResponse>("set_download_policy", policy);
+  }
+
+  async resetDownloadPolicy(): Promise<DownloadPolicyResponse> {
+    return this.invoke<DownloadPolicyResponse>("reset_download_policy");
+  }
+
+  /** One game's download policy, the global one and the result. Local data only. */
+  async getGameDownloadPolicy(gameId: number): Promise<GameDownloadPolicyResponse> {
+    return this.invoke<GameDownloadPolicyResponse>("get_game_download_policy", gameId);
+  }
+
+  /**
+   * Set keys of a game's download policy; a key set to null inherits again and
+   * null clears the whole policy. `replace` stores `policy` exactly (Undo).
+   */
+  async setGameDownloadPolicy(
+    gameId: number,
+    policy: { order?: DownloadSite[] | null; prefer_purchases?: boolean | null } | null,
+    replace = false,
+  ): Promise<GameDownloadPolicyChangeResponse> {
+    return this.invokeLibraryChange<GameDownloadPolicyChangeResponse>("set_game_download_policy", gameId, policy, replace);
+  }
+
+  /** The global source order of each field. */
+  async getMetadataFieldOrders(): Promise<FieldOrdersResponse> {
+    return this.invoke<FieldOrdersResponse>("get_metadata_field_orders");
+  }
+
+  /** What an order would change, without saving it. Local data only. */
+  async previewMetadataFieldOrder(field: OrderableField, order: string[]): Promise<FieldOrderPreviewResponse> {
+    return this.invoke<FieldOrderPreviewResponse>("preview_metadata_field_order", field, order);
+  }
+
+  /** Save one field's order ([] resets it); other fields keep theirs. */
+  async setMetadataFieldOrder(field: OrderableField, order: string[]): Promise<FieldOrderChangeResponse> {
+    return this.invokeLibraryChange<FieldOrderChangeResponse>("set_metadata_field_order", field, order);
+  }
+
+  /** Save the orders of several fields as one change with one Undo ([] resets a field). */
+  async setMetadataFieldOrders(orders: Partial<Record<OrderableField, string[]>>): Promise<FieldOrderChangeResponse> {
+    return this.invokeLibraryChange<FieldOrderChangeResponse>("set_metadata_field_orders", orders);
+  }
+
+  async resetMetadataFieldOrders(): Promise<FieldOrderChangeResponse> {
+    return this.invokeLibraryChange<FieldOrderChangeResponse>("reset_metadata_field_orders");
+  }
+
+  async undoMetadataFieldOrder(token: string): Promise<FieldOrdersResponse> {
+    return this.invokeLibraryChange<FieldOrdersResponse>("undo_metadata_field_order", token);
+  }
+
+  /** Follow a listing for one field of a game; "" inherits again. */
+  async setGameFieldChoice(gameId: number, field: OrderableField, choice: string): Promise<SourceActionResponse> {
+    return this.invokeLibraryChange<SourceActionResponse>("set_game_field_choice", gameId, field, choice);
+  }
+
+  /** Copy a listing's current value of a field as the game's personal value. */
+  async copyGameFieldValue(
+    gameId: number,
+    field: OrderableField,
+    site: string,
+    externalId: string,
+  ): Promise<CopyFieldResponse> {
+    return this.invokeLibraryChange<CopyFieldResponse>("copy_game_field_value", gameId, field, site, externalId);
+  }
+
+  async getOwnershipReview(): Promise<OwnershipReviewResponse> {
+    return this.invoke<OwnershipReviewResponse>("get_ownership_review");
+  }
+
+  async applyOwnershipReview(gameIds: number[]): Promise<ApplyOwnershipReviewResponse> {
+    return this.invokeLibraryChange<ApplyOwnershipReviewResponse>("apply_ownership_review", gameIds);
+  }
+
+  async dismissOwnershipReview(): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("dismiss_ownership_review");
   }
 }
 

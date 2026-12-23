@@ -1,31 +1,31 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Where the remote worker plugs into wLib's own modules.
 
-wLib's modules that do the work do not import core/remote. A few of them have
-a hook instead: a module-level callable (or object) that is None until
-install() fills it in, when the
-app starts (ApiBase.__init__). Each hook first asks whether the worker serves
-the folder in question, and answers "not mine" (None or False) when no worker
-is set up, when it does not serve that folder, or when it cannot be reached
-for a folder outside the ones it served when last reached. The module then
-does what it did before the worker existed.
+wLib's modules that do the work ask find() for a function of core/remote. It
+returns None until the app fills in `load` (ApiBase.__init__), and always in
+the worker, which runs the same modules. Each function first asks whether the
+worker serves the folder in question, and answers "not mine" (None or False)
+when no worker is set up, when it does not serve that folder, or when it
+cannot be reached for a folder outside the ones it served when last reached.
+The module then does what it did before the worker existed.
 
-    core/archive_install.py  remote_trash_delete  delete a .wlib-trash-* folder
-                                                  on the worker
-    core/storage_usage.py    remote_measure       measure a folder for the
-                                                  Storage page on the worker
-    core/game_files.py       remote_move          copy a game between two
-                                                  served folders on the worker
-                             remote_move_discard  remove a move copy that a
-                                                  crash left behind
-    core/mod_operations.py   remote_operations    the mod operations (an
-                                                  object, not a callable):
-                                                  core/remote/mods.py runs
-                                                  each on the worker when it
-                                                  serves the game folder
-    core/downloads/roots.py  fixed_roots          set by worker/main.py only:
-                                                  the worker has no settings
-                                                  database for its roots
+    core/archive_install.py  delete_trash     delete a .wlib-trash-* folder on
+                                              the worker
+    core/storage_usage.py    measure          measure a folder for the Storage
+                                              page on the worker
+    core/game_files.py       serves_move      whether the worker would move a
+                                              folder (and so measures it)
+                             move             copy a game between two served
+                                              folders on the worker
+                             discard_move     remove a move copy that a crash
+                                              left behind
+    core/mod_operations.py   mod_operations   the mod operations (an object,
+                                              not a function), which run on
+                                              the worker when it serves the
+                                              game folder
+
+This module imports nothing, so those modules load as fast as before and are
+in no import cycle with core/remote.
 
 The other ways the worker joins in are ordinary calls, made where they are
 needed (see docs/remote-worker.md):
@@ -38,14 +38,11 @@ needed (see docs/remote-worker.md):
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 
-def install() -> None:
-    """Fill in every hook. Safe to call more than once."""
-    from core import archive_install, game_files, mod_operations, storage_usage
-    from core.remote import installs, mods, moves, storage
+# Returns the functions by name; called at the first use of one, not at start.
+load: Callable[[], Mapping[str, object]] | None = None
 
-    archive_install.remote_trash_delete = installs.delete_trash_on_worker
-    storage_usage.remote_measure = storage.measure_on_worker
-    game_files.remote_move = moves.move_on_worker
-    game_files.remote_move_discard = moves.discard_on_worker
-    mod_operations.remote_operations = mods.OPERATIONS
+
+def find(name: str) -> object | None:
+    return load()[name] if load is not None else None

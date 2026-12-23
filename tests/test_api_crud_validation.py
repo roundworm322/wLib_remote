@@ -180,9 +180,53 @@ def test_add_game_rejects_non_string_exe(api):
         result = api.add_game(title="T", exe_path=bad)
         assert result["success"] is False
         assert result["error_code"] == "invalid_exe_path"
-    # Wishlist (empty string) still allowed.
+    # Title-only entry (empty string exe_path, no URL or links) succeeds.
     ok = api.add_game(title="Wish", exe_path="")
     assert ok["success"] is True
+    saved = next(g for g in api.get_games() if g["id"] == ok["id"])
+    assert saved["exe_path"] == ""
+    assert saved["ownership"] == "wishlist"
+    assert saved["f95_url"] == ""
+    assert saved["lc_url"] == ""
+    assert saved["links"] == []
+
+
+def test_add_game_title_only_respects_ownership_and_rejects_blank_or_bad_optional_inputs(
+    api,
+):
+    owned = api.add_game(title="Owned Title Only", exe_path="", ownership="owned")
+    assert owned["success"] is True
+    unknown = api.add_game(title="Unknown Title Only", exe_path="", ownership="unknown")
+    assert unknown["success"] is True
+    by_id = {g["id"]: g for g in api.get_games()}
+    assert by_id[owned["id"]]["ownership"] == "owned"
+    assert by_id[unknown["id"]]["ownership"] == "unknown"
+    before_count = len(by_id)
+
+    for bad_title in ("", "   ", "\t\n", None, 123, ["Game"]):
+        res = api.add_game(title=bad_title, exe_path="")
+        assert res["success"] is False
+        assert res["error_code"] == "invalid_title"
+
+    bad_f95 = api.add_game(title="Bad F95", exe_path="", f95_url="not-a-thread")
+    assert bad_f95["success"] is False
+    assert bad_f95["error_code"] == "invalid_f95_url"
+
+    bad_lc = api.add_game(title="Bad LC", exe_path="", lc_url="https://example.com/1")
+    assert bad_lc["success"] is False
+    assert bad_lc["error_code"] == "invalid_lc_url"
+
+    bad_owner = api.add_game(title="Bad Owner", exe_path="", ownership="borrowed")
+    assert bad_owner["success"] is False
+    assert bad_owner["error_code"] == "invalid_ownership"
+
+    bad_site = api.add_game(
+        title="Bad Site", exe_path="", links=["https://example.invalid/game"]
+    )
+    assert bad_site["success"] is False
+    assert bad_site["error_code"] == "unknown_site"
+
+    assert len(api.get_games()) == before_count
 
 
 def test_scan_in_library_handles_tilde(api, tmp_path, monkeypatch):
@@ -361,3 +405,54 @@ def test_save_settings_does_not_touch_the_catalog_when_the_save_fails(api, monke
     assert result["success"] is False
     assert removed == []
     assert database.get_setting("catalog_enabled") == "1"
+
+
+def test_launch_target_version_validation(api):
+    gid = add_game("Version Validation", "/games/main.exe")
+    assert gid is not None
+
+    # Invalid version_kind, version, or install_root on create.
+    for bad_kind in ("branch", "old", 123, ["kept"], {"kind": "kept"}):
+        res = api.create_launch_target(
+            gid, "v0.7", "/games/v07.exe", version_kind=bad_kind
+        )
+        assert res["success"] is False
+        assert res["error_code"] == "invalid_target"
+    for bad_text in (123, ["0.7"], {"v": "0.7"}):
+        res = api.create_launch_target(gid, "v0.7", "/games/v07.exe", version=bad_text)
+        assert res["success"] is False
+        assert res["error_code"] == "invalid_target"
+        res2 = api.create_launch_target(
+            gid, "v0.7", "/games/v07.exe", install_root=bad_text
+        )
+        assert res2["success"] is False
+        assert res2["error_code"] == "invalid_target"
+
+    created = api.create_launch_target(gid, "Tool", "/games/tool.exe")
+    assert created["success"] is True
+    tid = created["target"]["id"]
+
+    # Invalid update payloads for version fields and not_a_version.
+    for bad_fields in (
+        {"version_kind": "unknown"},
+        {"version_kind": 42},
+        {"version": 123},
+        {"install_root": ["path"]},
+        {"not_a_version": "yes"},
+        {"version_kind": "", "version": "0.8"},
+    ):
+        res = api.update_launch_target(tid, bad_fields)
+        assert res["success"] is False
+        assert res["error_code"] == "invalid_target"
+
+    # detect_launch_target_root validates game_id and text arguments.
+    for bad_id in (None, "bad", -1, [1], 10**30):
+        res = api.detect_launch_target_root(bad_id, "/games/v07.exe", "0.7")
+        assert res["success"] is False
+        assert res["error_code"] == "game_not_found"
+    res = api.detect_launch_target_root(gid, 123, "0.7")
+    assert res["success"] is False
+    assert res["error_code"] == "invalid_target"
+    res = api.detect_launch_target_root(gid, "/games/v07.exe", ["0.7"])
+    assert res["success"] is False
+    assert res["error_code"] == "invalid_target"

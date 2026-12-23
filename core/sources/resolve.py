@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+import threading
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from typing import cast
@@ -12,6 +14,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 from core import database, f95zone, lewdcorner
 from core.f95_rating import parse_f95_rating_text_count, parse_f95_review_count
+from core.metadata_locks import effective_locked_fields
+from core.metadata_preferences import field_choices, personal_fields, read_field_orders
 from core.source_tags import clean_tags
 from core.sources.base import (
     RESOLVED_FIELDS,
@@ -20,12 +24,29 @@ from core.sources.base import (
     builtin_provider_order,
     format_rating,
 )
+from core.sources.evidence import observations_from_values
+from core.sources.evidence_storage import FieldOrigin
+from core.sources.fields import AcquisitionPath
+from core.sources.selection import (
+    Candidate,
+    FieldDecision,
+    FieldEvidence,
+    SelectionInputs,
+    chosen_values,
+    select_fields,
+)
 from core.thread_details import (
     BASELINE_COLUMN,
     LC_FILL_FIELDS,
     THREAD_DETAIL_FIELDS,
     normalize_detail,
 )
+
+# A page refresh publishes evidence and then resolves it for Undo. Other
+# batches can still read the catalog, but must not apply that evidence first.
+# The refresh itself re-enters this lock when it runs its synchronous batch.
+resolution_write_lock = threading.RLock()
+
 
 _RATING_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
 # The tag list a source offers (SourceValues["tags"]); not a chosen field.
@@ -121,99 +142,168 @@ def effective_primary(sources: Sequence[SourceRef], chosen_primary: str = "") ->
     return ordered[0].site
 
 
+def candidates_for(
+    sources: Sequence[SourceRef],
+    values: Mapping[str, SourceValues],
+    evidence: Mapping[str, Mapping[str, FieldEvidence]] | None = None,
+) -> list[Candidate]:
+    """Selector candidates for a game's active sources (one per listing)."""
+    found: list[Candidate] = []
+    for ref in sources:
+        src_vals = values.get(ref.site)
+        if not src_vals:
+            continue
+        found.append(
+            Candidate(
+                ref.site,
+                ref.external_id,
+                cast(Mapping[str, object], src_vals),
+                (evidence or {}).get(ref.site, {}),
+            )
+        )
+    return found
+
+
+def explicit_primary(game: Mapping[str, object], primary: str | None = None) -> str:
+    """The primary the user saved ('' when none): never a calculated default."""
+    return database.normalize_primary_source(
+        primary if primary is not None else game.get("primary_source")
+    )
+
+
+def with_cover_asset(
+    game: Mapping[str, object],
+    sources: Sequence[SourceRef],
+    values: Mapping[str, SourceValues],
+) -> Mapping[str, SourceValues]:
+    """Values where a cover choice with an artwork role
+    (`steam:<app>@library_capsule`) gives that asset as the listing's cover.
+
+    The asset comes from the optional gallery package (local data only).
+    Without it, the listing gives its own cover."""
+    from core.metadata_preferences import choice_role, split_choice
+
+    choice = field_choices(game).get("cover_image_path", "")
+    role = choice_role(choice)
+    if not role:
+        return values
+    site, external_id = split_choice(choice)
+    if site not in values or not any(
+        ref.site == site and ref.external_id == external_id for ref in sources
+    ):
+        return values
+    from core import game_lookup
+
+    refs = game_lookup.store_gallery(site, [external_id], (role,))
+    url = next((ref["url"] for items in refs.values() for ref in items), "")
+    if not url:
+        return values
+    return {
+        **values,
+        site: cast(
+            SourceValues, cast(object, {**values[site], "cover_image_path": url})
+        ),
+    }
+
+
+def decide(
+    game: Mapping[str, object],
+    sources: Sequence[SourceRef],
+    values: Mapping[str, SourceValues],
+    *,
+    primary: str | None = None,
+    evidence: Mapping[str, Mapping[str, FieldEvidence]] | None = None,
+    protected: frozenset[str] | None = None,
+    orders: Mapping[str, Sequence[str]] | None = None,
+) -> tuple[dict[str, FieldDecision], list[Candidate]]:
+    """Run the shared selector for one library game.
+
+    The game's own field choices come from its row; `orders` are the global
+    field orders (read from the setting when not given).
+    """
+    values = with_cover_asset(game, sources, values)
+    candidates = candidates_for(sources, values, evidence)
+    decisions = select_fields(
+        SelectionInputs(
+            candidates,
+            protected=protected or frozenset(),
+            field_choice=field_choices(game),
+            explicit_primary=explicit_primary(game, primary),
+            field_orders=read_field_orders() if orders is None else orders,
+            current=game,
+        )
+    )
+    return decisions, candidates
+
+
 def choose(
     game: Mapping[str, object],
     sources: Sequence[SourceRef],
     values: Mapping[str, SourceValues],
     primary: str | None = None,
+    *,
+    orders: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, object]:
-    """Pure field chooser (design D5).
+    """Field chooser (design D5), through the shared selector.
 
-    Applies rules 2 and 3 of `game-sources`: primary source first, then the
-    default order (F95, LC, DLsite, VNDB, Ryuugames). Fields where no source
-    has a value are omitted. Rating and `rating_count` move together as one field.
+    Applies rules 2 and 3 of `game-sources`: the game's field choice, the
+    explicit primary source, the global field order, then the default order
+    (F95, LC, DLsite, VNDB, Ryuugames, ...). Fields where no source has a
+    value are omitted. Rating and `rating_count` move together as one field.
+    Input order never changes the result.
     """
     if not sources:
         return {}
-    chosen_primary = (
-        primary if primary is not None else str(game.get("primary_source") or "")
+    decisions, candidates = decide(
+        game, sources, values, primary=primary, orders=orders
     )
-    active_primary = effective_primary(sources, chosen_primary)
-    ordered = sorted(sources, key=lambda ref: builtin_provider_order(ref.site))
-    prioritized = [
-        *(ref for ref in ordered if ref.site == active_primary),
-        *(ref for ref in ordered if ref.site != active_primary),
-    ]
-
-    result: dict[str, object] = {}
-    for field in RESOLVED_FIELDS:
-        for ref in prioritized:
-            src_vals = values.get(ref.site)
-            if not src_vals:
-                continue
-            raw = src_vals.get(field)
-            text = str(raw or "").strip() if isinstance(raw, str) else ""
-            if not text:
-                continue
-            result[field] = text
-            if field == "rating":
-                result["rating_count"] = database.coerce_rating_count(
-                    src_vals.get("rating_count")
-                )
-                result["rating_updated_at"] = str(
-                    src_vals.get("values_at") or ""
-                ).strip()
-            break
-    return result
+    return chosen_values(decisions, candidates)
 
 
 def stored_rating_site(
     game: Mapping[str, object],
-    rows: Mapping[str, Mapping[str, object]],
+    origins: Mapping[str, FieldOrigin],
     off: frozenset[str] | None = None,
 ) -> str:
-    """Find the provider whose stored value matches the rating chosen for this game.
+    """The provider the game's stored rating came from, or '' when unknown.
 
-    `off` is the set of sites turned off in Settings; a caller that checks
-    many games reads it once and passes it.
+    Read from the applied origin only: two listings with the same score are
+    never told apart by equal values. The origin counts while the stored
+    rating is still the value it applied, its site is on, and its listing is
+    still a source of the game (an own identity in use, or a group partner
+    the game does not ignore). `off` is the set of sites turned off in
+    Settings; a caller that checks many games reads it once and passes it.
     """
     from core.source_choices import sites_off
-    from core.sources.identity import game_identities, source_in_use
+    from core.sources.identity import game_identities, listing_choices, source_in_use
 
     rating = game.get("rating")
-    if not rating or not rows:
+    origin = origins.get("rating")
+    if not rating or origin is None or not origin.site:
         return ""
-    baseline = _decode_baseline(game.get(BASELINE_COLUMN)).get("rating")
-    if baseline and not values_equal("rating", rating, baseline):
+    if not values_equal("rating", rating, origin.value):
         return ""
-    own = {ref.site: ref for ref in game_identities(game)}
-    ignored = set(database.normalize_ignored_sources(game.get("ignored_sources")))
-    primary = database.normalize_primary_source(game.get("primary_source"))
     if off is None:
         off = sites_off()
-    for site in sorted(
-        rows, key=lambda site: (site != primary, builtin_provider_order(site))
-    ):
-        row = rows[site]
-        external_id = str(row.get("external_id") or "")
-        if site in off:
-            continue
-        ref = own.get(site)
-        if ref is not None:
-            if external_id != ref.external_id or not source_in_use(game, ref, off=off):
-                continue
-        elif row.get("origin") != "group" or f"{site}:{external_id}" in ignored:
-            continue
-        values = row.get("field_values")
-        if not isinstance(values, Mapping):
-            continue
-        fields = cast(Mapping[str, object], values)
-        source_rating = fields.get("rating")
-        # A source whose rating differs did not give the stored value; a later
-        # source can still have given it (a stale or inactive row).
-        if source_rating and values_equal("rating", rating, source_rating):
-            return site
-    return ""
+    if origin.site in off:
+        return ""
+    own = {ref.site: ref for ref in game_identities(game)}
+    ref = own.get(origin.site)
+    if ref is not None and ref.external_id == origin.external_id:
+        if not source_in_use(game, ref, off=off):
+            return ""
+    else:
+        # A followed catalog listing can provide a rating alongside a
+        # different own link. Only the exact chosen ID can do so.
+        if (
+            ref is not None
+            and listing_choices(game).get(origin.site) != origin.external_id
+        ):
+            return ""
+        ignored = set(database.normalize_ignored_sources(game.get("ignored_sources")))
+        if f"{origin.site}:{origin.external_id}" in ignored:
+            return ""
+    return origin.site
 
 
 def apply_choice(
@@ -227,7 +317,29 @@ def apply_choice(
     Returns only the column updates to write (including `thread_details_baseline`),
     or `{}` when nothing needs to change.
     """
+    updates, _accepted = apply_choice_detailed(row, chosen, force_fields=force_fields)
+    return updates
+
+
+def apply_choice_detailed(
+    row: Mapping[str, object],
+    chosen: Mapping[str, object],
+    *,
+    force_fields: frozenset[str] | None = None,
+) -> tuple[dict[str, object], frozenset[str]]:
+    """`apply_choice()` plus the fields whose chosen value was accepted.
+
+    A field is accepted when its value now follows the chosen source (written,
+    or already equal and recorded in the baseline). Locked fields, user edits
+    and intentional blanks (a cleared value with a baseline) are never
+    accepted, so their baseline and origin stay as they were.
+    """
+    accepted: set[str] = set()
     forced_set = force_fields or frozenset()
+    locked = effective_locked_fields(row)
+    # A copied value stays personal even when it equals the source value: it
+    # is never applied over, and never adopted as an automatic baseline.
+    copied = personal_fields(row)
     baseline = _decode_baseline(row.get(BASELINE_COLUMN))
     new_baseline: dict[str, object] = {
         key: baseline[key] for key in _ALL_BASELINE_KEYS if key in baseline
@@ -235,7 +347,7 @@ def apply_choice(
     updates: dict[str, object] = {}
 
     for field in RESOLVED_FIELDS:
-        if field not in chosen:
+        if field not in chosen or field in locked:
             continue
         new_raw = chosen.get(field)
         new_text = str(normalize_detail(field, new_raw))
@@ -255,6 +367,8 @@ def apply_choice(
 
         if forced or field in SOURCE_ONLY_FIELDS:
             should_apply = True
+        elif field in copied:
+            pass
         elif has_baseline:
             if values_equal(field, stored_text, base_text):
                 should_apply = True
@@ -264,6 +378,8 @@ def apply_choice(
             elif values_equal(field, stored_text, new_text):
                 record_only = True
 
+        if should_apply or record_only:
+            accepted.add(field)
         if should_apply:
             if field == "rating":
                 new_count = database.coerce_rating_count(chosen.get("rating_count"))
@@ -303,14 +419,19 @@ def apply_choice(
     baseline_changed = encoded is not None and stored_raw_baseline != encoded
     if updates or baseline_changed:
         updates[BASELINE_COLUMN] = encoded
-    return updates
+    return updates, frozenset(accepted)
 
 
 def user_set_fields(
     row: Mapping[str, object], chosen: Mapping[str, object]
 ) -> dict[str, str]:
-    """Map each user-set resolved field whose source value differs to that source value."""
+    """Map each user-set resolved field whose source value differs to that source value.
+
+    A field copied as a personal value (Copy) is included even when it still
+    equals the source value.
+    """
     baseline = _decode_baseline(row.get(BASELINE_COLUMN))
+    copied = personal_fields(row)
     diffs: dict[str, str] = {}
     for field in RESOLVED_FIELDS:
         if field not in chosen or field in SOURCE_ONLY_FIELDS:
@@ -319,6 +440,9 @@ def user_set_fields(
         if not source_val:
             continue
         stored_val = str(normalize_detail(field, row.get(field)))
+        if field in copied:
+            diffs[field] = source_val
+            continue
         if values_equal(field, stored_val, source_val):
             continue
         raw_base = baseline.get(field) if field in baseline else None
@@ -583,6 +707,33 @@ def extract_lc_page_values(metadata: Mapping[str, object]) -> SourceValues:
     return values
 
 
+def _record_read_evidence(
+    game_id: int,
+    site: str,
+    external_id: str,
+    values: Mapping[str, object],
+    path: AcquisitionPath,
+    read_at: str,
+    connection: sqlite3.Connection,
+) -> None:
+    """Keep a direct read as per-field evidence (missing fields erase nothing)."""
+    _ = database.record_field_evidence(
+        game_id,
+        observations_from_values(site, external_id, values, path, observed_at=read_at),
+        connection=connection,
+    )
+
+
+def _listing_unavailable(site: str, external_id: str) -> bool:
+    """A late response for a site turned off since the request gives nothing."""
+    from core import game_lookup
+    from core.source_choices import sites_off
+
+    return site in sites_off() or bool(
+        game_lookup.unavailable_metadata_sources([(site, external_id)])
+    )
+
+
 def store_page_values_for_game(
     game_id: int,
     site: str,
@@ -590,14 +741,23 @@ def store_page_values_for_game(
     values: Mapping[str, object],
     *,
     read_at: str = "",
+    path: AcquisitionPath = AcquisitionPath.PAGE,
 ) -> bool:
-    """Merge live page-read values into `game_source_state` for one game."""
+    """Merge direct read values into `game_source_state` for one game.
+
+    `path` says how they were read: a thread page, the browser extension or a
+    live API read. Each field is also kept as evidence with the read time.
+    Nothing is stored when the site is turned off by the time the answer
+    arrives.
+    """
     clean = _clean_source_values(values)
     if not clean or not external_id:
         return False
     timestamp = read_at.strip() or database.utc_now_iso()
     with closing(database.get_connection()) as conn, conn:
         _ = conn.execute("BEGIN IMMEDIATE")
+        if _listing_unavailable(site, external_id):
+            return False
         existing = (
             database.get_game_source_states([game_id], connection=conn)
             .get(game_id, {})
@@ -623,6 +783,7 @@ def store_page_values_for_game(
             values_at=merged_at,
             connection=conn,
         )
+        _record_read_evidence(game_id, site, external_id, clean, path, timestamp, conn)
     return True
 
 
@@ -643,8 +804,12 @@ def store_page_values_for_url(
     values: Mapping[str, object],
     *,
     read_at: str = "",
+    path: AcquisitionPath = AcquisitionPath.PAGE,
 ) -> list[int]:
-    """Merge live page-read values into `game_source_state` for games matching `url`."""
+    """Merge live page-read values into `game_source_state` for games matching `url`.
+
+    Also keeps each field as evidence; nothing is stored for a site turned off.
+    """
     clean = _clean_source_values(values)
     column = "f95_url" if site == "f95" else "lc_url" if site == "lc" else ""
     if not clean or not column:
@@ -656,6 +821,8 @@ def store_page_values_for_url(
     updated_ids: list[int] = []
     with closing(database.get_connection()) as conn, conn:
         _ = conn.execute("BEGIN IMMEDIATE")
+        if _listing_unavailable(site, external_id):
+            return []
         rows = cast(
             list[tuple[int, str]],
             conn.execute(
@@ -692,5 +859,6 @@ def store_page_values_for_url(
                 values_at=merged_at,
                 connection=conn,
             )
+            _record_read_evidence(gid, site, external_id, clean, path, timestamp, conn)
             updated_ids.append(gid)
     return updated_ids

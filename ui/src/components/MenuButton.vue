@@ -21,8 +21,8 @@ export interface MenuButtonItem {
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onBeforeUpdate, ref, useId, useTemplateRef, watch } from "vue";
 import { IconCheck, IconChevronDown } from "@tabler/icons-vue";
-import { toCssPx } from "../utils/interfaceScalePreference";
 import { initialMenuIndex, menuKeyAction } from "../utils/menuKeyboard";
+import { placePopover } from "../utils/popoverPlacement";
 
 const props = withDefaults(defineProps<{
   items: MenuButtonItem[];
@@ -42,6 +42,8 @@ const props = withDefaults(defineProps<{
    * so keyboard and screen reader users can find out why.
    */
   mainDisabledReason?: string | undefined;
+  /** Shortcut of the main action, as `aria-keyshortcuts` ("Alt+U"). */
+  mainKeyshortcuts?: string | undefined;
   /** ID of visible text that describes the main button (for example a short hint next to it). */
   mainDescribedby?: string | undefined;
   /** Items are `menuitemradio` with `aria-checked`. */
@@ -84,29 +86,17 @@ const sections = computed(() => {
   return list;
 });
 
-// The panel opens below the trigger. It moves left or right to stay inside the
-// window and opens upward when there is more room above, so a narrow or short
-// window never cuts it off. Rectangles use viewport pixels; styles use CSS pixels.
+// The panel opens below the trigger. It moves left or right to stay in view and
+// opens upward when there is more room above, so a narrow or short window, dialog
+// or scroll area never cuts it off (utils/popoverPlacement.ts).
 const panel = useTemplateRef<HTMLElement>("panel");
 const panelStyle = ref<Record<string, string>>({});
 const openUp = ref(false);
-const EDGE = 8;
 function placePanel() {
-  const trigger = root.value?.getBoundingClientRect();
-  if (!trigger || !panel.value) return;
-  const below = window.innerHeight - trigger.bottom - EDGE;
-  const above = trigger.top - EDGE;
-  const height = panel.value.scrollHeight;
-  openUp.value = height > below && above > below;
-  const room = Math.max(120, (openUp.value ? above : below) - 6);
-  const rect = panel.value.getBoundingClientRect();
-  let shift = 0;
-  if (rect.right > window.innerWidth - EDGE) shift = window.innerWidth - EDGE - rect.right;
-  if (rect.left + shift < EDGE) shift = EDGE - rect.left;
-  panelStyle.value = {
-    maxHeight: `min(${props.columns === 2 ? "40rem" : "20rem"}, ${toCssPx(room)}px)`,
-    ...(shift ? { transform: `translateX(${toCssPx(shift)}px)` } : {}),
-  };
+  if (!root.value || !panel.value) return;
+  const { up, maxHeight, transform } = placePopover(root.value, panel.value);
+  openUp.value = up;
+  panelStyle.value = { maxHeight: `min(${props.columns === 2 ? "40rem" : "20rem"}, ${maxHeight})`, transform };
 }
 
 function focusItem(index: number) {
@@ -118,8 +108,10 @@ function openMenu() {
   open.value = true;
   document.addEventListener("pointerdown", onOutsidePointer, true);
   window.addEventListener("resize", onWindowResize);
-  void nextTick(() => {
+  void nextTick(async () => {
     placePanel();
+    // Focus moves once the panel is in place, so it does not scroll the page.
+    await nextTick();
     focusItem(initialMenuIndex(disabledFlags.value, props.items.findIndex(item => item.checked)));
   });
 }
@@ -198,6 +190,7 @@ defineExpose({ focus: () => toggleButton.value?.focus(), close: closeMenu });
       :disabled="mainDisabled && !mainBlocked"
       :aria-disabled="mainBlocked || undefined"
       :aria-describedby="mainDescription"
+      :aria-keyshortcuts="mainKeyshortcuts"
       @click="onMain"
     >
       <slot name="main" />
@@ -268,13 +261,13 @@ defineExpose({ focus: () => toggleButton.value?.focus(), close: closeMenu });
 .menu-button-trigger {
   display: inline-flex; align-items: center; justify-content: center; gap: .4rem;
   min-width: 2.25rem; min-height: 2.375rem; padding: .5rem .75rem; white-space: nowrap;
-  border: 1px solid var(--border); border-radius: .5rem;
-  background: var(--bg-raised); color: var(--text-primary);
+  border: 1px solid var(--border-hover); border-radius: .5rem;
+  background: var(--bg-overlay); color: var(--text-primary);
   font-size: .75rem; font-weight: 500;
   transition: background-color .15s ease, border-color .15s ease, color .15s ease;
 }
-.menu-button-trigger:hover:not(:disabled, [aria-disabled="true"]) { background: var(--bg-overlay); border-color: var(--border-hover); }
-.menu-button--open .menu-button-toggle { background: var(--bg-overlay); border-color: var(--border-hover); }
+.menu-button-trigger:hover:not(:disabled, [aria-disabled="true"]) { background: var(--border-hover); }
+.menu-button--open .menu-button-toggle { background: var(--border-hover); }
 /* Disabled: flat, muted text and a dashed edge (DESIGN.md), never faded. */
 .menu-button-trigger:disabled, .menu-button-trigger[aria-disabled="true"] {
   background: var(--bg-raised);
@@ -307,7 +300,7 @@ defineExpose({ focus: () => toggleButton.value?.focus(), close: closeMenu });
 }
 .menu-button-item {
   display: flex; align-items: center; gap: .5rem; width: 100%;
-  min-height: 2.25rem; padding: .5rem; border-radius: .3rem; text-align: left;
+  min-height: 2.25rem; padding: .5rem; border-radius: 0.25rem; text-align: left;
   color: var(--text-primary); font-size: .8125rem;
 }
 .menu-button-item:hover:not(:disabled), .menu-button-item:focus-visible { background: var(--bg-overlay); }

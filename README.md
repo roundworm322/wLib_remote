@@ -67,7 +67,7 @@ Every device in the house does step 3 with the same code. The [worker guide](wor
 ### Remote worker
 
 - Install a new game or an update from an archive on your device, in a folder of the NAS, or in one of its **inbox folders** (a download manager's output folder), with **From NAS** in the install dialog.
-- Everything the install dialog does stays the same: password-protected and multi-part archives, launch file choice, save carry-over, mods kept across updates, the old version kept or removed.
+- Everything the install dialog does stays the same: password-protected and multi-part archives, launch file choice, save carry-over, mods kept across updates, a build added as another version, the old version kept or removed.
 - Close the dialog or the app at any point: the install goes on on the NAS, and wLib adds the game to your library when it is done, at the next start too.
 - Move games between library folders on the NAS (a rename when they are on one filesystem), delete old versions, and measure folders for the **Storage** page there.
 - Works over **NFS** and **SMB**, with the library at another path on each device: wLib finds out which of its folders are the NAS's by itself. *Test connection* lists them and names an SMB mount that needs `closetimeo=0`.
@@ -105,7 +105,7 @@ This repository follows [kirin-3/wLib](https://github.com/kirin-3/wLib) and is m
 
 - The worker joins wLib's code at a few hooks, and a device without a worker runs wLib's own code paths ([where it joins](docs/remote-worker.md#where-it-joins-wlibs-own-code)).
 - The app and the worker only need to speak the same protocol version; any wLib version that does works with any worker.
-- Releases are numbered on from the wLib release they are based on (1.3.1 and 1.3.2 are this fork's, on wLib 1.3.0), are built by wLib's own release workflow, and update themselves from this repository's releases. They ship wLib's signed browser extension, unchanged.
+- Releases are numbered on from the wLib release they are based on (1.3.1 and 1.3.2 were this fork's, on wLib 1.3.0; this one is on wLib 2.0.0), are built by wLib's own release workflow, and update themselves from this repository's releases. They ship wLib's signed browser extension, unchanged.
 
 ## Building from source
 

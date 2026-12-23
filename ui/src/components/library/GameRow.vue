@@ -10,6 +10,7 @@ import {
   IconHeartFilled,
   IconLoader2,
   IconDownload,
+  IconFolderPlus,
   IconPlayerPlayFilled,
   IconPlayerStopFilled,
   IconPointFilled,
@@ -17,6 +18,7 @@ import {
 import CoverImage from "../CoverImage.vue";
 import CoverPlaceholder from "../CoverPlaceholder.vue";
 import type { GameRecord } from "../../services/api";
+import { resolveDisplayedDevelopmentStatus } from "../../utils/manualDetails";
 import { gameCoverSrc } from "../../utils/gameCover";
 import {
   formatLastPlayed,
@@ -26,6 +28,7 @@ import {
   hasAdditionalLaunchTargets,
   hasAvailableUpdate,
   hasUnplayedUpdate,
+  isInstalled,
   isWishlisted,
 } from "../../utils/libraryGames";
 import { updateTagPresentation } from "../../utils/libraryUpdateAction";
@@ -34,6 +37,7 @@ const props = defineProps<{
   game: GameRecord;
   selected: boolean;
   running: boolean;
+  backingUpSaves?: boolean;
   /** "moving" or "waiting" while the game is in the move queue. */
   moveState?: "" | "moving" | "waiting";
   movePercent?: number;
@@ -55,10 +59,15 @@ const emit = defineEmits<{
   "download-update": [game: GameRecord];
 }>();
 
+const installed = computed(() => isInstalled(props.game));
+const manualStatus = computed(() =>
+  props.game.development_status ? resolveDisplayedDevelopmentStatus({ development_status: props.game.development_status }) : null,
+);
 const wishlisted = computed(() => isWishlisted(props.game));
 const hasStatePills = computed(
   () =>
     wishlisted.value ||
+    !!manualStatus.value ||
     !!props.game.thread_completed ||
     props.game.thread_onhold === 1 ||
     props.game.thread_abandoned === 1,
@@ -69,10 +78,10 @@ const playStatus = computed(() => getGamePlayStatusMeta(props.game));
 // An unplayed game shows a dash in both columns, like the cards that leave playtime out.
 const playtimeText = computed(() => (props.game.playtime_seconds ? formatPlaytime(props.game.playtime_seconds) : ""));
 const lastPlayedText = computed(() => (props.game.last_played ? formatLastPlayed(props.game.last_played) : ""));
-const quietPlay = computed(() => !props.running && !wishlisted.value);
-const additionalTargets = computed(() => hasAdditionalLaunchTargets(props.game, props.running));
+const quietPlay = computed(() => !props.running && !props.backingUpSaves && installed.value);
+const additionalTargets = computed(() => hasAdditionalLaunchTargets(props.game, props.running || !!props.backingUpSaves));
 const effectiveTargets = computed(() => (additionalTargets.value ? getEffectiveLaunchTargets(props.game) : []));
-const playLabel = computed(() => `${wishlisted.value ? "Set up" : props.running ? "Stop" : "Play"} ${props.game.title}`);
+const playLabel = computed(() => (props.backingUpSaves ? `Backing up saves for ${props.game.title}` : `${!installed.value ? "Set up" : props.running ? "Stop" : "Play"} ${props.game.title}`));
 const updateTag = computed(() => updateTagPresentation({
   version: props.game.latest_version,
   canDownload: props.canDownloadUpdate,
@@ -130,7 +139,7 @@ const onUpdateClick = (event: MouseEvent) => {
           <IconHeartFilled
             v-if="game.is_favorite"
             class="w-3.5 h-3.5 shrink-0"
-            style="color: var(--rating-accent)"
+            style="color: var(--favorite)"
             role="img"
             aria-label="Favorite"
           />
@@ -138,6 +147,12 @@ const onUpdateClick = (event: MouseEvent) => {
             v-if="running"
             class="running-label shrink-0"
             ><IconPointFilled class="w-2.5 h-2.5" aria-hidden="true" />Running</span
+          >
+          <span
+            v-else-if="backingUpSaves"
+            class="running-label shrink-0"
+            role="status"
+            ><IconLoader2 class="w-3 h-3 animate-spin" aria-hidden="true" />Backing up saves…</span
           >
           <IconLoader2
             v-if="game.metadata_pending"
@@ -196,9 +211,17 @@ const onUpdateClick = (event: MouseEvent) => {
       <td class="col-state">
         <div v-if="hasStatePills" class="flex items-center gap-1">
           <span v-if="wishlisted" class="wishlist-pill shrink-0">Wishlist</span>
-          <span v-if="game.thread_completed" class="finished-pill shrink-0">Finished</span>
-          <span v-if="game.thread_onhold === 1" class="onhold-pill shrink-0">On hold</span>
-          <span v-if="game.thread_abandoned === 1" class="abandoned-pill shrink-0">Abandoned</span>
+          <span
+            v-if="manualStatus"
+            class="shrink-0"
+            :class="`${manualStatus.tone}-pill`"
+            :title="manualStatus.attribution"
+          >{{ manualStatus.label }}</span>
+          <template v-else>
+            <span v-if="game.thread_completed" class="finished-pill shrink-0" title="Observed from source">Finished</span>
+            <span v-if="game.thread_onhold === 1" class="onhold-pill shrink-0" title="Observed from source">On hold</span>
+            <span v-if="game.thread_abandoned === 1" class="abandoned-pill shrink-0" title="Observed from source">Abandoned</span>
+          </template>
         </div>
         <span v-else class="row-empty"><span aria-hidden="true">—</span><span class="sr-only">None</span></span>
       </td>
@@ -223,22 +246,27 @@ const onUpdateClick = (event: MouseEvent) => {
         <div class="flex items-center justify-end gap-1">
           <button
             @click.stop="emit('toggle-game', game)"
-            :disabled="!!moveState"
-            :title="moveState ? 'This game is being moved. Wait for the move to finish.' : playLabel"
+            :disabled="!!moveState || !!backingUpSaves"
+            :title="moveState ? 'This game is being moved. Wait for the move to finish.' : backingUpSaves ? 'Backing up saves…' : playLabel"
             class="play-btn rounded-md"
             :class="[
-              wishlisted ? 'ui-setup-btn row-setup-btn' : running ? 'ui-stop-btn row-play-icon-btn' : 'ui-play-btn row-play-icon-btn',
+              !installed ? 'ui-setup-btn row-setup-btn' : running ? 'ui-stop-btn row-play-icon-btn' : 'ui-play-btn row-play-icon-btn',
               { 'play-quiet': quietPlay },
             ]"
             :aria-label="playLabel"
           >
+            <IconLoader2
+              v-if="backingUpSaves"
+              class="w-4 h-4 animate-spin"
+              aria-hidden="true"
+            />
             <IconPlayerStopFilled
-              v-if="!wishlisted && running"
+              v-else-if="installed && running"
               class="w-4 h-4"
               aria-hidden="true"
             />
-            <template v-else-if="wishlisted">
-              <IconDownload class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <template v-else-if="!installed">
+              <IconFolderPlus class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span>Set up</span>
             </template>
             <IconPlayerPlayFilled v-else class="w-4 h-4" aria-hidden="true" />
@@ -252,13 +280,12 @@ const onUpdateClick = (event: MouseEvent) => {
             @change="emit('target-select', game, $event)"
           >
             <option value="">▾</option>
-            <option
-              v-for="target in effectiveTargets"
-              :key="target.id"
-              :value="target.id"
-            >
-              {{ target.label }}
-            </option>
+            <template v-for="target in effectiveTargets" :key="target.id">
+              <option v-if="target.separatorBefore" value="" disabled role="separator">────────</option>
+              <option :value="target.id">
+                {{ target.label }}
+              </option>
+            </template>
           </select>
         </div>
       </td>
@@ -273,7 +300,7 @@ const onUpdateClick = (event: MouseEvent) => {
   gap: 0.2rem;
   background: var(--brand);
   color: var(--on-brand);
-  border-radius: 0.3rem;
+  border-radius: 0.25rem;
   padding: 0.15rem 0.35rem;
   font-size: 0.75rem;
   font-weight: 700;
@@ -286,7 +313,7 @@ const onUpdateClick = (event: MouseEvent) => {
   width: 1.25rem;
   height: 1.25rem;
   border: 2px solid var(--brand);
-  border-radius: 999px;
+  border-radius: 9999px;
   background: var(--brand);
   color: var(--on-brand);
 }
@@ -298,13 +325,14 @@ const onUpdateClick = (event: MouseEvent) => {
   color: var(--text-muted);
 }
 .wishlist-pill,
+.ongoing-pill,
 .finished-pill,
 .onhold-pill,
 .abandoned-pill {
   display: inline-flex;
   align-items: center;
   border: 1px solid var(--border);
-  border-radius: 0.3rem;
+  border-radius: 0.25rem;
   padding: 0.15rem 0.35rem;
   background: var(--bg-raised);
   color: var(--text-primary);
@@ -486,7 +514,7 @@ button:focus-visible {
   padding: 0.45rem 0;
   margin: -0.45rem 0;
   border: 0;
-  border-radius: 0.45rem;
+  border-radius: 0.5rem;
   background: transparent;
   cursor: pointer;
   text-align: left;
@@ -506,7 +534,7 @@ button:focus-visible {
   align-items: center;
   gap: 0.25rem;
   padding: 0.15rem 0.4rem 0.15rem 0.25rem;
-  border-radius: 0.3rem;
+  border-radius: 0.25rem;
   background: var(--success-text);
   color: var(--text-inverse);
   font-size: 0.75rem;
@@ -565,7 +593,7 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
 .unplayed-label {
   display: inline-block;
   padding: 2px 6px;
-  border-radius: 4px;
+  border-radius: 0.25rem;
   background: var(--bg-raised);
   color: var(--text-primary);
   font-size: 0.75rem;

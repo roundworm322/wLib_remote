@@ -15,7 +15,7 @@ import sqlite3
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -24,15 +24,31 @@ from typing import Literal, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from core import f95zone, lewdcorner
+from core.catalog_format import (
+    LISTING_RELATION_COLUMNS,
+    LISTING_RELATIONS,
+    LISTING_RELATIONS_TABLE,
+)
+from core.metadata_preferences import (
+    normalize_field_orders,
+    orders_key,
+    read_field_orders,
+)
 from core.store_links import MATCHABLE_SOURCES
 from core.tag_keys import normalize_text, tag_key
 
 INDEX_FILE = "discover-index.db"
 # Raise when the index layout changes, so the next start builds it again.
-INDEX_FORMAT = 3
+INDEX_FORMAT = 8
 META_FORMAT = "format"
 META_CATALOG_SHA256 = "catalog_sha256"
 META_BUILT_AT = "built_at"
+# The effective sites turned off on this device when the index was built,
+# sorted and comma-separated. An index is current only for the same set.
+META_SITES_OFF = "sites_off"
+# The global field orders of the card fields when the index was built
+# (`metadata_preferences.orders_key`). Missing in older indexes: no orders.
+META_FIELD_ORDERS = "field_orders"
 
 SITE_ORDER: tuple[str, ...] = (
     "f95",
@@ -83,7 +99,8 @@ CREATE TABLE games (
     score REAL,
     released_at TEXT NOT NULL,
     updated_ts INTEGER NOT NULL,
-    search_text TEXT NOT NULL
+    search_text TEXT NOT NULL,
+    match_titles TEXT NOT NULL
 );
 CREATE INDEX games_title ON games (sort_title, key);
 CREATE INDEX games_updated ON games (updated_ts DESC, sort_title, key);
@@ -98,9 +115,35 @@ CREATE TABLE entry_ids (
     key TEXT NOT NULL,
     PRIMARY KEY (kind, value, key)
 ) WITHOUT ROWID;
+-- Identities from sites turned off on this device, of groups that still have
+-- a card. Only the library markers and match rejections read them (a library
+-- game stays marked; a rejection keeps every ID of the group); they are never
+-- shown, searched, linked or added.
+CREATE TABLE hidden_ids (
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    key TEXT NOT NULL,
+    PRIMARY KEY (kind, value, key)
+) WITHOUT ROWID;
+-- Exact listings of a group's work outside the group (`listing_relations`):
+-- matching reads them as the same work (`alternative`) or for review only
+-- (`ambiguous`). Never shown, searched, linked, added or rejected with the
+-- group.
+CREATE TABLE alt_ids (
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    key TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    language TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (kind, value, key)
+) WITHOUT ROWID;
+-- The identities of one group (match previews, conflicts and rejections).
+CREATE INDEX entry_ids_key ON entry_ids (key);
+CREATE INDEX hidden_ids_key ON hidden_ids (key);
+CREATE INDEX alt_ids_key ON alt_ids (key);
 """
 
-_GAME_COLUMNS = 27
+_GAME_COLUMNS = 28
 _LEWDCORNER_HOSTS = ("lewdcorner.com",)
 _DATE_RE = re.compile(r"^(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?")
 _PRODUCT_CODE_RE = re.compile(r"(?:RJ|VJ|BJ)\d+", re.I)
@@ -173,6 +216,8 @@ def _epoch(value: object) -> int:
 
 
 def _json(raw: object, default: object) -> object:
+    if raw == "[]" or raw == "{}":
+        return default
     try:
         return cast(object, json.loads(str(raw))) if raw else default
     except ValueError:
@@ -631,6 +676,45 @@ def _read_animesharing(conn: sqlite3.Connection, tables: set[str]) -> list[Entry
     return entries
 
 
+def _read_relations(
+    conn: sqlite3.Connection, tables: set[str]
+) -> list[tuple[Node, Node, str, str]]:
+    """`(anchor, listing, relation, language)` rows of `listing_relations`.
+
+    None from an older catalog without the table or its columns.
+    """
+    if LISTING_RELATIONS_TABLE not in tables:
+        return []
+    columns = {
+        str(row[1])
+        for row in cast(
+            list[tuple[object, ...]],
+            conn.execute(f"PRAGMA table_info({LISTING_RELATIONS_TABLE})").fetchall(),
+        )
+    }
+    if not set(LISTING_RELATION_COLUMNS) <= columns:
+        return []
+    found: list[tuple[Node, Node, str, str]] = []
+    for src, identity, alt_src, alt_id, relation, language in cast(
+        list[tuple[object, object, object, object, object, object]],
+        conn.execute(
+            "SELECT src, id, alt_src, alt_id, relation, language "
+            + f"FROM {LISTING_RELATIONS_TABLE}"
+        ).fetchall(),
+    ):
+        if relation not in LISTING_RELATIONS:
+            continue
+        found.append(
+            (
+                (str(src), str(identity)),
+                (str(alt_src), str(alt_id)),
+                str(relation),
+                str(language or "").strip(),
+            )
+        )
+    return found
+
+
 def _steam_links(conn: sqlite3.Connection, tables: set[str]) -> dict[Node, list[str]]:
     found: dict[Node, list[str]] = defaultdict(list)
     if "links" not in tables:
@@ -665,20 +749,53 @@ def _first(values: Iterable[str]) -> str:
     return next((value for value in values if value), "")
 
 
-def _sort_title(title: str) -> str:
-    return normalize_text(title) or title.casefold()
+# The card fields the shared selector decides (`core/sources/selection.py`).
+CARD_FIELDS: tuple[str, ...] = ("title", "developer", "cover_image_path", "engine")
+
+
+def card_fields(
+    entries: Iterable[Entry], orders: Mapping[str, Sequence[str]] | None = None
+) -> dict[str, str]:
+    """A group's title, developer, cover and engine through the shared selector.
+
+    Discover inputs: catalog evidence only, the global field `orders` and no
+    game's own choice (no primary, no per-field choice), and covers the
+    window may load (`card_cover_url` already empties a LewdCorner image, so
+    it gives no candidate). With the same inputs the library and Add Game
+    choose the same values.
+    """
+    from core.sources.selection import Candidate, catalog_values
+
+    candidates = [
+        Candidate(
+            entry.site,
+            entry.id,
+            {
+                "title": entry.title,
+                "developer": entry.developer,
+                "cover_image_path": entry.cover,
+                "engine": entry.engine,
+            },
+        )
+        for entry in entries
+    ]
+    return catalog_values(candidates, CARD_FIELDS, orders or {})
 
 
 def _card(
-    key: str, members: list[Entry], steam: Mapping[Node, list[str]]
+    key: str,
+    members: list[Entry],
+    steam: Mapping[Node, list[str]],
+    today: str,
+    orders: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[tuple[object, ...], dict[str, tuple[str, bool]], set[tuple[str, str]]]:
     """The `games` row of a group, its tags (key -> name) and its identities."""
     by_site = {entry.site: entry for entry in members}
-    today = datetime.now(UTC).strftime("%Y-%m-%d")
     ordered = [by_site[site] for site in SITE_ORDER if site in by_site]
     f95, lc = by_site.get("f95"), by_site.get("lc")
-    title = _first(entry.title for entry in ordered)
-    developer = _first(entry.developer for entry in ordered)
+    shown = card_fields(ordered, orders)
+    title = shown["title"]
+    developer = shown["developer"]
     version, latest = lewdcorner.pick_latest(
         (f95.version, f"{f95.updated_ts:020d}") if f95 else None,
         (lc.version, f"{lc.updated_ts:020d}") if lc else None,
@@ -694,11 +811,7 @@ def _card(
             None,
         )
         version, version_site = (other.version, other.site) if other else ("", "")
-    cover = _first(
-        by_site[site].cover
-        for site in ("f95", "dlsite", "vndb", "ryuugames", "steam", "itch", "lc")
-        if site in by_site
-    )
+    cover = shown["cover_image_path"]
     # Tag key -> (display name, from F95). The F95 name wins; an LC slug
     # shows with spaces.
     tags: dict[str, tuple[str, bool]] = {}
@@ -717,16 +830,29 @@ def _card(
     vndb = by_site.get("vndb")
     # Without a thread status, VNDB's development status.
     status = thread.status if thread else (vndb.status if vndb else "")
-    engine = (f95.engine if f95 else "") or (lc.engine if lc else "")
+    engine = shown["engine"]
     rating = f95.rating if f95 else None
     count = f95.rating_count if f95 else None
     weighted = weighted_rating(rating, count)
-    search = dict.fromkeys(
-        text
-        for entry in ordered
-        for value in (*entry.titles, *entry.developers)
-        if (text := normalize_text(value))
-    )
+    # Keep title evidence separate. A secondary creator can be absent from
+    # the displayed developer field, or be another game's valid alias.
+    # Normalize each title once for search, matching and sorting. Keep
+    # search order interleaved by entry, including its developers.
+    match_titles: dict[str, None] = {}
+    search: dict[str, None] = {}
+    sort_title: str | None = None
+    for entry in ordered:
+        for value in entry.titles:
+            text = normalize_text(value)
+            if value == title:
+                sort_title = text
+            if text:
+                match_titles[text] = search[text] = None
+        for value in entry.developers:
+            if text := normalize_text(value):
+                search[text] = None
+    if sort_title is None:
+        sort_title = normalize_text(title)
     identities: set[tuple[str, str]] = set()
     for entry in ordered:
         identities.add((entry.site, entry.id))
@@ -738,7 +864,7 @@ def _card(
     row = (
         key,
         title,
-        _sort_title(title),
+        sort_title or title.casefold(),
         developer,
         version,
         version_site,
@@ -763,6 +889,7 @@ def _card(
         _first(entry.released_at for entry in ordered if entry.released_at <= today),
         max((entry.updated_ts for entry in ordered), default=0),
         "\n".join(search),
+        "\n".join(match_titles),
     )
     return row, tags, identities
 
@@ -776,17 +903,48 @@ def _identity(kind: str, value: str) -> tuple[str, str]:
     return kind, value
 
 
+def identity_form(kind: str, value: str) -> tuple[str, str]:
+    """The `entry_ids` form of a site identity (DLsite upper, VNDB lower, ...)."""
+    return _identity(kind, value)
+
+
+def sites_off_key(sites_off: Iterable[str]) -> str:
+    """The `META_SITES_OFF` value of a set of turned-off sites."""
+    return ",".join(sorted({site for site in sites_off if site in SITE_BITS}))
+
+
+def _entry_identities(
+    entry: Entry, steam: Mapping[Node, list[str]]
+) -> set[tuple[str, str]]:
+    """An entry's own identity, the store IDs its post states and its Steam links."""
+    found = {(entry.site, entry.id)}
+    for kind, values in entry.stated.items():
+        found.update((kind, value) for value in values)
+    found.update(("steam", value) for value in steam.get((entry.site, entry.id), ()))
+    return found
+
+
 def build_index(
     catalog_path: str | os.PathLike[str],
     target: str | os.PathLike[str],
     *,
     catalog_sha256: str = "",
+    sites_off: Iterable[str] = (),
+    field_orders: Mapping[str, Sequence[str]] | None = None,
 ) -> BuildResult:
     """Build the index from a catalog file into `target`, replacing it atomically.
 
-    Raises `sqlite3.Error` or `OSError` on failure; `target` is then unchanged.
+    Only entries of enabled sites make cards, tags, search text, covers and
+    links (filtered before a group collapses into its card, so a turned-off
+    partner leaks nothing). A group with only turned-off entries has no card.
+    The identities of turned-off entries (and turned-off kinds stated by
+    enabled ones) of a group with a card go to `hidden_ids` for the library
+    markers. Raises `sqlite3.Error` or `OSError` on failure; `target` is then
+    unchanged.
     """
     started = time.monotonic()
+    off = frozenset(site for site in sites_off if site in SITE_BITS)
+    orders = normalize_field_orders(dict(field_orders or {}))
     source = Path(catalog_path)
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as conn:
         tables = _tables(conn)
@@ -802,6 +960,7 @@ def build_index(
         ]
         steam = _steam_links(conn, tables)
         keys = _group_keys(conn, tables, ((entry.site, entry.id) for entry in entries))
+        relations = _read_relations(conn, tables)
     groups: dict[str, list[Entry]] = defaultdict(list)
     for entry in entries:
         groups[keys[(entry.site, entry.id)]].append(entry)
@@ -817,14 +976,31 @@ def build_index(
             tag_counts: dict[str, int] = defaultdict(int)
             rows: list[tuple[object, ...]] = []
             identities: list[tuple[str, str, str]] = []
+            hidden: list[tuple[str, str, str]] = []
+            carded: set[str] = set()
+            today = datetime.now(UTC).date().isoformat()
             for key, members in groups.items():
-                row, tags, ids = _card(key, members, steam)
+                enabled = [entry for entry in members if entry.site not in off]
+                if not enabled:
+                    continue
+                carded.add(key)
+                row, tags, ids = _card(key, enabled, steam, today, orders)
                 rows.append(row)
                 for tag, name in tags.items():
                     tag_counts[tag] += 1
                     if tag not in tag_names or (name[1] and not tag_names[tag][1]):
                         tag_names[tag] = name
-                identities.extend((*_identity(kind, value), key) for kind, value in ids)
+                shown = {item for item in ids if item[0] not in off}
+                kept = {item for item in ids if item[0] in off}
+                for entry in members:
+                    if entry.site in off:
+                        kept.update(_entry_identities(entry, steam))
+                identities.extend(
+                    (*_identity(kind, value), key) for kind, value in shown
+                )
+                hidden.extend(
+                    (*_identity(kind, value), key) for kind, value in kept - shown
+                )
             with out:
                 _ = out.executemany(
                     f"INSERT INTO games VALUES ({', '.join('?' * _GAME_COLUMNS)})",
@@ -833,6 +1009,20 @@ def build_index(
                 _ = out.executemany(
                     "INSERT OR IGNORE INTO entry_ids (kind, value, key) VALUES (?, ?, ?)",
                     identities,
+                )
+                _ = out.executemany(
+                    "INSERT OR IGNORE INTO hidden_ids (kind, value, key) VALUES (?, ?, ?)",
+                    hidden,
+                )
+                _ = out.executemany(
+                    "INSERT OR IGNORE INTO alt_ids (kind, value, key, relation, "
+                    + "language) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        (*_identity(*listing), key, relation, language)
+                        for anchor, listing, relation, language in relations
+                        if listing[0] not in off
+                        and (key := keys.get(anchor, "")) in carded
+                    ),
                 )
                 _ = out.executemany(
                     "INSERT INTO tags (key, name, count) VALUES (?, ?, ?)",
@@ -846,9 +1036,11 @@ def build_index(
                     (
                         (META_FORMAT, str(INDEX_FORMAT)),
                         (META_CATALOG_SHA256, catalog_sha256),
+                        (META_SITES_OFF, sites_off_key(off)),
+                        (META_FIELD_ORDERS, orders_key(orders, CARD_FIELDS)),
                         (
                             META_BUILT_AT,
-                            datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                         ),
                     ),
                 )
@@ -858,7 +1050,7 @@ def build_index(
         _remove(temporary)
         raise
     return BuildResult(
-        games=len(groups),
+        games=len(rows),
         entries=len(entries),
         seconds=time.monotonic() - started,
         size=final.stat().st_size,
@@ -890,12 +1082,21 @@ def index_meta(path: str | os.PathLike[str]) -> dict[str, str]:
         return {}
 
 
-def index_is_current(path: str | os.PathLike[str], catalog_sha256: str) -> bool:
-    """True when the index exists, has this layout and was built from this catalog."""
+def index_is_current(
+    path: str | os.PathLike[str],
+    catalog_sha256: str,
+    sites_off: Iterable[str] = (),
+    field_orders: Mapping[str, Sequence[str]] | None = None,
+) -> bool:
+    """True when the index exists, has this layout and was built from this
+    catalog for this set of turned-off sites and these card field orders."""
     meta = index_meta(path)
     return (
         meta.get(META_FORMAT) == str(INDEX_FORMAT)
         and meta.get(META_CATALOG_SHA256) == catalog_sha256
+        and meta.get(META_SITES_OFF, "") == sites_off_key(sites_off)
+        and meta.get(META_FIELD_ORDERS, "{}")
+        == orders_key(field_orders or {}, CARD_FIELDS)
     )
 
 
@@ -905,9 +1106,27 @@ class DiscoverIndex:
     `ensure` runs on the catalog thread; the bridge reads `state` and `path`.
     """
 
-    def __init__(self, data_dir: str, *, enabled: Callable[[], bool]) -> None:
+    def __init__(
+        self,
+        data_dir: str,
+        *,
+        enabled: Callable[[], bool],
+        sites_off: Callable[[], Iterable[str]] = lambda: (),
+        field_orders: Callable[[], Mapping[str, Sequence[str]]] = lambda: {},
+        on_ready: Callable[[], None] | None = None,
+        on_stale: Callable[[], None] | None = None,
+    ) -> None:
         self.path: Path = Path(data_dir) / INDEX_FILE
+        # `on_ready` runs when `ensure` finds or makes a current index;
+        # `on_stale` when a build starts or the index is removed. Both run on
+        # the caller's thread and must return at once.
+        self._on_ready: Callable[[], None] | None = on_ready
+        self._on_stale: Callable[[], None] | None = on_stale
         self._enabled: Callable[[], bool] = enabled
+        # The effective sites turned off on this device, read at each build.
+        self._sites_off: Callable[[], Iterable[str]] = sites_off
+        # The global field orders, read at each build (portable setting).
+        self._field_orders: Callable[[], Mapping[str, Sequence[str]]] = field_orders
         # One build at a time. remove() does not wait for a build: the
         # setting is saved first, and a build checks it again after writing.
         self._lock: threading.Lock = threading.Lock()
@@ -923,39 +1142,69 @@ class DiscoverIndex:
     def ready(self) -> bool:
         return not self._building and self.path.is_file()
 
+    def is_current(self, catalog_sha256: str) -> bool:
+        return bool(catalog_sha256) and index_is_current(
+            self.path, catalog_sha256, self._sites_off(), self._field_orders()
+        )
+
     def ensure(self, catalog_path: str | os.PathLike[str], catalog_sha256: str) -> bool:
-        """Build the index unless it is current; True when a build ran and succeeded."""
+        """Build the index unless it is current; True when a build ran and succeeded.
+
+        A site change saved during a build (a late save) builds again at once,
+        so the index never stays on an old site set.
+        """
         with self._lock:
-            if not self._enabled() or not catalog_sha256:
-                _remove(self.path)
-                return False
-            if index_is_current(self.path, catalog_sha256):
-                return False
-            self._building = True
-            try:
-                result = build_index(
-                    catalog_path, self.path, catalog_sha256=catalog_sha256
+            built = False
+            while True:
+                if not self._enabled() or not catalog_sha256:
+                    _remove(self.path)
+                    _notify(self._on_stale)
+                    return False
+                off = sites_off_key(self._sites_off())
+                orders = dict(self._field_orders())
+                if index_is_current(self.path, catalog_sha256, off.split(","), orders):
+                    _notify(self._on_ready)
+                    return built
+                _notify(self._on_stale)
+                self._building = True
+                try:
+                    result = build_index(
+                        catalog_path,
+                        self.path,
+                        catalog_sha256=catalog_sha256,
+                        sites_off=off.split(","),
+                        field_orders=orders,
+                    )
+                except (sqlite3.Error, OSError) as exc:
+                    self.error = str(exc) or type(exc).__name__
+                    print(f"[wLib] Could not build the Discover index: {self.error}")
+                    return False
+                finally:
+                    self._building = False
+                self.error = ""
+                print(
+                    f"[wLib] Discover index: {result.games} games from {result.entries} "
+                    + f"entries in {result.seconds:.1f} s ({result.size // 1024} KiB)"
                 )
-            except (sqlite3.Error, OSError) as exc:
-                self.error = str(exc) or type(exc).__name__
-                print(f"[wLib] Could not build the Discover index: {self.error}")
-                return False
-            finally:
-                self._building = False
-            self.error = ""
-            print(
-                f"[wLib] Discover index: {result.games} games from {result.entries} "
-                + f"entries in {result.seconds:.1f} s ({result.size // 1024} KiB)"
-            )
-            if not self._enabled():
-                _remove(self.path)
-                return False
-            return True
+                if not self._enabled():
+                    _remove(self.path)
+                    return False
+                built = True
 
     def remove(self) -> None:
         """Delete the index; used when the catalog is turned off."""
         _remove(self.path)
         self.error = ""
+        _notify(self._on_stale)
+
+
+def _notify(callback: Callable[[], None] | None) -> None:
+    if callback is None:
+        return
+    try:
+        callback()
+    except Exception as exc:  # noqa: BLE001 - a listener must not break a build
+        print(f"[wLib] Discover index listener failed: {exc}")
 
 
 # --- Queries ---------------------------------------------------------------
@@ -1097,61 +1346,101 @@ def _where(query: DiscoverQuery) -> tuple[str, list[object]]:
 @dataclass(frozen=True)
 class LibraryMark:
     game_id: int
-    state: str  # "installed" or "wishlisted"
+    state: str  # "installed", "in_library", or "wishlisted"
 
 
-LibraryIdentity = tuple[str, str, int, bool]
+# (kind, value, game_id, priority_rank) where rank 2 = non-wishlisted installed,
+# 1 = non-wishlisted not installed, 0 = wishlisted.
+LibraryIdentity = tuple[str, str, int, int]
 
 
 def library_identities(conn: sqlite3.Connection) -> list[LibraryIdentity]:
-    """`(kind, value, game id, installed)` for each identity of each library game."""
+    """`(kind, value, game id, state rank)` for each identity of each library game."""
+    from core.ownership import is_installed_path, resolve_ownership
+
     found: list[LibraryIdentity] = []
-    games = cast(
-        list[tuple[int, object, object, object]],
-        conn.execute("SELECT id, f95_url, lc_url, exe_path FROM games").fetchall(),
-    )
-    installed: dict[int, bool] = {}
-    for game_id, f95_url, lc_url, exe_path in games:
-        installed[game_id] = bool(str(exe_path or "").strip())
+    cols = {
+        str(row[1])
+        for row in cast(
+            list[tuple[object, ...]],
+            conn.execute("PRAGMA table_info(games)").fetchall(),
+        )
+        if len(row) > 1 and row[1]
+    }
+    if "ownership" in cols:
+        games = cast(
+            list[tuple[int, object, object, object, object]],
+            conn.execute(
+                "SELECT id, f95_url, lc_url, exe_path, ownership FROM games"
+            ).fetchall(),
+        )
+    else:
+        games = [
+            (game_id, f95_url, lc_url, exe_path, "")
+            for game_id, f95_url, lc_url, exe_path in cast(
+                list[tuple[int, object, object, object]],
+                conn.execute(
+                    "SELECT id, f95_url, lc_url, exe_path FROM games"
+                ).fetchall(),
+            )
+        ]
+    ranks: dict[int, int] = {}
+    for game_id, f95_url, lc_url, exe_path, raw_ownership in games:
+        installed = is_installed_path(exe_path)
+        ownership = resolve_ownership(raw_ownership, exe_path)
+        ranks[game_id] = 0 if ownership == "wishlist" else (2 if installed else 1)
         if thread := f95zone.extract_thread_id(f95_url):
-            found.append(("f95", thread, game_id, installed[game_id]))
+            found.append(("f95", thread, game_id, ranks[game_id]))
         if thread := lewdcorner.extract_thread_id(lc_url):
-            found.append(("lc", thread, game_id, installed[game_id]))
+            found.append(("lc", thread, game_id, ranks[game_id]))
     for game_id, source, external_id in cast(
         list[tuple[int, str, str]],
         conn.execute("SELECT game_id, source, external_id FROM game_links").fetchall(),
     ):
-        if game_id in installed and source in MATCHABLE_SOURCES:
+        if game_id in ranks and source in MATCHABLE_SOURCES:
             kind, value = _identity(str(source), str(external_id))
-            found.append((kind, value, game_id, installed[game_id]))
+            found.append((kind, value, game_id, ranks[game_id]))
     return found
 
 
 def _library_marks(
     conn: sqlite3.Connection, identities: Iterable[LibraryIdentity]
 ) -> dict[str, LibraryMark]:
-    """Group key -> the library game it matches; an installed game wins."""
-    identities = list(identities)
+    """Group key -> the library game it matches; non-wishlisted installed wins."""
+    normalized_identities: list[tuple[str, str, int, int]] = []
+    for kind, value, game_id, raw_rank in identities:
+        # Accept legacy boolean (True -> installed/2, False -> wishlisted/0) as well as int ranks.
+        if isinstance(raw_rank, bool):
+            rank = 2 if raw_rank else 0
+        else:
+            rank = int(raw_rank)
+        normalized_identities.append((kind, value, game_id, rank))
     threads = {
         (game_id, kind): value
-        for kind, value, game_id, _installed in identities
+        for kind, value, game_id, _rank in normalized_identities
         if kind in ("f95", "lc")
     }
     _ = conn.execute(
         "CREATE TEMP TABLE IF NOT EXISTS library_ids "
-        + "(kind TEXT, value TEXT, game_id INTEGER, installed INTEGER)"
+        + "(kind TEXT, value TEXT, game_id INTEGER, rank INTEGER)"
     )
     _ = conn.execute("DELETE FROM temp.library_ids")
-    _ = conn.executemany("INSERT INTO temp.library_ids VALUES (?, ?, ?, ?)", identities)
+    _ = conn.executemany(
+        "INSERT INTO temp.library_ids VALUES (?, ?, ?, ?)", normalized_identities
+    )
     marks: dict[str, LibraryMark] = {}
-    for key, game_id, installed, kind, card_f95, card_lc in cast(
+    for key, game_id, rank, kind, card_f95, card_lc in cast(
         list[tuple[str, int, int, str, int | None, int | None]],
         conn.execute(
-            "SELECT e.key, l.game_id, l.installed, l.kind, g.f95_id, g.lc_id "
+            "SELECT e.key, l.game_id, l.rank, l.kind, g.f95_id, g.lc_id "
             + "FROM temp.library_ids l "
-            + "JOIN entry_ids e ON e.kind = l.kind AND e.value = l.value "
+            # hidden_ids: a library game stays marked when the site it is
+            # linked by is turned off on this device.
+            + "JOIN (SELECT kind, value, key FROM entry_ids "
+            + "UNION SELECT kind, value, key FROM hidden_ids) e "
+            + "ON e.kind = l.kind AND e.value = l.value "
             + "JOIN games g ON g.key = e.key "
-            + "ORDER BY l.installed DESC, l.game_id"
+            + "ORDER BY l.rank DESC, l.game_id"
         ).fetchall(),
     ):
         # The games row holds the group's own threads. entry_ids also holds
@@ -1163,9 +1452,10 @@ def _library_marks(
                 card_lc is not None and local_lc and str(card_lc) != local_lc
             ):
                 continue
-        _ = marks.setdefault(
-            key, LibraryMark(game_id, "installed" if installed else "wishlisted")
+        state = (
+            "installed" if rank >= 2 else ("in_library" if rank == 1 else "wishlisted")
         )
+        _ = marks.setdefault(key, LibraryMark(game_id, state))
     _ = conn.execute(
         "CREATE TEMP TABLE IF NOT EXISTS library_keys (key TEXT PRIMARY KEY)"
     )
@@ -1197,6 +1487,8 @@ def search(
     path: str | os.PathLike[str],
     query: DiscoverQuery,
     identities: Iterable[LibraryIdentity] = (),
+    *,
+    prioritize_title: bool = False,
 ) -> dict[str, object]:
     """One page of games: `{games, total, next_offset}` (`next_offset` None at the end)."""
     with closing(_open(path)) as conn:
@@ -1206,9 +1498,15 @@ def search(
             tuple[int],
             conn.execute(f"SELECT COUNT(*) FROM games{where}", args).fetchone(),
         )[0]
+        order = SORTS[query.sort]
+        if prioritize_title:
+            # Apply Add game's exact and prefix priority before the page limit.
+            needle = normalize_text(query.search)
+            order = "sort_title = ? DESC, instr(sort_title, ?) = 1 DESC, " + order
+            args.extend((needle, needle))
         rows = _rows_with_args(
             conn,
-            f"SELECT {_CARD_COLUMNS} FROM games{where} ORDER BY {SORTS[query.sort]} "
+            f"SELECT {_CARD_COLUMNS} FROM games{where} ORDER BY {order} "
             + "LIMIT ? OFFSET ?",
             [*args, query.limit, query.offset],
         )
@@ -1345,9 +1643,16 @@ def _https_url(value: object) -> str:
 
 
 def entry_details(
-    catalog_path: str | os.PathLike[str], card: Mapping[str, object]
+    catalog_path: str | os.PathLike[str],
+    card: Mapping[str, object],
+    *,
+    lc_plus: bool = False,
+    field_orders: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, object]:
     """Preview details of a group's entries, read from the catalog.
+
+    The overview, original title and language follow the global field orders
+    (`field_orders`, read from the setting when not given).
 
     `entries` lists each entry in site order with its page URL; the overview
     comes from the F95 thread, else the LC thread. Values the catalog lacks
@@ -1412,7 +1717,10 @@ def entry_details(
                 [int(ids["f95"])],
             )
         lc: dict[str, object] = {}
-        if "lc" in ids and "lc_thread_details" in tables:
+        premium = any(
+            str(entry.get("tier") or "").casefold() == "premium" for entry in entries
+        )
+        if "lc" in ids and "lc_thread_details" in tables and (lc_plus or not premium):
             lc = _one(
                 conn,
                 "SELECT overview, languages, language, release_text FROM lc_thread_details "
@@ -1428,20 +1736,28 @@ def entry_details(
                 + "WHERE w.product_id = ?",
                 [ids["dlsite"]],
             )
-    overview = (
-        str(f95.get("overview") or "").strip() or str(lc.get("overview") or "").strip()
+    from core.sources.selection import Candidate, SelectionInputs, select_fields
+
+    descriptions = select_fields(
+        SelectionInputs(
+            [
+                Candidate(site, ids[site], data)
+                for site, data in (("f95", f95), ("lc", lc))
+                if data
+            ],
+            field_orders=read_field_orders() if field_orders is None else field_orders,
+            fields=("overview", "original_title", "language"),
+        )
     )
-    if overview:
-        details["overview"] = overview
-    original = str(f95.get("original_title") or "").strip()
-    if original:
-        details["original_title"] = original
+    for name in ("overview", "original_title"):
+        if descriptions[name].has_candidate:
+            details[name] = descriptions[name].value
     aliases = _strings(f95.get("aliases"))
     if aliases:
         details["aliases"] = aliases
     languages = _strings(f95.get("languages")) or _strings(lc.get("languages"))
     if not languages:
-        single = str(f95.get("language") or lc.get("language") or "").strip()
+        single = descriptions["language"].value
         languages = [single] if single else []
     if languages:
         details["languages"] = languages

@@ -10,15 +10,30 @@ import os
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
-from typing import Protocol
+from typing import Protocol, cast
 
-from core.catalog_format import SOURCE_COUNT, SOURCE_UPDATED_AT
+from core.catalog_format import SNAPSHOT_PREFIX, SOURCE_COUNT, SOURCE_UPDATED_AT
 
+from .config import (
+    REMOVAL_ACCEPT_MARGIN_PERCENT,
+    REMOVAL_HOLD_PERCENT,
+    REMOVAL_HOLD_ROWS,
+    REMOVAL_HOLD_SOURCES,
+    core_patches_enabled,
+)
+from .core_patch import CorePatch, build_core_patch, drop_base, keep_base, load_base
 from .groups import rebuild_groups
 from .links import rebuild_links
 from .net import BudgetExhausted, Pacer, RateLimited
-from .publish import Storage, publish, publish_refusal, published_sources
-from .snapshot import build_snapshot
+from .packages import build_packages
+from .publish import (
+    Storage,
+    publish,
+    publish_refusal,
+    published_core,
+    published_sources,
+)
+from .snapshot import Snapshot, build_snapshot
 from .sources import BackfillSource, Source, SourceContext
 from .sources.f95 import load_names
 from .store import (
@@ -32,6 +47,12 @@ from .store import (
 from .tag_map import MAP_PATHS, TagMapResult, publish_tag_map
 
 log = logging.getLogger("catalog_server.run")
+
+
+# kv rows of a source in `REMOVAL_HOLD_SOURCES`: the removal its last sweep
+# held (`{"count", "at"}`), and the count the operator accepted for the next one.
+HELD_REMOVALS_KEY = "held_removals"
+ACCEPTED_REMOVALS_KEY = "accepted_removals"
 
 
 @dataclass
@@ -54,6 +75,8 @@ class RunResult:
     manifest: dict[str, object] | None = None
     # Why the snapshot was not published, when the safety check refused it.
     publish_refused: str = ""
+    # Rows of each source whose unusually large removal waits for the operator.
+    held_removals: dict[str, int] = field(default_factory=dict)
     started_at: str = ""
     finished_at: str = ""
     links: int | None = None
@@ -92,6 +115,62 @@ def background_step(source: Source, ctx: SourceContext) -> bool:
     return done
 
 
+def held_removals(state: StateStore) -> dict[str, int]:
+    """The number of rows each source holds back from being marked removed."""
+    held: dict[str, int] = {}
+    for name in REMOVAL_HOLD_SOURCES:
+        value = state.get(name, HELD_REMOVALS_KEY)
+        count = (
+            cast(dict[str, object], value).get("count")
+            if isinstance(value, dict)
+            else None
+        )
+        if isinstance(count, int):
+            held[name] = count
+    return held
+
+
+def accept_held_removals(state: StateStore, name: str) -> int | None:
+    """Let the next completed sweep of `name` mark the rows it holds; returns
+    their number, or None when it holds none."""
+    count = held_removals(state).get(name)
+    if count is None:
+        return None
+    state.put(name, ACCEPTED_REMOVALS_KEY, count)
+    state.put(name, HELD_REMOVALS_KEY, None)
+    return count
+
+
+def _hold_removals(name: str, ctx: SourceContext, previous: str, now: str) -> bool:
+    """Whether the rows this sweep would mark removed are held instead: more
+    than usual, and not (or no longer) what the operator accepted. An
+    acceptance counts for this one sweep, whatever comes of it."""
+    if name not in REMOVAL_HOLD_SOURCES:
+        return False
+    missing = ctx.catalog.count_missing(name, previous)
+    accepted = ctx.state.get(name, ACCEPTED_REMOVALS_KEY)
+    current = ctx.catalog.count(name)
+    held = (
+        missing > REMOVAL_HOLD_ROWS and missing * 100 > current * REMOVAL_HOLD_PERCENT
+    )
+    if held and isinstance(accepted, int):
+        held = missing * 100 > accepted * (100 + REMOVAL_ACCEPT_MARGIN_PERCENT)
+    if held:
+        log.warning(
+            "%s: holding the removal of %d of %d entries; accept it with "
+            + "`python -m catalog_server accept-removals %s`",
+            name,
+            missing,
+            current,
+            name,
+        )
+    ctx.state.put(
+        name, HELD_REMOVALS_KEY, {"count": missing, "at": now} if held else None
+    )
+    ctx.state.put(name, ACCEPTED_REMOVALS_KEY, None)
+    return held
+
+
 def _finish_sweep(source: Source, ctx: SourceContext) -> None:
     started = ctx.state.get(source.name, "sweep_started_at")
     # Entries that moved to the front of a date-sorted feed mid-sweep were not
@@ -105,7 +184,9 @@ def _finish_sweep(source: Source, ctx: SourceContext) -> None:
     # sweep can miss one that still exists. Only entries missing from two
     # completed sweeps in a row are marked removed.
     previous = ctx.state.get(source.name, "previous_sweep_started_at")
-    if isinstance(previous, str):
+    if isinstance(previous, str) and not _hold_removals(
+        source.name, ctx, previous, now
+    ):
         removed = ctx.catalog.mark_removed(source.name, previous, now)
         if removed:
             log.info("%s: marked %d entries removed", source.name, removed)
@@ -154,6 +235,50 @@ def manifest_sources(
     }
 
 
+def _core_patch(
+    storage: Storage, work_dir: str, snapshot: Snapshot
+) -> CorePatch | None:
+    """A patch from the live core to this snapshot, or None. A patch problem
+    never stops the full snapshot from publishing."""
+    try:
+        return build_core_patch(
+            load_base(work_dir),
+            published_core(storage),
+            target_path=snapshot.raw_path,
+            target_core_sha256=snapshot.sha256,
+            target_sha256=snapshot.db_sha256,
+            full_size=snapshot.size,
+            out_dir=os.path.join(work_dir, "patches"),
+        )
+    except Exception:  # noqa: BLE001 - publish the full snapshot anyway
+        log.exception("building the core patch failed")
+        return None
+
+
+def _settle_base(work_dir: str, snapshot: Snapshot, *, live: bool) -> None:
+    """A live snapshot's decompressed core becomes the next patch base; a
+    snapshot that did not go live leaves the old base in place."""
+    if not snapshot.raw_path:
+        return
+    if live:
+        try:
+            keep_base(
+                work_dir,
+                snapshot.raw_path,
+                SNAPSHOT_PREFIX + snapshot.name,
+                snapshot.sha256,
+                snapshot.db_sha256,
+            )
+            return
+        except OSError:
+            log.exception("keeping the core patch base failed")
+            drop_base(work_dir)
+    try:
+        os.remove(snapshot.raw_path)
+    except FileNotFoundError:
+        pass
+
+
 def publish_cycle(
     catalog: CatalogStore,
     state: StateStore,
@@ -175,6 +300,8 @@ def publish_cycle(
     tick = beat or (lambda: None)
     published: str | None = None
     try:
+        # First, so the report names them also when a later part fails.
+        result.held_removals = held_removals(state)
         tick()
         links = rebuild_links(catalog, state.imported_links())
         result.links = links
@@ -196,24 +323,50 @@ def publish_cycle(
                 )
             else:
                 tick()
+                patches_on = core_patches_enabled()
+                if not patches_on:
+                    drop_base(work_dir)
                 snapshot = build_snapshot(
-                    catalog, os.path.join(work_dir, "snapshots"), now()
+                    catalog,
+                    os.path.join(work_dir, "snapshots"),
+                    now(),
+                    keep_raw=patches_on,
                 )
-                tick()
-
-                def _published(manifest: dict[str, object]) -> None:
-                    # The manifest is live: a later retention error must not
-                    # report this run as unpublished.
-                    result.manifest = manifest
-
+                core_patch: CorePatch | None = None
                 try:
-                    result.manifest = publish(
-                        storage, snapshot, counts, on_published=_published
+                    tick()
+                    if patches_on:
+                        core_patch = _core_patch(storage, work_dir, snapshot)
+                        tick()
+                    packages = build_packages(
+                        catalog, state, os.path.join(work_dir, "packages")
                     )
+                    tick()
+
+                    def _published(manifest: dict[str, object]) -> None:
+                        # The manifest is live: a later retention error must
+                        # not report this run as unpublished.
+                        result.manifest = manifest
+
+                    try:
+                        result.manifest = publish(
+                            storage,
+                            snapshot,
+                            counts,
+                            on_published=_published,
+                            packages=packages,
+                            core_patch=core_patch,
+                        )
+                    finally:
+                        if result.manifest is not None:
+                            published = snapshot.name
+                        os.remove(snapshot.path)
+                        for package in packages:
+                            os.remove(package.path)
                 finally:
-                    if result.manifest is not None:
-                        published = snapshot.name
-                    os.remove(snapshot.path)
+                    if core_patch is not None:
+                        os.remove(core_patch.path)
+                    _settle_base(work_dir, snapshot, live=result.manifest is not None)
     except Exception as exc:
         result.error = f"{type(exc).__name__}: {exc}"
         raise

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { normalizeGraphicsFallback, normalizeGraphicsRendering } from "../../utils/renderingMode";
-import type { GamescopeSettings, LcPlusMode, LcPlusTier, OnboardingStatus, OnboardingStepId, RpgmakerLinuxRunnerStatus, SaveBackupKeep, SettingsResponse } from "../api";
+import type { GamescopeSettings, LcPlusMode, LcPlusTier, OnboardingProfile, OnboardingStatus, OnboardingStepId, RpgmakerLinuxRunnerStatus, SaveBackupKeep, SettingsResponse } from "../api";
 import { FILTER_OPTIONS, SCALER_OPTIONS, WINDOW_MODE_OPTIONS, argsError, fpsLimitError, normalizeResolution } from "../../utils/gamescope";
 import type { LibraryFilterSet } from "../../utils/libraryFilters";
 import type { LibraryFilterPreset } from "../../utils/libraryViewState";
-import { FILTER_MIN_RATING_VALUES, VALID_SORT_FIELDS, type FilterMinRating } from "../../utils/libraryViewState";
+import { parseOwnership } from "../../utils/ownership";
+import { FILTER_MIN_RATING_VALUES, VALID_SORT_FIELDS, normalizeSourceIssueFilters, type FilterInstallState, type FilterMinRating, type FilterOwnership } from "../../utils/libraryViewState";
 import { isRecord } from "./games";
 import { normalizeDisplayServer } from "../../utils/displayServer";
 
@@ -46,6 +47,7 @@ export const DEFAULT_MOCK_SETTINGS: SettingsResponse = {
   tag_colors: {},
   custom_play_statuses: [],
   collections: [],
+  new_game_collection: "",
   library_filter_presets: [],
   urm_rpa_path: "",
   proton_path: "",
@@ -57,7 +59,7 @@ export const DEFAULT_MOCK_SETTINGS: SettingsResponse = {
     path: "",
     source: "",
     configured_path: "",
-    error: "RPGMaker Linux runner is not installed or configured.",
+    error: "RPG Maker Linux runner is not installed or configured.",
     mkxpz: { installed: false, path: "" },
     installable: {
       supported: true,
@@ -76,8 +78,15 @@ export const DEFAULT_MOCK_SETTINGS: SettingsResponse = {
   download_detection_enabled: true,
   storage_recount_after_changes: false,
   save_backup_keep: "all",
+  backup_saves_on_version_switch: true,
+  previous_versions_keep: 1,
   catalog_enabled: true,
+  catalog_optional_data: false,
   sources_off: [],
+  sources_override_enabled: false,
+  sources_off_override: [],
+  effective_sources_off: [],
+  local_only: false,
   providers: [
     { id: "f95", display_name: "F95Zone", capabilities: ["identify", "values", "version", "thread_states", "builds"] },
     { id: "lc", display_name: "LewdCorner", capabilities: ["identify", "values", "version", "thread_states", "builds"] },
@@ -89,6 +98,8 @@ export const DEFAULT_MOCK_SETTINGS: SettingsResponse = {
     { id: "animesharing", display_name: "Anime-Sharing", capabilities: ["identify", "values"] },
   ],
   source_tags_enabled: true,
+  artwork_show_mature: true,
+  artwork_show_unclassified: true,
   lc_enabled: false,
   lc_plus: false,
   lc_plus_mode: "auto",
@@ -96,6 +107,9 @@ export const DEFAULT_MOCK_SETTINGS: SettingsResponse = {
   lc_plus_detected_at: "",
   lc_plus_check: "ready",
   whats_new_seen_version: "",
+  link_browser: "",
+  link_browser_name: "",
+  link_private_window: false,
   graphics_rendering: "auto",
   graphics_fallback: null,
 };
@@ -110,19 +124,23 @@ const lcPlusMode = (source: Record<string, unknown>): LcPlusMode =>
 const stringList = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 
-const normalizeMockFilterGroup = (source: Record<string, unknown>): LibraryFilterSet => ({
-  filterCollection:
-    typeof source.filterCollection === "string" &&
-    ["All", "Favorites", "Updates available", "New since finished", "Unplayed update", "Recently played"].includes(source.filterCollection)
-      ? (source.filterCollection as LibraryFilterPreset["filterCollection"])
-      : "All",
-  filterStatuses: Array.isArray(source.filterStatuses)
-    ? source.filterStatuses.filter((status): status is string => typeof status === "string")
-    : [],
-  filterInstallState:
-    source.filterInstallState === "installed" || source.filterInstallState === "wishlist"
-      ? source.filterInstallState
-      : "",
+const normalizeMockFilterGroup = (source: Record<string, unknown>): LibraryFilterSet => {
+  const rawInstall = typeof source.filterInstallState === "string" ? source.filterInstallState.trim().toLowerCase() : "";
+  const parsedOwnership = parseOwnership(source.filterOwnership);
+  const filterOwnership: FilterOwnership = rawInstall === "wishlist" ? (parsedOwnership || "wishlist") : parsedOwnership;
+  const filterInstallState: FilterInstallState =
+    rawInstall === "installed" || rawInstall === "not_installed" ? rawInstall : "";
+  return {
+    filterCollection:
+      typeof source.filterCollection === "string" &&
+      ["All", "Favorites", "Updates available", "Update checks off", "New since finished", "Unplayed update", "Recently played"].includes(source.filterCollection)
+        ? (source.filterCollection as LibraryFilterPreset["filterCollection"])
+        : "All",
+    filterStatuses: Array.isArray(source.filterStatuses)
+      ? source.filterStatuses.filter((status): status is string => typeof status === "string")
+      : [],
+    filterOwnership,
+    filterInstallState,
   filterMinRating:
     typeof source.filterMinRating === "string" &&
     (FILTER_MIN_RATING_VALUES as readonly string[]).includes(source.filterMinRating)
@@ -138,19 +156,17 @@ const normalizeMockFilterGroup = (source: Record<string, unknown>): LibraryFilte
     (value): value is LibraryFilterPreset["filterThreadStates"][number] =>
       ["finished", "onhold", "abandoned", "ongoing"].includes(value),
   ),
-  filterSourceIssues: [...new Set(stringList(source.filterSourceIssues))].filter(
-    (value): value is LibraryFilterPreset["filterSourceIssues"][number] =>
-      ["better_source", "source_gone", "source_off"].includes(value),
-  ),
+  filterSourceIssues: normalizeSourceIssueFilters(stringList(source.filterSourceIssues)),
   filterTags: stringList(source.filterTags),
   filterExcludedSources: stringList(source.filterExcludedSources),
   filterExcludedEngines: stringList(source.filterExcludedEngines),
   filterExcludedTags: stringList(source.filterExcludedTags),
   filterSeries: stringList(source.filterSeries),
   filterExcludedSeries: stringList(source.filterExcludedSeries),
-  filterTagMatch: source.filterTagMatch === "any" ? "any" : "all",
-  filterSourceMatch: source.filterSourceMatch === "all" ? "all" : "any",
-});
+    filterTagMatch: source.filterTagMatch === "any" ? "any" : "all",
+    filterSourceMatch: source.filterSourceMatch === "all" ? "all" : "any",
+  };
+};
 
 export const normalizeMockFilterPresets = (value: unknown): LibraryFilterPreset[] => {
   if (!Array.isArray(value)) return [];
@@ -234,6 +250,8 @@ export const normalizeMockSettings = (value: unknown): SettingsResponse => {
     tag_colors: typeof source.tag_colors === "object" && source.tag_colors !== null
       ? Object.fromEntries(Object.entries(source.tag_colors).filter(([name, swatch]) => name.trim() && typeof swatch === "string" && ["red", "orange", "yellow", "green", "teal", "blue", "purple", "pink"].includes(swatch)).map(([name, swatch]) => [name.trim().toLowerCase(), swatch])) : {},
     collections: Array.isArray(source.collections) ? source.collections.filter((name): name is string => typeof name === "string") : [],
+    new_game_collection: Array.isArray(source.collections) && typeof source.new_game_collection === "string" && source.collections.includes(source.new_game_collection)
+      ? source.new_game_collection : "",
     library_filter_presets: normalizeMockFilterPresets(source.library_filter_presets),
     urm_rpa_path: typeof source.urm_rpa_path === "string" ? source.urm_rpa_path : "",
     proton_path: typeof source.proton_path === "string" ? source.proton_path : DEFAULT_MOCK_SETTINGS.proton_path,
@@ -284,15 +302,39 @@ export const normalizeMockSettings = (value: unknown): SettingsResponse => {
         ? source.storage_recount_after_changes
         : DEFAULT_MOCK_SETTINGS.storage_recount_after_changes,
     save_backup_keep: isSaveBackupKeep(source.save_backup_keep) ? source.save_backup_keep : "all",
+    backup_saves_on_version_switch: source.backup_saves_on_version_switch !== false,
+    previous_versions_keep: isSaveBackupKeep(source.previous_versions_keep) ? source.previous_versions_keep : 1,
     catalog_enabled: source.catalog_enabled !== false,
+    catalog_optional_data: source.catalog_optional_data === true,
     // Like the backend: known provider ids only, in provider order.
     sources_off: Array.isArray(source.sources_off)
       ? DEFAULT_MOCK_SETTINGS.providers
         .map((provider) => provider.id)
         .filter((id) => (source.sources_off as unknown[]).includes(id))
       : [],
+    sources_override_enabled: source.sources_override_enabled === true,
+    sources_off_override: Array.isArray(source.sources_off_override)
+      ? DEFAULT_MOCK_SETTINGS.providers
+        .map((provider) => provider.id)
+        .filter((id) => (source.sources_off_override as unknown[]).includes(id))
+      : [],
+    effective_sources_off: (() => {
+      const normalize = (raw: unknown): string[] => (
+        Array.isArray(raw)
+          ? DEFAULT_MOCK_SETTINGS.providers
+            .map((provider) => provider.id)
+            .filter((id) => (raw as unknown[]).includes(id))
+          : []
+      );
+      return source.sources_override_enabled === true
+        ? normalize(source.sources_off_override)
+        : normalize(source.sources_off);
+    })(),
+    local_only: source.local_only === true,
     providers: DEFAULT_MOCK_SETTINGS.providers,
     source_tags_enabled: source.source_tags_enabled !== false,
+    artwork_show_mature: source.artwork_show_mature !== false,
+    artwork_show_unclassified: source.artwork_show_unclassified !== false,
     lc_enabled: source.lc_enabled === true,
     lc_plus: lcPlusMode(source) === "yes" || (lcPlusMode(source) === "auto" && lcPlusTier(source.lc_plus_detected) === "plus"),
     lc_plus_mode: lcPlusMode(source),
@@ -300,6 +342,9 @@ export const normalizeMockSettings = (value: unknown): SettingsResponse => {
     lc_plus_detected_at: typeof source.lc_plus_detected_at === "string" ? source.lc_plus_detected_at : "",
     lc_plus_check: source.lc_plus_check === "no_extension" || source.lc_plus_check === "no_catalog" ? source.lc_plus_check : "ready",
     whats_new_seen_version: typeof source.whats_new_seen_version === "string" ? source.whats_new_seen_version.trim() : "",
+    link_browser: typeof source.link_browser === "string" ? source.link_browser.trim() : "",
+    link_browser_name: typeof source.link_browser_name === "string" ? source.link_browser_name.trim() : "",
+    link_private_window: source.link_private_window === true || source.link_private_window === "true",
     graphics_rendering: normalizeGraphicsRendering(source.graphics_rendering),
     graphics_fallback: normalizeGraphicsFallback(source.graphics_fallback),
   };
@@ -425,48 +470,83 @@ export const writeMockSettings = (settings: SettingsResponse): void => {
 };
 
 const MOCK_ONBOARDING_STORAGE_KEY = "wlib-mock-onboarding";
-const MOCK_ONBOARDING_STEPS = new Set<OnboardingStepId>([
-  "welcome",
-  "catalog",
-  "lc",
-  "import",
-  "extension",
-  "done",
-]);
+// Old six-step ids map to the three steps, like the backend does.
+const MOCK_LEGACY_ONBOARDING_STEPS: Record<string, OnboardingStepId> = {
+  welcome: "welcome",
+  catalog: "catalog",
+  lc: "catalog",
+  import: "import",
+  extension: "import",
+  done: "import",
+};
 
 export interface MockOnboardingStore {
   status: OnboardingStatus;
   step: OnboardingStepId | "";
   catalog_held: boolean;
   release_calls: number;
+  profile: OnboardingProfile;
+  intro: boolean;
+  /** finish_onboarding calls to fail before one succeeds (save retry checks). */
+  finish_failures: number;
+  finish_calls: number;
 }
 
 export const isMockOnboardingStep = (value: unknown): value is OnboardingStepId =>
-  typeof value === "string" && MOCK_ONBOARDING_STEPS.has(value as OnboardingStepId);
+  typeof value === "string" && Object.hasOwn(MOCK_LEGACY_ONBOARDING_STEPS, value);
+
+export const mockOnboardingStep = (value: unknown): OnboardingStepId | "" =>
+  isMockOnboardingStep(value) ? (MOCK_LEGACY_ONBOARDING_STEPS[value] ?? "") : "";
+
+const FINISHED_MOCK_ONBOARDING: MockOnboardingStore = {
+  status: "done",
+  step: "",
+  catalog_held: false,
+  release_calls: 0,
+  profile: "finished",
+  intro: false,
+  finish_failures: 0,
+  finish_calls: 0,
+};
+
+const isMockProfile = (value: unknown): value is OnboardingProfile =>
+  value === "fresh" || value === "pending" || value === "existing" || value === "finished";
 
 export const readMockOnboarding = (): MockOnboardingStore => {
   try {
     const raw = localStorage.getItem(MOCK_ONBOARDING_STORAGE_KEY);
     // Absent key: default to finished so existing UI checks and plain browser
     // previews stay unobstructed. Tests set "{}" or "" to run first-run onboarding.
-    if (raw === null) {
-      return { status: "done", step: "", catalog_held: false, release_calls: 0 };
-    }
+    if (raw === null) return { ...FINISHED_MOCK_ONBOARDING };
     const trimmed = raw.trim();
-    if (!trimmed) {
-      return { status: "", step: "", catalog_held: readMockSettings().catalog_enabled, release_calls: 0 };
-    }
-    const parsed = JSON.parse(trimmed) as unknown;
+    const parsed = trimmed ? (JSON.parse(trimmed) as unknown) : {};
     const source = isRecord(parsed) ? parsed : {};
     const status: OnboardingStatus =
       source.status === "done" || source.status === "skipped" ? source.status : "";
-    const step: OnboardingStepId | "" = isMockOnboardingStep(source.step) ? source.step : "";
-    const defaultHeld = status === "" && readMockSettings().catalog_enabled;
+    const step = mockOnboardingStep(source.step);
+    const profile: OnboardingProfile = isMockProfile(source.profile)
+      ? source.profile
+      : status
+        ? "finished"
+        : step
+          ? "pending"
+          : "fresh";
+    const opensSetup = profile === "fresh" || profile === "pending";
+    const defaultHeld = status === "" && opensSetup && step !== "import";
     const catalog_held = typeof source.catalog_held === "boolean" ? source.catalog_held : defaultHeld;
-    const release_calls = typeof source.release_calls === "number" ? source.release_calls : 0;
-    return { status, step, catalog_held, release_calls };
+    const number = (value: unknown): number => (typeof value === "number" ? value : 0);
+    return {
+      status,
+      step,
+      catalog_held,
+      release_calls: number(source.release_calls),
+      profile,
+      intro: source.intro === true,
+      finish_failures: number(source.finish_failures),
+      finish_calls: number(source.finish_calls),
+    };
   } catch (_error) {
-    return { status: "done", step: "", catalog_held: false, release_calls: 0 };
+    return { ...FINISHED_MOCK_ONBOARDING };
   }
 };
 

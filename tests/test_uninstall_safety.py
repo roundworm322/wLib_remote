@@ -153,3 +153,108 @@ def test_loose_save_backup_error_keeps_files(lib):
     assert results[0]["success"] is False
     assert "disk full" in str(results[0]["error"])
     assert (root / "Save01.rvdata2").exists()
+
+
+def test_version_guard_and_crash(lib, monkeypatch):
+    from core import database
+
+    library, ctx = lib
+    main = library / "current" / "game.exe"
+    gid = _add(main)
+    tid = database.add_game_launch_target(
+        gid, "shared", str(main.parent / "other.exe"), version_kind="installed"
+    )["id"]
+    assert (
+        "default version"
+        in gf.plan_uninstall([gid], {}, _hooks(), ctx, tid)[0]["blocked_reason"]
+    )
+    old = library / "old" / "game.exe"
+    old.parent.mkdir()
+    old.touch()
+    tid = database.add_game_launch_target(gid, "old", str(old), version_kind="kept")[
+        "id"
+    ]
+
+    def crash(_tid):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(database, "delete_game_launch_target", crash)
+    with pytest.raises(KeyboardInterrupt):
+        gf.run_uninstall(
+            [gid],
+            {},
+            backup=False,
+            remove_from_library=False,
+            hooks=_hooks(),
+            ctx=ctx,
+            target_id=tid,
+        )
+    gf.sweep_leftovers(ctx.library_folders)
+    assert main.exists() and list(library.glob(".wlib-uninstall-*/game.exe"))
+
+
+def test_version_stage_failure_restores_default(lib, monkeypatch):
+    from core import database
+
+    library, ctx = lib
+    main = library / "current" / "game.exe"
+    gid = _add(main)
+    old = library / "old" / "game.exe"
+    old.parent.mkdir()
+    old.touch()
+    database.add_game_launch_target(gid, "old", str(old), version_kind="kept")
+    stage = gf.stage_removal
+
+    def fail_old(root, folders):
+        if root == str(old.parent):
+            assert not main.exists()
+            return gf.StagedRemoval(root, error="in use")
+        return stage(root, folders)
+
+    monkeypatch.setattr(gf, "stage_removal", fail_old)
+    result = gf.run_uninstall(
+        [gid], {}, backup=False, remove_from_library=False, hooks=_hooks(), ctx=ctx
+    )
+    assert "in use" in result[0]["error"]
+    assert main.exists() and old.exists()
+    assert database.list_game_launch_targets(gid)
+
+
+def test_full_uninstall_takes_a_version_inside_the_default(lib):
+    from core import database
+
+    library, ctx = lib
+    main = library / "current" / "game.exe"
+    gid = _add(main)
+    inner = main.parent / "v2" / "game.exe"
+    inner.parent.mkdir()
+    inner.write_bytes(b"MZ")
+    tid = database.add_game_launch_target(
+        gid, "v2", str(inner), version_kind="installed", install_root=str(inner.parent)
+    )["id"]
+    alone = gf.plan_uninstall([gid], {}, _hooks(), ctx, tid)[0]
+    assert "inside the default" in str(alone["blocked_reason"])
+    plan = gf.plan_uninstall([gid], {}, _hooks(), ctx)[0]
+    assert plan["blocked_reason"] == ""
+    assert [v["covered"] for v in plan["versions"]] == [True]
+    results = gf.run_uninstall(
+        [gid], {}, backup=False, remove_from_library=False, hooks=_hooks(), ctx=ctx
+    )
+    assert results[0]["success"] is True, results
+    assert not main.parent.exists()
+    assert database.list_game_launch_targets(gid) == []
+
+
+def test_full_uninstall_refuses_a_version_that_holds_the_default(lib):
+    from core import database
+
+    library, ctx = lib
+    main = library / "Dev" / "current" / "game.exe"
+    gid = _add(main)
+    outer = library / "Dev" / "game.exe"
+    outer.write_bytes(b"MZ")
+    database.add_game_launch_target(
+        gid, "v0", str(outer), version_kind="installed", install_root=str(outer.parent)
+    )
+    plan = gf.plan_uninstall([gid], {}, _hooks(), ctx)[0]
+    assert plan["blocked_reason"] == "v0: This folder holds the default version."

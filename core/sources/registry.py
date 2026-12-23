@@ -27,6 +27,7 @@ from core.sources.base import (
     SourceValues,
     VersionChecker,
 )
+from core.sources.fields import PROVIDER_FIELDS, FieldContract
 from core.store_links import link_from_id, parse_store_link
 from core.source_choices import normalize_ignored_sources, sites_off
 from core.sources.identity import (
@@ -50,6 +51,8 @@ class F95Provider:
             Capability.BUILDS,
         }
     )
+
+    fields: Mapping[str, FieldContract] = PROVIDER_FIELDS["f95"]
 
     def identify(self, url: str) -> SourceRef | None:
         return thread_identity(self.id, url)
@@ -104,6 +107,8 @@ class LcProvider:
         }
     )
 
+    fields: Mapping[str, FieldContract] = PROVIDER_FIELDS["lc"]
+
     def identify(self, url: str) -> SourceRef | None:
         return thread_identity(self.id, url)
 
@@ -154,6 +159,7 @@ class _StoreLinkProvider:
     display_name: str
     order: int
     capabilities: frozenset[Capability]
+    fields: Mapping[str, FieldContract]
 
     def __init__(
         self,
@@ -166,6 +172,7 @@ class _StoreLinkProvider:
         self.display_name = display_name
         self.order = order
         self.capabilities = capabilities
+        self.fields = PROVIDER_FIELDS.get(site_id, {})
 
     def identify(self, url: str) -> SourceRef | None:
         link = parse_store_link(url)
@@ -187,39 +194,71 @@ class _StoreLinkProvider:
 DLSITE_BUILD_LABEL = "Your DLsite purchase"
 
 
-def _dlsite_source_id(game: Mapping[str, object]) -> str:
-    """The DLsite ID the game uses: its own link, else a catalog-group partner.
+def _dlsite_source_ids(game: Mapping[str, object]) -> tuple[list[str], bool]:
+    """The DLsite IDs that may be the game's purchase, in order, and if they are exact.
+
+    Exact: the game's own DLsite links. A group partner is a related listing
+    (it can be another edition or a translation), so it is not exact.
 
     The rule of `game_sources.py` for one site, repeated here because that
     module imports this one (`tests/test_dlsite_builds.py` checks they agree):
-    an own link in use wins; else the first group partner of a source in use
-    that the game does not ignore, unless the site is turned off.
+    the own links in use (the default first, then link order); without one,
+    the first group partner of a source in use that the game does not ignore,
+    unless the site is turned off. A catalog listing the game only follows by
+    choice (`source_listings`) is never a purchase.
     """
-    own = sources_in_use(game)
-    for ref in own:
-        if ref.site == "dlsite":
-            return ref.external_id
-    if "dlsite" in sites_off():
-        return ""
+    from core.sources.identity import own_listings, source_in_use
+
+    off = sites_off()
+    own = sources_in_use(game, off=off)
+    ids = [ref.external_id for ref in own if ref.site == "dlsite"]
+    for ref in own_listings(game):
+        if (
+            ref.site == "dlsite"
+            and ref.external_id not in ids
+            and source_in_use(game, ref, off=off)
+        ):
+            ids.append(ref.external_id)
+    if ids or "dlsite" in off:
+        return ids, True
     ignored = set(normalize_ignored_sources(game.get("ignored_sources")))
     identities = [(ref.site, ref.external_id) for ref in own]
     partners = game_lookup.catalog_group_partners(identities) if identities else {}
     for identity in identities:
         for site, partner_id in partners.get(identity, ()):
             if site == "dlsite" and f"dlsite:{partner_id}" not in ignored:
-                return partner_id
-    return ""
+                return [partner_id], False
+    return [], True
 
 
-def _owned_dlsite_work(game: Mapping[str, object]) -> dict[str, object] | None:
-    """The purchase of the DLsite source the game uses (own or catalog group)."""
+def dlsite_purchase_match(
+    game: Mapping[str, object],
+) -> tuple[dict[str, object], bool] | None:
+    """The purchase the game may download and whether it is exact.
+
+    Exact means the purchase is one of the game's own DLsite links. Library
+    ownership never counts: only the local purchase cache does.
+    """
     from core import database
 
     purchases = database.get_dlsite_purchases()
     if not purchases:
         return None
-    workno = _dlsite_source_id(game)
-    return purchases.get(workno.upper()) if workno else None
+    ids, exact = _dlsite_source_ids(game)
+    for workno in ids:
+        if (work := purchases.get(workno.upper())) is not None:
+            return work, exact
+    return None
+
+
+def _owned_dlsite_work(game: Mapping[str, object]) -> dict[str, object] | None:
+    """The purchase of a DLsite listing the game may download (own or group).
+
+    With several own DLsite links, the first one the account bought: the
+    purchase stays the download target whichever listing is the default.
+    """
+    match = dlsite_purchase_match(game)
+    return match[0] if match is not None else None
 
 
 def _dlsite_session_stored() -> bool:

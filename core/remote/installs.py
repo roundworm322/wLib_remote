@@ -28,7 +28,9 @@ from core.archive_install import (
     in_torrent_area,
     install_archive,
     install_result,
+    prune_versions,
     record_install,
+    resolve_old_version_choice,
 )
 from core.remote import pending, protocol, upload
 from core.remote.connection import WorkerClient
@@ -182,10 +184,16 @@ class InstallArgs(TypedDict, total=False):
     rating: str
     lc_url: str
     lc_dismissed: str
+    ownership: str
+    collections: Sequence[str] | None
     screenshots: Sequence[str]
     game_id: int | None
     target_id: int | None
+    mode: str | None
+    version_name: str
+    expected_destination: str
     remove_old: bool
+    old_version: str | None
     delete_archive: bool
     progress_cb: Callable[[str], None] | None
     bytes_cb: Callable[[int, int], None] | None
@@ -233,7 +241,17 @@ def install_archive_remote(
         raise ArchiveInstallError(str(exc)) from exc
     finally:
         client.timeout = timeout
-    context = gather_install_context(game_id, target_id)
+    old_version = resolve_old_version_choice(
+        args.get("old_version"), args.get("remove_old", True)
+    )
+    context = gather_install_context(
+        game_id,
+        target_id,
+        mode=args.get("mode"),
+        version_name=args.get("version_name", ""),
+        expected_destination=args.get("expected_destination", ""),
+        keep_old=old_version == "keep",
+    )
     copy_parts = upload.parts_to_copy(
         info,
         archive_path=archive_path,
@@ -289,6 +307,8 @@ def install_archive_remote(
             "rating": args.get("rating", ""),
             "lc_url": args.get("lc_url", ""),
             "lc_dismissed": args.get("lc_dismissed", ""),
+            "ownership": args.get("ownership", ""),
+            "collections": args.get("collections"),
             "screenshots": list(args.get("screenshots", ())),
         }
         return _run_remote(
@@ -296,7 +316,7 @@ def install_archive_remote(
             place,
             record,
             copied=copied,
-            remove_old=args.get("remove_old", True),
+            remove_old=old_version == "remove",
             delete_archive=args.get("delete_archive", False),
             progress_cb=progress_cb,
             bytes_cb=bytes_cb,
@@ -542,7 +562,13 @@ def complete_install(
     if finished:
         _delete_originals(entry.originals)
     return install_result(
-        placed, recorded, {**finished, "kept_old_folder_reason": kept_reason}
+        placed,
+        recorded,
+        {
+            **finished,
+            **prune_versions(recorded),
+            "kept_old_folder_reason": kept_reason,
+        },
     )
 
 
@@ -563,7 +589,7 @@ def _record(
 
     args = entry.record
     raw_tags = args.get("tags")
-    raw_screens = args.get("screenshots")
+    raw_collections = args.get("collections")
     try:
         return record_install(
             placed,
@@ -574,9 +600,11 @@ def _record(
             rating=str(args.get("rating") or ""),
             lc_url=str(args.get("lc_url") or ""),
             lc_dismissed=str(args.get("lc_dismissed") or ""),
-            screenshots=[str(s) for s in cast(list[object], raw_screens)]
-            if isinstance(raw_screens, list)
-            else [],
+            ownership=str(args.get("ownership") or ""),
+            collections=str_list(raw_collections)
+            if raw_collections is not None
+            else None,
+            screenshots=str_list(args.get("screenshots")),
             undo=undo,
         )
     except BaseException:

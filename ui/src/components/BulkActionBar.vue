@@ -15,7 +15,7 @@ import {
   type FindLinksCatalogState,
 } from "../utils/bulkActions";
 import { ENGINE_OPTIONS, isEngine } from "../utils/engines";
-import { gameTags, isWishlisted } from "../utils/libraryGames";
+import { gameTags, isInstalled } from "../utils/libraryGames";
 import { formatSelectionSummary } from "../utils/librarySelectionSummary";
 import { normalizePlayStatus } from "../utils/playStatus";
 import { seriesKey, seriesNameError } from "../utils/series";
@@ -38,6 +38,7 @@ const props = defineProps<{
   checking: boolean;
   savesBusy: boolean;
   eligibleChecks: number;
+  canStopCount: number;
   eligibleF95Refreshes: number;
   eligibleUpdates: number;
   eligibleDownloads: number;
@@ -82,7 +83,7 @@ const menuButtons = computed(() => compact.value ? [{ id: "actions" as const, la
 const triggerId = (id: MenuId) => compact.value ? "actions" : id;
 const menuTitle = computed(() => menus.value.find(menu => menu.id === openMenu.value)?.label ?? "Bulk");
 
-const installedCount = computed(() => props.games.filter((game) => !isWishlisted(game)).length);
+const installedCount = computed(() => props.games.filter((game) => isInstalled(game)).length);
 const hiddenCountValue = computed(() => props.hiddenCount ?? 0);
 const selectionSummaryText = computed(() => formatSelectionSummary(props.games.length, hiddenCountValue.value));
 const canSelectAll = computed(() => props.visibleCount === undefined || props.visibleCount > 0);
@@ -242,6 +243,7 @@ const launchModes = [
 ];
 const launchModeDisabled = (mode: string) => !props.games.some((game) => launchModeApplicable(game, mode, props.runningIds));
 
+const canResumeCount = computed(() => props.games.filter(game => game.update_checks_off).length);
 const sandboxOnCount = computed(() => props.games.filter((game) => !game.sandbox_enabled).length);
 const sandboxOffCount = computed(() => props.games.filter((game) => game.sandbox_enabled).length);
 const savesDisabledReason = computed(() => (props.savesBusy ? "A save backup is running" : ""));
@@ -328,6 +330,8 @@ const sitesOff = useSitesOff();
             <span>Mark as updated<span :id="markHintId" class="bulk-note block" aria-hidden="true">Only changes the recorded version</span></span>
           </BulkMenuItem>
           <BulkMenuItem :reason="unavailable(!eligibleUpdates && 'No selected game has an available update')" @select="run('skip')">Skip version</BulkMenuItem>
+          <BulkMenuItem :reason="unavailable(!canStopCount && 'No selected game has an active source with checks on')" @select="run('stop-checks')">Stop checking for updates ({{ canStopCount }})</BulkMenuItem>
+          <BulkMenuItem :reason="unavailable(!canResumeCount && 'Update checks are on for all selected games')" @select="run('resume-checks')">Resume update checks ({{ canResumeCount }})</BulkMenuItem>
         </template>
 
         <!-- Runtime (Linux only) -->
@@ -385,7 +389,7 @@ const sitesOff = useSitesOff();
             <BulkMenuItem :reason="unavailable()" @select="enterSubView('add-tag')"><span>Add tag…</span><IconChevronRight class="ui-action-icon" aria-hidden="true" /></BulkMenuItem>
             <BulkMenuItem :reason="unavailable(!removableTags.length && 'No selected game has tags')" @select="enterSubView('remove-tag')"><span>Remove tag…</span><IconChevronRight class="ui-action-icon" aria-hidden="true" /></BulkMenuItem>
             <BulkMenuItem :reason="unavailable()" @select="enterSubView('engine')"><span>Set engine…</span><IconChevronRight class="ui-action-icon" aria-hidden="true" /></BulkMenuItem>
-            <BulkMenuItem :reason="unavailable(findLinksReason)" @select="run('find-links')">Find or migrate sources</BulkMenuItem>
+            <BulkMenuItem :reason="unavailable(findLinksReason)" @select="run('find-links')">Find or change sources</BulkMenuItem>
             <BulkMenuItem :reason="unavailable()" @select="enterSubView('series')"><span>Set series…</span><IconChevronRight class="ui-action-icon" aria-hidden="true" /></BulkMenuItem>
           </template>
         </template>
@@ -439,7 +443,7 @@ const sitesOff = useSitesOff();
 }
 .bulk-menu-panel [role="menuitem"] {
   flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
-  width: 100%; min-height: 2.25rem; padding: 0.45rem 0.5rem; border-radius: 0.3rem; text-align: left; font-size: 0.8rem;
+  width: 100%; min-height: 2.25rem; padding: 0.45rem 0.5rem; border-radius: 0.25rem; text-align: left; font-size: 0.8125rem;
   background: transparent; color: inherit;
 }
 .bulk-menu-panel [role="menuitem"]:hover:not([aria-disabled="true"]) { background: var(--bg-raised); }
@@ -454,8 +458,8 @@ const sitesOff = useSitesOff();
 .bulk-menu-panel hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; }
 .bulk-field { display: flex; flex-direction: column; gap: 4px; font-size: 0.75rem; color: var(--text-muted); padding: 0.25rem 0.5rem; }
 .bulk-field input, .bulk-field select {
-  width: 100%; min-height: 2.25rem; background: var(--bg-inset); border: 1px solid var(--border); border-radius: 0.3rem;
-  padding: 0.4rem 0.5rem; color: var(--text-primary); font-size: 0.8rem;
+  width: 100%; min-height: 2.25rem; background: var(--bg-inset); border: 1px solid var(--border); border-radius: 0.25rem;
+  padding: 0.4rem 0.5rem; color: var(--text-primary); font-size: 0.8125rem;
 }
 .bulk-field input:focus-visible, .bulk-field select:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
 @media (pointer: coarse) {

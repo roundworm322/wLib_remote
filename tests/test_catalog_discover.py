@@ -134,7 +134,12 @@ def test_weighted_rating_and_dates(index: Path) -> None:
 
 
 def test_search_text_holds_titles_aliases_and_developers(index: Path) -> None:
-    text = str(_games(index)["f95:100"]["search_text"])
+    game = _games(index)["f95:100"]
+    text = str(game["search_text"])
+    titles = str(game["match_titles"]).splitlines()
+    assert "echo park" in titles
+    assert "echodev" not in titles
+    assert len(titles) == len(set(titles))
     for word in ("echo park", "エコーパーク", "echo town", "echodev", "echo park lc"):
         assert word in text.split("\n")
     dlsite = str(_games(index)["dlsite:RJ01234567"]["search_text"]).split("\n")
@@ -685,6 +690,17 @@ def new_sites_index(tmp_path: Path) -> Path:
                 "url": "https://www.anime-sharing.com/threads/100/",
             },
             {
+                # An older English thread for the same work: an alternative.
+                "thread_id": 50,
+                "raw_title": "[261001][OKKSG] Thread English [RJ01748604]",
+                "title": "Thread English",
+                "maker": "OKKSG",
+                "language": "English",
+                "dlsite_codes": ["RJ01748604"],
+                "fanza_codes": [],
+                "url": "https://www.anime-sharing.com/threads/50/",
+            },
+            {
                 "thread_id": 200,
                 "raw_title": "[261127][完堕ワイフ] 妊活リフレ [d 849347]",
                 "title": "妊活リフレ",
@@ -744,6 +760,25 @@ def test_older_sites_keep_title_and_cover_in_a_group(new_sites_index: Path) -> N
     assert "steam:339800" not in games and "animesharing:100" not in games
 
 
+def test_an_alternative_listing_adds_no_discover_card(
+    new_sites_index: Path,
+) -> None:
+    games = _games(new_sites_index)
+    with closing(sqlite3.connect(new_sites_index.parent / "catalog.sqlite")) as conn:
+        relations = conn.execute(
+            "SELECT src, id, alt_src, alt_id, relation FROM listing_relations"
+        ).fetchall()
+    assert relations == [("dlsite", "RJ01748604", "animesharing", "50", "alternative")]
+    assert "animesharing:50" not in games
+    holding = [
+        key
+        for key, game in games.items()
+        if cast(int, game["sites"]) & catalog_discover.SITE_BITS["animesharing"]
+        and key != "animesharing:200"
+    ]
+    assert holding == ["dlsite:RJ01748604"]
+
+
 @pytest.mark.parametrize(
     ("site", "included", "kept_when_excluded"),
     [
@@ -791,3 +826,339 @@ def test_preview_rows_for_the_new_sites(new_sites_index: Path, tmp_path: Path) -
         "Anime-Sharing",
         "https://www.anime-sharing.com/threads/100/",
     )
+
+
+def test_discover_marks_owned_without_path_as_in_library_and_hides_it(
+    index: Path, tmp_path: Path
+) -> None:
+    conn = sqlite3.connect(tmp_path / "owned_pathless.db")
+    with closing(conn):
+        conn.execute(
+            "CREATE TABLE games (id INTEGER, f95_url TEXT, lc_url TEXT, exe_path TEXT, ownership TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE game_links (game_id INTEGER, source TEXT, external_id TEXT)"
+        )
+        # Owned without a local path -> in_library (not wishlisted).
+        conn.execute(
+            "INSERT INTO games VALUES (10, 'https://f95zone.to/threads/a.100/', '', '', 'owned')"
+        )
+        # Wishlist with an installed path -> wishlisted.
+        conn.execute(
+            "INSERT INTO games VALUES (11, '', 'https://lewdcorner.com/threads/400/', '/games/wish.exe', 'wishlist')"
+        )
+        # Owned with a missing/disconnected path -> installed (in library).
+        conn.execute(
+            "INSERT INTO games VALUES (12, '', '', '/disconnected/missing.exe', 'owned')"
+        )
+        conn.execute("INSERT INTO game_links VALUES (12, 'dlsite', 'RJ01234567')")
+        conn.commit()
+        identities = catalog_discover.library_identities(conn)
+
+    result = catalog_discover.search(
+        index, catalog_discover.parse_query({}), identities
+    )
+    marks = {
+        str(game["key"]): game["library"]
+        for game in cast(list[dict[str, object]], result["games"])
+    }
+    assert marks["f95:100"] == {"game_id": 12, "state": "installed"}
+    assert marks["lc:400"] == {"game_id": 11, "state": "wishlisted"}
+
+    # When only the pathless Owned game matches f95:100, it marks in_library and Hide my games hides it.
+    pathless_only = [ident for ident in identities if ident[2] == 10]
+    card = catalog_discover.game_card(index, "f95:100", pathless_only)
+    assert card is not None and card["library"] == {
+        "game_id": 10,
+        "state": "in_library",
+    }
+    visible = catalog_discover.search(
+        index, catalog_discover.parse_query({"hide_library": True}), pathless_only
+    )["games"]
+    assert "f95:100" not in {
+        str(game["key"]) for game in cast(list[dict[str, object]], visible)
+    }
+
+
+# --- Effective site selection (respect-source-and-network-preferences 3.1) ---
+
+
+def _ids(index: Path, table: str, key: str) -> set[tuple[str, str]]:
+    with closing(sqlite3.connect(index)) as conn:
+        return set(
+            cast(
+                list[tuple[str, str]],
+                conn.execute(
+                    f"SELECT kind, value FROM {table} WHERE key = ?", (key,)
+                ).fetchall(),
+            )
+        )
+
+
+def _search_keys(index: Path, text: str) -> list[str]:
+    found = catalog_discover.search(
+        index, catalog_discover.parse_query({"search": text})
+    )
+    return [str(game["key"]) for game in cast(list[dict[str, object]], found["games"])]
+
+
+def test_mixed_group_uses_only_enabled_entries(tmp_path: Path) -> None:
+    index = tmp_path / "discover-index.db"
+    _ = build_index(
+        make_catalog(tmp_path), index, catalog_sha256="abc", sites_off=["f95"]
+    )
+    games = _games(index)
+    # The F95-only group has no card; the F95 + LC group shows its LC entry.
+    assert "f95:200" not in games
+    card = games["f95:100"]
+    assert card["sites"] == catalog_discover.SITE_BITS["lc"]
+    assert card["f95_id"] is None and card["lc_id"] == 300
+    assert card["title"] == "Echo Park LC"
+    assert card["rating"] is None and card["rating_count"] is None
+    assert "attachments.f95zone.to" not in str(card["cover_url"])
+    # F95 tags give neither filter options nor matches.
+    assert card["tags"] == "|bigtits|lconlytag|"
+    with closing(sqlite3.connect(index)) as conn:
+        tags = {str(row[0]) for row in conn.execute("SELECT key FROM tags").fetchall()}
+    assert "sandbox" not in tags
+    # Links and actions come only from enabled entries; the F95 identities
+    # (its own thread and the store IDs its post states) stay for markers.
+    assert _ids(index, "entry_ids", "f95:100") == {("lc", "300")}
+    assert _ids(index, "hidden_ids", "f95:100") >= {
+        ("f95", "100"),
+        ("steam", "943700"),
+        ("dlsite", "RJ01234567"),
+    }
+    with closing(sqlite3.connect(index)) as conn:
+        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+    assert meta[catalog_discover.META_SITES_OFF] == "f95"
+
+
+def test_disabled_only_aliases_are_not_searchable(tmp_path: Path) -> None:
+    index = tmp_path / "discover-index.db"
+    catalog = make_catalog(tmp_path)
+    _ = build_index(catalog, index, catalog_sha256="abc")
+    assert _search_keys(index, "echo town") == ["f95:100"]
+    assert _search_keys(index, "solo f95") == ["f95:200"]
+    _ = build_index(catalog, index, catalog_sha256="abc", sites_off=["f95"])
+    assert _search_keys(index, "echo town") == []
+    assert _search_keys(index, "solo f95") == []
+    # The group stays findable by its enabled entry.
+    assert _search_keys(index, "echo park lc") == ["f95:100"]
+
+
+def test_library_marker_survives_a_turned_off_site(tmp_path: Path) -> None:
+    index = tmp_path / "discover-index.db"
+    _ = build_index(
+        make_catalog(tmp_path), index, catalog_sha256="abc", sites_off=["f95"]
+    )
+    found = catalog_discover.search(
+        index,
+        catalog_discover.parse_query({"search": "echo park"}),
+        [("f95", "100", 7, 1)],
+    )
+    games = cast(list[dict[str, object]], found["games"])
+    assert [game["key"] for game in games] == ["f95:100"]
+    assert games[0]["library"] == {"game_id": 7, "state": "in_library"}
+    card = catalog_discover.game_card(index, "f95:100", [("f95", "100", 7, 1)])
+    assert card is not None
+    assert card["entry_ids"] == [{"kind": "lc", "value": "300"}]
+
+
+def test_index_is_current_only_for_its_site_selection(tmp_path: Path) -> None:
+    index = tmp_path / "discover-index.db"
+    catalog = make_catalog(tmp_path)
+    _ = build_index(catalog, index, catalog_sha256="abc", sites_off=["vndb", "f95"])
+    assert index_is_current(index, "abc", ["f95", "vndb"])
+    assert index_is_current(index, "abc", ["vndb", "f95", "unknown"])
+    assert not index_is_current(index, "abc")
+    assert not index_is_current(index, "abc", ["f95"])
+
+
+def test_late_site_save_during_a_build_builds_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog = make_catalog(tmp_path)
+    off: list[str] = []
+    calls: list[list[str]] = []
+    real_build = catalog_discover.build_index
+
+    def build(*args: object, **kwargs: object) -> object:
+        sites = sorted(cast(list[str], kwargs.get("sites_off") or []))
+        calls.append([site for site in sites if site])
+        result = real_build(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+        if len(calls) == 1:
+            # The user turns F95 off while the first build runs.
+            off.append("f95")
+        return result
+
+    monkeypatch.setattr(catalog_discover, "build_index", build)
+    manager = catalog_discover.DiscoverIndex(
+        str(tmp_path), enabled=lambda: True, sites_off=lambda: list(off)
+    )
+    assert manager.ensure(catalog, "sha") is True
+    assert calls == [[], ["f95"]]
+    assert manager.is_current("sha")
+    assert "f95:200" not in _games(manager.path)
+    assert manager.ensure(catalog, "sha") is False
+    off.clear()
+    assert not manager.is_current("sha")
+    assert manager.ensure(catalog, "sha") is True
+    assert "f95:200" in _games(manager.path)
+
+
+def test_secondary_developer_is_searchable_but_not_a_match(index: Path) -> None:
+    from core.game_match import match_name
+
+    # Japanese and English circle names are both in Discover search.
+    decision, _ = match_name(index, folder="サークル")
+    assert decision.status == "none"
+    alternate, _ = match_name(index, folder="日本語タイトル")
+    assert alternate.status == "sure"
+
+
+def test_discover_index_never_reads_the_optional_gallery(tmp_path):
+    """The gallery package sits beside the core; Discover indexes the core alone."""
+    from catalog_server.packages import GalleryListing, build_gallery_package
+
+    catalog = make_catalog(tmp_path)
+    package = build_gallery_package(
+        [
+            GalleryListing(
+                "itch",
+                "creator/game",
+                "2026-12-01T00:00:00Z",
+                ("https://img.itch.zone/s/indexed.png",),
+            )
+        ],
+        str(tmp_path / "pkg"),
+    )
+    assert package is not None
+    packages = Path(catalog).parent / "catalog-packages"
+    packages.mkdir()
+    import lzma
+
+    (packages / "gallery.db").write_bytes(
+        lzma.decompress(Path(package.path).read_bytes())
+    )
+    target = tmp_path / "index.sqlite"
+    with_package = build_index(catalog, target, catalog_sha256="abc")
+    data = target.read_bytes()
+    assert b"img.itch.zone" not in data and b"gallery" not in data
+    (packages / "gallery.db").unlink()
+    without = build_index(catalog, tmp_path / "index2.sqlite", catalog_sha256="abc")
+    assert with_package.entries == without.entries
+
+
+# configure-metadata-preferences: global field orders reach Discover cards.
+
+
+def test_card_fields_follow_global_field_orders(tmp_path: Path) -> None:
+    target = tmp_path / "ordered-index.db"
+    orders = {"title": ["vndb"]}
+    _ = build_index(
+        make_catalog(tmp_path), target, catalog_sha256="abc", field_orders=orders
+    )
+    card = _games(target)["dlsite:RJ01234567"]
+    # The title order prefers VNDB; the developer keeps the automatic order.
+    assert (card["title"], card["developer"]) == ("VN Title", "Circle EN")
+    assert index_is_current(target, "abc", (), orders)
+    assert not index_is_current(target, "abc")
+    assert not index_is_current(target, "abc", (), {"title": ["dlsite"]})
+    # Orders of fields a card does not show never make the index stale.
+    assert index_is_current(target, "abc", (), {**orders, "overview": ["vndb"]})
+
+
+def test_index_without_order_meta_is_current_for_automatic_orders(
+    index: Path,
+) -> None:
+    with closing(sqlite3.connect(index)) as conn, conn:
+        _ = conn.execute("DELETE FROM meta WHERE key = 'field_orders'")
+    assert index_is_current(index, "abc")
+    assert not index_is_current(index, "abc", (), {"title": ["vndb"]})
+
+
+def test_index_lifecycle_rebuilds_when_an_order_changes(tmp_path: Path) -> None:
+    catalog = make_catalog(tmp_path)
+    data = tmp_path / "data"
+    data.mkdir()
+    orders: dict[str, list[str]] = {}
+    manager = catalog_discover.DiscoverIndex(
+        str(data), enabled=lambda: True, field_orders=lambda: orders
+    )
+    assert manager.ensure(catalog, "sha-1") is True
+    assert manager.ensure(catalog, "sha-1") is False
+    orders["title"] = ["vndb"]
+    assert not manager.is_current("sha-1")
+    assert manager.ensure(catalog, "sha-1") is True
+    assert _games(manager.path)["dlsite:RJ01234567"]["title"] == "VN Title"
+
+
+def test_cards_and_library_choose_alike_and_keep_library_exceptions() -> None:
+    from core.sources.base import SourceRef
+    from core.sources.resolve import choose
+
+    entries = [
+        catalog_discover.Entry(
+            site="dlsite", id="RJ01", title="DL", developer="Circle"
+        ),
+        catalog_discover.Entry(site="vndb", id="v1", title="VN", developer="VN Dev"),
+    ]
+    refs = [SourceRef("dlsite", "RJ01", ""), SourceRef("vndb", "v1", "")]
+    values = {
+        "dlsite": {"title": "DL", "developer": "Circle"},
+        "vndb": {"title": "VN", "developer": "VN Dev"},
+    }
+    for orders in ({}, {"title": ["vndb"]}, {"developer": ["vndb", "dlsite"]}):
+        card = catalog_discover.card_fields(entries, orders)
+        library = choose({}, refs, values, orders=orders)
+        assert (card["title"], card["developer"]) == (
+            library["title"],
+            library["developer"],
+        )
+    # A library game's own choice is its exception; the card keeps the order.
+    orders = {"title": ["vndb"]}
+    exception = {"metadata_field_choices": {"title": "dlsite"}}
+    assert choose(exception, refs, values, orders=orders)["title"] == "DL"
+    assert catalog_discover.card_fields(entries, orders)["title"] == "VN"
+
+
+def test_add_game_draft_follows_the_global_order() -> None:
+    from core.game_lookup import combined_thread_entry
+
+    f95 = {"thread_id": 1, "title": "F95 Name", "developer": "F95 Dev"}
+    lc = {"thread_id": 2, "title": "LC Name", "developer": "LC Dev", "tier": "Free"}
+    assert combined_thread_entry(dict(f95), dict(lc), field_orders={})["title"] == (
+        "F95 Name"
+    )
+    draft = combined_thread_entry(dict(f95), dict(lc), field_orders={"title": ["lc"]})
+    assert (draft["title"], draft["developer"]) == ("LC Name", "F95 Dev")
+
+
+# redesign-game-source-management: a preferred provider turned off on this
+# device stays hidden; the card shows the fallback and keeps no value of it.
+
+
+def test_a_preferred_provider_turned_off_gives_the_fallback_only(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "off-index.db"
+    orders = {"title": ["vndb"]}
+    catalog = make_catalog(tmp_path)
+    _ = build_index(
+        catalog,
+        target,
+        catalog_sha256="abc",
+        sites_off=("vndb",),
+        field_orders=orders,
+    )
+    automatic = tmp_path / "automatic-index.db"
+    _ = build_index(catalog, automatic, catalog_sha256="abc", sites_off=("vndb",))
+    card = _games(target)["dlsite:RJ01234567"]
+    # The fallback is the automatic choice; nothing of VNDB is stored.
+    assert card["title"] != "VN Title"
+    assert card["title"] == _games(automatic)["dlsite:RJ01234567"]["title"]
+    assert card["developer"] == "Circle EN"
+    assert b"VN Title" not in target.read_bytes()
+    # The saved order is kept: turning VNDB on again uses it.
+    assert index_is_current(target, "abc", ("vndb",), orders)

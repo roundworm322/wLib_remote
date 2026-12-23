@@ -91,6 +91,7 @@ def test_parts_give_the_same_result_as_install_archive(tmp_path):
     assert recorded.exe_path == str(lib_b / "Same 2" / "Game.exe")
     assert whole["exe_path"] == str(lib_a / "Same" / "Game.exe")
     assert finished == {
+        "kept_mods_restore_error": whole["kept_mods_restore_error"],
         "kept_old_folder_reason": whole["kept_old_folder_reason"],
         "removed_old": whole["removed_old"],
         "mods_moved": whole["mods_moved"],

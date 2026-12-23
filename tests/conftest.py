@@ -3,6 +3,7 @@ import os
 import shutil
 import sys
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -94,6 +95,28 @@ def _stop_source_resolvers(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _stop_match_review_workers(monkeypatch):
+    """Stop each test's background match review pass before the next test.
+
+    A pass starts whenever a test makes a usable Discover index; it reads the
+    library and posts `wlib-match-review`, so it must not reach the next test.
+    """
+    from core.match_review import MatchReviewWorker
+
+    created: list[MatchReviewWorker] = []
+    real_init = MatchReviewWorker.__init__
+
+    def tracking_init(self: MatchReviewWorker, *args: object, **kwargs: object):
+        real_init(self, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+        created.append(self)
+
+    monkeypatch.setattr(MatchReviewWorker, "__init__", tracking_init)
+    yield
+    for worker in created:
+        worker.shutdown()
+
+
+@pytest.fixture(autouse=True)
 def _no_catalog_startup_check(monkeypatch):
     """Api() would otherwise start a real catalog download on every construction."""
     from core.catalog import CatalogClient
@@ -174,6 +197,23 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "schema_fingerprint: keep init_db's skip-when-current check"
     )
+    config.addinivalue_line(
+        "markers",
+        "setup_hold: keep the first-run setup hold of automatic game traffic",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_setup_hold(request, monkeypatch):
+    """Api() on an empty test database is a new install, and setup would hold
+    every automatic game request. Tests marked setup_hold keep that hold."""
+    from core import source_choices
+    from core.api_mixins.base import ApiBase
+
+    if not request.node.get_closest_marker("setup_hold"):
+        monkeypatch.setattr(ApiBase, "_setup_hold_wanted", lambda self: False)
+    yield
+    source_choices.set_setup_hold(False)
 
 
 @pytest.fixture(autouse=True)
@@ -259,3 +299,33 @@ def _no_exit_watchdog(request: pytest.FixtureRequest, monkeypatch: pytest.Monkey
     if lock is not None:
         lock.close()
         setattr(main_module, "_instance_lock", None)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_browser_cache():
+    """Each test starts with a clean installed-browser cache (core/browsers.py)."""
+    from core import browsers
+
+    browsers.clear_cache()
+    yield
+    browsers.clear_cache()
+
+
+@pytest.fixture
+def flatpak_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Act as the Flatpak: `flatpak-spawn` is a script that runs the host part here.
+
+    The real host_command() and its supervisor script run, so exit codes and
+    output take the same way as in the app. Linux only.
+    """
+    from core import host_platform
+
+    bin_dir = tmp_path / "flatpak-bin"
+    bin_dir.mkdir()
+    spawn = bin_dir / "flatpak-spawn"
+    _ = spawn.write_text(
+        '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n'
+    )
+    spawn.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(host_platform, "is_flatpak", lambda: True)

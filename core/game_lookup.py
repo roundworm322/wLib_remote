@@ -7,25 +7,84 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Iterable, Sequence
-from contextlib import closing
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
 from urllib.parse import urlsplit, urlunsplit
 
 if TYPE_CHECKING:
+    from core.catalog_packages import GalleryReference
     from core.sources.base import SourceValues
 
 from core import database, f95zone, lewdcorner
-from core.catalog import CATALOG_FILE
-from core.catalog_format import META_BUILT_AT
+from core.catalog import CATALOG_FILE, CATALOG_OPTIONAL_SETTING
+from core.catalog_format import (
+    GALLERY_ART_ROLES,
+    GALLERY_ROLE_SCREENSHOT,
+    GALLERY_ROLE_SCREENSHOT_MATURE,
+    GALLERY_ROLE_SCREENSHOT_UNCLASSIFIED,
+    VNDB_CONTENT_UNCLASSIFIED,
+    vndb_image_content,
+    ryuu_cover_allowed,
+    LISTING_PREVIEW_COLUMNS,
+    LISTING_PREVIEWS_TABLE,
+    LISTING_RELATION_COLUMNS,
+    LISTING_RELATIONS_TABLE,
+    META_BUILT_AT,
+    PREVIEW_VARIANTS,
+    RELATION_ALTERNATIVE,
+    RELATION_AMBIGUOUS,
+    preview_url_allowed,
+)
 from core.store_links import StoreLink, link_from_id, parse_store_link
 from core.tag_keys import tag_key
 
 
+# One local operation can make many related lookups. Share the read-only
+# handle only until that operation finishes, never between requests.
+_readers: ContextVar[dict[Path, sqlite3.Connection] | None] = ContextVar(
+    "catalog_readers", default=None
+)
+
+
+@contextmanager
+def catalog_read_batch() -> Generator[None]:
+    readers: dict[Path, sqlite3.Connection] = {}
+    token = _readers.set(readers)
+    try:
+        yield
+    finally:
+        _readers.reset(token)
+        for conn in readers.values():
+            conn.close()
+
+
+@contextmanager
+def _catalog_reader(path: Path) -> Generator[sqlite3.Connection]:
+    readers = _readers.get()
+    if readers is None:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+            yield conn
+        return
+    conn = readers.get(path)
+    if conn is None:
+        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        readers[path] = conn
+    previous = conn.row_factory
+    conn.row_factory = None
+    try:
+        yield conn
+    finally:
+        conn.row_factory = previous
+
+
 class PageResolution(TypedDict):
     ids: list[StoreLink]
+    # The IDs the page supplied or states itself (no catalog link expansion).
+    page_ids: list[StoreLink]
     catalog_entry: dict[str, object]
     matches: list[int]
     attach_lc_available: bool
@@ -104,14 +163,22 @@ def _current(conn: sqlite3.Connection, source: str, identity: str) -> bool:
 
 def _catalog_page(
     url: str, page: StoreLink | None, supplied: list[StoreLink]
-) -> tuple[dict[str, object], list[StoreLink]]:
+) -> tuple[dict[str, object], list[StoreLink], list[StoreLink]]:
+    """The page's catalog entry, all its IDs, and the IDs the page itself states.
+
+    The stated IDs are the page's own link and the IDs its post names (a
+    Ryuugames post's DLsite, Steam and VNDB IDs). The catalog's `links`
+    expansion adds the rest: duplicate evidence and suggestions, never IDs the
+    page supplied.
+    """
     if database.get_setting("catalog_enabled") == "0":
-        return {}, []
+        return {}, [], []
     path = Path(database.DB_PATH).parent / CATALOG_FILE
     entry: dict[str, object] = {}
     extra: list[StoreLink] = []
+    stated: list[StoreLink] = []
     try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with _catalog_reader(path) as conn:
             conn.row_factory = sqlite3.Row
             # WordPress permalinks do not contain the post ID. Use the ID the
             # live page read from its DOM; a permalink can be reused by a newer
@@ -132,7 +199,7 @@ def _catalog_page(
                     if row is not None:
                         page = link_from_id("ryuugames", str(cast(object, row[0])))
             if page is None:
-                return {}, []
+                return {}, [], []
             extra.append(page)
             source, identity = page["source"], page["id"]
             tables = _CATALOG_TABLES
@@ -194,6 +261,7 @@ def _catalog_page(
                 # A Steam store page: the catalog's `steam_apps` row, when the
                 # snapshot has one, fills the Add dialog (else the page values).
                 entry = _steam_page_entry(conn, path, identity)
+            stated = list(extra)
             # Only expand the page's own ID. IDs discovered here are never
             # recursively expanded, even when several releases share a VN.
             if expand_links:
@@ -223,8 +291,8 @@ def _catalog_page(
                     ):
                         extra.append(link)
     except (sqlite3.Error, OSError, ValueError):
-        return {}, []
-    return entry, extra
+        return {}, [], []
+    return entry, extra, stated
 
 
 def _steam_page_entry(
@@ -271,7 +339,7 @@ def lc_partners() -> list[tuple[str, str, str]]:
         return []
     path = Path(database.DB_PATH).parent / CATALOG_FILE
     try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with _catalog_reader(path) as conn:
             return cast(
                 list[tuple[str, str, str]], conn.execute(_LC_PARTNERS_SQL).fetchall()
             )
@@ -287,10 +355,27 @@ def catalog_installed() -> bool:
     if not path.is_file():
         return False
     try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with _catalog_reader(path) as conn:
             return (
                 conn.execute("SELECT 1 FROM lc_threads LIMIT 1").fetchone() is not None
             )
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+
+
+def catalog_readable() -> bool:
+    """True when the catalog is on and its file opens with game groups."""
+    if database.get_setting("catalog_enabled") == "0":
+        return False
+    path = Path(database.DB_PATH).parent / CATALOG_FILE
+    if not path.is_file():
+        return False
+    try:
+        with _catalog_reader(path) as conn:
+            _ = cast(
+                object, conn.execute("SELECT 1 FROM game_groups LIMIT 1").fetchone()
+            )
+            return True
     except (sqlite3.Error, OSError, ValueError):
         return False
 
@@ -307,7 +392,7 @@ def premium_lc_threads(limit: int = 3) -> list[str]:
         return []
     path = Path(database.DB_PATH).parent / CATALOG_FILE
     try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with _catalog_reader(path) as conn:
             rows = cast(
                 list[tuple[object]],
                 conn.execute(
@@ -364,7 +449,7 @@ def _catalog_thread_entries(
     path = Path(database.DB_PATH).parent / CATALOG_FILE
     results: dict[str, dict[str, object]] = {}
     try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with _catalog_reader(path) as conn:
             conn.row_factory = sqlite3.Row
             tables = {
                 name
@@ -525,7 +610,7 @@ def lc_thread_tiers(thread_ids: Sequence[str]) -> dict[str, str]:
     path = Path(database.DB_PATH).parent / CATALOG_FILE
     tiers: dict[str, str] = {}
     try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with _catalog_reader(path) as conn:
             for offset in range(0, len(ids), 500):
                 chunk = ids[offset : offset + 500]
                 rows = cast(
@@ -548,10 +633,64 @@ def f95_thread_entries(thread_ids: Sequence[str]) -> dict[str, dict[str, object]
     return _catalog_thread_entries("f95", thread_ids)
 
 
+# Thread entry keys the shared selector decides, by resolved field name.
+_ENTRY_FIELDS: dict[str, str] = {
+    "title": "title",
+    "developer": "developer",
+    "cover_image_path": "coverImage",
+    "engine": "engine",
+}
+
+
 def combined_thread_entry(
-    f95: dict[str, object], lc: dict[str, object]
+    f95: dict[str, object],
+    lc: dict[str, object],
+    *,
+    field_orders: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, object]:
+    """One Add Game draft entry from an F95 and an LC catalog thread entry.
+
+    Title, developer, cover and engine come from the shared selector with the
+    library's inputs: the global field orders (`field_orders`, read from the
+    setting when not given) and no game's own choice, so a draft shows what a
+    new library game would choose; the other keys keep their own rules (F95
+    first). Values the user typed in the draft are the UI's and stay.
+    """
+    from core.metadata_preferences import read_field_orders
+
+    from core.sources.selection import Candidate, SelectionInputs, select_fields
+
+    from core.source_choices import sites_off
+
+    off = sites_off()
+    if "f95" in off:
+        f95 = {}
+    if "lc" in off or (
+        str(lc.get("tier") or "").casefold() == "premium"
+        and not database.lc_plus_effective()
+    ):
+        lc = {}
     entry = {**lc, **{key: value for key, value in f95.items() if value}}
+    candidates = [
+        Candidate(
+            site,
+            str(source.get("thread_id") or source.get("id") or ""),
+            {name: source.get(key) for name, key in _ENTRY_FIELDS.items()},
+        )
+        for site, source in (("f95", f95), ("lc", lc))
+        if source
+    ]
+    decisions = select_fields(
+        SelectionInputs(
+            candidates,
+            field_orders=read_field_orders() if field_orders is None else field_orders,
+            fields=tuple(_ENTRY_FIELDS),
+        )
+    )
+    for name, key in _ENTRY_FIELDS.items():
+        decision = decisions[name]
+        if decision.has_candidate:
+            entry[key] = decision.value
     # F95 prefix data decides the thread states, also when it says "not set".
     for key in ("thread_completed", "thread_onhold", "thread_abandoned"):
         if f95.get(key) is not None:
@@ -601,6 +740,7 @@ def resolve_page(url: str, ids: Sequence[str] = ()) -> PageResolution:
         f95_url = f"https://f95zone.to/threads/{partner}/" if partner else ""
         entry = lc_thread_entries([lc_id]).get(lc_id, {})
         expanded = cast(list[StoreLink], entry.get("links", []))
+        stated = list(expanded)
         thread_game = database.find_game_by_lc_url(url)
         if thread_game is None and f95_url:
             thread_game = database.find_game_by_f95_url(f95_url)
@@ -612,11 +752,14 @@ def resolve_page(url: str, ids: Sequence[str] = ()) -> PageResolution:
         page = parse_store_link(url)
         if page is not None:
             supplied.insert(0, page)
-        entry, expanded = _catalog_page(url, page, supplied)
+        entry, expanded, stated = _catalog_page(url, page, supplied)
         thread_game = database.find_game_by_f95_url(url)
 
     unique = {(link["source"], link["id"]): link for link in supplied + expanded}
     links = list(unique.values())
+    page_ids = list(
+        {(link["source"], link["id"]): link for link in supplied + stated}.values()
+    )
     matches = (
         [int(str(thread_game["id"]))]
         if thread_game
@@ -624,6 +767,7 @@ def resolve_page(url: str, ids: Sequence[str] = ()) -> PageResolution:
     )
     return {
         "ids": links,
+        "page_ids": page_ids,
         "catalog_entry": entry,
         "matches": matches,
         "attach_lc_available": attach_lc,
@@ -643,7 +787,7 @@ def f95_thread_cover(thread_id: str) -> str:
     try:
         if database.get_setting("catalog_enabled") == "0":
             return ""
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with _catalog_reader(path) as conn:
             row = cast(
                 tuple[object] | None,
                 conn.execute(
@@ -667,7 +811,7 @@ def _thread_screenshots(table: str, thread_ids: Sequence[str]) -> dict[str, list
     try:
         if database.get_setting("catalog_enabled") == "0":
             return {}
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with _catalog_reader(path) as conn:
             for offset in range(0, len(ids), 500):
                 chunk = ids[offset : offset + 500]
                 rows = cast(
@@ -691,6 +835,11 @@ def f95_thread_screenshots(thread_id: str) -> list[str] | None:
     return _thread_screenshots("f95_threads", [thread_id]).get(thread_id)
 
 
+def f95_threads_screenshots(thread_ids: Sequence[str]) -> dict[str, list[str]]:
+    """The F95 catalog's screenshot lists for many threads (read-only)."""
+    return _thread_screenshots("f95_threads", thread_ids)
+
+
 def lc_thread_screenshots(thread_id: str) -> list[str] | None:
     """The LC catalog's screenshot list, or None when no readable catalog row exists."""
     return _thread_screenshots("lc_threads", [thread_id]).get(thread_id)
@@ -699,6 +848,34 @@ def lc_thread_screenshots(thread_id: str) -> list[str] | None:
 def lc_threads_screenshots(thread_ids: Sequence[str]) -> dict[str, list[str]]:
     """The LC catalog's screenshot lists for many threads (read-only)."""
     return _thread_screenshots("lc_threads", thread_ids)
+
+
+def itch_gallery(game_id: str) -> list[str] | None:
+    """Screenshots the optional gallery package holds for an itch.io game, or
+    None when no package for the installed core has any. Never a request."""
+    from core.catalog_packages import gallery_references
+
+    if (
+        database.get_setting("catalog_enabled") == "0"
+        or database.get_setting(CATALOG_OPTIONAL_SETTING) != "true"
+    ):
+        return None
+    key = str(game_id).strip().lower()
+    refs = gallery_references(str(Path(database.DB_PATH).parent), "itch", [key])
+    found = refs.get(key)
+    return [ref["url"] for ref in found] if found else None
+
+
+def optional_gallery_available() -> bool:
+    """True when an optional gallery package matches the installed catalog."""
+    from core.catalog_packages import gallery_available
+
+    if (
+        database.get_setting("catalog_enabled") == "0"
+        or database.get_setting(CATALOG_OPTIONAL_SETTING) != "true"
+    ):
+        return False
+    return gallery_available(str(Path(database.DB_PATH).parent))
 
 
 def f95_thread_ratings(
@@ -718,7 +895,7 @@ def f95_thread_ratings(
     try:
         if database.get_setting("catalog_enabled") == "0" or not path.is_file():
             return "", {}
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with _catalog_reader(path) as conn:
             row = cast(
                 tuple[object] | None,
                 conn.execute(
@@ -820,7 +997,7 @@ def f95_thread_details(thread_ids: Sequence[int]) -> dict[int, dict[str, object]
     try:
         if database.get_setting("catalog_enabled") == "0" or not path.is_file():
             return {}
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with _catalog_reader(path) as conn:
             has_table = cast(
                 tuple[int] | None,
                 conn.execute(
@@ -914,6 +1091,34 @@ def _source_select_columns(
 ) -> str:
     columns = _table_columns(conn, table)
     return ", ".join([required, *(column for column in optional if column in columns)])
+
+
+# Catalog thread fields read from the detail table (its own `fetched_at`).
+_DETAIL_FIELDS = frozenset({"overview", "original_title", "language"})
+
+
+def _stamp_observed(
+    values: SourceValues,
+    row_seen: object,
+    detail_seen: object = None,
+    detail_fields: frozenset[str] | None = None,
+) -> None:
+    """Record when the catalog builder observed each value (`observed_at`).
+
+    Base fields take the row's `last_seen`; fields from a detail table take
+    its `fetched_at`. Unknown times are left out: never the snapshot time.
+    """
+    row_at = _clean_text(row_seen)
+    detail_at = _clean_text(detail_seen)
+    observed: dict[str, str] = {}
+    for name in values:
+        if name in ("rating_count", "values_at", "observed_at"):
+            continue
+        at = detail_at if detail_fields and name in detail_fields else row_at
+        if at:
+            observed[name] = at
+    if observed:
+        values["observed_at"] = observed
 
 
 def _add_catalog_rating(
@@ -1130,7 +1335,7 @@ def source_catalog_values(
     results: dict[str, SourceValues] = {}
     tag_names = catalog_tag_names(path)
     try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with _catalog_reader(path) as conn:
             conn.row_factory = sqlite3.Row
             tables = _catalog_tables(conn)
             built_at = _catalog_built_at(conn)
@@ -1168,6 +1373,7 @@ def source_catalog_values(
                         "original_title",
                         "rating_count",
                         "developer",
+                        "fetched_at",
                     ):
                         if col in detail_cols:
                             select_extra.append(f"d.{col} AS detail_{col}")
@@ -1248,6 +1454,17 @@ def source_catalog_values(
                             )
                             if lc_tags:
                                 values["tags"] = lc_tags
+                        _stamp_observed(
+                            values,
+                            data.get("last_seen"),
+                            data.get("detail_fetched_at"),
+                            _DETAIL_FIELDS
+                            | (
+                                frozenset({"developer"})
+                                if _clean_text(data.get("detail_developer"))
+                                else frozenset[str]()
+                            ),
+                        )
                         if built_at:
                             values["values_at"] = built_at
                         results[str(data["thread_id"])] = values
@@ -1259,7 +1476,14 @@ def source_catalog_values(
                     conn,
                     "dlsite_works",
                     "product_id, title, title_en, circle, circle_en, cover_url",
-                    ("rating", "rating_count", "description", "genre_ids", "genres_en"),
+                    (
+                        "rating",
+                        "rating_count",
+                        "description",
+                        "genre_ids",
+                        "genres_en",
+                        "last_seen",
+                    ),
                 )
                 dlsite_map = tag_names.sites.get("dlsite")
                 ids_str = sorted(
@@ -1304,6 +1528,7 @@ def source_catalog_values(
                             values["tags"] = mapped_source_tags(
                                 dlsite_map, genre_ids, genre_names
                             )
+                        _stamp_observed(values, data.get("last_seen"))
                         if built_at:
                             values["values_at"] = built_at
                         results[str(data["product_id"])] = values
@@ -1315,7 +1540,7 @@ def source_catalog_values(
                     conn,
                     "vndb_vns",
                     "vn_id, title, alttitle, developers, cover_url",
-                    ("rating", "votecount", "description", "tag_ids"),
+                    ("rating", "votecount", "description", "tag_ids", "last_seen"),
                 )
                 vndb_map = tag_names.sites.get("vndb")
                 ids_str = sorted(
@@ -1361,6 +1586,7 @@ def source_catalog_values(
                         tag_ids = _strings(data.get("tag_ids"))
                         if vndb_map is not None and tag_ids:
                             values["tags"] = mapped_source_tags(vndb_map, tag_ids, [])
+                        _stamp_observed(values, data.get("last_seen"))
                         if built_at:
                             values["values_at"] = built_at
                         results[str(data["vn_id"])] = values
@@ -1372,7 +1598,13 @@ def source_catalog_values(
                     conn,
                     "ryuu_posts",
                     "post_id, title, developer, cover_url",
-                    ("original_title", "language", "description"),
+                    (
+                        "original_title",
+                        "language",
+                        "description",
+                        "featured_cover_url",
+                        "last_seen",
+                    ),
                 )
                 ids = _sqlite_ids([str(v) for v in external_ids])
                 for offset in range(0, len(ids), 500):
@@ -1390,7 +1622,11 @@ def source_catalog_values(
                         data = {key: cast(object, row[key]) for key in row.keys()}
                         title = _clean_text(data["title"])
                         developer = _clean_text(data["developer"])
-                        cover = _clean_text(data["cover_url"])
+                        # The body cover wins; the verified featured image
+                        # fills a post without one.
+                        cover = _clean_text(data["cover_url"]) or _ryuu_featured(
+                            data.get("featured_cover_url")
+                        )
                         original_title = _clean_text(data.get("original_title"))
                         language = _clean_text(data.get("language"))
                         overview = _clean_text(data.get("description"))
@@ -1407,6 +1643,7 @@ def source_catalog_values(
                             values["language"] = language
                         if overview:
                             values["overview"] = overview
+                        _stamp_observed(values, data.get("last_seen"))
                         if built_at:
                             values["values_at"] = built_at
                         results[str(data["post_id"])] = values
@@ -1448,24 +1685,35 @@ def _id_strings(value: object) -> list[str]:
 
 
 def _placed_animesharing_ids(conn: sqlite3.Connection, ids: Sequence[int]) -> set[int]:
-    """The threads the builder placed in a group (one per DLsite or FANZA code)."""
-    if "game_groups" not in _catalog_tables(conn):
-        return set()
+    """The threads the builder placed in a group (one per DLsite or FANZA code)
+    or kept as the exact alternative of a placed entry (`listing_relations`)."""
+    tables = _catalog_tables(conn)
+    queries: list[tuple[str, str]] = []
+    if "game_groups" in tables:
+        queries.append(("id", "SELECT id FROM game_groups WHERE src = 'animesharing' "))
+    if LISTING_RELATIONS_TABLE in tables and set(
+        LISTING_RELATION_COLUMNS
+    ) <= _table_columns(conn, LISTING_RELATIONS_TABLE):
+        queries.append(
+            (
+                "alt_id",
+                f"SELECT alt_id FROM {LISTING_RELATIONS_TABLE} "
+                + "WHERE alt_src = 'animesharing' "
+                + f"AND relation = '{RELATION_ALTERNATIVE}' ",
+            )
+        )
     placed: set[int] = set()
     for offset in range(0, len(ids), 500):
         chunk = [str(value) for value in ids[offset : offset + 500]]
         marks = ",".join("?" for _ in chunk)
-        for (raw,) in cast(
-            list[tuple[object]],
-            conn.execute(
-                "SELECT id FROM game_groups WHERE src = 'animesharing' "
-                + f"AND id IN ({marks})",
-                chunk,
-            ).fetchall(),
-        ):
-            text = str(raw)
-            if text.isdecimal():
-                placed.add(int(text))
+        for column, query in queries:
+            for (raw,) in cast(
+                list[tuple[object]],
+                conn.execute(query + f"AND {column} IN ({marks})", chunk).fetchall(),
+            ):
+                text = str(raw)
+                if text.isdecimal():
+                    placed.add(int(text))
     return placed
 
 
@@ -1505,7 +1753,9 @@ def _later_site_values(
         "itch": ("title", "developers", "cover_url", "description", "tag_slugs"),
         "animesharing": ("title", "maker"),
     }[site]
-    select = ", ".join([key, *(column for column in wanted if column in columns)])
+    select = ", ".join(
+        [key, *(column for column in (*wanted, "last_seen") if column in columns)]
+    )
     ids: list[object]
     if site == "itch":
         ids = [
@@ -1561,10 +1811,57 @@ def _later_site_values(
             tag_ids = _id_strings(data.get("tag_ids") or data.get("tag_slugs"))
             if site_map is not None and tag_ids:
                 values["tags"] = mapped_source_tags(site_map, tag_ids, [])
+            _stamp_observed(values, data.get("last_seen"))
             if built_at:
                 values["values_at"] = built_at
             results[str(data[key])] = values
     return results
+
+
+def catalog_group_keys(
+    identities: Sequence[tuple[str, str]],
+) -> dict[tuple[str, str], str]:
+    """The `game_groups` key (the Discover card key) of each queried identity.
+
+    Returns `{}` when the catalog is off, missing, unreadable or has no
+    `game_groups` table; an identity outside the table is left out.
+    """
+    wanted = sorted(
+        {
+            (str(src or "").strip().lower(), str(ext_id or "").strip())
+            for src, ext_id in identities
+            if str(src or "").strip() and str(ext_id or "").strip()
+        }
+    )
+    if not wanted or database.get_setting("catalog_enabled") == "0":
+        return {}
+    path = Path(database.DB_PATH).parent / CATALOG_FILE
+    if not path.is_file():
+        return {}
+    by_src: dict[str, list[str]] = {}
+    for src, ext_id in wanted:
+        by_src.setdefault(src, []).append(ext_id)
+    keys: dict[tuple[str, str], str] = {}
+    try:
+        with _catalog_reader(path) as conn:
+            if "game_groups" not in _catalog_tables(conn):
+                return {}
+            for src, ids in by_src.items():
+                for offset in range(0, len(ids), 500):
+                    chunk = ids[offset : offset + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    for row_src, row_id, key in cast(
+                        list[tuple[str, str, str]],
+                        conn.execute(
+                            "SELECT src, id, group_key FROM game_groups "
+                            + f"WHERE src = ? AND id IN ({marks})",
+                            (src, *chunk),
+                        ).fetchall(),
+                    ):
+                        keys[(str(row_src), str(row_id))] = str(key)
+    except (sqlite3.Error, OSError, ValueError):
+        return {}
+    return keys
 
 
 def catalog_group_partners(
@@ -1592,7 +1889,7 @@ def catalog_group_partners(
         return {}
 
     try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with _catalog_reader(path) as conn:
             if "game_groups" not in _catalog_tables(conn):
                 return {}
             identity_to_group: dict[tuple[str, str], str] = {}
@@ -1644,6 +1941,256 @@ def catalog_group_partners(
     return partners
 
 
+# `RelatedListing.relation` of a canonical group member that a queried
+# alternative belongs to.
+RELATION_CANONICAL = "canonical"
+
+
+@dataclass(frozen=True)
+class RelatedListing:
+    """A catalog listing related to a queried identity (`listing_relations`).
+
+    `relation` is `alternative` (another exact listing of the same work),
+    `ambiguous` (it names several works: review only) or `canonical` (a
+    member of the group whose work the queried alternative lists). `anchor`
+    is the group member the relation was published for.
+    """
+
+    site: str
+    external_id: str
+    relation: str
+    evidence: str
+    language: str
+    edition: str
+    anchor: tuple[str, str]
+
+
+def _group_members(
+    conn: sqlite3.Connection, identities: Iterable[tuple[str, str]]
+) -> dict[tuple[str, str], list[tuple[str, str]]]:
+    """Each identity's `game_groups` members, itself included; an identity
+    outside the table is a group of its own."""
+    wanted = sorted(set(identities))
+    members: dict[tuple[str, str], list[tuple[str, str]]] = {
+        identity: [identity] for identity in wanted
+    }
+    if not wanted or "game_groups" not in _catalog_tables(conn):
+        return members
+    by_src: dict[str, list[str]] = {}
+    for src, ext_id in wanted:
+        by_src.setdefault(src, []).append(ext_id)
+    group_of: dict[tuple[str, str], str] = {}
+    for src, ids in by_src.items():
+        for offset in range(0, len(ids), 500):
+            chunk = ids[offset : offset + 500]
+            marks = ",".join("?" for _ in chunk)
+            for row_src, row_id, key in cast(
+                list[tuple[str, str, str]],
+                conn.execute(
+                    "SELECT src, id, group_key FROM game_groups "
+                    + f"WHERE src = ? AND id IN ({marks})",
+                    (src, *chunk),
+                ).fetchall(),
+            ):
+                group_of[(str(row_src), str(row_id))] = str(key)
+    keys = sorted(set(group_of.values()))
+    by_key: dict[str, list[tuple[str, str]]] = {}
+    for offset in range(0, len(keys), 500):
+        chunk = keys[offset : offset + 500]
+        marks = ",".join("?" for _ in chunk)
+        for key, src, ext_id in cast(
+            list[tuple[str, str, str]],
+            conn.execute(
+                "SELECT group_key, src, id FROM game_groups "
+                + f"WHERE group_key IN ({marks}) ORDER BY src, id",
+                chunk,
+            ).fetchall(),
+        ):
+            by_key.setdefault(str(key), []).append((str(src), str(ext_id)))
+    for identity, key in group_of.items():
+        members[identity] = by_key.get(key) or [identity]
+    return members
+
+
+def _relation_rows(
+    conn: sqlite3.Connection,
+    identities: Iterable[tuple[str, str]],
+    *,
+    by_alternative: bool,
+) -> list[dict[str, str]]:
+    """`listing_relations` rows whose anchor (or alternative) is one of `identities`."""
+    src_col, id_col = ("alt_src", "alt_id") if by_alternative else ("src", "id")
+    by_src: dict[str, list[str]] = {}
+    for src, ext_id in sorted(set(identities)):
+        by_src.setdefault(src, []).append(ext_id)
+    select = ", ".join(LISTING_RELATION_COLUMNS)
+    rows: list[dict[str, str]] = []
+    for src, ids in by_src.items():
+        for offset in range(0, len(ids), 500):
+            chunk = ids[offset : offset + 500]
+            marks = ",".join("?" for _ in chunk)
+            for row in cast(
+                list[tuple[object, ...]],
+                conn.execute(
+                    f"SELECT {select} FROM {LISTING_RELATIONS_TABLE} "
+                    + f"WHERE {src_col} = ? AND {id_col} IN ({marks}) "
+                    + "ORDER BY src, id, alt_src, alt_id",
+                    (src, *chunk),
+                ).fetchall(),
+            ):
+                rows.append(
+                    {
+                        name: str(value).strip() if value is not None else ""
+                        for name, value in zip(
+                            LISTING_RELATION_COLUMNS, row, strict=True
+                        )
+                    }
+                )
+    return [
+        row
+        for row in rows
+        if row["relation"] in (RELATION_ALTERNATIVE, RELATION_AMBIGUOUS)
+        and row["alt_src"]
+        and row["alt_id"]
+    ]
+
+
+def _related(
+    row: dict[str, str], site: str, external_id: str, relation: str
+) -> RelatedListing:
+    # Language and edition describe the alternative, never its anchor
+    # or the anchor's other group members on a reverse lookup.
+    forward = (site, external_id) == (row["alt_src"], row["alt_id"])
+    return RelatedListing(
+        site=site,
+        external_id=external_id,
+        relation=relation,
+        evidence=row["evidence"],
+        language=row["language"] if forward else "",
+        edition=row["edition"] if forward else "",
+        anchor=(row["src"], row["id"]),
+    )
+
+
+def _add_related(
+    found: dict[tuple[str, str], RelatedListing],
+    own_group: set[tuple[str, str]],
+    listing: RelatedListing,
+) -> None:
+    node = (listing.site, listing.external_id)
+    if node in own_group:
+        return
+    current = found.get(node)
+    # An exact relation wins over an ambiguous one for the same listing.
+    if current is None or (
+        current.relation == RELATION_AMBIGUOUS
+        and listing.relation != RELATION_AMBIGUOUS
+    ):
+        found[node] = listing
+
+
+def catalog_related_listings(
+    identities: Sequence[tuple[str, str]],
+) -> dict[tuple[str, str], list[RelatedListing]]:
+    """The catalog listings related to each queried identity, in batches.
+
+    For an identity in a group: the alternatives and ambiguous listings of
+    every member of its group. For an identity that is itself an alternative:
+    the members of its anchor's group (`canonical`) and the anchor's other
+    alternatives. For an identity that is only an ambiguous listing: each
+    anchor, as `ambiguous`. Never the identity itself or a member of its own
+    group (those are `catalog_group_partners()`). Identities are matched
+    exactly by site and ID, never by group key. Returns `{}` when the catalog
+    is off, missing, unreadable or has no `listing_relations` table.
+    """
+    if not identities or database.get_setting("catalog_enabled") == "0":
+        return {}
+    path = Path(database.DB_PATH).parent / CATALOG_FILE
+    if not path.is_file():
+        return {}
+    wanted = sorted(
+        {
+            (str(src or "").strip().lower(), str(ext_id or "").strip())
+            for src, ext_id in identities
+            if str(src or "").strip() and str(ext_id or "").strip()
+        }
+    )
+    if not wanted:
+        return {}
+    try:
+        with _catalog_reader(path) as conn:
+            if LISTING_RELATIONS_TABLE not in _catalog_tables(conn):
+                return {}
+            columns = _table_columns(conn, LISTING_RELATIONS_TABLE)
+            if not set(LISTING_RELATION_COLUMNS) <= columns:
+                return {}
+            members = _group_members(conn, wanted)
+            as_alternative = _relation_rows(conn, wanted, by_alternative=True)
+            by_listing: dict[tuple[str, str], list[dict[str, str]]] = {}
+            for row in as_alternative:
+                by_listing.setdefault((row["alt_src"], row["alt_id"]), []).append(row)
+            anchors = {
+                (row["src"], row["id"])
+                for row in as_alternative
+                if row["relation"] == RELATION_ALTERNATIVE
+            }
+            anchor_members = _group_members(conn, anchors)
+            all_members = {
+                member
+                for group in (*members.values(), *anchor_members.values())
+                for member in group
+            }
+            by_anchor: dict[tuple[str, str], list[dict[str, str]]] = {}
+            for row in _relation_rows(conn, all_members, by_alternative=False):
+                by_anchor.setdefault((row["src"], row["id"]), []).append(row)
+    except (sqlite3.Error, OSError, ValueError):
+        return {}
+
+    result: dict[tuple[str, str], list[RelatedListing]] = {}
+    for identity in wanted:
+        own_group = set(members.get(identity) or [identity])
+        found: dict[tuple[str, str], RelatedListing] = {}
+
+        for member in sorted(own_group):
+            for row in by_anchor.get(member, ()):
+                _add_related(
+                    found,
+                    own_group,
+                    _related(row, row["alt_src"], row["alt_id"], row["relation"]),
+                )
+        for row in by_listing.get(identity, ()):
+            anchor = (row["src"], row["id"])
+            if row["relation"] != RELATION_ALTERNATIVE:
+                _add_related(
+                    found,
+                    own_group,
+                    _related(row, anchor[0], anchor[1], RELATION_AMBIGUOUS),
+                )
+                continue
+            for member in anchor_members.get(anchor) or [anchor]:
+                _add_related(
+                    found,
+                    own_group,
+                    _related(row, member[0], member[1], RELATION_CANONICAL),
+                )
+                for sibling in by_anchor.get(member, ()):
+                    _add_related(
+                        found,
+                        own_group,
+                        _related(
+                            sibling,
+                            sibling["alt_src"],
+                            sibling["alt_id"],
+                            sibling["relation"],
+                        ),
+                    )
+        if found:
+            result[identity] = sorted(
+                found.values(), key=lambda item: (item.site, item.external_id)
+            )
+    return result
+
+
 def vndb_dev_statuses(vn_ids: Sequence[str]) -> dict[str, int]:
     """VNDB's `devstatus` (0 finished, 1 in development, 2 cancelled) per VN.
 
@@ -1659,7 +2206,7 @@ def vndb_dev_statuses(vn_ids: Sequence[str]) -> dict[str, int]:
         return {}
     statuses: dict[str, int] = {}
     try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with _catalog_reader(path) as conn:
             if "vndb_vns" not in _catalog_tables(conn) or "devstatus" not in (
                 _table_columns(conn, "vndb_vns")
             ):
@@ -1686,7 +2233,25 @@ _REMOVED_SOURCE_TABLES: dict[str, tuple[str, str]] = {
     "f95": ("f95_threads", "thread_id"),
     "lc": ("lc_threads", "thread_id"),
     "ryuugames": ("ryuu_posts", "post_id"),
+    "dlsite": ("dlsite_works", "product_id"),
+    "vndb": ("vndb_vns", "vn_id"),
+    **_LATER_SITE_TABLES,
 }
+
+
+def unavailable_metadata_sources(
+    identities: Sequence[tuple[str, str]],
+) -> set[tuple[str, str]]:
+    """Exact withdrawn or access-restricted listings, including own links."""
+    unavailable = removed_catalog_sources(identities)
+    lc_ids = [ext for site, ext in identities if site == "lc"]
+    if lc_ids and not database.lc_plus_effective():
+        unavailable.update(
+            ("lc", ext)
+            for ext, tier in lc_thread_tiers(lc_ids).items()
+            if tier.casefold() == "premium"
+        )
+    return unavailable
 
 
 def removed_catalog_sources(
@@ -1694,8 +2259,7 @@ def removed_catalog_sources(
 ) -> set[tuple[str, str]]:
     """Return the `(site, id)` pairs whose catalog row has `removed_at` set.
 
-    Checks `f95_threads`, `lc_threads` and `ryuu_posts` in one chunked read-only
-    query per table. Returns an empty set when the catalog is off, missing or
+    Checks all eight providers in one chunked read-only query per table. Returns an empty set when the catalog is off, missing or
     unreadable, and skips tables absent from an older snapshot.
     """
     if not identities or database.get_setting("catalog_enabled") == "0":
@@ -1715,7 +2279,7 @@ def removed_catalog_sources(
 
     removed: set[tuple[str, str]] = set()
     try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        with _catalog_reader(path) as conn:
             tables = _catalog_tables(conn)
             for site, raw_ids in by_site.items():
                 table, key = _REMOVED_SOURCE_TABLES[site]
@@ -1723,7 +2287,11 @@ def removed_catalog_sources(
                     conn, table
                 ):
                     continue
-                ids = _sqlite_ids(raw_ids)
+                ids: Sequence[str | int] = (
+                    sorted(set(raw_ids))
+                    if site in {"dlsite", "vndb", "itch"}
+                    else _sqlite_ids(raw_ids)
+                )
                 for offset in range(0, len(ids), 500):
                     chunk = ids[offset : offset + 500]
                     marks = ",".join("?" for _ in chunk)
@@ -1740,3 +2308,1032 @@ def removed_catalog_sources(
     except (sqlite3.Error, OSError, ValueError):
         return set()
     return removed
+
+
+def catalog_source_versions(
+    identities: Sequence[tuple[str, str]],
+) -> dict[tuple[str, str], str]:
+    """Individual versions when a group contains several version checkers."""
+    if not identities or database.get_setting("catalog_enabled") == "0":
+        return {}
+    path = Path(database.DB_PATH).parent / CATALOG_FILE
+    if not path.is_file():
+        return {}
+    versions: dict[tuple[str, str], str] = {}
+    try:
+        with _catalog_reader(path) as conn:
+            tables = _catalog_tables(conn)
+            for site, (table, key) in _REMOVED_SOURCE_TABLES.items():
+                ids = _sqlite_ids([value for kind, value in identities if kind == site])
+                if (
+                    not ids
+                    or table not in tables
+                    or not {"version", "removed_at"} <= _table_columns(conn, table)
+                ):
+                    continue
+                for offset in range(0, len(ids), 500):
+                    chunk = ids[offset : offset + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    rows = cast(
+                        list[tuple[int, str]],
+                        conn.execute(
+                            f"SELECT {key}, version FROM {table} WHERE removed_at IS NULL AND {key} IN ({marks})",
+                            chunk,
+                        ).fetchall(),
+                    )
+                    for row_id, version in rows:
+                        versions[(site, str(row_id))] = str(version or "").strip()
+    except (sqlite3.Error, OSError, ValueError):
+        return {}
+    return versions
+
+
+def _ryuu_featured(value: object) -> str:
+    """A featured cover the builder kept, checked again: Ryuugames' own upload path."""
+    text = _clean_text(value)
+    return text if ryuu_cover_allowed(text) else ""
+
+
+# --- Listing observations (enrich-community-provider-metadata) --------------
+#
+# Optional community evidence of one listing, read from the local catalog
+# only. Every value belongs to that listing (its scope), never to the work or
+# the game, and none takes part in field selection, version or update checks,
+# entitlement or download decisions. A value the catalog does not hold is
+# left out: absent means unknown, never "no".
+
+# Keys an observation may hold, and what they mean:
+OBSERVATION_KEYS: tuple[str, ...] = (
+    "platforms",  # known platform names (windows, linux, mac, android, ios, web)
+    "platform_text",  # the OS line as the listing writes it
+    "release_date",  # the release date the listing states (ISO date)
+    "thread_updated",  # F95's "Thread Updated" label (ISO date)
+    "edited_at",  # when the F95 first post was last edited (UTC)
+    "version_date",  # LC's "Latest Update" field (ISO date)
+    "censored",  # "yes" or "no", only when stated clearly
+    "translator",
+    "translation",  # "machine", "fan" or "official": a hint from the listing's text
+    "aliases",
+    "original_language",  # Ryuugames: the one language marked official
+    "official_languages",  # Ryuugames: several languages marked official
+    "upload_language",  # Anime-Sharing: the uploader's prefix label
+    "title_languages",  # Anime-Sharing: language words in the thread title
+    "version",  # Anime-Sharing: the number of an explicit version marker
+    "preview_url",  # a qualified list preview, only while remote images may load
+    # Store facts (enrich-store-provider-metadata), DLsite and Steam:
+    "languages",  # DLsite: languages its verified option codes name
+    "language_support",  # Steam: [{language, interface, audio, subtitles}]
+    "publishers",  # Steam: publishers, never the developer
+    "series",  # DLsite series name or Steam franchises: a store series
+    "creators",  # DLsite: credited roles ({role: [names]})
+    "editions",  # DLsite: the product numbers of one edition group
+    "translation_role",  # DLsite: "original" or "translation" (product link only)
+    "translation_of",  # DLsite: the original product number of a translation
+    "translations",  # DLsite: product numbers of translations of this work
+    "translation_language",
+    "review_score",  # Steam review category, 1 through 9
+    "review_label",  # Steam's own review label ("Very Positive")
+    "review_percent",  # Steam: percent positive, the original scale
+    "review_count",
+    "release_precision",  # Steam: day, month, quarter or year
+    "release_planned",  # Steam: an upcoming app's planned period at that precision
+    "coming_soon",  # Steam: True for an upcoming app
+    "coming_soon_text",  # Steam's message for an upcoming app
+    "original_release_date",  # Steam: the original release (ISO date)
+    "early_access",  # Steam: True in early access
+    "listing_updated",  # DLsite: the listing's last edit (not a file change)
+    "file_date",  # DLsite: the content file's own date
+    "file_type",
+    "file_size",  # bytes
+    "artwork",  # Steam: {role: url} from the optional gallery package
+    # VNDB work and release evidence (enrich-vndb-metadata):
+    "titles",  # [{lang, title, latin, official, main}]; the chosen title stays
+    "platform_codes",  # VNDB's own platform codes, also those not in `platforms`
+    "length",  # {category (1-5), minutes, votes}: VNDB's units
+    "relations",  # [{vn_id, relation, official}]
+    "cover",  # {width, height, content}: VNDB's cover facts
+    "screenshot_content",  # {content class: count} from the optional gallery
+    "releases",  # every release of the work (optional release package)
+    "edition",  # facts of the releases a linked store listing names
+    "release_conflicts",  # {field: [{value, release_ids}]} that releases disagree on
+    "releases_observed_at",  # when the release generation was read
+    "attribution",  # the data's source and license, for display
+    "observed_at",  # when the catalog builder read these values
+)
+
+
+def _iso_text(value: object) -> str:
+    text = _clean_text(value)
+    return (
+        text if re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?", text) else ""
+    )
+
+
+def _set_text(target: dict[str, object], key: str, value: object) -> None:
+    text = _clean_text(value)
+    if text:
+        target[key] = text
+
+
+def _set_list(target: dict[str, object], key: str, value: object) -> None:
+    items = [item.strip() for item in _strings(value) if item.strip()]
+    if items:
+        target[key] = list(dict.fromkeys(items))
+
+
+def _set_date(target: dict[str, object], key: str, value: object) -> None:
+    text = _iso_text(value)
+    if text:
+        target[key] = text
+
+
+_CENSORED = frozenset({"yes", "no"})
+_TRANSLATIONS = frozenset({"machine", "fan", "official"})
+
+
+def _forum_observations(
+    conn: sqlite3.Connection, site: str, ids: Sequence[str], lc_plus: bool
+) -> dict[str, dict[str, object]]:
+    detail_table = f"{site}_thread_details"
+    thread_table = f"{site}_threads"
+    tables = _catalog_tables(conn)
+    if detail_table not in tables or thread_table not in tables:
+        return {}
+    numbers = _sqlite_ids(list(ids))
+    if not numbers:
+        return {}
+    thread_columns = _table_columns(conn, thread_table)
+    if "removed_at" not in thread_columns:
+        return {}
+    tier = "t.tier AS tier, " if site == "lc" and "tier" in thread_columns else ""
+    detail_columns = _table_columns(conn, detail_table)
+    wanted = (
+        "platforms",
+        "os_text",
+        "os",
+        "released_at",
+        "thread_updated_at",
+        "edited_at",
+        "version_date",
+        "censored",
+        "translator",
+        "translation_hint",
+        "fetched_at",
+    )
+    select = ", ".join(f"d.{name}" for name in wanted if name in detail_columns)
+    if not select or "status" not in detail_columns:
+        return {}
+    results: dict[str, dict[str, object]] = {}
+    for offset in range(0, len(numbers), 500):
+        chunk = numbers[offset : offset + 500]
+        marks = ",".join("?" for _ in chunk)
+        rows = cast(
+            list[sqlite3.Row],
+            conn.execute(
+                f"SELECT d.thread_id AS thread_id, {tier}{select} "
+                + f"FROM {detail_table} d JOIN {thread_table} t ON t.thread_id = d.thread_id "
+                + f"WHERE d.status = 'ok' AND t.removed_at IS NULL AND d.thread_id IN ({marks})",
+                chunk,
+            ).fetchall(),
+        )
+        for row in rows:
+            data = {name: cast(object, row[name]) for name in row.keys()}
+            if site == "lc" and data.get("tier") == "Premium" and not lc_plus:
+                # A Plus thread's details stay with devices that have LC Plus.
+                continue
+            observed: dict[str, object] = {}
+            _set_list(observed, "platforms", data.get("platforms"))
+            if site == "f95":
+                _set_text(observed, "platform_text", data.get("os_text"))
+            else:
+                names = [name for name in _strings(data.get("os")) if name.strip()]
+                if names:
+                    observed["platform_text"] = ", ".join(names)
+            _set_date(observed, "release_date", data.get("released_at"))
+            _set_date(observed, "thread_updated", data.get("thread_updated_at"))
+            _set_date(observed, "edited_at", data.get("edited_at"))
+            _set_date(observed, "version_date", data.get("version_date"))
+            if (censored := _clean_text(data.get("censored"))) in _CENSORED:
+                observed["censored"] = censored
+            _set_text(observed, "translator", data.get("translator"))
+            if (hint := _clean_text(data.get("translation_hint"))) in _TRANSLATIONS:
+                observed["translation"] = hint
+            if observed and (at := _clean_text(data.get("fetched_at"))):
+                observed["observed_at"] = at
+            if observed:
+                results[str(data["thread_id"])] = observed
+    return results
+
+
+def _ryuu_observations(
+    conn: sqlite3.Connection, ids: Sequence[str]
+) -> dict[str, dict[str, object]]:
+    if "ryuu_posts" not in _catalog_tables(conn):
+        return {}
+    numbers = _sqlite_ids(list(ids))
+    columns = _table_columns(conn, "ryuu_posts")
+    wanted = (
+        "aliases",
+        "released_at",
+        "original_language",
+        "official_languages",
+        "translation",
+        "last_seen",
+    )
+    select = ", ".join(name for name in wanted if name in columns)
+    if not numbers or "removed_at" not in columns or select in ("", "last_seen"):
+        return {}
+    results: dict[str, dict[str, object]] = {}
+    for offset in range(0, len(numbers), 500):
+        chunk = numbers[offset : offset + 500]
+        marks = ",".join("?" for _ in chunk)
+        rows = cast(
+            list[sqlite3.Row],
+            conn.execute(
+                f"SELECT post_id, {select} FROM ryuu_posts "
+                + f"WHERE removed_at IS NULL AND post_id IN ({marks})",
+                chunk,
+            ).fetchall(),
+        )
+        for row in rows:
+            data = {name: cast(object, row[name]) for name in row.keys()}
+            observed: dict[str, object] = {}
+            _set_list(observed, "aliases", data.get("aliases"))
+            _set_date(observed, "release_date", data.get("released_at"))
+            _set_text(observed, "original_language", data.get("original_language"))
+            _set_list(observed, "official_languages", data.get("official_languages"))
+            if (hint := _clean_text(data.get("translation"))) in _TRANSLATIONS:
+                observed["translation"] = hint
+            if observed and (at := _clean_text(data.get("last_seen"))):
+                observed["observed_at"] = at
+            if observed:
+                results[str(data["post_id"])] = observed
+    return results
+
+
+def _listing_previews(
+    conn: sqlite3.Connection, site: str, ids: Sequence[str]
+) -> dict[str, str]:
+    """The first allowed preview reference per listing (preview before
+    thumbnail); {} without the optional table or an approved host."""
+    if LISTING_PREVIEWS_TABLE not in _catalog_tables(conn):
+        return {}
+    if not set(LISTING_PREVIEW_COLUMNS) <= _table_columns(conn, LISTING_PREVIEWS_TABLE):
+        return {}
+    found: dict[str, dict[str, str]] = {}
+    for offset in range(0, len(ids), 500):
+        chunk = list(ids[offset : offset + 500])
+        marks = ",".join("?" for _ in chunk)
+        for listing_id, variant, url in cast(
+            list[tuple[object, object, object]],
+            conn.execute(
+                f"SELECT id, variant, url FROM {LISTING_PREVIEWS_TABLE} "
+                + f"WHERE src = ? AND id IN ({marks})",
+                [site, *chunk],
+            ).fetchall(),
+        ):
+            if (
+                isinstance(variant, str)
+                and isinstance(url, str)
+                and variant in PREVIEW_VARIANTS
+                and preview_url_allowed(site, url)
+            ):
+                found.setdefault(str(listing_id), {})[variant] = url
+    return {
+        listing_id: next(
+            urls[variant] for variant in PREVIEW_VARIANTS if variant in urls
+        )
+        for listing_id, urls in found.items()
+    }
+
+
+def _animesharing_observations(
+    conn: sqlite3.Connection, ids: Sequence[str], previews_allowed: bool
+) -> dict[str, dict[str, object]]:
+    if "animesharing_threads" not in _catalog_tables(conn):
+        return {}
+    numbers = _sqlite_ids(list(ids))
+    columns = _table_columns(conn, "animesharing_threads")
+    if not numbers or "removed_at" not in columns:
+        return {}
+    wanted = ("language", "title_languages", "version", "last_seen")
+    select = "".join(f", {name}" for name in wanted if name in columns)
+    found: dict[str, dict[str, object]] = {}
+    seen: dict[str, str] = {}
+    for offset in range(0, len(numbers), 500):
+        chunk = numbers[offset : offset + 500]
+        marks = ",".join("?" for _ in chunk)
+        rows = cast(
+            list[sqlite3.Row],
+            conn.execute(
+                f"SELECT thread_id{select} FROM animesharing_threads "
+                + f"WHERE removed_at IS NULL AND thread_id IN ({marks})",
+                chunk,
+            ).fetchall(),
+        )
+        for row in rows:
+            data = {name: cast(object, row[name]) for name in row.keys()}
+            listing_id = str(data["thread_id"])
+            observed: dict[str, object] = {}
+            _set_text(observed, "upload_language", data.get("language"))
+            _set_list(observed, "title_languages", data.get("title_languages"))
+            _set_text(observed, "version", data.get("version"))
+            found[listing_id] = observed
+            seen[listing_id] = _clean_text(data.get("last_seen"))
+    if previews_allowed and found:
+        for listing_id, url in _listing_previews(
+            conn, "animesharing", list(found)
+        ).items():
+            found[listing_id]["preview_url"] = url
+    results: dict[str, dict[str, object]] = {}
+    for listing_id, observed in found.items():
+        if observed:
+            if seen.get(listing_id):
+                observed["observed_at"] = seen[listing_id]
+            results[listing_id] = observed
+    return results
+
+
+def _json_value(value: object) -> object:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return cast(object, json.loads(value))
+    except ValueError:
+        return None
+
+
+def _set_day(target: dict[str, object], key: str, value: object) -> None:
+    """A store date ("2026-12-18 22:08:34" or an ISO date) as its day."""
+    match = re.match(
+        r"(\d{4}-\d{2}-\d{2})(?:[ T]\d{2}:\d{2}:\d{2}Z?)?$", _clean_text(value)
+    )
+    if match:
+        target[key] = match.group(1)
+
+
+_DLSITE_OBSERVED = (
+    "released_at",
+    "languages",
+    "series_name",
+    "translation_role",
+    "translation_original",
+    "translation_children",
+    "translation_language",
+    "creators",
+    "platforms",
+    "editions",
+    "listing_updated_at",
+    "file_date",
+    "file_type",
+    "file_size",
+    "last_seen",
+)
+_DLSITE_PLATFORMS = {"pc": "windows", "android": "android", "ios": "ios"}
+_TRANSLATION_ROLES = frozenset({"original", "translation"})
+
+
+def _dlsite_observations(
+    conn: sqlite3.Connection, ids: Sequence[str]
+) -> dict[str, dict[str, object]]:
+    """DLsite edition evidence. Product links are evidence only: they never
+    move a purchase, a group or a user series."""
+    if "dlsite_works" not in _catalog_tables(conn):
+        return {}
+    columns = _table_columns(conn, "dlsite_works")
+    present = [name for name in _DLSITE_OBSERVED if name in columns]
+    if "removed_at" not in columns or not set(present) - {"released_at", "last_seen"}:
+        return {}
+    keys = sorted({str(value).strip().upper() for value in ids if str(value).strip()})
+    results: dict[str, dict[str, object]] = {}
+    for offset in range(0, len(keys), 500):
+        chunk = keys[offset : offset + 500]
+        marks = ",".join("?" for _ in chunk)
+        rows = cast(
+            list[sqlite3.Row],
+            conn.execute(
+                f"SELECT product_id, {', '.join(present)} FROM dlsite_works "
+                + f"WHERE removed_at IS NULL AND product_id IN ({marks})",
+                chunk,
+            ).fetchall(),
+        )
+        for row in rows:
+            data = {name: cast(object, row[name]) for name in row.keys()}
+            observed: dict[str, object] = {}
+            _set_list(observed, "languages", data.get("languages"))
+            if series := _clean_text(data.get("series_name")):
+                observed["series"] = [series]
+            role = _clean_text(data.get("translation_role"))
+            if role in _TRANSLATION_ROLES:
+                observed["translation_role"] = role
+            _set_text(observed, "translation_of", data.get("translation_original"))
+            _set_list(observed, "translations", data.get("translation_children"))
+            _set_text(
+                observed, "translation_language", data.get("translation_language")
+            )
+            creators = _json_value(data.get("creators"))
+            if isinstance(creators, dict):
+                credits: dict[str, list[str]] = {}
+                for key, value in cast(dict[object, object], creators).items():
+                    names = [
+                        name.strip()
+                        for name in (
+                            cast(list[object], value) if isinstance(value, list) else []
+                        )
+                        if isinstance(name, str) and name.strip()
+                    ]
+                    if names:
+                        credits[str(key)] = names
+                if credits:
+                    observed["creators"] = credits
+            platforms = [
+                _DLSITE_PLATFORMS[name]
+                for name in _strings(data.get("platforms"))
+                if name in _DLSITE_PLATFORMS
+            ]
+            if platforms:
+                observed["platforms"] = list(dict.fromkeys(platforms))
+            editions = _json_value(data.get("editions"))
+            if isinstance(editions, list):
+                kept: list[dict[str, object]] = []
+                for entry in cast(list[object], editions):
+                    if not isinstance(entry, dict):
+                        continue
+                    item = cast(dict[str, object], entry)
+                    product = _clean_text(item.get("product_id"))
+                    if not product:
+                        continue
+                    edition: dict[str, object] = {"product_id": product}
+                    _set_text(edition, "label", item.get("label"))
+                    languages = item.get("languages")
+                    if isinstance(languages, list):
+                        _set_list(edition, "languages", json.dumps(languages))
+                    kept.append(edition)
+                if len(kept) > 1:
+                    observed["editions"] = kept
+            _set_day(observed, "release_date", data.get("released_at"))
+            _set_day(observed, "listing_updated", data.get("listing_updated_at"))
+            _set_day(observed, "file_date", data.get("file_date"))
+            _set_text(observed, "file_type", data.get("file_type"))
+            size = data.get("file_size")
+            if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+                observed["file_size"] = size
+            if observed and (at := _clean_text(data.get("last_seen"))):
+                observed["observed_at"] = at
+            if observed:
+                results[str(data["product_id"])] = observed
+    return results
+
+
+_STEAM_OBSERVED = (
+    "released_at",
+    "publishers",
+    "franchises",
+    "rating",
+    "review_count",
+    "review_label",
+    "review_score",
+    "release_precision",
+    "release_planned",
+    "coming_soon",
+    "coming_soon_text",
+    "original_released_at",
+    "early_access",
+    "languages",
+    "platforms",
+    "last_seen",
+)
+_STEAM_PLATFORMS = frozenset({"windows", "mac", "linux"})
+_RELEASE_PRECISIONS = frozenset({"day", "month", "quarter", "year"})
+
+
+def _steam_language_support(value: object) -> list[dict[str, object]]:
+    support: list[dict[str, object]] = []
+    if not isinstance(value, list):
+        return support
+    for entry in cast(list[object], value):
+        if not isinstance(entry, dict):
+            continue
+        item = cast(dict[str, object], entry)
+        name = _clean_text(item.get("language"))
+        roles = {
+            key: item.get(key) is True for key in ("interface", "audio", "subtitles")
+        }
+        if name and any(roles.values()):
+            support.append({"language": name, **roles})
+    return support
+
+
+def _steam_observations(
+    conn: sqlite3.Connection, ids: Sequence[str], artwork_allowed: bool
+) -> dict[str, dict[str, object]]:
+    """Typed Steam store facts. Store data never implies a purchase, a build
+    version or a managed installation."""
+    if "steam_apps" not in _catalog_tables(conn):
+        return {}
+    columns = _table_columns(conn, "steam_apps")
+    present = [name for name in _STEAM_OBSERVED if name in columns]
+    numbers = _sqlite_ids(list(ids))
+    if "removed_at" not in columns or not numbers or not present:
+        return {}
+    results: dict[str, dict[str, object]] = {}
+    for offset in range(0, len(numbers), 500):
+        chunk = numbers[offset : offset + 500]
+        marks = ",".join("?" for _ in chunk)
+        rows = cast(
+            list[sqlite3.Row],
+            conn.execute(
+                f"SELECT app_id, {', '.join(present)} FROM steam_apps "
+                + f"WHERE removed_at IS NULL AND app_id IN ({marks})",
+                chunk,
+            ).fetchall(),
+        )
+        for row in rows:
+            data = {name: cast(object, row[name]) for name in row.keys()}
+            observed: dict[str, object] = {}
+            _set_list(observed, "publishers", data.get("publishers"))
+            _set_list(observed, "series", data.get("franchises"))
+            support = _steam_language_support(_json_value(data.get("languages")))
+            if support:
+                observed["language_support"] = support
+            platforms = [
+                name
+                for name in _strings(data.get("platforms"))
+                if name in _STEAM_PLATFORMS
+            ]
+            if platforms:
+                observed["platforms"] = platforms
+            percent = data.get("rating")
+            count = data.get("review_count")
+            if (
+                isinstance(percent, int | float)
+                and not isinstance(percent, bool)
+                and isinstance(count, int)
+                and count > 0
+            ):
+                score = data.get("review_score")
+                if isinstance(score, int) and 1 <= score <= 9:
+                    observed["review_score"] = score
+                observed["review_percent"] = round(float(percent))
+                observed["review_count"] = count
+                _set_text(observed, "review_label", data.get("review_label"))
+            _set_day(observed, "release_date", data.get("released_at"))
+            precision = _clean_text(data.get("release_precision"))
+            if precision in _RELEASE_PRECISIONS:
+                observed["release_precision"] = precision
+                _set_text(observed, "release_planned", data.get("release_planned"))
+            if data.get("coming_soon") == 1:
+                observed["coming_soon"] = True
+                _set_text(observed, "coming_soon_text", data.get("coming_soon_text"))
+            if data.get("early_access") == 1:
+                observed["early_access"] = True
+            _set_day(
+                observed, "original_release_date", data.get("original_released_at")
+            )
+            if observed and (at := _clean_text(data.get("last_seen"))):
+                observed["observed_at"] = at
+            if observed:
+                results[str(data["app_id"])] = observed
+    if artwork_allowed and results:
+        art = store_gallery("steam", list(results), GALLERY_ART_ROLES)
+        for listing_id, refs in art.items():
+            if listing_id in results:
+                results[listing_id]["artwork"] = {
+                    ref.get("role", ""): ref["url"] for ref in refs if ref.get("role")
+                }
+    return results
+
+
+def store_gallery(
+    provider: str, listing_ids: Sequence[str], roles: Sequence[str]
+) -> dict[str, list[GalleryReference]]:
+    """Store and VNDB references of the given roles from the optional
+    gallery package, by listing ID; {} when optional data is off or no
+    package matches the installed core. Never a request."""
+    from core.catalog_packages import gallery_references
+
+    if (
+        provider not in ("dlsite", "steam", "vndb", "itch")
+        or database.get_setting("catalog_enabled") == "0"
+        or database.get_setting(CATALOG_OPTIONAL_SETTING) != "true"
+    ):
+        return {}
+    return gallery_references(
+        str(Path(database.DB_PATH).parent), provider, listing_ids, roles
+    )
+
+
+def store_screenshots(provider: str, listing_id: str) -> list[str] | None:
+    """A store listing's screenshots (Steam: all-ages and mature, in Steam's
+    order; DLsite: samples) from the optional gallery package, or None."""
+    refs = store_gallery(
+        provider,
+        [listing_id],
+        (GALLERY_ROLE_SCREENSHOT, GALLERY_ROLE_SCREENSHOT_MATURE),
+    )
+    key = listing_id.strip().upper() if provider == "dlsite" else listing_id.strip()
+    found = refs.get(key)
+    return [ref["url"] for ref in found] if found else None
+
+
+_VNDB_OBSERVED = (
+    "aliases",
+    "titles",
+    "platforms",
+    "length",
+    "length_minutes",
+    "length_votes",
+    "relations",
+    "cover_url",
+    "cover_width",
+    "cover_height",
+    "cover_sexual",
+    "cover_violence",
+    "cover_votecount",
+    "last_seen",
+)
+# VNDB platform codes with a wLib platform name; others keep their code.
+_VNDB_PLATFORMS = {
+    "win": "windows",
+    "lin": "linux",
+    "mac": "mac",
+    "and": "android",
+    "ios": "ios",
+    "web": "web",
+}
+VNDB_ATTRIBUTION = "VNDB (vndb.org), Open Database License"
+# Release values that can differ between releases of one work.
+_RELEASE_CONFLICT_FIELDS = ("engine",)
+
+
+def _list_of(value: object) -> list[object]:
+    return cast(list[object], value) if isinstance(value, list) else []
+
+
+def _dicts_of(value: object) -> list[dict[str, object]]:
+    return [
+        cast(dict[str, object], item)
+        for item in _list_of(value)
+        if isinstance(item, dict)
+    ]
+
+
+def _vndb_titles(value: object) -> list[dict[str, object]]:
+    titles: list[dict[str, object]] = []
+    for item in _dicts_of(_json_value(value)):
+        lang, title = _clean_text(item.get("lang")), _clean_text(item.get("title"))
+        if not lang or not title:
+            continue
+        entry: dict[str, object] = {"lang": lang, "title": title}
+        _set_text(entry, "latin", item.get("latin"))
+        official = item.get("official")
+        if isinstance(official, bool):
+            entry["official"] = official
+        entry["main"] = item.get("main") is True
+        titles.append(entry)
+    return titles
+
+
+def _vndb_relations(value: object) -> list[dict[str, object]]:
+    relations: list[dict[str, object]] = []
+    for item in _dicts_of(_json_value(value)):
+        vn_id = _clean_text(item.get("vn_id"))
+        relation = _clean_text(item.get("relation"))
+        if not re.fullmatch(r"v\d+", vn_id) or not relation:
+            continue
+        entry: dict[str, object] = {"vn_id": vn_id, "relation": relation}
+        official = item.get("official")
+        if isinstance(official, bool):
+            entry["official"] = official
+        relations.append(entry)
+    return relations
+
+
+def _positive_int(value: object) -> int | None:
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0
+        else None
+    )
+
+
+def _vndb_release(
+    record: Mapping[str, object], vn_id: str, dlsite_ids: set[str], steam_ids: set[str]
+) -> dict[str, object]:
+    """One release as the lookup shows it. `compatible` is True when a
+    store listing of the same game names this release."""
+    release: dict[str, object] = {
+        "release_id": _clean_text(record.get("release_id")),
+        "title": _clean_text(record.get("title")),
+    }
+    _set_text(release, "released", record.get("released"))
+    rtype = _clean_text(record.get("rtype"))
+    if rtype in ("trial", "partial", "complete"):
+        release["rtype"] = rtype
+    minage = record.get("minage")
+    if isinstance(minage, int) and not isinstance(minage, bool):
+        release["minage"] = minage
+    for flag in ("patch", "official", "freeware", "uncensored", "has_ero"):
+        value = record.get(flag)
+        if isinstance(value, bool):
+            release[flag] = value
+    _set_text(release, "engine", record.get("engine"))
+    voiced = record.get("voiced")
+    if voiced in (1, 2, 3, 4):
+        release["voiced"] = voiced
+    _set_list(release, "platforms", record.get("platforms"))
+    languages: list[dict[str, object]] = []
+    for item in _dicts_of(record.get("languages")):
+        lang = _clean_text(item.get("lang"))
+        if lang:
+            entry: dict[str, object] = {"lang": lang, "main": item.get("main") is True}
+            mtl = item.get("mtl")
+            if isinstance(mtl, bool):
+                entry["mtl"] = mtl
+            languages.append(entry)
+    if languages:
+        release["languages"] = languages
+    producers = _dicts_of(record.get("producers"))
+    for role, key in (("developer", "developers"), ("publisher", "publishers")):
+        names = [
+            name
+            for item in producers
+            if item.get(role) is True and (name := _clean_text(item.get("name")))
+        ]
+        if names:
+            release[key] = list(dict.fromkeys(names))
+    image_types = [
+        kind
+        for item in _dicts_of(record.get("images"))
+        if (not item.get("vn") or item.get("vn") == vn_id)
+        and (kind := _clean_text(item.get("type")))
+    ]
+    if image_types:
+        release["image_types"] = list(dict.fromkeys(image_types))
+    stores = {
+        str(value).strip().upper() for value in _list_of(record.get("dlsite_ids"))
+    }
+    apps = {str(value).strip() for value in _list_of(record.get("steam_ids"))}
+    release["compatible"] = bool(stores & dlsite_ids or apps & steam_ids)
+    return release
+
+
+def _release_conflicts(
+    releases: Sequence[Mapping[str, object]],
+) -> dict[str, list[dict[str, object]]]:
+    """Fields whose known values differ between releases, each value with
+    the releases that state it. Unknown values take no part."""
+    conflicts: dict[str, list[dict[str, object]]] = {}
+    for name in _RELEASE_CONFLICT_FIELDS:
+        by_value: dict[str, list[str]] = {}
+        for release in releases:
+            value = _clean_text(release.get(name))
+            if value:
+                by_value.setdefault(value, []).append(str(release.get("release_id")))
+        if len(by_value) > 1:
+            conflicts[name] = [
+                {"value": value, "release_ids": ids}
+                for value, ids in sorted(by_value.items())
+            ]
+    return conflicts
+
+
+def _release_edition(releases: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    """Facts of the compatible releases (those a linked store listing names),
+    each only when those releases agree. Empty without such a release."""
+    chosen = [release for release in releases if release.get("compatible") is True]
+    if not chosen:
+        return {}
+    edition: dict[str, object] = {
+        "release_ids": [str(release.get("release_id")) for release in chosen]
+    }
+    for name in _RELEASE_CONFLICT_FIELDS:
+        values = {
+            value for release in chosen if (value := _clean_text(release.get(name)))
+        }
+        if len(values) == 1 and all(
+            _clean_text(release.get(name)) for release in chosen
+        ):
+            edition[name] = values.pop()
+    return edition
+
+
+def _vndb_observations(
+    conn: sqlite3.Connection,
+    ids: Sequence[str],
+    store_ids: Mapping[str, Sequence[str]],
+    optional_allowed: bool,
+) -> dict[str, dict[str, object]]:
+    """VNDB work observations from the core, and release evidence and
+    screenshot classes from the optional packages. Each release keeps its
+    own scope: a release fact becomes an edition fact only for a release a
+    linked DLsite or Steam listing of the same game names."""
+    if "vndb_vns" not in _catalog_tables(conn):
+        return {}
+    columns = _table_columns(conn, "vndb_vns")
+    present = [name for name in _VNDB_OBSERVED if name in columns]
+    keys = sorted({str(value).strip().lower() for value in ids if str(value).strip()})
+    if "removed_at" not in columns or not keys:
+        return {}
+    results: dict[str, dict[str, object]] = {}
+    for offset in range(0, len(keys), 500):
+        chunk = keys[offset : offset + 500]
+        marks = ",".join("?" for _ in chunk)
+        selected = ", ".join(["vn_id", *present])
+        rows = cast(
+            list[sqlite3.Row],
+            conn.execute(
+                f"SELECT {selected} FROM vndb_vns "
+                + f"WHERE removed_at IS NULL AND vn_id IN ({marks})",
+                chunk,
+            ).fetchall(),
+        )
+        for row in rows:
+            data = {name: cast(object, row[name]) for name in row.keys()}
+            results[str(data["vn_id"])] = _vndb_work(data)
+    if optional_allowed and results:
+        _add_vndb_packages(results, sorted(results), store_ids)
+    for vn_id in list(results):
+        if results[vn_id]:
+            results[vn_id]["attribution"] = VNDB_ATTRIBUTION
+        else:
+            del results[vn_id]
+    return results
+
+
+def _vndb_work(data: Mapping[str, object]) -> dict[str, object]:
+    """The core observations of one VN; an older snapshot gives none."""
+    observed: dict[str, object] = {}
+    _set_list(observed, "aliases", data.get("aliases"))
+    if titles := _vndb_titles(data.get("titles")):
+        observed["titles"] = titles
+    codes = [code.strip() for code in _strings(data.get("platforms")) if code.strip()]
+    if codes:
+        observed["platform_codes"] = codes
+        named = [_VNDB_PLATFORMS[code] for code in codes if code in _VNDB_PLATFORMS]
+        if named:
+            observed["platforms"] = list(dict.fromkeys(named))
+    length: dict[str, object] = {}
+    category = data.get("length")
+    if isinstance(category, int) and 1 <= category <= 5:
+        length["category"] = category
+    if minutes := _positive_int(data.get("length_minutes")):
+        length["minutes"] = minutes
+        votes = data.get("length_votes")
+        if isinstance(votes, int) and votes >= 0:
+            length["votes"] = votes
+    if length:
+        observed["length"] = length
+    if relations := _vndb_relations(data.get("relations")):
+        observed["relations"] = relations
+    if _clean_text(data.get("cover_url")) and "cover_votecount" in data:
+        cover: dict[str, object] = {
+            "content": vndb_image_content(
+                data.get("cover_sexual"),
+                data.get("cover_violence"),
+                data.get("cover_votecount"),
+            )
+        }
+        width = _positive_int(data.get("cover_width"))
+        height = _positive_int(data.get("cover_height"))
+        if width and height:
+            cover["width"], cover["height"] = width, height
+        observed["cover"] = cover
+    if observed and (at := _clean_text(data.get("last_seen"))):
+        observed["observed_at"] = at
+    return observed
+
+
+def _add_vndb_packages(
+    results: dict[str, dict[str, object]],
+    vn_ids: Sequence[str],
+    store_ids: Mapping[str, Sequence[str]],
+) -> None:
+    """Screenshot classes and release evidence from the optional packages.
+    A missing package adds nothing; the core observations stay."""
+    from core.catalog_packages import release_evidence
+
+    shots = store_gallery(
+        "vndb",
+        vn_ids,
+        (
+            GALLERY_ROLE_SCREENSHOT,
+            GALLERY_ROLE_SCREENSHOT_MATURE,
+            GALLERY_ROLE_SCREENSHOT_UNCLASSIFIED,
+        ),
+    )
+    for vn_id, refs in shots.items():
+        counts: dict[str, int] = {}
+        for ref in refs:
+            content = ref.get("content", VNDB_CONTENT_UNCLASSIFIED)
+            counts[content] = counts.get(content, 0) + 1
+        if counts and vn_id in results:
+            results[vn_id]["screenshot_content"] = counts
+    evidence, observed_at = release_evidence(
+        str(Path(database.DB_PATH).parent), "vndb", vn_ids
+    )
+    dlsite_ids = {str(value).strip().upper() for value in store_ids.get("dlsite", ())}
+    steam_ids = {str(value).strip() for value in store_ids.get("steam", ())}
+    for vn_id, records in evidence.items():
+        if vn_id not in results:
+            continue
+        releases = [
+            _vndb_release(record, vn_id, dlsite_ids, steam_ids) for record in records
+        ]
+        releases = [release for release in releases if release.get("release_id")]
+        if not releases:
+            continue
+        observed = results[vn_id]
+        observed["releases"] = releases
+        if edition := _release_edition(releases):
+            observed["edition"] = edition
+        if conflicts := _release_conflicts(releases):
+            observed["release_conflicts"] = conflicts
+        if observed_at:
+            observed["releases_observed_at"] = observed_at
+
+
+def catalog_listing_observations(
+    identities: Sequence[tuple[str, str]],
+    *,
+    lc_plus: bool | None = None,
+    active_stores: set[tuple[str, str]] | None = None,
+) -> dict[tuple[str, str], dict[str, object]]:
+    """Optional community observations per listing (`OBSERVATION_KEYS`).
+
+    F95 and LC first-post labels, Ryuugames INFO observations and
+    Anime-Sharing title evidence, read in batches from the local catalog.
+    Sites turned off give nothing, an LC Plus thread gives nothing without LC
+    Plus, and a preview reference is given only when it passes the approved
+    hosts again and remote images may load (not under Local only). Never
+    sends a request. Returns `{}` when the catalog is off, missing or
+    unreadable; an older snapshot without the columns gives `{}` for them.
+    """
+    from core.source_choices import current_policy
+
+    if not identities or database.get_setting("catalog_enabled") == "0":
+        return {}
+    path = Path(database.DB_PATH).parent / CATALOG_FILE
+    if not path.is_file():
+        return {}
+    policy = current_policy()
+    by_site: dict[str, list[str]] = {}
+    for site, external_id in identities:
+        key = str(site or "").strip().lower()
+        ext = str(external_id or "").strip()
+        if key and ext and policy.site_enabled(key):
+            _ = by_site.setdefault(key, [])
+            if ext not in by_site[key]:
+                by_site[key].append(ext)
+    if "lc" in by_site and not lewdcorner.setting_enabled(
+        database.get_setting("lc_enabled")
+    ):
+        del by_site["lc"]
+    if not by_site:
+        return {}
+    plus = (
+        database.lc_plus_effective()
+        if lc_plus is None and "lc" in by_site
+        else bool(lc_plus)
+    )
+    results: dict[tuple[str, str], dict[str, object]] = {}
+    try:
+        with _catalog_reader(path) as conn:
+            conn.row_factory = sqlite3.Row
+            for site, ids in by_site.items():
+                if site in ("f95", "lc"):
+                    found = _forum_observations(conn, site, ids, plus)
+                elif site == "ryuugames":
+                    found = _ryuu_observations(conn, ids)
+                elif site == "animesharing":
+                    found = _animesharing_observations(
+                        conn, ids, policy.automatic_game_network_allowed
+                    )
+                elif site == "dlsite":
+                    found = _dlsite_observations(conn, ids)
+                elif site == "steam":
+                    found = _steam_observations(
+                        conn, ids, policy.automatic_game_network_allowed
+                    )
+                elif site == "vndb":
+                    found = _vndb_observations(
+                        conn,
+                        ids,
+                        {
+                            store: [
+                                value
+                                for value in by_site.get(store, [])
+                                if active_stores is None
+                                or (store, value) in active_stores
+                            ]
+                            for store in ("dlsite", "steam")
+                        },
+                        database.get_setting(CATALOG_OPTIONAL_SETTING) == "true",
+                    )
+                else:
+                    continue
+                for listing_id, observed in found.items():
+                    results[(site, listing_id)] = observed
+    except (sqlite3.Error, OSError, ValueError):
+        return {}
+    return results

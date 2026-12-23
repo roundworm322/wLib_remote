@@ -3,18 +3,21 @@
 import {computed, ref, useId, useTemplateRef, watch} from 'vue';
 import {IconAlertTriangle, IconCheck, IconChevronRight, IconCircleCheck, IconCopy, IconDeviceFloppy, IconDownload, IconExternalLink, IconInfoCircle, IconLoader2, IconPuzzle, IconRefresh, IconSend, IconSettings, IconX} from '@tabler/icons-vue';
 import {useRouter} from 'vue-router';
-import {api, type DownloadSite, type DownloadSiteOption, type NasDownloads, type RpdlSearchResponse, type RpdlTorrent, type UpdateBuild, type UpdateMirror} from '../../services/api';
+import {api, type DownloadRanking, type DownloadReview, type DownloadSite, type DownloadSiteOption, type NasDownloads, type RpdlSearchResponse, type RpdlTorrent, type UpdateBuild, type UpdateMirror} from '../../services/api';
 import {useUpdateDownloads} from '../../composables/useUpdateDownloads';
 import {DOWNLOAD_SITE_NAMES, downloadFailureMessage, inAppMirror, needsExtensionSwitch, orderBuilds, pickerBuilds, pickerTargetVersion, pickerTitle, pickerVersionLine, preselect, selectableBuild, settlePickerStart, siteUnavailable, suitable, visibleArchivePassword, type HostPlatform} from '../../utils/updateDownloads';
 import UpdateBuildGroup from '../downloads/UpdateBuildGroup.vue';
 import {IDLE_ROW, INSTALL_FIRST_NOTE, settleExtraStart, type ExtraRowStatus} from '../../utils/additionalFiles';
-import {isWishlisted} from '../../utils/libraryGames';
+import {isInstalled} from '../../utils/libraryGames';
+import {updateModsNote} from '../../utils/gameUpdateStatus';
 import {loadPlatformCapabilities} from '../../utils/platformCapabilities';
 import {formatSize, formatUploadDate, keepTorrentChoice, RPDL_SETTINGS_ROUTE, rpdlCanChoose, rpdlMarks, rpdlNote, rpdlOpenByDefault, rpdlPreselected, rpdlPrimaryAction, rpdlPrimaryLabel, rpdlSummary, torrentSentMessage} from '../../utils/torrentDownloads';
 import {addedNotice, FAILURE_ACTION_LABELS, nasCanDownload} from '../../utils/downloadQueue';
 import {SITE_SETTINGS_ROUTE} from '../../utils/extensionSiteSettings';
+import {reviewChip, reviewConfirmation} from '../../utils/downloadPolicy';
 import {notify} from '../../utils/toast';
 import {confirmAction} from '../../utils/confirm';
+import {isLocalOnly} from '../../utils/networkPolicy';
 import {copyText} from '../../utils/copyText';
 import {useModalKeyboard} from '../../utils/modalKeyboard';
 import {onRadioGroupKeydown, radioTabStop} from '../../utils/radioGroup';
@@ -33,12 +36,16 @@ const passwordCopied = ref(false);
 let passwordCopyTimer: ReturnType<typeof setTimeout> | null = null;
 const sites = ref<DownloadSiteOption[]>([]);
 const activeSite = ref<DownloadSite | ''>('');
+// The shared ranking (picker and Download selected) and the shown site's review.
+const ranking = ref<DownloadRanking | null>(null);
+const review = ref<DownloadReview | null>(null);
 const siteNames = DOWNLOAD_SITE_NAMES;
 const error = ref('');
 const loading = ref(false);
 const rpdl = ref<RpdlSearchResponse | null>(null);
 const rpdlLoading = ref(false);
 const rpdlError = ref('');
+const RPDL_LOCAL_ONLY_NOTE = 'Local only is on. Choose Search RPDL to search once.';
 const chosenTorrent = ref<RpdlTorrent | null>(null);
 // Set once the user picks something, so a late RPDL answer never changes the choice.
 let userChose = false;
@@ -71,10 +78,19 @@ async function loadNas() {
 const primaryAction = computed(()=>chosenTorrent.value ? rpdlPrimaryAction(watchFolder.value) : 'download');
 const platform = ref<HostPlatform>('linux');
 const modal = useTemplateRef<HTMLElement>("modal");
+// The mods that are on: installing the update turns them off (docs/game-mods.md).
+const modsNote = ref('');
+async function loadModsNote() {
+  const gameId = game.value?.id;
+  modsNote.value = '';
+  if (gameId === undefined || modMode.value || wishlisted.value) return;
+  const result = await api.getGameMods(gameId).catch(() => null);
+  if (game.value?.id === gameId) modsNote.value = updateModsNote(result?.mods?.filter(mod => mod.enabled).length ?? 0);
+}
 let generation = 0;
 // One number per opened picker; a download start answers only the picker that sent it.
 let pickerSession = 0;
-const wishlisted = computed(() => !!game.value && isWishlisted(game.value));
+const wishlisted = computed(() => !!game.value && !isInstalled(game.value));
 const updateVersion = computed(() => game.value ? pickerTargetVersion(game.value) : '');
 // "Installed 1.0 → 2.0" under the title; the loaded thread's version once known.
 const versionLine = computed(() => game.value ? pickerVersionLine(game.value, version.value) : null);
@@ -111,7 +127,7 @@ function onRpdlToggle(event: Event) {
   rpdlUserToggled = true;
   rpdlOpen.value = details.open;
 }
-const rpdlSummaryInfo = computed(() => rpdlSummary(rpdl.value, {loading: rpdlLoading.value, error: rpdlError.value, chosen: !!chosenTorrent.value}));
+const rpdlSummaryInfo = computed(() => rpdlSummary(rpdl.value, {loading: rpdlLoading.value, error: rpdlError.value, chosen: !!chosenTorrent.value, localOnly: rpdlError.value === RPDL_LOCAL_ONLY_NOTE}));
 const onlySuitablePatches = computed(() => !modMode.value && wishlisted.value && ordered.value.suitable.length > 0
   && ordered.value.suitable.every(build => !canSelect(build)));
 const close = () => { generation++; rpdlGeneration++; pickerSession++; if (passwordCopyTimer) { clearTimeout(passwordCopyTimer); passwordCopyTimer = null; } passwordCopied.value = false; if (game.value) void api.closeUpdateDownloadLinks(game.value.id); downloads.close(); };
@@ -129,6 +145,7 @@ async function loadLinks(site: DownloadSite | '' = activeSite.value) {
   if (!game.value) return;
   const current = ++generation;
   activeSite.value = site;
+  review.value = null;
   loading.value = true; error.value = ''; version.value = ''; archivePassword.value = ''; passwordCopied.value = false; builds.value = []; extraStatus.value = {};
   chosenBuild.value = null; chosenMirror.value = null;
   // A selected torrent remains selected when changing thread sites.
@@ -139,6 +156,8 @@ async function loadLinks(site: DownloadSite | '' = activeSite.value) {
     ]);
     if (current !== generation) return;
     if (response.sites) sites.value = response.sites;
+    if (response.ranking) ranking.value = response.ranking;
+    review.value = response.review ?? null;
     // The asked-for site is gone (LC turned off, or an LC Plus thread): show the default site.
     if (!response.success && !response.site && siteUnavailable(site, response.sites)) { void loadLinks(''); return; }
     if (response.site) activeSite.value = response.site;
@@ -162,13 +181,17 @@ function openPicker() {
   // A start still running for a closed picker does not block this one.
   busy.value = false;
   sites.value = [];
+  ranking.value = null; review.value = null;
   chosenTorrent.value = null;
   userChose = false;
   exportNotice.value = ''; exportError.value = ''; sentMessage.value = '';
+  void loadModsNote();
   void loadLinks(downloads.initialSite.value);
   void loadNas();
   if (modMode.value) { rpdl.value = null; return; }
-  void loadRpdl(false);
+  // Under Local only the thread read asks once; RPDL waits for its own Retry.
+  if (isLocalOnly()) { rpdl.value = null; rpdlLoading.value = false; rpdlError.value = RPDL_LOCAL_ONLY_NOTE; }
+  else void loadRpdl(false);
   void loadExportSettings();
 }
 function selectSite(site: DownloadSite) {
@@ -260,9 +283,24 @@ const sendToClient = () => runExport(async torrentId => {
   if (!response.success) throw new Error(response.error || 'Could not send the torrent to the watch folder');
   sentMessage.value = torrentSentMessage(response.folder || watchFolder.value);
 });
+// A build that is not a verified match of the tracked version needs an explicit yes.
+async function reviewAccepted(): Promise<boolean> {
+  const current = review.value;
+  if (modMode.value || chosenTorrent.value || !activeSite.value) return true;
+  const reasons = [current?.message];
+  if (chosenBuild.value?.kind === "old") reasons.push("This build is listed under older versions.");
+  if (chosenBuild.value && !suitable(chosenBuild.value, platform.value)) reasons.push("This build may be incompatible with your platform.");
+  const message = reasons.filter(Boolean).join(" ");
+  if (!message) return true;
+  const session = pickerSession;
+  const mirror = chosenMirror.value;
+  return await confirmAction(reviewConfirmation(activeSite.value, message))
+    && session === pickerSession && mirror === chosenMirror.value;
+}
 async function start(inApp = false) {
   if (!game.value || busy.value || exporting.value || !canDownload.value) return;
   if (chosenTorrent.value && !inApp && primaryAction.value === 'send') { await sendToClient(); return; }
+  if (!(await reviewAccepted())) return;
   busy.value=true; error.value=''; exportError.value=''; exportNotice.value=''; sentMessage.value='';
   const current = game.value;
   const replaces = downloads.replacing.value;
@@ -315,6 +353,7 @@ async function openBrowser() {
   const current = game.value;
   const mirror = chosenMirror.value;
   if (!current || busy.value || (!mirror && !onlySuitablePatches.value)) return;
+  if (mirror && !(await reviewAccepted())) return;
   const session = pickerSession;
   // Read before the answer: closing the picker resets the mode.
   const forMod = modMode.value;
@@ -369,7 +408,7 @@ async function copyArchivePassword() {
 }
 </script>
 <template>
-  <div v-if="game" class="fixed inset-0 z-[100] flex items-center justify-center p-4">
+  <div v-if="game" class="picker-layer fixed inset-0 z-[100] flex items-center justify-center p-4">
     <div class="absolute inset-0 bg-black/85" @click="close"></div>
     <section
       ref="modal"
@@ -377,7 +416,7 @@ async function copyArchivePassword() {
       aria-modal="true"
       aria-labelledby="download-title"
       tabindex="-1"
-      class="modal-content w-full max-w-2xl rounded-2xl relative overflow-hidden flex flex-col max-h-[calc(var(--app-vh)*0.9)] outline-none"
+      class="modal-content w-full max-w-2xl rounded-2xl relative overflow-hidden flex flex-col max-h-[min(calc(var(--app-vh)*0.9),100%)] outline-none"
     >
       <header class="px-6 py-5 flex items-start justify-between gap-4" style="border-bottom: 1px solid var(--border)">
         <div class="min-w-0">
@@ -393,8 +432,9 @@ async function copyArchivePassword() {
               <span v-else class="version-only">{{ versionLine.to }}</span>
             </span>
           </p>
+          <p v-if="modsNote" class="text-xs mt-1" style="color: var(--text-secondary)" data-testid="picker-mods-note">{{ modsNote }}</p>
         </div>
-        <button type="button" @click="close" aria-label="Close" title="Close (Esc)" class="close-btn ui-icon-btn shrink-0 -mr-2 -mt-1 rounded-lg">
+        <button type="button" @click="close" aria-label="Close" title="Close (Esc)" data-toast-ceiling class="close-btn ui-icon-btn shrink-0 -mr-2 -mt-1 rounded-lg">
           <IconX class="w-5 h-5" aria-hidden="true" />
         </button>
       </header>
@@ -415,8 +455,20 @@ async function copyArchivePassword() {
           >
             <span>{{ siteNames[option.site] }}</span>
             <span class="chip font-mono">{{ option.version || 'Unknown' }}</span>
-            <span v-if="option.older" class="chip chip-warn">Older</span>
+            <span v-if="reviewChip(option)" class="chip chip-warn" :title="option.review_message || undefined">{{ reviewChip(option) }}</span>
           </button>
+        </div>
+        <!-- Why this site: shown for the recommended site only. Another site's own note is its review. -->
+        <div v-if="!modMode && ranking && activeSite === ranking.recommended && (ranking.reason || ranking.fallback)" class="text-xs space-y-1" style="color: var(--text-secondary)" data-testid="picker-ranking">
+          <p v-if="ranking.reason">{{ ranking.reason }}</p>
+          <p v-if="ranking.fallback" class="flex items-start gap-1.5" data-testid="picker-fallback">
+            <IconInfoCircle class="w-3.5 h-3.5 shrink-0 mt-px" aria-hidden="true" />
+            <span>{{ ranking.fallback }}</span>
+          </p>
+        </div>
+        <div v-if="!modMode && review && !loading" class="callout callout-warn" role="note" data-testid="picker-review">
+          <IconAlertTriangle class="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <p>{{ review.message }} Check it before you download: wLib asks you to confirm.</p>
         </div>
         <div v-if="loading" class="flex items-center gap-3 py-8 justify-center text-sm" style="color: var(--text-muted)">
           <IconLoader2 class="w-5 h-5 animate-spin" aria-hidden="true" />
@@ -587,11 +639,11 @@ async function copyArchivePassword() {
             <div v-if="rpdlLoading" class="flex items-center gap-2 text-sm py-2" style="color: var(--text-muted)">
               <IconLoader2 class="w-4 h-4 animate-spin" aria-hidden="true" />Searching RPDL…
             </div>
-            <div v-else-if="rpdlError" class="callout callout-danger" role="alert">
+            <div v-else-if="rpdlError" class="callout" :class="rpdlError === RPDL_LOCAL_ONLY_NOTE ? 'callout-warn' : 'callout-danger'" :role="rpdlError === RPDL_LOCAL_ONLY_NOTE ? 'status' : 'alert'">
               <IconAlertTriangle class="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
               <div class="flex-1 min-w-0">
                 <p>{{ rpdlError }}</p>
-                <button type="button" class="ui-card-btn modal-btn mt-3" @click="loadRpdl(true)"><IconRefresh class="w-4 h-4" aria-hidden="true" />Retry</button>
+                <button type="button" class="ui-card-btn modal-btn mt-3" @click="loadRpdl(true)"><IconRefresh class="w-4 h-4" aria-hidden="true" />{{ rpdlError === RPDL_LOCAL_ONLY_NOTE ? 'Search RPDL' : 'Retry' }}</button>
               </div>
             </div>
             <p v-else-if="!rpdl?.results?.length" class="text-sm" style="color: var(--text-muted)">No matching torrents on RPDL.</p>
@@ -662,7 +714,7 @@ async function copyArchivePassword() {
       <div v-else-if="nasUnavailable && !loading && primaryAction === 'download'" class="px-6 py-3 text-sm" style="border-top: 1px solid var(--border); color: var(--text-secondary)" role="status" data-testid="download-place-unavailable">
         This device downloads it: the NAS cannot take it now. <span style="color: var(--warning-text)">{{ nasUnavailable }}</span>
       </div>
-      <footer class="picker-footer" data-testid="update-download-footer" style="border-top: 1px solid var(--border); background: var(--bg-inset)">
+      <footer data-toast-floor class="picker-footer" data-testid="update-download-footer" style="border-top: 1px solid var(--border); background: var(--bg-inset)">
         <button
           type="button"
           class="ui-card-btn modal-btn modal-btn-quiet"
@@ -683,7 +735,8 @@ async function copyArchivePassword() {
             :disabled="!canDownload || busy || exporting"
             @click="start()"
             type="button"
-            class="ui-card-btn ui-card-btn--primary modal-btn modal-btn-primary footer-wide"
+            class="ui-card-btn modal-btn modal-btn-primary footer-wide"
+            :class="modMode ? 'ui-card-btn--primary modal-btn-glow' : 'ui-card-btn--play'"
           >
             <IconLoader2 v-if="busy || (exporting && primaryAction === 'send')" class="w-4 h-4 animate-spin" aria-hidden="true" />
             <IconSend v-else-if="primaryAction === 'send'" class="w-4 h-4" aria-hidden="true" />
@@ -697,6 +750,11 @@ async function copyArchivePassword() {
 </template>
 
 <style scoped>
+/* The controller hints bar takes the bottom 2.5rem of the window (style.css, .app-shell). */
+html[data-input="controller"] .picker-layer,
+html.tv-mode .picker-layer {
+  padding-bottom: 3.5rem;
+}
 .site-option {
   gap: 0.5rem;
   width: auto;
@@ -726,7 +784,7 @@ async function copyArchivePassword() {
 :deep(.chip) {
   padding: 0.05rem 0.45rem;
   border-radius: 0.375rem;
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   font-weight: 500;
   background: var(--bg-overlay);
   color: var(--text-secondary);
@@ -749,7 +807,7 @@ async function copyArchivePassword() {
   align-items: center;
   gap: 0.75rem;
   padding: 0.6rem 0.75rem;
-  border-radius: 0.6rem;
+  border-radius: 0.625rem;
   background: var(--bg-raised);
   border: 1px solid var(--border);
   color: var(--text-primary);
@@ -801,7 +859,7 @@ async function copyArchivePassword() {
   align-items: center;
   gap: 0.35rem;
   padding: 0.25rem 0;
-  font-size: 0.8rem;
+  font-size: 0.8125rem;
   color: var(--text-muted);
 }
 .search-again:hover { color: var(--text-primary); }
@@ -810,8 +868,8 @@ async function copyArchivePassword() {
   display: flex;
   gap: 0.6rem;
   padding: 0.7rem 0.85rem;
-  border-radius: 0.6rem;
-  font-size: 0.85rem;
+  border-radius: 0.625rem;
+  font-size: 0.875rem;
   background: var(--bg-raised);
   border: 1px solid var(--border);
   color: var(--text-secondary);
@@ -829,11 +887,13 @@ async function copyArchivePassword() {
   line-height: 1.25rem;
   font-weight: 500;
 }
-.modal-btn-primary { padding-inline: 1.5rem; font-weight: 700; box-shadow: var(--shadow-brand); }
+.modal-btn-primary { padding-inline: 1.5rem; font-weight: 700; }
+/* A mod is no launch action, so it keeps the accent; a game or an update has the Play green. */
+.modal-btn-glow { box-shadow: var(--shadow-brand); }
 /* Close: the same shape as the other footer buttons, without the fill. */
 .modal-btn-quiet { background: transparent; border-color: var(--border); color: var(--text-secondary); }
 .modal-btn-quiet:hover:not(:disabled) { background: var(--bg-overlay); color: var(--text-primary); }
-.modal-btn-small { padding: 0.25rem 0.6rem; font-size: 0.8rem; line-height: 1rem; }
+.modal-btn-small { padding: 0.25rem 0.6rem; font-size: 0.8125rem; line-height: 1rem; }
 
 /* One row on wide windows. Below 640px: Close and Open in browser share a row,
    the torrent fallback link and the primary button take full rows under them,

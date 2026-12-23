@@ -7,16 +7,20 @@ import {
   buildImportRowMatchState,
   chunkArray,
   folderNameFromExePath,
+  candidateIdentities,
   formatCandidateLabel,
+  formatMatchReasons,
   removeImportRowMatch,
   selectImportRowCandidate,
   sharedMatchRows,
   toImportGameInputs,
+  toggleImportRowIdentity,
   type ImportRowMatchState,
 } from "../../utils/gameMatch";
 import { notify, notifyError } from "../../utils/toast";
 import { useModalKeyboard } from "../../utils/modalKeyboard";
 import PathStatus from "../PathStatus.vue";
+import MatchIdentityPicker from "../MatchIdentityPicker.vue";
 
 const isOpen = defineModel<boolean>({ required: true });
 
@@ -70,6 +74,17 @@ const close = () => {
 
 const modalRef = useTemplateRef<HTMLElement>("modalRef");
 useModalKeyboard(modalRef, () => isOpen.value, close);
+
+// A dropped folder: only while the dialog waits for one, so typed input stays.
+const acceptsDroppedFolder = () =>
+  isOpen.value && !folder.value.trim() && !scanned.value && !scanning.value && !importing.value;
+const useDroppedFolder = (path: string) => {
+  if (!acceptsDroppedFolder()) return false;
+  folder.value = path;
+  void scan();
+  return true;
+};
+defineExpose({ acceptsDroppedFolder, useDroppedFolder });
 
 const scan = async () => {
   const path = folder.value.trim();
@@ -156,6 +171,15 @@ const pickCandidate = (exePath: string, key: string) => {
   matchStates.value = {
     ...matchStates.value,
     [exePath]: selectImportRowCandidate(current, key),
+  };
+};
+
+const toggleIdentity = (exePath: string, key: string) => {
+  const current = matchStates.value[exePath];
+  if (!current) return;
+  matchStates.value = {
+    ...matchStates.value,
+    [exePath]: toggleImportRowIdentity(current, key),
   };
 };
 
@@ -248,7 +272,7 @@ const importSelected = async () => {
             </button>
           </div>
           <ul class="scan-list rounded-lg overflow-hidden">
-            <li v-for="game in games" :key="game.exe_path" class="scan-item" :class="{ 'opacity-50': game.in_library }">
+            <li v-for="game in games" :key="game.exe_path" class="scan-item" :class="{ 'ui-choice-disabled': game.in_library }">
               <div class="scan-row px-3 py-2">
                 <label class="flex items-center gap-3 cursor-pointer">
                   <input
@@ -289,9 +313,16 @@ const importSelected = async () => {
                     Remove
                   </button>
                 </div>
+                <MatchIdentityPicker
+                  v-if="!game.in_library && matchStates[game.exe_path]?.chosen && (matchStates[game.exe_path]?.kind === 'linked' || matchStates[game.exe_path]?.kind === 'unsure')"
+                  class="mt-1 pl-7"
+                  :identities="candidateIdentities(matchStates[game.exe_path]!.chosen!)"
+                  :selected="matchStates[game.exe_path]!.selected"
+                  @toggle="toggleIdentity(game.exe_path, $event)"
+                />
 
                 <div
-                  v-else-if="!game.in_library && matchStates[game.exe_path]?.kind === 'conflict' && matchStates[game.exe_path]?.conflict"
+                  v-if="!game.in_library && matchStates[game.exe_path]?.kind === 'conflict' && matchStates[game.exe_path]?.conflict"
                   class="match-bar mt-1.5 pl-7 text-xs match-conflict"
                   data-match-kind="conflict"
                 >
@@ -322,6 +353,14 @@ const importSelected = async () => {
                       {{ formatCandidateLabel(cand) }}{{ cand.conflict ? ` — Already in your library as ${cand.conflict.title}` : "" }}
                     </option>
                   </select>
+                </div>
+                <div
+                  v-if="!game.in_library && matchStates[game.exe_path]?.kind === 'unsure' && matchStates[game.exe_path]?.reasons.length"
+                  class="mt-0.5 pl-7 text-xs"
+                  style="color: var(--text-muted)"
+                  data-match-reasons
+                >
+                  {{ formatMatchReasons(matchStates[game.exe_path]!.reasons) }}
                 </div>
 
                 <div

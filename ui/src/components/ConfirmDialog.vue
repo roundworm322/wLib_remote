@@ -47,19 +47,19 @@ watch(current, async (request) => {
             </label>
           </div>
         </div>
-        <div class="px-6 py-4 flex justify-end gap-3" style="border-top: 1px solid var(--border); background: var(--bg-inset)">
+        <div data-toast-floor class="px-6 py-4 flex justify-end gap-3" style="border-top: 1px solid var(--border); background: var(--bg-inset)">
           <button ref="cancelButton" class="confirm-cancel px-5 py-2.5 rounded-lg text-sm font-medium" @click="cancel">{{ current.cancelLabel || "Cancel" }}</button>
           <button
             v-if="current.secondaryLabel"
             class="px-5 py-2.5 rounded-lg text-sm font-semibold"
-            :class="current.secondaryDanger ? 'confirm-danger' : 'confirm-cancel'"
+            :class="current.secondaryDanger ? 'ui-danger-btn' : 'confirm-cancel'"
             @click="resolveConfirmation(false, checked, 'secondary')"
           >
             {{ current.secondaryLabel }}
           </button>
           <button
-            class="px-6 py-2.5 rounded-lg text-sm font-bold disabled:opacity-45 disabled:cursor-not-allowed"
-            :class="current.danger ? 'confirm-danger' : 'confirm-primary'"
+            class="ui-btn-solid px-6 py-2.5 rounded-lg text-sm font-bold"
+            :class="current.danger ? 'ui-danger-btn' : 'confirm-primary'"
             :disabled="current.confirmDisabled"
             @click="resolveConfirmation(true, checked, 'confirm')"
           >
@@ -101,13 +101,4 @@ watch(current, async (request) => {
   box-shadow: var(--shadow-brand);
 }
 .confirm-primary:hover { filter: brightness(1.08); }
-.confirm-danger {
-  background: #dc2626;
-  color: #fff;
-  box-shadow: 0 4px 14px rgba(220, 38, 38, 0.3);
-}
-.confirm-danger:hover { background: #b91c1c; }
-.confirm-cancel:focus-visible,
-.confirm-primary:focus-visible,
-.confirm-danger:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--brand-glow); }
 </style>

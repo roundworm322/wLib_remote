@@ -27,6 +27,7 @@ import {
   gameRowFlags,
   gameRowHint,
   gameRowParts,
+  otherVersionBytes,
   groupStorageCategories,
   isCleanupActionAvailable,
   labelInSentence,
@@ -38,7 +39,7 @@ import {
   visibleStorageActions,
   visibleStorageCategories,
 } from "./storage.ts";
-import { MockStorage } from "../services/mock/storage.ts";
+import { buildMockStorageReport, MOCK_CATALOG_OPTIONAL_BYTES, MockStorage } from "../services/mock/storage.ts";
 import type {
   StorageCategoryReport,
   StorageCleanupAction,
@@ -115,6 +116,11 @@ test("gameRowFlags, gameRowParts and sortedStorageGames cover all flags and orde
     total_bytes: 1500,
     ...overrides,
   });
+
+  const withVersion = baseRow({ versions: [{ target_id: 8, label: "v1", root: "/games/v1", nested: "", bytes: 400 }] });
+  assert.equal(otherVersionBytes(withVersion), 400);
+  assert.equal(gameRowParts(withVersion)[0]?.bytes, 600);
+  assert.equal(otherVersionBytes(baseRow({})), 0);
 
   const flagged = baseRow({
     unsafe: true,
@@ -403,6 +409,7 @@ test("MockStorage gives every cleanup action and preview a tier", () => {
     proton_builds: "review",
     cover_cache: "safe",
     bepinex_cache: "safe",
+    catalog_optional: "review",
   });
   assert.equal(mock.previewCleanup("cover_cache").tier, "safe");
 });
@@ -640,4 +647,13 @@ test("Wine and Proton rows wait for the platform and stay hidden when it cannot 
   assert.equal(storageWineProton(undefined), false);
   assert.equal(storageWineProton({ wine_proton: false }), false);
   assert.equal(storageWineProton({ wine_proton: true }), true);
+});
+
+test("mock optional catalog data is reclaimable only while it is on", () => {
+  const off = buildMockStorageReport();
+  assert.equal(off.categories.find((cat) => cat.id === "catalog_optional")?.bytes, 0);
+  assert.deepEqual(off.actions.catalog_optional, { bytes: 0, count: 0 });
+  const on = buildMockStorageReport(MOCK_CATALOG_OPTIONAL_BYTES);
+  assert.equal(on.categories.find((cat) => cat.id === "catalog_optional")?.bytes, MOCK_CATALOG_OPTIONAL_BYTES);
+  assert.deepEqual(on.actions.catalog_optional, { bytes: MOCK_CATALOG_OPTIONAL_BYTES, count: 1 });
 });

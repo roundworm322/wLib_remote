@@ -4,14 +4,16 @@ import test from "node:test";
 import type { DownloadFailureCode, DownloadQueueJob, DownloadQueueState, UpdateDownloadJob } from "../services/api";
 import {
   FAILURE_ACTION_LABELS,
+  awaitsSeedAnswer,
   installLabel,
   isModJob,
   installRequestForJob,
+  jobHasVersion,
   installSource,
   addedNotice,
   chartPoints,
   clampLimitKib,
-  limitInMegabytes,
+  limitInMebibytes,
   downloadPollMs,
   moveOrder,
   nasCanDownload,
@@ -267,7 +269,23 @@ test("the install dialog opens by itself only in the four right cases", () => {
 test("hold words", () => {
   assert.match(holdText("game"), /when the game closes/);
   assert.match(holdText("battery"), /mains power/);
+  assert.match(holdText("local_only"), /Local only/);
   assert.equal(holdText(""), "");
+  assert.equal(stateText(job({ state: "held", reason: "local_only" })), "Waiting because Local only is on");
+  assert.equal(stateText(job({ state: "held", reason: "battery" })), "Waiting while on battery");
+});
+
+test("Local only: an unanswered seeding question does not block installation", () => {
+  const asking = job({ kind: "torrent", state: "ready", details: { stage: "done", seed_state: "awaiting_answer" } });
+  assert.equal(awaitsSeedAnswer(asking), true);
+  assert.deepEqual(rowActions(asking), []);
+  const suppressed = job({
+    kind: "torrent",
+    state: "ready",
+    details: { stage: "done", seed_state: "awaiting_answer", seed_prompt_suppressed: true },
+  });
+  assert.equal(awaitsSeedAnswer(suppressed), false);
+  assert.deepEqual(rowActions(suppressed), ["install", "remove"]);
 });
 
 test("chart points and text alternative", () => {
@@ -322,13 +340,14 @@ test("the speed limit field accepts whole KiB/s and 0 for none", () => {
   assert.equal(clampLimitKib(1e12), 10_485_760);
 });
 
-test("a KiB/s limit also reads as MB/s", () => {
-  assert.equal(limitInMegabytes(0), "No limit");
-  assert.equal(limitInMegabytes(""), "No limit");
-  assert.equal(limitInMegabytes(1024), "1 MB/s");
-  assert.equal(limitInMegabytes(2560), "2.5 MB/s");
-  assert.equal(limitInMegabytes(64), "0.06 MB/s");
-  assert.equal(limitInMegabytes(20480), "20 MB/s");
+test("a KiB/s limit also reads as MiB/s", () => {
+  assert.equal(limitInMebibytes(0), "No limit");
+  assert.equal(limitInMebibytes(""), "No limit");
+  assert.equal(limitInMebibytes(1024), "1 MiB/s");
+  assert.equal(limitInMebibytes(2560), "2.5 MiB/s");
+  assert.equal(limitInMebibytes(64), "0.06 MiB/s");
+  assert.equal(limitInMebibytes(20480), "20 MiB/s");
+  assert.equal(limitInMebibytes(10752), "10.5 MiB/s");
 });
 
 test("the added notice says when the download waits for the game", () => {
@@ -474,4 +493,11 @@ test("the NAS is offered only for what it can download", () => {
   assert.equal(nasCanDownload(offer, { torrent: false, host: "gofile" }), false);
   assert.equal(nasCanDownload(offer, { torrent: true }), false);
   assert.equal(nasCanDownload(null, { torrent: false, host: "mega" }), false);
+});
+
+test("a finished download holds the new version, or does not say which one it holds", () => {
+  assert.equal(jobHasVersion(job({ version: "0.9.1" }), "v0.9.1"), true);
+  assert.equal(jobHasVersion(job({ version: "0.8" }), "0.9.1"), false);
+  assert.equal(jobHasVersion(job({ version: "Unknown" }), "0.9.1"), true);
+  assert.equal(jobHasVersion(job({ version: "" }), "0.9.1"), true);
 });

@@ -8,14 +8,19 @@ more mixins use it."""
 from __future__ import annotations
 
 from core.api_mixins.app_update import AppUpdateMixin
+from core.api_mixins.artwork import ArtworkMixin
+from core.api_mixins.download_policy import DownloadPolicyMixin
 from core.api_mixins.discover import DiscoverMixin
 from core.api_mixins.dlsite import DlsiteMixin
 from core.api_mixins.downloads import DownloadsMixin
 from core.api_mixins.extension import ExtensionMixin
+from core.api_mixins.field_preferences import FieldPreferencesMixin
 from core.api_mixins.game_tools import GameToolsMixin
 from core.api_mixins.launch import LaunchMixin
 from core.api_mixins.library import LibraryMixin
+from core.api_mixins.match_review import MatchReviewMixin
 from core.api_mixins.mods import ModsMixin
+from core.api_mixins.native_drop import NativeDropMixin
 from core.api_mixins.onboarding import OnboardingMixin
 from core.api_mixins.recipes import RecipesMixin
 from core.api_mixins.remote_worker import RemoteWorkerMixin
@@ -26,6 +31,8 @@ from core.api_mixins.settings import SettingsMixin
 from core.api_mixins.sources import SourcesMixin
 from core.api_mixins.storage import StorageMixin
 from core.api_mixins.sync import SyncMixin
+from core.api_mixins.tag_policy import TagPolicyMixin
+from core.api_mixins.tracking import TrackingMixin
 from core.api_mixins.updates import UpdatesMixin
 from core.api_mixins.web_media import WebMediaMixin
 from core.api_mixins.base import ApiBase
@@ -34,7 +41,12 @@ from core.versions import normalize_version as normalize_version
 
 
 class Api(
+    # Before DiscoverMixin, which it extends.
+    MatchReviewMixin,
     DiscoverMixin,
+    # Before LibraryMixin, which they extend.
+    NativeDropMixin,
+    ArtworkMixin,
     LibraryMixin,
     SyncMixin,
     ExtensionMixin,
@@ -50,6 +62,10 @@ class Api(
     AppUpdateMixin,
     SettingsMixin,
     SourcesMixin,
+    FieldPreferencesMixin,
+    TagPolicyMixin,
+    TrackingMixin,
+    DownloadPolicyMixin,
     OnboardingMixin,
     StorageMixin,
     WebMediaMixin,

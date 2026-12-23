@@ -29,3 +29,13 @@ def patch_api_name(monkeypatch: pytest.MonkeyPatch, name: str, value: object) ->
             patched = True
     if not patched:
         raise AttributeError(f"no {MIXIN_PACKAGE} module has the name {name!r}")
+
+
+def use_remote_hooks(monkeypatch: pytest.MonkeyPatch, **replaced: object) -> None:
+    """Turn on the remote worker's hooks (core/remote/hooks.py), as the app does
+    at start, with the ones in `replaced` in place of its own."""
+    from core.api_mixins import base
+    from core.remote import hooks
+
+    own = base._remote_hooks()  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(hooks, "load", lambda: {**own, **replaced})

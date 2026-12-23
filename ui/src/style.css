@@ -32,6 +32,8 @@
    and toCssPx() for pointer/rectangle coordinates written to CSS positions. */
 html { zoom: var(--ui-scale, 1); }
 :root {
+  /* Help and notes in Settings. A ch unit resolves where it is used, so it follows the font size there. */
+  --help-measure: 57ch;
   --app-vw: calc(100vw / var(--ui-scale, 1));
   --app-vh: calc(100dvh / var(--ui-scale, 1));
   color-scheme: dark;
@@ -68,6 +70,12 @@ html { zoom: var(--ui-scale, 1); }
   --brand-glow-strong: color-mix(in srgb, var(--brand) 30%, transparent);
   /* The accent as text on its own glow (the active app nav link): 4.5:1 or more for every accent preset. */
   --brand-text: color-mix(in srgb, var(--brand) 85%, #fff);
+  /* The accent as a thin mark (the edge of the chosen option): 3:1 or more on surface, raised and glow fills, also
+     for a custom accent. Below, an accent that is too dark (light theme: too light) gets another lightness. */
+  --brand-mark: var(--brand);
+  /* The marks of a checkbox: a CSS mask, so --on-brand colors them for every accent. */
+  --check-mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7.5'/%3E%3C/svg%3E");
+  --dash-mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='3.5' stroke-linecap='round'%3E%3Cpath d='M6 12h12'/%3E%3C/svg%3E");
 
   --bg-base: #0f0f14;
   --bg-surface: #1a1a22;
@@ -87,6 +95,9 @@ html { zoom: var(--ui-scale, 1); }
   /* Placeholder text: 4.5:1 or more on raised, overlay and inset inputs, and still clearly lighter than typed text. */
   --text-placeholder: #9a9aab;
   --text-inverse: #0f0f14;
+
+  /* The arrow of a dropdown field: --text-secondary, because an SVG in CSS cannot read a variable. */
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6l6 -6'/%3E%3C/svg%3E");
 
   --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.3), 0 1px 3px rgba(0, 0, 0, 0.2);
   --shadow-modal: 0 8px 32px rgba(0, 0, 0, 0.5);
@@ -109,6 +120,10 @@ html { zoom: var(--ui-scale, 1); }
   --motion-slow: 200ms;
 
   --rating-accent: #facc15;
+  /* The favorite heart: the accent, so it never reads as the gold of a rating. On a
+     cover it stands on the dark scrim in both themes, so it is lighter there. */
+  --favorite: var(--brand-text);
+  --favorite-on-cover: color-mix(in srgb, var(--brand) 45%, #fff);
   --success-bg: rgba(34, 197, 94, 0.15);
   --success-border: rgba(34, 197, 94, 0.35);
   --success-text: #4ade80;
@@ -194,6 +209,7 @@ html { zoom: var(--ui-scale, 1); }
   --brand-glow: color-mix(in srgb, var(--brand) 10%, transparent);
   --brand-glow-strong: color-mix(in srgb, var(--brand) 20%, transparent);
   --brand-text: color-mix(in srgb, var(--brand) 85%, #000);
+  --brand-mark: var(--brand);
 
   --bg-base: #f3f4f6;
   --bg-surface: #ffffff;
@@ -211,6 +227,8 @@ html { zoom: var(--ui-scale, 1); }
   --text-muted: #676776;
   --text-placeholder: #5c5c6b;
   --text-inverse: #ffffff;
+
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234b5563' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6l6 -6'/%3E%3C/svg%3E");
 
   --shadow-card: 0 1px 4px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.04);
   --shadow-modal: 0 8px 32px rgba(0, 0, 0, 0.12);
@@ -315,6 +333,11 @@ html { zoom: var(--ui-scale, 1); }
 :root[data-accent="orange"] { --brand: #fb923c; --on-brand: #0f0f14; }
 :root.light[data-accent="orange"] { --brand: #c2410c; --on-brand: #ffffff; }
 
+@supports (color: oklch(from red l c h)) {
+  :root { --brand-mark: oklch(from var(--brand) max(l, 0.66) c h); }
+  :root.light { --brand-mark: oklch(from var(--brand) min(l, 0.56) c h); }
+}
+
 /* ========== GLOBAL STYLES ========== */
 
 body {
@@ -374,14 +397,17 @@ html[data-cover-animation="hover"] .update-entry:focus-visible .cover-anim {
   filter: brightness(1.15);
 }
 
-/* Stop actions use the danger tint so they never look like Play or the accent. */
-.ui-stop-btn {
+/* Stop actions use the danger tint so they never look like Play or the accent. The
+   confirm button of a dialog that deletes has the same look: never a solid fill. */
+.ui-stop-btn,
+.ui-danger-btn {
   background: var(--danger-bg);
   box-shadow: inset 0 0 0 1px var(--danger-border);
   color: var(--danger-text);
 }
 
-.ui-stop-btn:hover:not(:disabled) {
+.ui-stop-btn:hover:not(:disabled),
+.ui-danger-btn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--danger-border) 55%, var(--danger-bg));
   box-shadow: inset 0 0 0 1px var(--danger-text);
 }
@@ -409,7 +435,7 @@ html[data-cover-animation="hover"] .update-entry:focus-visible .cover-anim {
 
 ::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
-  border-radius: 3px;
+  border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
@@ -526,6 +552,17 @@ label:has(.peer:disabled + .ui-toggle) {
   overflow-wrap: anywhere;
 }
 
+/* The content column of every page except the Library and Discover: one maximum width and one place for the heading.
+   The side padding is a share of the main area, so it shrinks with the room. */
+.ui-page-column {
+  width: 100%;
+  max-width: 64rem;
+  margin-inline: auto;
+  padding: clamp(1rem, 4%, 2rem) clamp(1rem, 4%, 2rem) 3rem;
+}
+/* The scrollbar keeps its room on a page that does not scroll, so headings do not move sideways between pages. */
+main:has(.ui-page-column) { scrollbar-gutter: stable; }
+
 .ui-page-heading {
   display: flex;
   align-items: center;
@@ -551,6 +588,60 @@ label:has(.peer:disabled + .ui-toggle) {
   font-weight: 600;
   line-height: 1.25rem;
   color: var(--text-primary);
+}
+
+/* A collapsed "Where … come from" group in Game details → Info: a framed row
+   with the title, what the game uses now and an arrow, so it reads as a control. */
+.source-disclosure {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  min-height: var(--detail-target, 2.25rem);
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease;
+}
+.source-disclosure:hover {
+  border-color: color-mix(in srgb, var(--brand) 45%, var(--border));
+  background: var(--bg-raised);
+}
+.source-disclosure:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+.source-disclosure-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.125rem;
+  min-width: 0;
+}
+.source-disclosure-title {
+  color: var(--text-primary);
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.25rem;
+}
+.source-disclosure-summary {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  font-weight: 400;
+}
+.source-disclosure-chevron {
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform var(--motion-fast) ease;
+}
+.source-disclosure[aria-expanded="true"] .source-disclosure-chevron {
+  transform: rotate(180deg);
 }
 
 .ui-section-icon {
@@ -594,8 +685,38 @@ label:has(.peer:disabled + .ui-toggle) {
 .space-y-4 > * { --row-gap: 1rem; }
 .space-y-5 > * { --row-gap: 1.25rem; }
 
+/* The card frame of the Library and Discover: the cover has the corners, the edge and the
+   rings; the text stands under it on the page. Focus goes around the whole card. */
+.ui-cover-card { position: relative; border-radius: 0.75rem; color: var(--text-primary); }
+.ui-cover-card:focus-visible { outline: 2px solid var(--brand); outline-offset: 4px; }
+.ui-cover-frame {
+  position: relative;
+  border-radius: 0.75rem;
+  /* Its badges stay under the neighbors' open menus. */
+  isolation: isolate;
+  box-shadow: 0 0 0 1px var(--border), var(--shadow-card);
+  transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+.ui-cover-card:hover .ui-cover-frame {
+  box-shadow: 0 0 0 1px var(--brand), 0 4px 20px var(--brand-glow);
+  transform: translateY(-2px);
+}
+.ui-cover-card-text { padding: 0.625rem 0.125rem 0; }
+.motion-off .ui-cover-frame { transition: none; }
+.motion-off .ui-cover-card:hover .ui-cover-frame { transform: none; }
+@media (prefers-reduced-motion: reduce) {
+  .ui-cover-frame { transition: none; }
+  .ui-cover-card:hover .ui-cover-frame { transform: none; }
+}
+
+/* Rows inside one card: a line between them, no box of their own. The line belongs to the row
+   below it, so a row that leaves takes its line along. */
+.ui-flat-rows { position: relative; }
+.ui-flat-rows > * { border-top: 1px solid transparent; }
+.ui-flat-rows > * + * { border-top-color: var(--border); }
+
 /* The Settings button set. Secondary is the default; add one modifier for the other kinds:
-   --primary (the main action of a row), --danger (removes or deletes), --link (a text action). */
+   --primary (the main action of a row), --play (starts or updates a game), --danger (removes or deletes), --link (a text action). */
 .ui-card-btn {
   display: inline-flex;
   align-items: center;
@@ -612,8 +733,13 @@ label:has(.peer:disabled + .ui-toggle) {
   transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease, color var(--motion-fast) ease, filter var(--motion-fast) ease;
 }
 .ui-card-btn:hover:not(:disabled) { background: var(--border-hover); }
+/* 36px targets in game details, 44px on coarse pointers and in TV mode, also in child components. */
+.detail-modal :is(.ui-card-btn:not(.ui-card-btn--link), .settings-input:not(textarea)) { min-height: var(--detail-target, 2.25rem); }
 .ui-card-btn--primary { background: var(--brand); border-color: var(--brand); color: var(--on-brand); }
 .ui-card-btn--primary:hover:not(:disabled) { background: var(--brand); filter: brightness(1.08); }
+/* --play: starts, updates or downloads the game. The fixed green, never the accent. */
+.ui-card-btn--play { background: var(--play); border-color: var(--play); color: var(--on-play); }
+.ui-card-btn--play:hover:not(:disabled) { background: var(--play); filter: brightness(1.15); }
 .ui-card-btn--danger { background: transparent; border-color: var(--danger-border); color: var(--danger-text); }
 .ui-card-btn--danger:hover:not(:disabled) { background: var(--danger-bg); }
 .ui-card-btn--link {
@@ -625,6 +751,8 @@ label:has(.peer:disabled + .ui-toggle) {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+/* A link button inside a sentence keeps the line height of the text around it. */
+.ui-card-btn.ui-card-btn--inline { min-height: 0 !important; vertical-align: baseline; font-size: inherit; line-height: inherit; }
 .ui-card-btn--link:hover:not(:disabled) { background: transparent; color: var(--text-primary); }
 
 /* A disabled button of any kind is flat and gets a dashed edge, like a disabled field.
@@ -666,7 +794,7 @@ label:has(.peer:disabled + .ui-toggle) {
   transform: none !important;
   cursor: not-allowed;
 }
-.detail-modal :is(.modal-btn, .tools-btn, .saves-btn, .modal-toolbar-action, .footer-action, .ui-play-btn, .source-action-btn, .field-reset-btn, .launch-target-action):is(:disabled, [aria-disabled="true"]) {
+.detail-modal :is(.modal-toolbar-action, .footer-action, .ui-play-btn, .source-action-btn, .field-reset-btn, .launch-target-action):is(:disabled, [aria-disabled="true"]) {
   background: var(--bg-raised) !important;
 }
 .detail-modal button:is(:disabled, [aria-disabled="true"]) svg {
@@ -743,17 +871,148 @@ fieldset:disabled .settings-field-label { color: var(--text-muted); }
   color: var(--danger-text);
   overflow-wrap: anywhere;
 }
+/* With "Try again": the button follows the reason and wraps under it when the row is narrow. */
+.save-status-error--retry { flex-wrap: wrap; align-items: center; column-gap: 0.5rem; }
+.save-status-error--retry > span { flex: 0 1 auto; max-width: calc(100% - 1.5rem); }
 @keyframes save-status-in { from { opacity: 0; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .save-status > * { animation: none; } }
 .motion-off .save-status > * { animation: none; }
+
+/* "What the installer changes" and similar: long details stay one click away. Native <details>, so
+   Enter and Space open it. Settings search opens one whose text matches. */
+.settings-disclosure > summary {
+  width: fit-content;
+  padding-block: calc((var(--settings-target, var(--detail-target, 36px)) - 1rem) / 2);
+  cursor: pointer;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  border-radius: 0.25rem;
+}
+.settings-disclosure > summary:hover { color: var(--text-primary); }
+.settings-disclosure > summary:focus-visible { outline: 2px solid var(--text-primary); outline-offset: 2px; }
+.settings-disclosure-body {
+  margin-top: 0.375rem;
+  font-size: 0.75rem;
+  line-height: 1.125rem;
+  color: var(--text-secondary);
+}
+
+/* The one measure for help and notes in Settings: 80 characters a line at most. In Inter, 1ch (the "0") is about
+   1.45 average letters. Paths, code, errors and callouts keep the full width. .settings-note is for a note that
+   is not a <p>. */
+:is(.setting-row-help, .settings-group-description, .settings-disclosure-body, .settings-note),
+.settings-page p:not(.font-mono, .ui-callout, .save-status-error) {
+  max-width: var(--help-measure);
+}
+/* A note that is a row itself draws the line above it, so the box keeps its width and only the text gets shorter. */
+.settings-page p[data-settings-row]:not(.ui-callout) {
+  max-width: none;
+  padding-inline-end: max(0px, 100% - var(--help-measure));
+}
+
+.setting-row-help { overflow-wrap: anywhere; }
+
+/* Two columns, or one when a column would get less than 17rem (also with large text or a large scale). */
+.settings-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); }
+
+/* A collection of a game: a label in the game window, a toggle button in Add game. */
+.collection-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 1.75rem;
+  line-height: 1;
+  padding: 0.3rem 0.55rem;
+  border: 1px dashed var(--border-hover);
+  border-radius: 0.5rem;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  font-weight: 600;
+  transition: background-color 0.15s ease, color 0.15s ease,
+    border-color 0.15s ease;
+}
+button.collection-chip {
+  min-height: var(--detail-target, 2.25rem);
+  padding-inline: 0.75rem;
+}
+.collection-chip:hover {
+  background: var(--bg-overlay);
+  color: var(--text-primary);
+}
+.collection-chip:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+.collection-chip-active {
+  background: var(--brand-glow);
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--brand) 40%, transparent);
+  color: var(--brand-text);
+}
+.collection-chip-active:hover {
+  background: var(--brand-glow);
+  color: var(--brand-text);
+}
+
+/* A text field with its buttons (Browse, Clear, Add). The buttons go under the field when it would get too small. */
+.settings-field-line { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+.settings-field-line > .settings-input { flex: 1 1 12rem; }
+
+/* One item of a list in Settings: a folder, a status, a collection, a tool. The name always has a readable width:
+   when the row is small, the buttons go under it. */
+.settings-list-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+}
+.settings-list-name { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }
+.settings-list-name--path { flex-basis: 24rem; }
+.settings-list-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.375rem;
+  margin-inline-start: auto;
+}
+.settings-list-item > .ui-card-btn { margin-inline-start: auto; }
+/* In a list the path status stands on the line of the text beside it. */
+.settings-list-status { margin-top: 0; }
+
+/* A label with its switch at the end of the line. The whole line is the target. */
+.settings-switch-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  /* With the 0.75rem between two lines, each switch gets its full target and the targets do not overlap. */
+  min-height: calc(var(--settings-target, 36px) - 0.75rem);
+  cursor: pointer;
+}
+.settings-switch-line > :first-child { flex: 1 1 10rem; min-width: 0; }
+.settings-switch-line > :last-child { margin-inline-start: auto; }
+/* The clickable area of a switch is as high as a button. It lies over the row's free space, so nothing moves. */
+.settings-page label:has(input.sr-only + .ui-toggle) { position: relative; }
+.settings-page label:has(input.sr-only + .ui-toggle)::before {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  height: max(100%, var(--settings-target, 36px));
+  transform: translateY(-50%);
+}
 
 .ui-callout {
   display: flex;
   align-items: flex-start;
   gap: 0.6rem;
   padding: 0.7rem 0.85rem;
-  border-radius: 0.6rem;
-  font-size: 0.8rem;
+  border-radius: 0.625rem;
+  font-size: 0.8125rem;
   background: var(--bg-raised);
   border: 1px solid var(--border);
   color: var(--text-secondary);
@@ -937,6 +1196,94 @@ fieldset:disabled .settings-field-label { color: var(--text-muted); }
 .sandbox-switch:disabled::before { background: var(--bg-overlay); }
 .sandbox-switch:checked:disabled { border-color: var(--toggle-active); background: color-mix(in srgb, var(--toggle-active) 22%, transparent); }
 
+/* Checkboxes and radio buttons, one look on every page. They stay native inputs, so names, keys and states work as
+   before. A switch (role="switch", or a hidden input with .ui-toggle beside it) has its own look above. */
+input[type="checkbox"]:not([role="switch"], .sandbox-switch, .sr-only),
+input[type="radio"]:not(.sr-only) {
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  flex-shrink: 0;
+  width: 1.125rem;
+  height: 1.125rem;
+  border: 1px solid var(--border-control);
+  border-radius: 0.25rem;
+  background: var(--bg-raised);
+  vertical-align: middle;
+  cursor: pointer;
+  transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease;
+}
+input[type="radio"]:not(.sr-only) { border-radius: 9999px; }
+input[type="checkbox"]:not([role="switch"], .sandbox-switch, .sr-only):is(:checked, :indeterminate),
+input[type="radio"]:not(.sr-only):checked {
+  border-color: var(--brand-mark);
+  background: var(--brand);
+}
+input[type="checkbox"]:not([role="switch"], .sandbox-switch, .sr-only)::before {
+  content: "";
+  width: 0.875rem;
+  height: 0.875rem;
+  background: var(--on-brand);
+  -webkit-mask: var(--check-mark) center / contain no-repeat;
+  mask: var(--check-mark) center / contain no-repeat;
+  visibility: hidden;
+}
+input[type="radio"]:not(.sr-only)::before {
+  content: "";
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 9999px;
+  background: var(--on-brand);
+  visibility: hidden;
+}
+input:is([type="checkbox"], [type="radio"]):is(:checked, :indeterminate)::before { visibility: visible; }
+input[type="checkbox"]:indeterminate::before { --check-mark: var(--dash-mark); }
+/* Disabled (DESIGN.md): a dashed edge and a muted mark, never faded. The mark still shows the state. */
+input[type="checkbox"]:not([role="switch"], .sandbox-switch, .sr-only):disabled,
+input[type="radio"]:not(.sr-only):disabled {
+  border-style: dashed;
+  border-color: var(--border-control);
+  background: transparent;
+  cursor: not-allowed;
+}
+input[type="checkbox"]:not([role="switch"], .sandbox-switch, .sr-only):disabled::before,
+input[type="radio"]:not(.sr-only):disabled::before { background: var(--text-secondary); }
+
+/* The label of a choice that cannot be made: muted text, so its checkbox or radio button is not faded with it. */
+.ui-choice-disabled,
+.ui-choice-disabled :not(input) {
+  color: var(--text-muted) !important;
+  cursor: not-allowed;
+}
+
+/* One arrow for every dropdown field, 0.75rem from the right edge. The list itself stays native. !important,
+   because field classes set the background shorthand and their own padding. The launch-target picker of a
+   list row is a small button without a value and keeps its own look. */
+select:not(.table-target-select) {
+  appearance: none;
+  padding-inline-end: 2.25rem !important;
+  background-image: var(--select-arrow) !important;
+  background-position: right 0.75rem center !important;
+  background-size: 1rem 1rem !important;
+  background-repeat: no-repeat !important;
+  text-overflow: ellipsis;
+}
+
+/* High contrast: the system draws these controls, with its own colors, marks and arrow. */
+@media (forced-colors: active) {
+  input[type="checkbox"]:not([role="switch"], .sandbox-switch, .sr-only),
+  input[type="radio"]:not(.sr-only),
+  select:not(.table-target-select) {
+    appearance: auto;
+  }
+  input[type="checkbox"]:not([role="switch"], .sandbox-switch, .sr-only)::before,
+  input[type="radio"]:not(.sr-only)::before { content: none; }
+  select:not(.table-target-select) {
+    padding-inline-end: 0.5rem !important;
+    background-image: none !important;
+  }
+}
+
 /* Controller focus is independent of browser :focus-visible heuristics. */
 html[data-input="controller"] :focus { outline: 3px solid var(--brand) !important; outline-offset: 3px; }
 html[data-input="controller"] label:has(> input.sr-only:focus) { outline: 3px solid var(--brand); outline-offset: 3px; }
@@ -958,7 +1305,7 @@ html[data-input="controller"] .app-shell, html.tv-mode .app-shell { padding-bott
 }
 .release-notes-md > :first-child { margin-top: 0; }
 .release-notes-md h4 {
-  font-size: 1.1rem;
+  font-size: 1.125rem;
   border-bottom: 1px solid var(--border);
   padding-bottom: 0.25rem;
 }
@@ -985,11 +1332,11 @@ html[data-input="controller"] .app-shell, html.tv-mode .app-shell { padding-bott
   overflow-wrap: anywhere;
 }
 .release-notes-md a:hover { filter: brightness(1.2); }
-.release-notes-md a:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 2px; }
+.release-notes-md a:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 0.25rem; }
 .release-notes-md code {
   background: var(--bg-raised);
   padding: 0.1rem 0.3rem;
-  border-radius: 4px;
+  border-radius: 0.25rem;
   font-family: monospace;
   font-size: 0.85em;
   overflow-wrap: anywhere;
@@ -1017,9 +1364,9 @@ html[data-input="controller"] .app-shell, html.tv-mode .app-shell { padding-bott
   width: 100%;
   min-height: 2.25rem;
   padding: 0.45rem 0.5rem;
-  border-radius: 0.3rem;
+  border-radius: 0.25rem;
   text-align: left;
-  font-size: 0.8rem;
+  font-size: 0.8125rem;
 }
 .game-context-menu > button:hover {
   background: var(--bg-raised);

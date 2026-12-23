@@ -7,12 +7,14 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import sys
 import threading
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, cast
 
 from core.database import (
+    NEW_GAME_COLLECTION_SETTING,
     RPGMAKER_LINUX_RUNNER_SETTING,
 )
 from core.host_platform import (
@@ -23,9 +25,20 @@ from core.host_platform import (
 from core.bridge_exposure import hide_from_js, python_only
 from core.app_log import UiErrorLimiter, format_ui_error
 from core.app_version import APP_VERSION
+from core.artwork import SHOW_MATURE_SETTING, SHOW_UNCLASSIFIED_SETTING, ContentFilter
+from core.catalog import CATALOG_OPTIONAL_SETTING
 from core.api_mixins.base import ApiBase
 from core import display_server, lewdcorner, render_mode, source_tags
-from core.source_choices import SOURCES_OFF_SETTING, normalize_sources_off
+from core.source_choices import (
+    ALL_POLICY_SETTINGS,
+    LOCAL_ONLY_SETTING,
+    SOURCES_OFF_OVERRIDE_SETTING,
+    SOURCES_OFF_SETTING,
+    SOURCES_OVERRIDE_ENABLED_SETTING,
+    build_policy,
+    current_policy,
+    normalize_sources_off,
+)
 from core.api_mixins.types import (
     OpenPathResult,
     URLResponseContext,
@@ -43,6 +56,13 @@ RELEASE_NOTES_END = "<!-- wlib-release-notes:end -->"
 # on a fresh install). Device-local: not in GENERAL_SETTINGS_KEYS or
 # PATH_SETTINGS_KEYS, so backup, import and sync never touch it.
 WHATS_NEW_SEEN_SETTING = "whats_new_seen_version"
+# Device-local (core/browsers.py): chosen browser id, display name and
+# private-window switch for links. Not in GENERAL_SETTINGS_KEYS,
+# PATH_SETTINGS_KEYS or BOOLEAN_SETTINGS_KEYS, so backup and sync never touch them.
+LINK_BROWSER_SETTING = "link_browser"
+LINK_BROWSER_NAME_SETTING = "link_browser_name"
+LINK_PRIVATE_WINDOW_SETTING = "link_private_window"
+_LINK_BROWSER_MAX_LENGTH = 256
 _APP_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(-.*)?$")
 
 
@@ -87,6 +107,29 @@ class SettingsMixin(ApiBase):
     def get_platform_capabilities(self) -> PlatformCapabilities:
         return resolve_platform_capabilities()
 
+    def list_browsers(self) -> dict[str, object]:
+        """Return installed web browsers on this device and the system default."""
+        from core import browsers
+
+        installed = browsers.list_browsers()
+        raw_default = browsers.default_browser_id() or ""
+        default_browser = (
+            browsers.find_browser(raw_default, installed) if raw_default else None
+        )
+        return {
+            "success": True,
+            "browsers": [
+                {
+                    "id": item.id,
+                    "name": item.name,
+                    "supports_private": item.supports_private,
+                }
+                for item in installed
+            ],
+            "default_id": default_browser.id if default_browser is not None else "",
+            "default_name": default_browser.name if default_browser is not None else "",
+        }
+
     def get_catalog_status(self) -> dict[str, object]:
         try:
             return {
@@ -97,10 +140,32 @@ class SettingsMixin(ApiBase):
         except Exception as exc:
             return {"success": False, "error": str(exc) or "Could not read the catalog"}
 
-    def check_catalog_now(self) -> dict[str, object]:
+    def remove_catalog_optional_data(self) -> dict[str, object]:
+        """Turn optional catalog data off and delete it; the core catalog stays."""
+        try:
+            _ = self._remove_catalog_optional()
+        except (OSError, sqlite3.Error) as exc:
+            return {
+                "success": False,
+                "error": str(exc) or "Could not remove the optional catalog data",
+            }
+        return self.get_catalog_status()
+
+    def check_catalog_now(
+        self, allow_network_once: object = False
+    ) -> dict[str, object]:
+        from core.network_policy import require_explicit_network_action
+
         if not self._catalog_enabled():
             return {"success": False, "error": "The game catalog is turned off"}
-        started = self._start_catalog(force=True)
+        if blocked := require_explicit_network_action(
+            action="catalog check",
+            allow_network_once=allow_network_once,
+        ):
+            return blocked
+        started = self._start_catalog(
+            force=True, allow_network_once=allow_network_once is True
+        )
         return {**self.get_catalog_status(), "started": started}
 
     def get_settings(self) -> dict[str, object]:
@@ -110,6 +175,8 @@ class SettingsMixin(ApiBase):
             get_custom_play_statuses,
             get_library_filter_presets,
             get_library_folders,
+            get_new_game_collection,
+            get_previous_versions_keep,
             get_save_backup_keep,
             get_setting,
             get_tag_colors,
@@ -126,15 +193,26 @@ class SettingsMixin(ApiBase):
             )
             folders, default_folder = get_library_folders()
             in_app_download_folder = download_roots.configured_folder()
+            policy = build_policy(
+                {key: get_setting_fn(key) for key in ALL_POLICY_SETTINGS}
+            )
 
+            previous_versions_keep = get_previous_versions_keep()
             return {
                 "proton_path": str(get_setting_fn("proton_path") or ""),
                 "wine_prefix_path": str(get_setting_fn("wine_prefix_path") or ""),
                 "custom_play_statuses": get_custom_play_statuses(),
                 "collections": get_collections(),
+                NEW_GAME_COLLECTION_SETTING: get_new_game_collection(),
                 "library_filter_presets": get_library_filter_presets(),
                 "tag_colors": get_tag_colors(),
                 "save_backup_keep": get_save_backup_keep() or "all",
+                "backup_saves_on_version_switch": (
+                    get_setting_fn("backup_saves_on_version_switch") != "false"
+                ),
+                "previous_versions_keep": (
+                    "all" if previous_versions_keep is None else previous_versions_keep
+                ),
                 "urm_rpa_path": str(get_setting_fn("urm_rpa_path") or ""),
                 "enable_logging": get_setting_fn("enable_logging") == "true",
                 "sandbox_new_games": get_setting_fn("sandbox_new_games") == "true",
@@ -202,10 +280,20 @@ class SettingsMixin(ApiBase):
                     get_setting_fn("storage_recount_after_changes") == "true"
                 ),
                 "catalog_enabled": get_setting_fn("catalog_enabled") != "0",
-                # Sites turned off in Settings (design D11), in provider order.
+                CATALOG_OPTIONAL_SETTING: (
+                    get_setting_fn(CATALOG_OPTIONAL_SETTING) == "true"
+                ),
+                # Sites turned off in Settings (design D11), in provider order,
+                # plus device-local override and Local only policy.
                 SOURCES_OFF_SETTING: normalize_sources_off(
                     get_setting_fn(SOURCES_OFF_SETTING)
                 ),
+                SOURCES_OVERRIDE_ENABLED_SETTING: policy.override_enabled,
+                SOURCES_OFF_OVERRIDE_SETTING: normalize_sources_off(
+                    get_setting_fn(SOURCES_OFF_OVERRIDE_SETTING)
+                ),
+                "effective_sources_off": policy.effective_sources_off_list,
+                LOCAL_ONLY_SETTING: policy.local_only,
                 "providers": [
                     {
                         "id": provider.id,
@@ -217,6 +305,14 @@ class SettingsMixin(ApiBase):
                 "source_tags_enabled": source_tags.setting_enabled(
                     get_setting_fn(source_tags.SETTING)
                 ),
+                # Device-local (core/artwork.py): store artwork classes shown
+                # on this device. Never exported or synced.
+                SHOW_MATURE_SETTING: ContentFilter.from_settings(
+                    get_setting_fn
+                ).show_mature,
+                SHOW_UNCLASSIFIED_SETTING: ContentFilter.from_settings(
+                    get_setting_fn
+                ).show_unclassified,
                 **self._lc_plus_settings(get_setting_fn),
                 # Device-local, like the two rendering rows below: each device has
                 # its own GPU. graphics_fallback is read-only (set at start after a
@@ -231,6 +327,14 @@ class SettingsMixin(ApiBase):
                 # "wLib updated" notice for its own updates.
                 WHATS_NEW_SEEN_SETTING: str(
                     get_setting_fn(WHATS_NEW_SEEN_SETTING) or ""
+                ),
+                # Device-local (core/browsers.py): never exported or synced.
+                LINK_BROWSER_SETTING: str(get_setting_fn(LINK_BROWSER_SETTING) or ""),
+                LINK_BROWSER_NAME_SETTING: str(
+                    get_setting_fn(LINK_BROWSER_NAME_SETTING) or ""
+                ),
+                LINK_PRIVATE_WINDOW_SETTING: (
+                    get_setting_fn(LINK_PRIVATE_WINDOW_SETTING) == "true"
                 ),
             }
 
@@ -252,12 +356,21 @@ class SettingsMixin(ApiBase):
             "lc_plus_check": self._lc_plus_check(),
         }
 
-    def check_lc_plus(self) -> dict[str, object]:
+    def check_lc_plus(self, allow_network_once: object = False) -> dict[str, object]:
         """ "Check now": detect the LC Plus tier and return the new LC Plus state."""
         from core import lewdcorner_plus
         from core.database import get_setting
+        from core.network_policy import require_explicit_network_action
 
-        detection = lewdcorner_plus.detect("check_now")
+        if blocked := require_explicit_network_action(
+            action="LewdCorner Plus check",
+            site="lc",
+            allow_network_once=allow_network_once,
+        ):
+            return {**blocked, **self._lc_plus_settings(get_setting)}
+        detection = lewdcorner_plus.detect(
+            "check_now", allow_network_once=allow_network_once is True
+        )
         status = self._lc_plus_settings(get_setting)
         skipped = detection["skipped"]
         if skipped and skipped != "running":
@@ -268,10 +381,13 @@ class SettingsMixin(ApiBase):
                 "no_candidates": "The game catalog has no LC Plus threads to check",
                 "no_extension": "Open a browser with the wLib extension and its LewdCorner switch on",
                 "failed": "LewdCorner did not answer. Try again later",
+                "provider_disabled": "LewdCorner is turned off in Settings.",
+                "local_only": "Local only is enabled on this device.",
             }
             return {
                 "success": False,
                 "code": skipped,
+                "error_code": skipped,
                 "error": errors.get(skipped, "Could not check LC Plus"),
                 **status,
             }
@@ -388,9 +504,13 @@ class SettingsMixin(ApiBase):
         from core.database import (
             CANONICAL_PLAY_STATUSES,
             DEFAULT_LIBRARY_FOLDER_PATTERN,
+            PREVIOUS_VERSIONS_KEEP_MAX,
+            PREVIOUS_VERSIONS_KEEP_SETTING,
             SAVE_BACKUP_KEEP_MAX,
+            get_collections,
             get_setting,
             normalize_play_status,
+            registered_collection,
             update_settings,
         )
 
@@ -398,6 +518,18 @@ class SettingsMixin(ApiBase):
             return {"success": False, "error": "Settings must be an object"}
 
         settings_map = cast(Mapping[str, object], settings)
+        artwork_updates: dict[str, str] = {}
+        for key in (SHOW_MATURE_SETTING, SHOW_UNCLASSIFIED_SETTING):
+            if key not in settings_map:
+                continue
+            value = str(settings_map[key]).strip().lower()
+            if value not in {"true", "false", "1", "0", "on", "off"}:
+                return {
+                    "success": False,
+                    "field": key,
+                    "error": "Choose whether to show this artwork.",
+                }
+            artwork_updates[key] = "true" if value in {"true", "1", "on"} else "false"
         display_key = display_server.GAME_DISPLAY_SERVER_SETTING
         display_value = None
         if display_key in settings_map:
@@ -420,6 +552,72 @@ class SettingsMixin(ApiBase):
                     "error": "Graphics rendering must be Automatic or Software",
                 }
             rendering_value = cast(str, raw_rendering)
+        new_game_collection: str | None = None
+        if NEW_GAME_COLLECTION_SETTING in settings_map:
+            raw_collection = settings_map[NEW_GAME_COLLECTION_SETTING]
+            if not isinstance(raw_collection, str):
+                return {
+                    "success": False,
+                    "field": NEW_GAME_COLLECTION_SETTING,
+                    "error": "The collection for new games must be a name",
+                }
+            new_game_collection = registered_collection(
+                raw_collection, get_collections()
+            )
+            if raw_collection.strip() and not new_game_collection:
+                return {
+                    "success": False,
+                    "field": NEW_GAME_COLLECTION_SETTING,
+                    "error": f"Collection '{raw_collection.strip()}' does not exist",
+                }
+        # Device-local link browser settings (design D8): length limit, no
+        # control characters, boolean/"true"/"false" for the private switch.
+        link_browser_updates: dict[str, str] = {}
+        for link_text_key in (LINK_BROWSER_SETTING, LINK_BROWSER_NAME_SETTING):
+            if link_text_key not in settings_map:
+                continue
+            raw_link_text = settings_map[link_text_key]
+            if not isinstance(raw_link_text, str):
+                return {
+                    "success": False,
+                    "field": link_text_key,
+                    "error": f"Setting '{link_text_key}' must be a string",
+                }
+            cleaned_link_text = raw_link_text.strip()
+            if len(cleaned_link_text) > _LINK_BROWSER_MAX_LENGTH:
+                return {
+                    "success": False,
+                    "field": link_text_key,
+                    "error": (
+                        f"Setting '{link_text_key}' must be at most "
+                        f"{_LINK_BROWSER_MAX_LENGTH} characters"
+                    ),
+                }
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned_link_text):
+                return {
+                    "success": False,
+                    "field": link_text_key,
+                    "error": f"Setting '{link_text_key}' contains control characters",
+                }
+            link_browser_updates[link_text_key] = cleaned_link_text
+        if LINK_PRIVATE_WINDOW_SETTING in settings_map:
+            raw_link_private = settings_map[LINK_PRIVATE_WINDOW_SETTING]
+            if isinstance(raw_link_private, bool):
+                link_browser_updates[LINK_PRIVATE_WINDOW_SETTING] = (
+                    "true" if raw_link_private else "false"
+                )
+            elif isinstance(
+                raw_link_private, str
+            ) and raw_link_private.strip().lower() in ("true", "false"):
+                link_browser_updates[LINK_PRIVATE_WINDOW_SETTING] = (
+                    raw_link_private.strip().lower()
+                )
+            else:
+                return {
+                    "success": False,
+                    "field": LINK_PRIVATE_WINDOW_SETTING,
+                    "error": "Open in a private window must be true or false",
+                }
         sources_off: list[str] | None = None
         if SOURCES_OFF_SETTING in settings_map:
             raw_off = settings_map[SOURCES_OFF_SETTING]
@@ -431,6 +629,43 @@ class SettingsMixin(ApiBase):
                     "error": "Sources must be a list of sites",
                 }
             sources_off = normalize_sources_off(items)
+        sources_override_enabled: bool | None = None
+        if SOURCES_OVERRIDE_ENABLED_SETTING in settings_map:
+            raw_override_enabled = settings_map[SOURCES_OVERRIDE_ENABLED_SETTING]
+            if not isinstance(raw_override_enabled, bool):
+                return {
+                    "success": False,
+                    "field": SOURCES_OVERRIDE_ENABLED_SETTING,
+                    "error": "Device override must be true or false",
+                }
+            sources_override_enabled = raw_override_enabled
+        sources_off_override: list[str] | None = None
+        if SOURCES_OFF_OVERRIDE_SETTING in settings_map:
+            raw_override = settings_map[SOURCES_OFF_OVERRIDE_SETTING]
+            override_items = (
+                cast(list[object], raw_override)
+                if isinstance(raw_override, list)
+                else None
+            )
+            if override_items is None or not all(
+                isinstance(item, str) for item in override_items
+            ):
+                return {
+                    "success": False,
+                    "field": SOURCES_OFF_OVERRIDE_SETTING,
+                    "error": "Device override sources must be a list of sites",
+                }
+            sources_off_override = normalize_sources_off(override_items)
+        local_only_value: bool | None = None
+        if LOCAL_ONLY_SETTING in settings_map:
+            raw_local_only = settings_map[LOCAL_ONLY_SETTING]
+            if not isinstance(raw_local_only, bool):
+                return {
+                    "success": False,
+                    "field": LOCAL_ONLY_SETTING,
+                    "error": "Local only must be true or false",
+                }
+            local_only_value = raw_local_only
         lc_plus_mode: str | None = None
         if lewdcorner.LC_PLUS_MODE in settings_map:
             raw_mode = settings_map[lewdcorner.LC_PLUS_MODE]
@@ -601,6 +836,28 @@ class SettingsMixin(ApiBase):
                     "error": f"Save backups to keep must be 'all' or 1–{SAVE_BACKUP_KEEP_MAX}",
                 }
 
+        previous_versions_keep: str | None = None
+        if PREVIOUS_VERSIONS_KEEP_SETTING in settings_map:
+            raw_prev_keep = settings_map[PREVIOUS_VERSIONS_KEEP_SETTING]
+            if isinstance(raw_prev_keep, bool):
+                raw_prev_keep = None
+            if isinstance(raw_prev_keep, (int, str)):
+                candidate = str(raw_prev_keep).strip()
+                if candidate == "all":
+                    previous_versions_keep = candidate
+                elif candidate.isascii() and candidate.isdigit():
+                    try:
+                        parsed_prev_keep = int(candidate)
+                    except (ValueError, OverflowError):
+                        parsed_prev_keep = 0
+                    if 1 <= parsed_prev_keep <= PREVIOUS_VERSIONS_KEEP_MAX:
+                        previous_versions_keep = str(parsed_prev_keep)
+            if previous_versions_keep is None:
+                return {
+                    "success": False,
+                    "error": f"Previous versions to keep must be 'all' or 1–{PREVIOUS_VERSIONS_KEEP_MAX}",
+                }
+
         for key in (
             "proton_path",
             "wine_prefix_path",
@@ -713,6 +970,7 @@ class SettingsMixin(ApiBase):
                 "mangohud_enabled",
                 "html_builtin_player",
                 "web_player_devtools",
+                "backup_saves_on_version_switch",
             ):
                 if tool_key in settings_map:
                     update_setting_fn(
@@ -742,6 +1000,8 @@ class SettingsMixin(ApiBase):
                 update_setting_fn(
                     WHATS_NEW_SEEN_SETTING, payload_text(WHATS_NEW_SEEN_SETTING).strip()
                 )
+            for link_key, link_val in link_browser_updates.items():
+                update_setting_fn(link_key, link_val)
             if rendering_value is not None:
                 # Device-local (not in GENERAL_SETTINGS_KEYS or PATH_SETTINGS_KEYS):
                 # each device has its own GPU. Automatic clears the record of
@@ -809,6 +1069,24 @@ class SettingsMixin(ApiBase):
                 update_setting_fn("catalog_enabled", "1" if catalog_enabled else "0")
                 if not catalog_enabled or not was_enabled:
                     catalog_change = catalog_enabled
+            optional_change: bool | None = None
+            if CATALOG_OPTIONAL_SETTING in settings_map:
+                was_optional = get_setting_fn(CATALOG_OPTIONAL_SETTING) == "true"
+                raw_optional = settings_map[CATALOG_OPTIONAL_SETTING]
+                optional_on = (
+                    raw_optional is True or str(raw_optional).strip().lower() == "true"
+                )
+                update_setting_fn(
+                    CATALOG_OPTIONAL_SETTING, "true" if optional_on else "false"
+                )
+                if optional_on != was_optional:
+                    optional_change = optional_on
+            for artwork_key, artwork_value in artwork_updates.items():
+                update_setting_fn(artwork_key, artwork_value)
+            if artwork_updates:
+                # Served copies follow the new choice at once.
+                self.artwork_cache.clear()
+                self.cover_cache.wake()
             source_tags_changed = False
             if source_tags.SETTING in settings_map:
                 was_on = source_tags.setting_enabled(
@@ -819,13 +1097,21 @@ class SettingsMixin(ApiBase):
                 source_tags_changed = now_on != was_on
             if save_backup_keep is not None:
                 update_setting_fn("save_backup_keep", save_backup_keep)
-            sites_changed: frozenset[str] = frozenset()
-            if sources_off is not None:
-                was_off = set(
-                    normalize_sources_off(get_setting_fn(SOURCES_OFF_SETTING))
+            if previous_versions_keep is not None:
+                update_setting_fn(
+                    PREVIOUS_VERSIONS_KEEP_SETTING, previous_versions_keep
                 )
-                sites_changed = frozenset(was_off ^ set(sources_off))
+            policy_before = current_policy()
+            if sources_off is not None:
                 pending[SOURCES_OFF_SETTING] = json.dumps(sources_off)
+            if sources_override_enabled is not None:
+                pending[SOURCES_OVERRIDE_ENABLED_SETTING] = (
+                    "true" if sources_override_enabled else "false"
+                )
+            if sources_off_override is not None:
+                pending[SOURCES_OFF_OVERRIDE_SETTING] = json.dumps(sources_off_override)
+            if local_only_value is not None:
+                pending[LOCAL_ONLY_SETTING] = "true" if local_only_value else "false"
             fill_lc = False
             lc_changed = False
             detect_lc_plus = False
@@ -852,36 +1138,66 @@ class SettingsMixin(ApiBase):
             pending.update(gamescope_values)
             if display_value is not None:
                 pending[display_key] = display_value
+            if new_game_collection is not None:
+                pending[NEW_GAME_COLLECTION_SETTING] = new_game_collection
             update_settings(
                 pending,
                 custom_play_statuses=custom_statuses
                 if "custom_play_statuses" in settings_map
                 else None,
             )
+            policy_after = current_policy()
+            sites_changed = (
+                policy_before.effective_sources_off ^ policy_after.effective_sources_off
+            )
+            local_only_changed = policy_before.local_only != policy_after.local_only
             if "html_builtin_player" in pending:
                 self._schedule_steam_sync()
             if source_tags_changed:
                 # LC, DLsite and VNDB tags join or leave every game's tags.
                 self.source_resolver.enqueue(None)
             if sites_changed:
+                self._game_match_cache.clear()
+                self._invalidate_discover_index()
+                if not local_only_changed:
+                    # Fail queued jobs of a turned-off site now, not at the next tick.
+                    self._download_queue.apply_policy()
                 threading.Thread(
                     target=self._apply_sources_off_change,
                     args=(sites_changed,),
                     daemon=True,
                 ).start()
+            if local_only_changed:
+                self._apply_local_only_change(policy_after.local_only)
+            if sites_changed or local_only_changed:
+                self._post_ui_event(
+                    "wlib-network-policy-changed",
+                    {
+                        "local_only": policy_after.local_only,
+                        "effective_sources_off": policy_after.effective_sources_off_list,
+                    },
+                )
             if fill_lc or lc_changed:
                 threading.Thread(
                     target=self._apply_lc_setting_change,
                     kwargs={"turned_on": fill_lc},
                     daemon=True,
                 ).start()
-            if detect_lc_plus:
+            if detect_lc_plus and policy_after.automatic_site_allowed("lc"):
                 self._start_lc_plus_detection("settings")
             if catalog_change is False:
                 self.catalog.remove()
                 self.discover_index.remove()
                 self._game_match_cache.clear()
-            elif catalog_change is True:
+            elif catalog_change is True and policy_after.automatic_game_network_allowed:
+                _ = self._start_catalog(force=True)
+            if optional_change is False:
+                self.catalog.remove_packages()
+            elif (
+                optional_change is True
+                and catalog_change is None
+                and policy_after.automatic_game_network_allowed
+            ):
                 _ = self._start_catalog(force=True)
             if any(key in torrent_values for key in torrent_settings.HELPER_KEYS):
                 from core.downloads.torrents import supervisor as torrent_supervisor
@@ -890,6 +1206,8 @@ class SettingsMixin(ApiBase):
             if queue_values:
                 self._download_queue.apply_settings()
         except (OSError, sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
+            # The page shows plain words for common causes, so keep the raw one here.
+            print(f"[wLib] Could not save settings: {type(exc).__name__}: {exc}")
             return {"success": False, "error": str(exc) or "Could not save settings"}
         return {"success": True}
 

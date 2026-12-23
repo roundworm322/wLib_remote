@@ -60,9 +60,9 @@ async (page) => {
     await dialog.getByRole("heading", { name: "Aurora", exact: true }).waitFor();
     check(await dialog.getByRole("img", { name: "Aurora cover" }).isVisible(), "The header must show the cover");
     check(await dialog.getByText("by Example Studio").isVisible(), "The header must show the developer");
-    const updateBadge = dialog.locator(".update-badge");
-    check((await updateBadge.textContent()).replace(/\s+/g, " ").trim() === "Update 2.0", "The header must show available updates");
-    check((await updateBadge.locator(".update-badge-version").evaluate(el => getComputedStyle(el).fontFamily)).includes("monospace"), "The update version must be monospace");
+    const versionChange = dialog.getByTestId("detail-version-change");
+    check(await versionChange.isVisible() && (await versionChange.locator(".version-change-new").textContent()) === "2.0", "The header must show available updates");
+    check((await versionChange.locator(".version-change-new").evaluate(el => getComputedStyle(el).fontFamily)).includes("monospace"), "The update version must be monospace");
     // Play and Update are the two main actions: the update split button sits next to Play, in the same fixed green.
     const updateGroup = dialog.locator(".footer-update-group");
     const updateMain = updateGroup.getByRole("button", { name: "Download update", exact: true });
@@ -77,24 +77,27 @@ async (page) => {
     const hintId = await updateMain.getAttribute("aria-describedby");
     check(hintId === "game-detail-update-hint" && (await page.locator(`#${hintId}`).textContent()) === "Saves are kept", "The update button must say that saves are kept");
     check(await tab("Overview").getAttribute("aria-selected") === "true", "Overview must open by default");
-    // The header row keeps the play status and the primary thread. Copy link and
+    // The header row keeps play status, ownership, + Collection and the primary thread. Copy link and
     // Check for updates are in More, and the check result shows in the header row.
     const headerRow = dialog.locator(".game-actions");
-    check(JSON.stringify((await headerRow.getByRole("button").allInnerTexts()).map(text => text.trim())) === JSON.stringify(["Not started", "Open F95 thread"]), "The header row must hold only the status and Open F95 thread");
+    check(JSON.stringify((await headerRow.getByRole("button").allInnerTexts()).map(text => text.trim())) === JSON.stringify(["Not started", "Owned", "+ Collection", "Open F95 thread"]), "The header row must hold only play status, ownership, + Collection and Open F95 thread");
     await dialog.getByRole("button", { name: "More actions" }).click();
     const moreItems = (await dialog.getByRole("menu", { name: "Game actions" }).getByRole("menuitem").allInnerTexts()).map(text => text.trim());
-    check(JSON.stringify(moreItems) === JSON.stringify(["Check for updates", "Copy F95 thread link", "Move…", "Uninstall…", "Remove from library"]), `More menu items: ${moreItems}`);
-    check(await page.evaluate(() => document.activeElement?.textContent?.trim()) === "Check for updates", "The first safe item must take focus");
+    check(JSON.stringify(moreItems) === JSON.stringify(["Download update 2.0", "Check for updates", "Stop checking for updates", "Copy F95 thread link", "Open folder", "Move…", "Uninstall…", "Remove from library"]), `More menu items: ${moreItems}`);
+    check(await page.evaluate(() => document.activeElement?.textContent?.trim()) === "Download update 2.0", "The first safe item must take focus");
     await dialog.getByRole("menuitem", { name: "Check for updates" }).click();
     const checkStatus = dialog.getByTestId("update-check-status");
     await page.waitForFunction(() => /available|up to date|Could not/i.test(document.querySelector('[data-testid="update-check-status"]')?.textContent || ""), null, { timeout: 5000 });
     check(await checkStatus.isVisible() && !!(await checkStatus.boundingBox()) && (await checkStatus.getAttribute("role")) === "status", "The check result must show in the header row");
     check(!(await dialog.locator(".detail-footer").innerText()).includes("available"), "The footer must not show the check result");
-    check(await dialog.locator(".summary-card").count() === 3, "Timestamps and the rating average must not occupy stat tiles");
-    // The description shows read-only on Overview, right under the summary cards, four lines until Show more.
+    // The facts are one line of what is known: no "0.0 hrs", no "Never", and the times only in a wide dialog.
+    const facts = dialog.getByTestId("detail-facts");
+    check((await facts.boundingBox()).height < 60, "The facts must take one or two lines");
+    check(!/0\.0 hrs|Never|No rating/.test(await facts.innerText()), "A fact without a value must not show");
+    // The description shows read-only on Overview, right under the facts, four lines until Show more.
     const synopsis = dialog.getByTestId("detail-synopsis");
     check(await synopsis.isVisible(), "Overview must show the game description");
-    check(await synopsis.evaluate(el => el.previousElementSibling?.querySelector(".summary-card") !== null), "The description must sit right under the summary cards");
+    check(await synopsis.evaluate(el => el.previousElementSibling?.matches(".detail-facts")), "The description must sit right under the facts");
     const synopsisText = synopsis.locator(".detail-synopsis-text");
     const showMore = synopsis.getByRole("button", { name: "Show more", exact: true });
     await showMore.waitFor();
@@ -110,15 +113,22 @@ async (page) => {
     check(await showLess.getAttribute("aria-expanded") === "true" && await synopsisText.evaluate(el => el.clientHeight) > clampedHeight, "Show more must show the full text from the keyboard");
     await showLess.click();
     await showMore.waitFor();
-    // One rating: the summary card and the Sources rows read the same source, and the row does not repeat it.
+    // Sources is one closed line at the end; its rows open on request.
     const sources = dialog.getByTestId("game-sources-section");
+    await sources.waitFor();
+    check(await dialog.getByTestId("sources-help").count() === 0 && await sources.locator(".source-row").count() === 0, "Source rows must stay closed until asked for");
+    check(/^F95Zone \+ \d+ more$/.test((await dialog.getByTestId("sources-line").innerText()).trim()), "The Sources line must name the main source and count the others");
+    check(await sources.evaluate(el => el.nextElementSibling === null), "Sources must be the last block of Overview");
+    await dialog.getByTestId("sources-manage-toggle").click();
     await sources.locator(".source-row").first().waitFor();
-    const ratingCard = dialog.locator(".summary-card").first();
-    check((await ratingCard.locator(".summary-label").innerText()).trim() === "F95 rating" && (await ratingCard.locator(".summary-value").innerText()).trim() === "4.2", "The rating card must show the F95 source rating");
+    // One rating: the facts and the Sources rows read the same source, and the row does not repeat it.
+    const ratingFact = facts.locator('[data-fact="rating"]');
+    check((await ratingFact.locator("dt").innerText()).trim() === "F95 rating" && (await ratingFact.locator(".detail-fact-main").innerText()).trim() === "4.2", "The rating fact must show the F95 source rating");
     check(await sources.locator(".source-row").filter({ hasText: "F95Zone" }).locator(".source-rating").count() === 0, "The F95 source row must not repeat the rating the card shows");
     check(await sources.locator(".source-row").filter({ hasText: "DLsite" }).locator(".source-rating").count() === 1, "Other source rows keep their own rating");
     check(await dialog.getByTestId("sources-help").isVisible(), "Sources must explain Primary, From catalog, Ignore and Turn off");
-    check(await dialog.getByRole("button", { name: "Remove tag Fantasy" }).isVisible(), "Tags must be expanded by default");
+    await dialog.getByTestId("sources-manage-done").click();
+    check(await dialog.getByRole("button", { name: "Set color for Fantasy" }).isVisible() && await dialog.getByRole("button", { name: /^Remove tag / }).count() === 0 && await dialog.getByLabel("New tag").count() === 0, "Tags must show plain by default");
     check(await save.count() === 0, "The dialog must have no Save changes button: every field saves on its own");
     check(!await dialog.getByLabel("Executable path", { exact: true }).isVisible(), "Overview must hide launch settings");
     check(await dialog.getByText("Saved as you change it").count() === 0, "One save model needs no per-section save notes");
@@ -132,6 +142,8 @@ async (page) => {
     await dialog.getByRole("radio", { name: "Rate Graphics 4 of 5" }).click();
     await dialog.getByTestId("ratings-save-status").getByText("Saved", { exact: true }).waitFor();
     await waitStored("rating_graphics", 4);
+    await dialog.getByRole("button", { name: "Edit tags", exact: true }).click();
+    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "New tag");
     await dialog.getByLabel("New tag").fill("Test tag");
     await dialog.getByLabel("New tag").press("Enter");
     await page.waitForFunction(() => JSON.parse(localStorage.getItem("wlib-mock-games"))[0].tags.includes("Test tag"));
@@ -213,9 +225,9 @@ async (page) => {
     const integrations = dialog.getByTestId("launch-integrations");
     check(!await integrations.evaluate(el => el.open), "Integrations must start collapsed");
     check(await integrations.getByTestId("launch-integrations-state").textContent() === "Nothing set", "Integrations must say that nothing in it is set");
-    await integrations.locator("summary").click();
+    await integrations.locator("> summary").click();
     await integrations.getByTestId("game-launch-commands").waitFor();
-    await integrations.locator("summary").click();
+    await integrations.locator("> summary").click();
     await tab("Compatibility").click();
     await dialog.getByLabel("Runtime mode").waitFor();
     check(!await dialog.getByLabel("Executable path", { exact: true }).isVisible(), "Compatibility must not show the executable");
@@ -226,7 +238,7 @@ async (page) => {
     check(!await advanced.evaluate(el => el.open), "Advanced must start collapsed when all its options are at default");
     check(await advanced.getByTestId("launch-advanced-state").textContent() === "All at default", "Collapsed Advanced must say that nothing in it is changed");
     await advanced.locator("summary").click();
-    await dialog.getByText("Enable this if the game has unreadable text", { exact: false }).waitFor();
+    await dialog.getByText("Turn this on if the game shows unreadable text", { exact: false }).waitFor();
     await dialog.getByLabel("Xwayland fixes").evaluate(el => el.click());
     check((await advanced.getByTestId("launch-advanced-state").textContent()).includes("Xwayland fixes"), "The Advanced summary must name a changed option");
     await dialog.getByLabel("Xwayland fixes").evaluate(el => el.click());
@@ -328,17 +340,18 @@ async (page) => {
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await open("Vista");
     await dialog.getByRole("heading", { name: "Vista", exact: true }).waitFor();
-    check(await dialog.locator(".footer-update-group, .update-badge").count() === 0, "A game without an update must not show the update button or badge");
+    check(await dialog.locator(".footer-update-group, .version-change").count() === 0, "A game without an update must not show the update button or badge");
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await open("Empty Thread");
     await dialog.getByText("This thread has no screenshots.", { exact: true }).waitFor();
     // The game record has no rating, but its F95 source has one: the card shows that one, never "No rating" beside it.
+    await dialog.getByTestId("sources-manage-toggle").click();
     await dialog.getByTestId("game-sources-section").locator(".source-row").first().waitFor();
-    const emptyRating = dialog.locator(".summary-card").first();
-    await page.waitForFunction(() => document.querySelector(".summary-card .summary-value")?.textContent?.trim() === "4.6/5", null, { timeout: 5000 })
+    const emptyRating = dialog.locator('[data-fact="rating"]');
+    await page.waitForFunction(() => document.querySelector('[data-fact="rating"] .detail-fact-main')?.textContent?.trim() === "4.6/5", null, { timeout: 5000 })
       .catch(() => { throw new Error("The rating card must show the F95 source rating"); });
-    check((await emptyRating.locator(".summary-label").innerText()).trim() === "F95 rating", "The rating card must name the F95 source");
-    check((await emptyRating.locator(".summary-subtext").innerText()).startsWith("312 reviews"), "The rating card must show the review count");
+    check((await emptyRating.locator("dt").innerText()).trim() === "F95 rating", "The rating card must name the F95 source");
+    check((await emptyRating.locator(".detail-fact-note").innerText()).startsWith("312 reviews"), "The rating card must show the review count");
     check(await dialog.getByTestId("game-sources-section").locator(".source-row").filter({ hasText: "F95Zone" }).locator(".source-rating").count() === 0, "The F95 row must not repeat the card rating");
     check(await dialog.getByTestId("detail-synopsis").count() === 0, "A game without a description must not show an empty block");
     check(await dialog.getByText("This thread has no screenshots.", { exact: true }).isVisible(), "Catalog threads without screenshots must show the empty-state hint");
@@ -352,8 +365,8 @@ async (page) => {
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await open("No Cover");
     check(await dialog.locator(".game-cover .cover-placeholder").isVisible(), "Missing covers must have a fallback");
-    check(await dialog.locator(".update-badge").filter({ hasText: "3.0" }).isVisible(), "Updates must be shown when the installed version is unknown");
-    check(await dialog.locator(".footer-update-group").getByRole("button", { name: "Install update", exact: true }).isVisible(), "A game without a thread must offer Install update next to Play");
+    check(await dialog.locator(".version-change").filter({ hasText: "3.0" }).isVisible(), "Updates must be shown when the installed version is unknown");
+    check(await dialog.locator(".footer-update-group").getByRole("button", { name: "Install update from archive…", exact: true }).isVisible(), "A game without a thread must offer Install update next to Play");
     await page.setViewportSize({ width: 375, height: 812 });
     await page.evaluate(() => document.documentElement.classList.add("light"));
     for (const name of ["Overview", "Journal", "Launch", "Compatibility", "Info", "Notes"]) {

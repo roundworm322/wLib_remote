@@ -6,14 +6,24 @@ import { useOnboarding } from "../composables/useOnboarding";
 import { FILTER_OPTIONS, SCALER_OPTIONS, WINDOW_MODE_OPTIONS } from "../utils/gamescope";
 import { DISPLAY_SERVER_OPTIONS, normalizeDisplayServer } from "../utils/displayServer";
 import { GRAPHICS_RENDERING_OPTIONS, fallbackNote, normalizeGraphicsFallback, normalizeGraphicsRendering, type GraphicsFallback, type GraphicsRendering } from "../utils/renderingMode";
-import type { DisplayServer, GamescopeFilter, GamescopeScaler, GamescopeWindowMode } from "../services/api";
+import { buildLinkBrowserOptions, privateWindowAvailability } from "../utils/linkBrowser";
+import type { BrowserChoice, DisplayServer, GamescopeFilter, GamescopeScaler, GamescopeWindowMode } from "../services/api";
 import FieldSaveFeedback from "../components/FieldSaveFeedback.vue";
 import SettingRow from "../components/settings/SettingRow.vue";
 import SettingsGroup from "../components/settings/SettingsGroup.vue";
+import ToolInstallHint from "../components/settings/ToolInstallHint.vue";
+import FieldOrderSettings from "../components/settings/FieldOrderSettings.vue";
+import TrackingSettings from "../components/settings/TrackingSettings.vue";
+import DownloadSourceSettings from "../components/settings/DownloadSourceSettings.vue";
 import SettingsHelpLink from "../components/settings/SettingsHelpLink.vue";
+import SettingsScopeMark from "../components/settings/SettingsScopeMark.vue";
+import SiteHealthLine from "../components/settings/SiteHealthLine.vue";
 import RunningGamesReadiness from "../components/settings/RunningGamesReadiness.vue";
+import RunnerSetting from "../components/settings/RunnerSetting.vue";
 import { runnerLabel, isRunnerPath, optionalToolsSummary, windowsReadiness, type OptionalTool, type ReadinessTarget, type UmuReadiness } from "../utils/settingsReadiness";
 import { useSaveStatus } from "../composables/useSaveStatus";
+import { settingsLoadSignal } from "../composables/useSettingsGroupLoad";
+import { repeatChange, saveErrorText } from "../utils/saveError";
 import type { LcPlusMode, LcPlusStatus, SettingsPayload, SourceProvider } from "../services/api";
 import { lcPlusCheckedAt, lcPlusCheckReason, lcPlusDetectedText } from "../utils/lewdcorner";
 import { mergeSettingsFields } from "../utils/settingsMerge";
@@ -21,22 +31,36 @@ import { readPresetsForSave, type CollectionTabKind, type LibraryFilterPreset } 
 import { confirmAction } from "../utils/confirm";
 import { F95_OFF_CONFIRM, siteSwitches, withSiteOn } from "../utils/sourceSites";
 import { PROVIDER_ORDER } from "../utils/gameSources";
-import { setSitesOff } from "../composables/useSitesOff";
+import { siteHealthStatusLine } from "../utils/sourceHealth";
+import { sectionScope } from "../utils/settingsScope";
+import { loadingSummary, sitesSummary as sitesSummaryOf } from "../utils/settingsSummary";
+import { setNetworkPolicy } from "../composables/useSitesOff";
+import { effectiveSourcesOff } from "../utils/networkPolicy";
 import { gamingMode, setTvPreference, tvModeActive, tvPreference } from "../utils/tvMode";
-import { formatLibraryFreeSpace } from "../utils/installArchive";
-import type { LibraryFolder } from "../services/api";
+import { folderSpaceText } from "../utils/installArchive";
+import { DEFAULT_FOLDER_PATTERN, folderPatternError, folderPatternExample } from "../utils/folderPattern";
+import { formatSize } from "../utils/torrentDownloads";
+import type { LibraryFolder, SourceHealthRow } from "../services/api";
 import { computed, reactive, ref, useTemplateRef, onMounted, onUnmounted, watch, nextTick, provide } from "vue";
 import { onBeforeRouteLeave, useRoute } from "vue-router";
 import { settingsDisclosures, settingsVisibleRows } from "../utils/settingsVisibility";
 import { parseBackupLimit } from "../utils/gameSaves";
+import { matchPointers } from "../utils/settingsPointers";
 import { matchSettings, settingsSearchTerms, type SettingsSearchSection } from "../utils/settingsSearch";
 import { pickActiveSection } from "../utils/settingsNav";
+import { stickyScrollPaddingTop } from "../utils/libraryStickyContext";
 import { useEventListener } from "../composables/useEventListener";
+import { useKeepFocus } from "../composables/useKeepFocus";
+import { focusAfterRemoval, focusIfLost } from "../utils/removalFocus";
+import { canInstallAgain, cancelledInstallNote } from "../utils/runtimeInstall";
 import { controllerFocusText, useControllerActions } from "../utils/controllerActions";
 import { focusCandidates, pickNext } from "../utils/spatialFocus";
 import {
+  IconAlertCircle,
   IconArrowDown,
   IconArrowUp,
+  IconCheck,
+  IconChevronRight,
   IconCircleCheck,
   IconDatabase,
   IconDownload,
@@ -54,7 +78,7 @@ import {
 import { api, onWebviewReady } from "../services/api";
 import { gamesStore } from "../composables/useGamesStore";
 const onboarding = useOnboarding();
-import { errorReason, notify, notifyError } from "../utils/toast";
+import { errorReason, notify, notifyError, notifyUndo } from "../utils/toast";
 import { startPoller, type Poller } from "../utils/polling";
 import { motionEnabled, saveMotionPreference } from "../utils/motionPreference";
 import { coverAnimation, saveCoverAnimation } from "../utils/coverAnimation";
@@ -79,14 +103,15 @@ import {
 } from "../utils/textSizePreference";
 import type {
   CollectionsResponse,
-  InstallProgressStatus,
+  RuntimeInstallJob,
+  RuntimeInstallStatus,
   ProtonDownloadStatus,
+  PerformanceToolHints,
   PlatformCapabilities,
   RpgmakerLinuxRunnerStatus,
   RpgmakerRunnerInstallStatus,
   SaveBackupKeep,
   SettingsResponse,
-  SystemDepsCommandResponse,
   RunnerInfo,
 } from "../services/api";
 import { CONSERVATIVE_PLATFORM_CAPABILITIES } from "../services/api";
@@ -94,6 +119,7 @@ import { loadPlatformCapabilities } from "../utils/platformCapabilities";
 import { getRpgmakerRunnerUiState } from "../utils/rpgmakerRunner";
 import { validateCustomPlayStatuses } from "../utils/playStatus";
 import PathStatus from "../components/PathStatus.vue";
+import PathText from "../components/PathText.vue";
 import CompanionToolsSettings from "../components/CompanionToolsSettings.vue";
 import LaunchCommandSettings from "../components/settings/LaunchCommandSettings.vue";
 import EasyRpgSettings from "../components/settings/EasyRpgSettings.vue";
@@ -105,7 +131,7 @@ import SteamSettings from "../components/SteamSettings.vue";
 import FileHostAccounts from "../components/FileHostAccounts.vue";
 import TorrentSettings from "../components/TorrentSettings.vue";
 import RemoteWorkerSettings from "../components/RemoteWorkerSettings.vue";
-import { MAX_ACTIVE_DOWNLOADS, clampLimitKib, limitInMegabytes } from "../utils/downloadQueue";
+import { MAX_ACTIVE_DOWNLOADS, clampLimitKib, limitInMebibytes } from "../utils/downloadQueue";
 import type { SandboxStatus } from "../services/api";
 
 const coverAnimationOptions = [
@@ -129,6 +155,9 @@ const collectionList = ref<string[]>([]);
 const smartCollectionList = ref<LibraryFilterPreset[]>([]);
 const smartCollectionsLoaded = ref(false);
 const newCollectionName = ref("");
+// "Add new games to": one manual collection, "" for None. Rename and delete follow it, as in the backend.
+const newGameCollection = ref("");
+const newGameCollectionStatus = useSaveStatus();
 const collectionError = ref("");
 const renamingCollection = ref<{ kind: CollectionTabKind; name: string } | null>(null);
 const renameCollectionDraft = ref("");
@@ -138,27 +167,70 @@ const rpgmakerLinuxRunnerPath = ref("");
 const libraryFolder = ref("");
 const libraryFolders = ref<string[]>([]);
 const libraryFolderStatus = ref<LibraryFolder[]>([]);
+const folderStatusFailed = ref(false);
 const refreshFolderStatus = async () => {
-  libraryFolderStatus.value = await api.listLibraryFolders();
+  try {
+    libraryFolderStatus.value = await api.listLibraryFolders();
+    folderStatusFailed.value = false;
+  } catch (error) {
+    console.error("Could not read the library folders", error);
+    folderStatusFailed.value = true;
+  }
 };
-const folderFreeSpace = (path: string) => {
-  const status = libraryFolderStatus.value.find((entry) => entry.path === path);
-  return status ? formatLibraryFreeSpace(status.available ? status.free_bytes : null) : "Save to check free space";
-};
+// The backend lists saved folders only: a new one has no answer until its save is done.
+const folderFreeSpace = (path: string) => folderSpaceText(
+  libraryFolderStatus.value.find((entry) => entry.path === path),
+  !folderStatusFailed.value && foldersSave.state.value !== "error",
+);
+// Removed folders whose save is not done yet: the Undo offer comes after it.
+let removedFolders: { path: string; index: number }[] = [];
 const removeLibraryFolder = (path: string) => {
   if (path === libraryFolder.value && libraryFolders.value.length > 1) return;
+  const index = libraryFolders.value.indexOf(path);
+  removedFolders.push({ path, index });
   libraryFolders.value = libraryFolders.value.filter((entry) => entry !== path);
   if (!libraryFolders.value.length) libraryFolder.value = "";
   void foldersSave.commit();
+  void focusAfterRemoval(() => settingsRoot.value, "[data-remove-folder]:not(:disabled)", index, "#settings-add-folder");
 };
+const offerFolderUndo = async () => {
+  const saved = savedValues.value.libraryFolders;
+  const done = removedFolders.filter(({ path }) => !saved.includes(path) && !libraryFolders.value.includes(path));
+  removedFolders = removedFolders.filter((folder) => !done.includes(folder) && !libraryFolders.value.includes(folder.path));
+  for (const { path, index } of done) {
+    notifyUndo(`Removed ${path} from the library folders. Files stay on disk.`, async () => {
+      // Add it to the folders of now: they can have changed since, also on another page.
+      const now = await api.getSettings();
+      const folders = [...(now.library_folders ?? [])];
+      if (!folders.includes(path)) folders.splice(Math.min(index, folders.length), 0, path);
+      const folder = now.library_folder || path;
+      const result = await api.saveSettings({ library_folder: folder, library_folders: folders });
+      if (!result.success) throw new Error(result.error || "Could not add the folder again.");
+      window.dispatchEvent(new CustomEvent(LIBRARY_FOLDERS_RESTORED, { detail: { folder, folders } }));
+    });
+  }
+};
+// The Undo toast can outlive this page: the page that is open then takes the restored folders.
+const LIBRARY_FOLDERS_RESTORED = "wlib-library-folders-restored";
+useEventListener(window, LIBRARY_FOLDERS_RESTORED, (event) => {
+  const { folder, folders } = (event as CustomEvent<{ folder: string; folders: string[] }>).detail;
+  libraryFolder.value = folder;
+  libraryFolders.value = folders;
+  savedValues.value = { ...savedValues.value, libraryFolder: folder, libraryFolders: [...folders] };
+  foldersSave.resetSaved(libraryValue.value);
+  void foldersSave.commit(); // Nothing to save: this only clears an old error.
+  persistedGeneration++;
+  void refreshFolderStatus();
+});
 const lcSettings = [
   { key: "lc_enabled", label: "Find LewdCorner threads", description: "Find LewdCorner threads for your games in the catalog and show the LewdCorner thread field. Games that already have an LC thread use it either way." },
 ] as const;
 // Save one payload at once and show "Saving…", "Saved" or the error on the row's status.
-const saveNow = (status: ReturnType<typeof useSaveStatus>, payload: SettingsPayload) => status.run(async () => {
+// `again` is what "Try again" does after a failure (the whole change, not only the request).
+const saveNow = (status: ReturnType<typeof useSaveStatus>, payload: SettingsPayload, again: () => unknown) => status.run(async () => {
   const result = await api.saveSettings(payload);
   if (!result || result.success === false) throw new Error(result?.error || "Unknown error");
-});
+}, again);
 // "Add tags from LC, DLsite, VNDB, Steam and itch.io": on by default; a change merges every game's tags again.
 const sourceTagsEnabled = ref(true);
 const sourceTagsSaving = ref(false);
@@ -167,37 +239,156 @@ const saveSourceTags = async (event: Event) => {
   const previous = sourceTagsEnabled.value;
   sourceTagsEnabled.value = (event.target as HTMLInputElement).checked;
   sourceTagsSaving.value = true;
-  if (!(await saveNow(sourceTagsStatus, { source_tags_enabled: sourceTagsEnabled.value }))) sourceTagsEnabled.value = previous;
+  if (!(await saveNow(sourceTagsStatus, { source_tags_enabled: sourceTagsEnabled.value }, repeatChange(event, saveSourceTags)))) sourceTagsEnabled.value = previous;
   sourceTagsSaving.value = false;
 };
-// Settings → Sources: one switch per site (`sources_off`, design D11).
+// Store artwork content switches (device-local, on by default): a hidden
+// class is never requested, a cached copy included.
+const artworkKeys = ["artwork_show_mature", "artwork_show_unclassified"] as const;
+type ArtworkKey = (typeof artworkKeys)[number];
+const artworkValues = reactive<Record<ArtworkKey, boolean>>({ artwork_show_mature: true, artwork_show_unclassified: true });
+const artworkSaving = reactive<Record<ArtworkKey, boolean>>({ artwork_show_mature: false, artwork_show_unclassified: false });
+const artworkStatus: Record<ArtworkKey, ReturnType<typeof useSaveStatus>> = {
+  artwork_show_mature: useSaveStatus(),
+  artwork_show_unclassified: useSaveStatus(),
+};
+const saveArtworkSwitch = async (key: ArtworkKey, event: Event) => {
+  const previous = artworkValues[key];
+  artworkValues[key] = (event.target as HTMLInputElement).checked;
+  artworkSaving[key] = true;
+  if (!(await saveNow(artworkStatus[key], { [key]: artworkValues[key] }, repeatChange(event, (e) => saveArtworkSwitch(key, e))))) artworkValues[key] = previous;
+  artworkSaving[key] = false;
+};
+// Settings → Sources: shared sites (`sources_off`), device override, and Local only.
 const siteProviders = ref<SourceProvider[]>([]);
 const siteRows = computed(() => siteSwitches(siteProviders.value));
 const sitesOff = ref<string[]>([]);
+const sourcesOverrideEnabled = ref(false);
+const sourcesOffOverride = ref<string[]>([]);
+const localOnly = ref(false);
 const siteSaving = ref(false);
+const overrideToggleSaving = ref(false);
+const overrideSiteSaving = ref(false);
+const localOnlySaving = ref(false);
+const overrideToggleStatus = useSaveStatus();
+const localOnlyStatus = useSaveStatus();
 // One save status per site row, so "Saved" shows on the switch that changed.
 const siteStatus: Record<string, ReturnType<typeof useSaveStatus>> = Object.fromEntries(
   PROVIDER_ORDER.map((id) => [id, useSaveStatus()]),
 );
+const overrideSiteStatus: Record<string, ReturnType<typeof useSaveStatus>> = Object.fromEntries(
+  PROVIDER_ORDER.map((id) => [id, useSaveStatus()]),
+);
 const siteRowStatus = (id: string) => siteStatus[id] ?? siteStatus.f95!;
-const lcSiteOn = computed(() => !sitesOff.value.includes("lc"));
-const saveSiteOn = async (site: string, event: Event) => {
+const overrideSiteRowStatus = (id: string) => overrideSiteStatus[id] ?? overrideSiteStatus.f95!;
+const effectiveOff = computed(() =>
+  effectiveSourcesOff(sitesOff.value, sourcesOverrideEnabled.value, sourcesOffOverride.value),
+);
+const sourceHealthRows = ref<SourceHealthRow[]>([]);
+const loadSourceHealth = async () => {
+  try {
+    const res = await api.getSourceHealth();
+    if (res && res.success !== false) {
+      sourceHealthRows.value = res.rows ?? [];
+    }
+  } catch (error) {
+    console.error("Failed to load source health", error);
+  }
+};
+useEventListener(window, "wlib-source-health", () => {
+  void loadSourceHealth();
+});
+const siteHealth = computed(() => Object.fromEntries(
+  PROVIDER_ORDER.map((id) => [id, siteHealthStatusLine(id, sourceHealthRows.value, effectiveOff.value.includes(id))]),
+));
+const sitesSummary = computed(() => sitesSummaryOf({
+  loaded: settingsLoaded.value && !settingsLoadError.value,
+  failed: !!settingsLoadError.value,
+  sites: siteRows.value.map((site) => site.id),
+  off: sitesOff.value,
+  problems: siteRows.value.filter((site) => siteHealth.value[site.id]?.action).map((site) => site.id),
+  overridden: sourcesOverrideEnabled.value,
+}));
+const lcSiteOn = computed(() => !effectiveOff.value.includes("lc"));
+const syncUiNetworkPolicy = () => {
+  setNetworkPolicy({ sitesOff: effectiveOff.value, localOnly: localOnly.value });
+};
+// Sync can change the shared list while this page shows a device override.
+// Keep the masked list current so "Use the synced list" restores the latest choices.
+useEventListener(window, "wlib-network-policy-changed", (event) => {
+  const shared = (event as CustomEvent<{ sources_off?: string[] }>).detail?.sources_off;
+  if (!siteSaving.value && Array.isArray(shared)) sitesOff.value = [...shared];
+});
+const saveSiteOn = async (site: string, event: Event, confirmed = false) => {
   const input = event.target as HTMLInputElement;
   const on = input.checked;
-  if (!on && site === "f95" && !(await confirmAction({ ...F95_OFF_CONFIRM }))) {
+  if (!confirmed && !on && site === "f95" && !(await confirmAction({ ...F95_OFF_CONFIRM }))) {
     input.checked = true;
     return;
   }
   const previous = sitesOff.value;
   sitesOff.value = withSiteOn(previous, site, on);
   siteSaving.value = true;
-  if (await saveNow(siteRowStatus(site), { sources_off: sitesOff.value })) {
-    setSitesOff(sitesOff.value);
+  if (await saveNow(siteRowStatus(site), { sources_off: sitesOff.value }, repeatChange(event, (e) => saveSiteOn(site, e, true)))) {
+    syncUiNetworkPolicy();
   } else {
     sitesOff.value = previous;
     input.checked = !on;
   }
   siteSaving.value = false;
+};
+const saveOverrideEnabled = async (event: Event) => {
+  const input = event.target as HTMLInputElement;
+  const enabled = input.checked;
+  const previous = sourcesOverrideEnabled.value;
+  sourcesOverrideEnabled.value = enabled;
+  overrideToggleSaving.value = true;
+  if (await saveNow(overrideToggleStatus, { sources_override_enabled: enabled }, repeatChange(event, saveOverrideEnabled))) {
+    syncUiNetworkPolicy();
+  } else {
+    sourcesOverrideEnabled.value = previous;
+    input.checked = previous;
+  }
+  overrideToggleSaving.value = false;
+};
+const restoreSharedSites = async () => {
+  const previous = sourcesOverrideEnabled.value;
+  sourcesOverrideEnabled.value = false;
+  overrideToggleSaving.value = true;
+  if (await saveNow(overrideToggleStatus, { sources_override_enabled: false }, restoreSharedSites)) {
+    syncUiNetworkPolicy();
+  } else {
+    sourcesOverrideEnabled.value = previous;
+  }
+  overrideToggleSaving.value = false;
+};
+const saveOverrideSiteOn = async (site: string, event: Event) => {
+  const input = event.target as HTMLInputElement;
+  const on = input.checked;
+  const previous = sourcesOffOverride.value;
+  sourcesOffOverride.value = withSiteOn(previous, site, on);
+  overrideSiteSaving.value = true;
+  if (await saveNow(overrideSiteRowStatus(site), { sources_off_override: sourcesOffOverride.value }, repeatChange(event, (e) => saveOverrideSiteOn(site, e)))) {
+    syncUiNetworkPolicy();
+  } else {
+    sourcesOffOverride.value = previous;
+    input.checked = !on;
+  }
+  overrideSiteSaving.value = false;
+};
+const saveLocalOnly = async (event: Event) => {
+  const input = event.target as HTMLInputElement;
+  const next = input.checked;
+  const previous = localOnly.value;
+  localOnly.value = next;
+  localOnlySaving.value = true;
+  if (await saveNow(localOnlyStatus, { local_only: next }, repeatChange(event, saveLocalOnly))) {
+    syncUiNetworkPolicy();
+  } else {
+    localOnly.value = previous;
+    input.checked = previous;
+  }
+  localOnlySaving.value = false;
 };
 const lcValues = reactive({ lc_enabled: false });
 const lcSaving = reactive({ lc_enabled: false });
@@ -206,7 +397,7 @@ const saveLcSetting = async (key: typeof lcSettings[number]["key"], event: Event
   const previous = lcValues[key];
   lcValues[key] = (event.target as HTMLInputElement).checked;
   lcSaving[key] = true;
-  if (await saveNow(lcStatus[key], { [key]: lcValues[key] })) {
+  if (await saveNow(lcStatus[key], { [key]: lcValues[key] }, repeatChange(event, (e) => saveLcSetting(key, e)))) {
     // Turning LC on can start an LC Plus check; read the new state back.
     void refreshLcPlus();
   } else {
@@ -214,7 +405,7 @@ const saveLcSetting = async (key: typeof lcSettings[number]["key"], event: Event
   }
   lcSaving[key] = false;
 };
-// "LC Plus": Auto, Yes or No. In Auto, the detected tier and "Check now".
+// "LC Plus": Auto, Yes or No. In Auto, the detected tier and "Check again".
 const lcPlus = reactive<LcPlusStatus>({
   lc_plus: false, lc_plus_mode: "auto", lc_plus_detected: "", lc_plus_detected_at: "", lc_plus_check: "ready",
 });
@@ -244,7 +435,7 @@ const saveLcPlusMode = async (event: Event) => {
   lcPlus.lc_plus_mode = mode;
   lcPlusMessage.value = "";
   lcPlusSaving.value = true;
-  if (!(await saveNow(lcPlusStatus, { lc_plus_mode: mode }))) lcPlus.lc_plus_mode = previous;
+  if (!(await saveNow(lcPlusStatus, { lc_plus_mode: mode }, repeatChange(event, saveLcPlusMode)))) lcPlus.lc_plus_mode = previous;
   lcPlusSaving.value = false;
   void refreshLcPlus();
 };
@@ -262,7 +453,7 @@ const checkLcPlus = async () => {
     lcPlusChecking.value = false;
   }
 };
-const libraryFolderPattern = ref("{creator}/{title}/{version}");
+const libraryFolderPattern = ref(DEFAULT_FOLDER_PATTERN);
 const downloadsFolder = ref("");
 const inAppDownloadFolder = ref("");
 const downloadDetectionEnabled = ref(true);
@@ -277,6 +468,27 @@ const gamemodeEnabled = ref(false);
 const mangohudEnabled = ref(false);
 const performanceTools = ref({ gamemode: false, mangohud: false });
 const performanceToolsLoaded = ref(false);
+const performanceToolHints = ref<PerformanceToolHints>({});
+const loadPerformanceTools = async (refresh = false) => {
+  performanceTools.value = await api.getPerformanceTools(refresh);
+  performanceToolHints.value = await api.getPerformanceToolHints().catch(() => ({}));
+};
+const checkingTools = ref(false);
+// One check looks for all three tools, whichever "Check again" was used.
+const toolCheckFailed = ref(false);
+const checkToolsAgain = async (switchId: string) => {
+  if (checkingTools.value) return;
+  checkingTools.value = true;
+  toolCheckFailed.value = false;
+  try {
+    await loadPerformanceTools(true);
+    await gamescope.loadStatus();
+    toolCheckFailed.value = gamescope.checkFailed.value;
+  } catch (error) { toolCheckFailed.value = true; notifyError(errorReason(error), "Could not check for the tools"); }
+  finally { checkingTools.value = false; }
+  // Found: the install block and its button are gone, so the switch gets the focus.
+  await focusIfLost(() => document.getElementById(switchId));
+};
 const gamescope = useGamescopeSettings();
 const gamescopeInstalled = computed(() => gamescope.status.value?.installed === true);
 const gameDisplayServer = ref<DisplayServer>("auto");
@@ -284,7 +496,7 @@ const gameDisplayServerStatus = useSaveStatus();
 const saveGameDisplayServer = async (event: Event) => {
   const previous = gameDisplayServer.value;
   gameDisplayServer.value = normalizeDisplayServer((event.target as HTMLSelectElement).value);
-  if (!(await saveNow(gameDisplayServerStatus, { game_display_server: gameDisplayServer.value }))) gameDisplayServer.value = previous;
+  if (!(await saveNow(gameDisplayServerStatus, { game_display_server: gameDisplayServer.value }, repeatChange(event, saveGameDisplayServer)))) gameDisplayServer.value = previous;
 };
 const htmlBuiltinPlayer = ref(true);
 const htmlPlayerStatus = useSaveStatus();
@@ -292,7 +504,17 @@ const saveHtmlBuiltinPlayer = async (event: Event) => {
   const value = (event.target as HTMLInputElement).checked;
   const previous = htmlBuiltinPlayer.value;
   htmlBuiltinPlayer.value = value;
-  if (!(await saveNow(htmlPlayerStatus, { html_builtin_player: value }))) htmlBuiltinPlayer.value = previous;
+  if (!(await saveNow(htmlPlayerStatus, { html_builtin_player: value }, repeatChange(event, saveHtmlBuiltinPlayer)))) htmlBuiltinPlayer.value = previous;
+};
+const backupSavesOnVersionSwitch = ref(true);
+const backupOnSwitchStatus = useSaveStatus();
+const saveBackupSavesOnVersionSwitch = async (event: Event) => {
+  const value = (event.target as HTMLInputElement).checked;
+  const previous = backupSavesOnVersionSwitch.value;
+  backupSavesOnVersionSwitch.value = value;
+  if (!(await saveNow(backupOnSwitchStatus, { backup_saves_on_version_switch: value }, repeatChange(event, saveBackupSavesOnVersionSwitch)))) {
+    backupSavesOnVersionSwitch.value = previous;
+  }
 };
 // Graphics rendering applies at the next start (core/render_mode.py). After a
 // GPU failure wLib sets Software and records when; Automatic clears that record.
@@ -304,11 +526,101 @@ const saveGraphicsRendering = async (event: Event) => {
   const value = normalizeGraphicsRendering((event.target as HTMLSelectElement).value);
   const previous = graphicsRendering.value;
   graphicsRendering.value = value;
-  if (await saveNow(graphicsRenderingStatus, { graphics_rendering: value })) {
+  if (await saveNow(graphicsRenderingStatus, { graphics_rendering: value }, repeatChange(event, saveGraphicsRendering))) {
     graphicsRenderingChanged.value = true;
     if (value === "auto") graphicsFallback.value = null;
   } else {
     graphicsRendering.value = previous;
+  }
+};
+// Device-local browser choice and private-window switch for links (core/browsers.py).
+const linkBrowser = ref("");
+const linkBrowserName = ref("");
+const linkPrivateWindow = ref(false);
+const installedBrowsers = ref<BrowserChoice[]>([]);
+const defaultBrowserId = ref("");
+const defaultBrowserName = ref("");
+const browsersLoaded = ref(false);
+const browsersLoading = ref(false);
+const linkBrowserStatus = useSaveStatus();
+const linkPrivateStatus = useSaveStatus();
+
+const ensureBrowsersLoaded = async () => {
+  if (browsersLoaded.value || browsersLoading.value) return;
+  browsersLoading.value = true;
+  try {
+    const result = await api.listBrowsers();
+    if (result?.success) {
+      installedBrowsers.value = Array.isArray(result.browsers) ? result.browsers : [];
+      defaultBrowserId.value = result.default_id || "";
+      defaultBrowserName.value = result.default_name || "";
+      browsersLoaded.value = true;
+    }
+  } catch (error) {
+    console.error("Failed to list installed browsers", error);
+  } finally {
+    browsersLoading.value = false;
+  }
+};
+
+const linkBrowserOptions = computed(() =>
+  buildLinkBrowserOptions(
+    installedBrowsers.value,
+    defaultBrowserName.value,
+    linkBrowser.value,
+    linkBrowserName.value,
+    browsersLoaded.value,
+  ),
+);
+const privateWindowState = computed(() =>
+  privateWindowAvailability(
+    linkBrowser.value,
+    installedBrowsers.value,
+    defaultBrowserId.value,
+    defaultBrowserName.value,
+    linkBrowserName.value,
+  ),
+);
+
+const saveLinkBrowser = async (event: Event) => {
+  const newId = (event.target as HTMLSelectElement).value;
+  const chosen = linkBrowserOptions.value.find((opt) => opt.value === newId);
+  const newName = chosen ? chosen.name : "";
+  const prevId = linkBrowser.value;
+  const prevName = linkBrowserName.value;
+  const prevPrivate = linkPrivateWindow.value;
+  const nextPrivateState = privateWindowAvailability(
+    newId,
+    installedBrowsers.value,
+    defaultBrowserId.value,
+    defaultBrowserName.value,
+    newName,
+  );
+  const turnOffPrivate = prevPrivate && browsersLoaded.value && !nextPrivateState.available;
+
+  linkBrowser.value = newId;
+  linkBrowserName.value = newName;
+  if (turnOffPrivate) linkPrivateWindow.value = false;
+
+  const payload: SettingsPayload = {
+    link_browser: newId,
+    link_browser_name: newName,
+    ...(turnOffPrivate ? { link_private_window: false } : {}),
+  };
+  if (!(await saveNow(linkBrowserStatus, payload, repeatChange(event, saveLinkBrowser)))) {
+    linkBrowser.value = prevId;
+    linkBrowserName.value = prevName;
+    linkPrivateWindow.value = prevPrivate;
+  }
+};
+
+const saveLinkPrivateWindow = async (event: Event) => {
+  if (!browsersLoaded.value || !privateWindowState.value.available) return;
+  const value = (event.target as HTMLInputElement).checked;
+  const previous = linkPrivateWindow.value;
+  linkPrivateWindow.value = value;
+  if (!(await saveNow(linkPrivateStatus, { link_private_window: value }, repeatChange(event, saveLinkPrivateWindow)))) {
+    linkPrivateWindow.value = previous;
   }
 };
 const webPlayerDevtools = ref(true);
@@ -317,7 +629,7 @@ const saveWebPlayerDevtools = async (event: Event) => {
   const value = (event.target as HTMLInputElement).checked;
   const previous = webPlayerDevtools.value;
   webPlayerDevtools.value = value;
-  if (!(await saveNow(devtoolsStatus, { web_player_devtools: value }))) webPlayerDevtools.value = previous;
+  if (!(await saveNow(devtoolsStatus, { web_player_devtools: value }, repeatChange(event, saveWebPlayerDevtools)))) webPlayerDevtools.value = previous;
 };
 const performanceToolStatus = { gamemode: useSaveStatus(), mangohud: useSaveStatus() };
 const savePerformanceTool = async (tool: "gamemode" | "mangohud", event: Event) => {
@@ -325,7 +637,7 @@ const savePerformanceTool = async (tool: "gamemode" | "mangohud", event: Event) 
   const state = tool === "gamemode" ? gamemodeEnabled : mangohudEnabled;
   const previous = state.value;
   state.value = value;
-  if (!(await saveNow(performanceToolStatus[tool], { [`${tool}_enabled`]: value }))) state.value = previous;
+  if (!(await saveNow(performanceToolStatus[tool], { [`${tool}_enabled`]: value }, repeatChange(event, (e) => savePerformanceTool(tool, e))))) state.value = previous;
 };
 const openPrefixTool = async (tool: "winecfg" | "winetricks") => {
   try {
@@ -345,6 +657,17 @@ const keepCancel = useTemplateRef<HTMLButtonElement>("keepCancel");
 const keepSelect = useTemplateRef<HTMLSelectElement>("keepSelect");
 const savingKeep = ref(false);
 const keepStatus = useSaveStatus();
+// Previous versions to keep per game (device-local): a preset, or "custom" with its own number.
+const PREV_VERSIONS_PRESETS = [1, 2, 3, 5, 10];
+const prevKeepChoice = ref("1");
+const savedPrevKeep = ref<SaveBackupKeep>(1);
+const prevKeepCustom = ref("");
+const prevKeepInvalid = ref(false);
+const prevKeepInput = useTemplateRef<HTMLInputElement>("prevKeepInput");
+const prevKeepCancel = useTemplateRef<HTMLButtonElement>("prevKeepCancel");
+const prevKeepSelect = useTemplateRef<HTMLSelectElement>("prevKeepSelect");
+const savingPrevKeep = ref(false);
+const prevKeepStatus = useSaveStatus();
 const savingLogging = ref(false);
 const loggingStatus = useSaveStatus();
 const protonDownload = ref<ProtonDownloadStatus | null>(null);
@@ -353,33 +676,63 @@ const installingDeps = ref(false);
 const installError = ref("");
 const downloadingProton = ref(false);
 const protonError = ref("");
+const protonNote = ref("");
+const PROTON_CANCELLED = "Cancelled. Nothing was installed, and the default runner did not change.";
 const installingRtps = ref(false);
 const rtpError = ref("");
 const ceInstalled = ref(false);
 const cePath = ref("");
 const installingCe = ref(false);
 const ceError = ref("");
+// The Wine prefix that the installers write to, from the backend.
+const installPrefix = ref("");
 const dllsInstalled = ref(false);
 const rtpsInstalled = ref(false);
-const depsProgress = ref<InstallProgressStatus>({
+const depsProgress = ref<RuntimeInstallStatus>({
   running: false,
   done: 0,
   total: 0,
   current: "",
   error: "",
 });
-const rtpProgress = ref<InstallProgressStatus>({
+const rtpProgress = ref<RuntimeInstallStatus>({
   running: false,
   done: 0,
   total: 0,
   current: "",
   error: "",
 });
-const systemDeps = ref<SystemDepsCommandResponse | null>(null);
-const copiedCommand = ref(false);
+// A cancelled install: the prefix can be partly changed, so the page says so and offers it again.
+const depsNote = computed(() => cancelledInstallNote(depsProgress.value, installPrefix.value));
+const rtpNote = computed(() => cancelledInstallNote(rtpProgress.value, installPrefix.value));
+const depsAgain = computed(() => canInstallAgain(depsProgress.value, installPrefix.value));
+const rtpAgain = computed(() => canInstallAgain(rtpProgress.value, installPrefix.value));
 const settingsLoaded = ref(false);
 const settingsLoading = ref(false);
 const settingsLoadError = ref("");
+// Groups that load their own values tell the page when they could not, so one
+// Retry brings all of them back. It only loads what is missing: drafts stay.
+const loadAttempt = ref(0);
+const failedGroups = reactive(new Set<string>());
+provide(settingsLoadSignal, {
+  attempt: loadAttempt,
+  report: (title, ok) => { if (ok) failedGroups.delete(title); else failedGroups.add(title); },
+});
+const RUNNING_GAMES_GROUP = "Running games";
+const runningGamesFailed = computed(() => failedGroups.has(RUNNING_GAMES_GROUP));
+const loadProblem = computed(() => settingsLoadError.value ||
+  (failedGroups.size ? `Could not load these settings: ${[...failedGroups].join(", ")}. The others work.` : ""));
+const retryButton = useTemplateRef<HTMLButtonElement>("retryButton");
+// The line goes away when everything loaded: give the focus of its button to the search field.
+watch(loadProblem, (problem) => {
+  if (!problem && document.activeElement === retryButton.value) void nextTick(() => visibleSearch()?.focus({ preventScroll: true }));
+});
+const retryLoad = async () => {
+  if (settingsLoading.value) return;
+  loadAttempt.value++;
+  if (settingsLoadError.value) await loadSettings();
+  else if (runningGamesFailed.value) await loadRunningGames();
+};
 // The form as it was before the first settings read. Keeping it across failed
 // attempts lets Retry preserve edits typed after that first attempt.
 const settingsLoadBaseline = ref<ReturnType<typeof formValues> | null>(null);
@@ -394,9 +747,6 @@ let statusRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 // Set when this page closes, so a late status read cannot arm a poll that
 // onUnmounted has already run past.
 let pageDisposed = false;
-// The proton path this page attached with, so a download that finishes while
-// it is open never overwrites an edit made in the meantime.
-let trackedProtonPath = "";
 // True while this page's own downloadProton() call is pending; its finally
 // block then owns resetting the button.
 let protonRequestPending = false;
@@ -406,7 +756,7 @@ const defaultRpgmakerLinuxRunnerStatus: RpgmakerLinuxRunnerStatus = {
   path: "",
   source: "",
   configured_path: "",
-  error: "RPGMaker Linux runner is not installed or configured.",
+  error: "RPG Maker Linux runner is not installed or configured.",
   mkxpz: { installed: false, path: "" },
   installable: {
     supported: false,
@@ -447,7 +797,7 @@ const refreshRpgmakerRunnerStatus = async () => {
       rpgmakerLinuxRunnerStatus.value = data.rpgmaker_linux_runner_status;
     }
   } catch (e) {
-    console.error("Failed to refresh RPGMaker Linux runner status", e);
+    console.error("Failed to refresh RPG Maker Linux runner status", e);
   }
 };
 const pollRpgmakerRunnerInstallStatus = async (wasRunning = false) => {
@@ -484,7 +834,7 @@ const startRpgmakerRunnerInstall = async (target: "runner" | "mkxpz") => {
   if (rpgmakerRunnerInstallStatus.value.running) return;
   const initialStage =
     target === "runner"
-      ? "Starting RPGMaker Linux runner installation"
+      ? "Starting RPG Maker Linux runner installation"
       : "Starting mkxp-z installation";
   rpgmakerRunnerInstallStatus.value = {
     success: true,
@@ -563,6 +913,8 @@ const checkSavedRunnerPath = async (path: string) => {
     // Unknown: the summary keeps saying "checking", and the field shows its own status.
   }
 };
+// Launch commands from a backup wait for review: no game starts, on any system.
+const launchBlocked = ref(false);
 const windowsSetup = computed(() => windowsReadiness({
   runner: savedValues.value.protonPath,
   runners: runnersLoaded.value ? availableRunners.value : null,
@@ -574,21 +926,26 @@ const performanceOptions = computed<OptionalTool[]>(() => [
   { name: "MangoHud", installed: performanceToolsLoaded.value ? performanceTools.value.mangohud : null },
   { name: "Gamescope", installed: gamescope.status.value ? gamescope.status.value.installed : null },
 ]);
+// The groups of the page's own form name no value before the settings are read, or when that read failed.
+const formSummary = computed(() => loadingSummary(settingsLoaded.value && !settingsLoadError.value, !!settingsLoadError.value)?.text);
 const performanceSummary = computed(() => {
+  if (formSummary.value) return formSummary.value;
   const tools = performanceOptions.value;
-  if (tools.some(tool => tool.installed === null)) return "Checking…";
+  if (tools.some(tool => tool.installed === null)) return runningGamesFailed.value || gamescope.checkFailed.value ? "Could not load" : "Checking…";
   const enabled = [gamemodeEnabled.value, mangohudEnabled.value, gamescope.values.gamescope_enabled];
   const active = tools.filter((tool, i) => tool.installed && enabled[i]);
   if (active.length) return active.map(tool => tool.name).join(", ") + " on";
   return tools.some(tool => tool.installed) ? "All off" : "No tools installed";
 });
 const runnerSummary = computed(() => {
+  if (formSummary.value) return formSummary.value;
   if (windowsSetup.value.action?.target === "wine-proton") return "Runner path not found";
-  if (windowsSetup.value.usesProton === null) return "Checking…";
+  if (windowsSetup.value.usesProton === null) return runningGamesFailed.value ? "Could not load" : "Checking…";
   const runner = savedValues.value.protonPath || (windowsSetup.value.usesProton ? "UMU-Proton" : "wine");
   return runnerLabel(runner, availableRunners.value);
 });
 const engineSummary = computed(() => {
+  if (formSummary.value) return formSummary.value;
   const mod = savedValues.value.urmPath ? "URM file set" : "No URM file";
   if (!platformCapabilities.value.rpgmaker_linux) return mod;
   if (rpgmakerRunnerUi.value.installing) return "Installing…";
@@ -612,7 +969,7 @@ const goToSetup = async (target: ReadinessTarget) => {
   await revealSettings();
   scrollToSection("running-games", false, target);
   const control = target === "wine-proton"
-    ? document.getElementById("settings-proton-path")
+    ? document.getElementById("settings-proton-path") ?? document.getElementById("settings-proton-runner")
     : document.querySelector<HTMLElement>(`#${target} [data-readiness-target]`);
   control?.focus({ preventScroll: true });
 };
@@ -635,7 +992,10 @@ const persistKeep = async (value: SaveBackupKeep) => {
   if (savingKeep.value) return;
   if (value !== savedKeep.value) {
     savingKeep.value = true;
-    const saved = await saveNow(keepStatus, { save_backup_keep: value });
+    const saved = await saveNow(keepStatus, { save_backup_keep: value }, () => {
+      if (keepChoice.value !== "custom") keepChoice.value = String(value);
+      return persistKeep(value);
+    });
     savingKeep.value = false;
     if (saved) {
       savedKeep.value = value;
@@ -665,26 +1025,88 @@ const onKeepCustom = (event: Event) => {
   if (value !== null) void persistKeep(value);
 };
 
+const resetPrevKeep = () => {
+  const keep = savedPrevKeep.value;
+  const custom = typeof keep === "number" && !PREV_VERSIONS_PRESETS.includes(keep);
+  prevKeepChoice.value = custom ? "custom" : String(keep);
+  prevKeepCustom.value = custom ? String(keep) : "";
+  prevKeepInvalid.value = false;
+};
+
+const cancelPrevKeep = () => {
+  resetPrevKeep();
+  prevKeepStatus.clear();
+  prevKeepSelect.value?.focus();
+};
+
+const persistPrevKeep = async (value: SaveBackupKeep) => {
+  if (savingPrevKeep.value) return;
+  if (value !== savedPrevKeep.value) {
+    savingPrevKeep.value = true;
+    const saved = await saveNow(prevKeepStatus, { previous_versions_keep: value }, () => {
+      if (prevKeepChoice.value !== "custom") prevKeepChoice.value = String(value);
+      return persistPrevKeep(value);
+    });
+    savingPrevKeep.value = false;
+    if (saved) {
+      savedPrevKeep.value = value;
+      persistedGeneration++;
+    } else if (prevKeepChoice.value === "custom") return;
+  }
+  resetPrevKeep();
+};
+
+const onPrevKeepChoice = (event: Event) => {
+  prevKeepStatus.clear();
+  prevKeepInvalid.value = false;
+  prevKeepChoice.value = (event.target as HTMLSelectElement).value;
+  if (prevKeepChoice.value === "custom") {
+    prevKeepCustom.value = "";
+    void nextTick(() => prevKeepInput.value?.focus());
+    return;
+  }
+  void persistPrevKeep(prevKeepChoice.value === "all" ? "all" : Number(prevKeepChoice.value));
+};
+
+const onPrevKeepCustom = (event: Event) => {
+  if (event instanceof FocusEvent && prevKeepCancel.value && event.relatedTarget === prevKeepCancel.value) return;
+  if (savingPrevKeep.value || prevKeepChoice.value !== "custom") return;
+  const value = parseBackupLimit(prevKeepCustom.value);
+  prevKeepInvalid.value = value === null;
+  if (value !== null) void persistPrevKeep(value);
+};
+
 const applySettings = (data: SettingsResponse) => {
   siteProviders.value = [...(data.providers || [])];
   if (!siteSaving.value) {
     sitesOff.value = [...(data.sources_off || [])];
-    setSitesOff(sitesOff.value);
   }
+  if (!overrideToggleSaving.value) {
+    sourcesOverrideEnabled.value = data.sources_override_enabled === true;
+  }
+  if (!overrideSiteSaving.value) {
+    sourcesOffOverride.value = [...(data.sources_off_override || [])];
+  }
+  if (!localOnlySaving.value) {
+    localOnly.value = data.local_only === true;
+  }
+  syncUiNetworkPolicy();
   for (const { key } of lcSettings) if (!lcSaving[key]) lcValues[key] = !!data[key];
   if (!sourceTagsSaving.value) sourceTagsEnabled.value = data.source_tags_enabled !== false;
+  for (const key of artworkKeys) if (!artworkSaving[key]) artworkValues[key] = data[key] !== false;
   if (!lcPlusSaving.value) applyLcPlus(data);
   customStatuses.value = [...(data.custom_play_statuses || [])];
   collectionList.value = [...(data.collections || [])];
   smartCollectionList.value = [...(data.library_filter_presets || [])];
   smartCollectionsLoaded.value = true;
+  if (newGameCollectionStatus.state.value !== "saving") newGameCollection.value = data.new_game_collection || "";
   urmPath.value = data.urm_rpa_path || "";
   protonPath.value = data.proton_path || "";
   prefixPath.value = data.wine_prefix_path || "";
   libraryFolder.value = data.library_folder || "";
   libraryFolders.value = [...(data.library_folders || (libraryFolder.value ? [libraryFolder.value] : []))];
   void refreshFolderStatus();
-  libraryFolderPattern.value = data.library_folder_pattern || "{creator}/{title}/{version}";
+  libraryFolderPattern.value = data.library_folder_pattern || DEFAULT_FOLDER_PATTERN;
   downloadsFolder.value = data.downloads_folder || "";
   inAppDownloadFolder.value = data.in_app_download_folder || "";
   downloadDetectionEnabled.value = data.download_detection_enabled !== false;
@@ -703,14 +1125,30 @@ const applySettings = (data: SettingsResponse) => {
   if (gameDisplayServerStatus.state.value !== "saving") gameDisplayServer.value = normalizeDisplayServer(data.game_display_server);
   htmlBuiltinPlayer.value = data.html_builtin_player !== false;
   webPlayerDevtools.value = data.web_player_devtools !== false;
+  if (backupOnSwitchStatus.state.value !== "saving") {
+    backupSavesOnVersionSwitch.value = data.backup_saves_on_version_switch !== false;
+  }
   if (graphicsRenderingStatus.state.value !== "saving") graphicsRendering.value = normalizeGraphicsRendering(data.graphics_rendering);
   graphicsFallback.value = normalizeGraphicsFallback(data.graphics_fallback);
+  if (linkBrowserStatus.state.value !== "saving") {
+    linkBrowser.value = data.link_browser || "";
+    linkBrowserName.value = data.link_browser_name || "";
+  }
+  if (linkPrivateStatus.state.value !== "saving") {
+    linkPrivateWindow.value = data.link_private_window === true;
+  }
   // Another field's autosave can reload settings while a custom limit is being edited.
   if (!savingKeep.value) {
     const editing = keepChoice.value === "custom" &&
       (savedKeep.value === "all" || keepCustom.value !== String(savedKeep.value) || keepInput.value === document.activeElement);
     savedKeep.value = data.save_backup_keep ?? "all";
     if (!editing) resetKeep();
+  }
+  if (!savingPrevKeep.value) {
+    const editing = prevKeepChoice.value === "custom" &&
+      (savedPrevKeep.value === "all" || prevKeepCustom.value !== String(savedPrevKeep.value) || prevKeepInput.value === document.activeElement);
+    savedPrevKeep.value = data.previous_versions_keep ?? 1;
+    if (!editing) resetPrevKeep();
   }
   savedValues.value = formValues();
 };
@@ -836,7 +1274,7 @@ const shortcuts = [
   { keys: ["Ctrl+N"], action: "Add a game" },
   { keys: ["Enter"], action: "Open the focused game" },
   { keys: ["Shift+F10"], action: "Game actions menu" },
-  { keys: ["Esc"], action: "Close a window or menu" },
+  { keys: ["Esc"], action: "Close a window or menu, or go back" },
 ];
 
 const toggleLogging = async () => {
@@ -844,21 +1282,63 @@ const toggleLogging = async () => {
   const enabled = !enableLogging.value;
   enableLogging.value = enabled;
   savingLogging.value = true;
-  if (!(await saveNow(loggingStatus, { enable_logging: enabled }))) enableLogging.value = !enabled;
+  if (!(await saveNow(loggingStatus, { enable_logging: enabled }, toggleLogging))) enableLogging.value = !enabled;
   savingLogging.value = false;
+};
+
+// The tools and jobs of Running games. A failure here leaves the loaded form valid.
+const loadRunningGames = async (protonStatus?: ProtonDownloadStatus | null) => {
+  try {
+    let toolsProblem: unknown = null;
+    if (supportsLinuxRuntimes.value) {
+      // The other tools still load; the problem goes to the Retry line at the end.
+      try {
+        await loadPerformanceTools();
+        performanceToolsLoaded.value = true;
+      } catch (error) { toolsProblem = error; }
+      void gamescope.loadStatus();
+      await loadRunners();
+      const ceCheck = await api.isCheatEngineInstalled();
+      ceInstalled.value = !!ceCheck?.installed;
+      cePath.value = ceCheck?.path || "";
+
+      await pollInstallStatus();
+      // An install started before leaving this page is still running; keep tracking it.
+      // If this page closed while that read was in flight, do not arm a timer
+      // that onUnmounted has already run past.
+      if (!pageDisposed && (installingDeps.value || installingRtps.value)) startPolling();
+
+      // The same applies to a GE-Proton download: it keeps running in the
+      // backend after this page is closed, so re-attach to its progress
+      // instead of offering a button the backend would refuse. Leaving again
+      // before this read lands must not arm a timer nobody will clear.
+      const download = protonStatus ?? await api.getProtonDownloadStatus();
+      if (download?.running && !pageDisposed) {
+        downloadingProton.value = true;
+        protonDownload.value = download;
+        startProtonDownloadPolling();
+      }
+    }
+    if (platformCapabilities.value.rpgmaker_linux && !pageDisposed) {
+      await pollRpgmakerRunnerInstallStatus(false);
+    }
+    if (toolsProblem) throw toolsProblem;
+    failedGroups.delete(RUNNING_GAMES_GROUP);
+  } catch (e) {
+    console.error("Failed to load the running games tools", e);
+    failedGroups.add(RUNNING_GAMES_GROUP);
+  }
 };
 
 const loadSettings = async () => {
   if (settingsLoading.value) return;
   settingsLoading.value = true;
-  settingsLoadError.value = "";
   // Values typed before the settings read lands must survive it, like edits
   // typed during a save. Keep them and mark them unsaved instead of replacing
   // them with the persisted values. A failed attempt keeps the original
   // baseline so Retry can still tell those edits apart from the defaults.
   const beforeLoad = settingsLoadBaseline.value ?? formValues();
   if (!settingsLoadBaseline.value) settingsLoadBaseline.value = beforeLoad;
-  let settingsApplied = false;
   try {
     platformCapabilities.value = await loadPlatformCapabilities();
     // Read the GE-Proton status before the settings snapshot: a download that
@@ -874,53 +1354,15 @@ const loadSettings = async () => {
     resetAutosaveBaselines();
     applyFormValues(mergeSettingsFields(formValues(), current, beforeLoad));
     settingsLoadBaseline.value = null;
-    settingsApplied = true;
-
-    if (supportsLinuxRuntimes.value) {
-      performanceTools.value = await api.getPerformanceTools().catch(() => ({ gamemode: false, mangohud: false }));
-      performanceToolsLoaded.value = true;
-      void gamescope.loadStatus();
-      const runners = await api.getAvailableRunners();
-      availableRunners.value = runners.runners || [];
-      runnersLoaded.value = true;
-      const ceCheck = await api.isCheatEngineInstalled();
-      ceInstalled.value = !!ceCheck?.installed;
-      cePath.value = ceCheck?.path || "";
-
-      await pollInstallStatus();
-      // An install started before leaving this page is still running; keep tracking it.
-      // If this page closed while that read was in flight, do not arm a timer
-      // that onUnmounted has already run past.
-      if (!pageDisposed && (installingDeps.value || installingRtps.value)) startPolling();
-
-      // The same applies to a GE-Proton download: it keeps running in the
-      // backend after this page is closed, so re-attach to its progress
-      // instead of offering a button the backend would refuse. Leaving again
-      // before this read lands must not arm a timer nobody will clear.
-      if (protonStatus?.running && !pageDisposed) {
-        downloadingProton.value = true;
-        trackedProtonPath = protonPath.value;
-        protonDownload.value = protonStatus;
-        startProtonDownloadPolling();
-      }
-
-      const sysDeps = await api.getSystemDepsCommand();
-      if (sysDeps) systemDeps.value = sysDeps;
-    }
-    if (platformCapabilities.value.rpgmaker_linux && !pageDisposed) {
-      await pollRpgmakerRunnerInstallStatus(false);
-    }
+    settingsLoadError.value = "";
+    await loadRunningGames(protonStatus);
   } catch (e) {
     console.error("Failed to load settings", e);
-    // A later failure (runners, install status, system deps) leaves the loaded
-    // form valid. Only a read that never produced the settings makes saving
-    // the default/empty form dangerous.
-    if (!settingsApplied) {
-      settingsLoadError.value =
-        "Could not load settings: " +
-        (e instanceof Error ? e.message : String(e)) +
-        ". Retry before changing them.";
-    }
+    // Saving the default/empty form would be dangerous.
+    settingsLoadError.value =
+      "Could not load settings: " +
+      (e instanceof Error ? e.message : String(e)) +
+      ". Retry before changing them.";
   } finally {
     settingsLoaded.value = true;
     settingsLoading.value = false;
@@ -934,6 +1376,7 @@ const pollInstallStatus = async () => {
     if (s) {
       dllsInstalled.value = !!s.dlls_installed;
       rtpsInstalled.value = !!s.rtps_installed;
+      installPrefix.value = s.prefix || "";
       if (s.deps) {
         depsProgress.value = s.deps;
         installingDeps.value = !!s.deps.running;
@@ -948,17 +1391,14 @@ const pollInstallStatus = async () => {
   } catch (e) {}
 };
 
-const browseProton = async () => {
-  try {
-    const p = await api.browseRunnerFile(protonPath.value || "");
-    if (p) {
-      protonPath.value = p;
-      void protonSave.commit();
-    }
-  } catch (e) {
-    console.error("Browse proton error", e);
-    notifyError("Error browsing file: " + String(e));
-  }
+const runnerSetting = useTemplateRef<InstanceType<typeof RunnerSetting>>("runnerSetting");
+const chooseRunner = (runner: string) => {
+  protonPath.value = runner;
+  void protonSave.commit();
+};
+const loadRunners = async () => {
+  availableRunners.value = (await api.getAvailableRunners()).runners || [];
+  runnersLoaded.value = true;
 };
 
 const browsePrefix = async () => {
@@ -1019,30 +1459,7 @@ const browseInAppDownloadFolder = async () => {
 };
 
 // Live example for the folder pattern, using a sample game.
-const patternExample = computed(() => {
-  const samples: Record<string, string> = {
-    creator: "Caribdis",
-    title: "Eternum",
-    version: "0.8",
-    engine: "Ren'Py",
-  };
-  const clean = (segment: string) =>
-    segment.replace(/[<>:"/\\|?*]/g, "_").replace(/[. ]+$/, "").trim() || "_";
-  const parts = (libraryFolderPattern.value || "").split("/");
-  const segments: string[] = [];
-  for (const part of parts) {
-    let substituted = part;
-    for (const [token, sample] of Object.entries(samples)) {
-      substituted = substituted.split(`{${token}}`).join(sample);
-    }
-    substituted = substituted.replace(/\{[^{}]*\}/g, "");
-    const cleaned = clean(substituted);
-    if (cleaned && cleaned !== "_") segments.push(cleaned);
-  }
-  const base = (libraryFolder.value || "~/games").replace(/[/\\]+$/, "");
-  return `${base}/${segments.length ? segments.join("/") : "Eternum"}`;
-});
-
+const patternExample = computed(() => folderPatternExample(libraryFolderPattern.value || "", libraryFolder.value));
 const browseRpgmakerLinuxRunner = async () => {
   try {
     const p = await api.browseRunnerFile(rpgmakerLinuxRunnerPath.value || "");
@@ -1051,7 +1468,7 @@ const browseRpgmakerLinuxRunner = async () => {
       void runnerSave.commit();
     }
   } catch (e) {
-    console.error("Browse RPGMaker Linux runner error", e);
+    console.error("Browse RPG Maker Linux runner error", e);
     notifyError("Error browsing file: " + String(e));
   }
 };
@@ -1060,10 +1477,10 @@ const openExternalPage = async (url: string) => {
   try {
     const result = await api.openInBrowser(url);
     if (result && result.success === false) {
-      window.open(url, "_blank", "noopener");
+      notifyError(result.error || "Could not open link in your browser.");
     }
-  } catch (_error) {
-    window.open(url, "_blank", "noopener");
+  } catch (error) {
+    notifyError(error instanceof Error ? error.message : "Could not open link in your browser.");
   }
 };
 const openRpgmakerLinuxRepo = () => openExternalPage(RPGMAKER_LINUX_REPO_URL);
@@ -1084,20 +1501,21 @@ const pollProtonDownload = async () => {
       return;
     }
     // The download finished (or failed) while this page was open: drop the
-    // progress UI and adopt the path the backend just saved. Only when the
-    // field still holds what this page attached with, so an edit made while
-    // the download ran is never overwritten (downloadProton reports success
-    // and failure itself).
+    // progress UI and show the runner that the backend just saved, also when the
+    // user chose another one meanwhile. Only an edit that is not saved stays
+    // (downloadProton reports success and failure itself).
     downloadingProton.value = false;
     protonDownload.value = null;
     stopProtonDownloadPolling();
+    if (status?.cancelled) {
+      protonNote.value = PROTON_CANCELLED;
+      void focusIfLost(() => protonButton.value);
+      return;
+    }
     const settings = await api.getSettings();
-    if (
-      settings?.proton_path &&
-      settings.proton_path !== trackedProtonPath &&
-      protonPath.value === trackedProtonPath
-    ) {
-      protonPath.value = settings.proton_path;
+    if (settings?.proton_path && settings.proton_path !== savedValues.value.protonPath) {
+      await loadRunners().catch((e: unknown) => console.error("Could not list the runners", e));
+      if (protonPath.value === savedValues.value.protonPath) protonPath.value = settings.proton_path;
       savedValues.value = { ...savedValues.value, protonPath: settings.proton_path };
       protonSave.resetSaved(settings.proton_path);
     }
@@ -1132,38 +1550,41 @@ const loadCoverCache = async () => {
     coverCache.value = { count: result.count || 0, bytes: result.bytes || 0 };
   } catch (error) { coverCacheError.value = String(error); }
 };
-const purgeCoverCache = async () => {
-  if (!(await confirmAction({ title: "Delete cached covers", message: "Delete all cached covers? Cover downloads will resume next launch. Your local covers will be kept.", confirmLabel: "Delete", danger: true }))) return;
+const deleteCachedCovers = async () => {
+  if (!(await confirmAction({ title: "Delete cached covers?", message: "wLib deletes the cover copies it downloaded, and downloads them again after the next start. Covers that you set yourself stay.", confirmLabel: "Delete", danger: true }))) return;
   coverCacheBusy.value = true;
   coverCacheError.value = "";
   try {
     const result = await api.purgeCoverCache();
-    if (!result.success) throw new Error(result.error || "Could not purge cover cache");
+    if (!result.success) throw new Error(result.error || "Could not delete the cached covers.");
     await loadCoverCache();
   } catch (error) { coverCacheError.value = String(error); }
   finally { coverCacheBusy.value = false; }
 };
 onMounted(() => { void loadCoverCache(); });
-const formatCoverCacheSize = (bytes: number) => bytes < 1024 * 1024 ? `${Math.ceil(bytes / 1024)} KB` : formatMegabytes(bytes);
-const formatMegabytes = (bytes: number) => `${Math.round(bytes / 1024 / 1024)} MB`;
 
 const downloadProton = async () => {
   downloadingProton.value = true;
   protonError.value = "";
-  protonDownload.value = { running: true, stage: "Starting", done: 0, total: 0 };
-  trackedProtonPath = protonPath.value;
+  protonNote.value = "";
+  // Cancel works from the first status on: before that the backend may not know the download yet.
+  protonDownload.value = { running: true, stage: "Starting", done: 0, total: 0, cancellable: false };
   protonRequestPending = true;
   startProtonDownloadPolling();
   try {
     const result = await api.downloadProtonGe();
     if (result && result.success && result.path) {
       // The backend already saved proton_path; other unsaved edits stay unsaved.
+      // List the new build first, so the select shows it by name.
+      await loadRunners().catch((e: unknown) => console.error("Could not list the runners", e));
       protonPath.value = result.path;
       savedValues.value = { ...savedValues.value, protonPath: result.path };
       protonSave.resetSaved(result.path);
       protonError.value = "";
-      notify(`GE-Proton installed to ${result.path}.`, "success");
+      notify(`${runnerLabel(result.path, availableRunners.value)} is installed and is now the default runner.`, "success");
       void umuSettings.value?.refresh();
+    } else if (result?.cancelled) {
+      protonNote.value = PROTON_CANCELLED;
     } else {
       protonError.value = result?.error || "Failed to download Proton.";
     }
@@ -1174,7 +1595,19 @@ const downloadProton = async () => {
     downloadingProton.value = false;
     protonDownload.value = null;
     stopProtonDownloadPolling();
+    void focusIfLost(() => protonButton.value);
   }
+};
+const protonButton = useTemplateRef<HTMLButtonElement>("protonButton");
+const canCancelProton = computed(() => !!protonDownload.value && protonDownload.value.cancellable !== false && !protonDownload.value.cancelling);
+const cancelProton = async () => {
+  if (!protonDownload.value || !canCancelProton.value) return;
+  protonDownload.value = { ...protonDownload.value, cancelling: true };
+  try {
+    const result = await api.cancelProtonDownload();
+    // The download can end just before the click; the next status then says how.
+    if (!result.success && !result.error_code) throw new Error(result.error || "Unknown error");
+  } catch (e) { notifyError("Could not cancel the GE-Proton download: " + (e instanceof Error ? e.message : String(e))); }
 };
 
 const installRtps = async () => {
@@ -1183,6 +1616,8 @@ const installRtps = async () => {
   try {
     const result = await api.installRpgmakerRtp(prefixPath.value, protonPath.value);
     if (result && result.success) {
+      // Read the status now: it brings Cancel and clears the note of a cancelled run.
+      await pollInstallStatus();
       startPolling();
     } else {
       rtpError.value = result?.error || "Unknown error occurred";
@@ -1195,11 +1630,22 @@ const installRtps = async () => {
 };
 
 const installDeps = async () => {
+  // The question names the prefix, and the path can have changed a moment ago.
+  await pollInstallStatus();
+  if (installingDeps.value || dllsInstalled.value) return;
+  const prefix = installPrefix.value || prefixPath.value;
+  if (!(await confirmAction({
+    title: "Install the Winetricks fix?",
+    message: `This takes 30 minutes or more. You can cancel it, but then the prefix can be partly changed. Keep wLib open until it is done. It installs in ${prefix ? `the default Wine prefix, ${prefix}` : "the default Wine prefix"}.`,
+    confirmLabel: "Install",
+  })) || installingDeps.value) return;
   installingDeps.value = true;
   installError.value = "";
   try {
     const result = await api.installRpgmakerDependencies(prefixPath.value, protonPath.value);
     if (result && result.success) {
+      // Read the status now: it brings Cancel and clears the note of a cancelled run.
+      await pollInstallStatus();
       startPolling();
     } else {
       installError.value = result?.error || "Unknown error occurred";
@@ -1211,12 +1657,30 @@ const installDeps = async () => {
   }
 };
 
+const depsButton = useTemplateRef<HTMLButtonElement>("depsButton");
+const rtpButton = useTemplateRef<HTMLButtonElement>("rtpButton");
+const cancelInstall = async (job: RuntimeInstallJob) => {
+  const progress = job === "deps" ? depsProgress : rtpProgress;
+  if (!progress.value.running || progress.value.cancelling) return;
+  progress.value = { ...progress.value, cancelling: true };
+  try {
+    const result = await api.cancelRuntimeInstall(job);
+    if (!result.success && !result.error_code) throw new Error(result.error || "Unknown error");
+  } catch (e) { notifyError("Could not cancel the install: " + (e instanceof Error ? e.message : String(e))); }
+  // The status says when the processes ended, and what is true now.
+  await pollInstallStatus();
+};
+// The Cancel button goes away with the job: give its focus to the install button.
+watch(installingDeps, running => { if (!running) void focusIfLost(() => depsButton.value); });
+watch(installingRtps, running => { if (!running) void focusIfLost(() => rtpButton.value); });
+
 const startPolling = () => {
   if (pageDisposed || pollTimer) return;
   const tick = async () => {
     await pollInstallStatus();
     if (!pageDisposed && (installingDeps.value || installingRtps.value)) {
-      pollTimer = setTimeout(tick, 2000);
+      const cancelling = depsProgress.value.cancelling || rtpProgress.value.cancelling;
+      pollTimer = setTimeout(tick, cancelling ? 500 : 2000);
     } else {
       pollTimer = null;
     }
@@ -1242,24 +1706,10 @@ const downloadCe = async () => {
   }
 };
 
-const copyDepsCommand = () => {
-  if (!systemDeps.value) return;
-  const text = systemDeps.value.command;
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.style.position = "fixed";
-  textarea.style.opacity = "0";
-  document.body.appendChild(textarea);
-  textarea.select();
-  document.execCommand("copy");
-  document.body.removeChild(textarea);
-  copiedCommand.value = true;
-  setTimeout(() => (copiedCommand.value = false), 2000);
-};
-
 onMounted(() => {
   onWebviewReady(() => {
     loadSettings();
+    void loadSourceHealth();
   });
 });
 
@@ -1285,8 +1735,9 @@ const libraryValue = computed({
 });
 const makeField = <T,>(value: import("vue").Ref<T>, payload: (value: T) => SettingsPayload,
   keys: (keyof ReturnType<typeof formValues>)[], canonical: (values: ReturnType<typeof formValues>) => T,
-  after?: () => Promise<void>) => useFieldAutosave({
+  after?: () => Promise<void>, validate?: (value: T) => string) => useFieldAutosave({
   value,
+  validate: (submitted) => validate?.(submitted) || undefined,
   enabled: () => settingsLoaded.value && !settingsLoading.value && !settingsLoadError.value,
   save: async (submitted) => {
     const baseline = { ...savedValues.value };
@@ -1311,8 +1762,12 @@ const protonSave = makeField(protonPath, value => ({ proton_path: value }), ["pr
 const prefixSave = makeField(prefixPath, value => ({ wine_prefix_path: value }), ["prefixPath"], values => values.prefixPath, refreshInstall);
 const runnerSave = makeField(rpgmakerLinuxRunnerPath, value => ({ rpgmaker_linux_runner_path: value }), ["rpgmakerLinuxRunnerPath"], values => values.rpgmakerLinuxRunnerPath);
 const urmSave = makeField(urmPath, value => ({ urm_rpa_path: value }), ["urmPath"], values => values.urmPath);
-const foldersSave = makeField(libraryValue, value => ({ library_folder: value.folder, library_folders: value.folders }), ["libraryFolder", "libraryFolders"], values => ({ folder: values.libraryFolder, folders: values.libraryFolders }));
-const patternSave = makeField(libraryFolderPattern, value => ({ library_folder_pattern: value }), ["libraryFolderPattern"], values => values.libraryFolderPattern);
+const foldersSave = makeField(libraryValue, value => ({ library_folder: value.folder, library_folders: value.folders }), ["libraryFolder", "libraryFolders"], values => ({ folder: values.libraryFolder, folders: values.libraryFolders }), offerFolderUndo);
+const patternSave = makeField(libraryFolderPattern, value => ({ library_folder_pattern: value }), ["libraryFolderPattern"], values => values.libraryFolderPattern, undefined,
+  // A pattern saved before this check stays as it is until the user changes it.
+  value => value === savedValues.value.libraryFolderPattern ? "" : folderPatternError(value));
+const savedPatternError = computed(() =>
+  settingsLoaded.value && libraryFolderPattern.value === savedValues.value.libraryFolderPattern ? folderPatternError(libraryFolderPattern.value, true) : "");
 const downloadsSave = makeField(downloadsFolder, value => ({ downloads_folder: value }), ["downloadsFolder"], values => values.downloadsFolder);
 const inAppDownloadsSave = makeField(inAppDownloadFolder, value => ({ in_app_download_folder: value }), ["inAppDownloadFolder"], values => values.inAppDownloadFolder);
 const statusesSave = makeField(customStatuses, value => ({ custom_play_statuses: value }), ["customStatuses"], values => values.customStatuses);
@@ -1335,14 +1790,15 @@ const resetAutosaveBaselines = () => {
   playingSave.resetSaved(downloadPauseWhilePlaying.value); batterySave.resetSaved(downloadPauseOnBattery.value);
 };
 const commitPattern = () => {
-  libraryFolderPattern.value = libraryFolderPattern.value.trim() || "{creator}/{title}/{version}";
+  libraryFolderPattern.value = libraryFolderPattern.value.trim() || DEFAULT_FOLDER_PATTERN;
   void patternSave.commit();
 };
 onBeforeRouteLeave(() => {
   commitPattern();
+  runnerSetting.value?.commit();
   for (const field of autosaves) {
     void field.commit().then(() => {
-      if (field.state.value === "error") notifyError(`Could not save setting: ${field.error.value}`);
+      if (field.state.value === "error") notifyError(saveErrorText(field.error.value), "Could not save a setting");
     });
   }
 });
@@ -1381,8 +1837,41 @@ const removeStatus = async (name: string) => {
 
 // Collections: each action goes straight to the backend in one transaction,
 // so the library tabs follow this list immediately.
+// Rows rebuild and buttons turn off after a change, which would drop the focus to the page.
+const collectionRows = (kind: CollectionTabKind) =>
+  [...(settingsRoot.value?.querySelectorAll<HTMLElement>(`[data-collection-row="${kind}"]`) ?? [])];
+const collectionIndex = (kind: CollectionTabKind, name: string) =>
+  (kind === "smart" ? smartCollectionList.value.map((preset) => preset.name) : collectionList.value).indexOf(name);
+/** Focus the first usable control of the row, unless the user went somewhere else in the meantime. */
+const focusCollection = async (kind: CollectionTabKind, index: number, ...controls: string[]) => {
+  await nextTick();
+  const active = document.activeElement;
+  if (active && active !== document.body && !active.closest("#collections")) return;
+  const row = collectionRows(kind)[index];
+  for (const control of controls) {
+    const found = row?.querySelector<HTMLElement>(`${control}:not(:disabled)`);
+    if (!found) continue;
+    found.focus();
+    if (found instanceof HTMLInputElement) found.select();
+    return;
+  }
+};
+const focusAfterCollectionRemoval = (kind: CollectionTabKind, index: number) =>
+  focusAfterRemoval(() => settingsRoot.value, `[data-collection-row="${kind}"] [data-collection-remove]`, index, "#settings-new-collection");
+
 const applyCollectionsResult = (result: CollectionsResponse) => {
   if (result.collections) collectionList.value = [...result.collections];
+};
+
+const saveNewGameCollection = async (event: Event) => {
+  const value = (event.target as HTMLSelectElement).value;
+  const previous = newGameCollection.value;
+  newGameCollection.value = value;
+  const saved = await saveNow(newGameCollectionStatus, { new_game_collection: value }, repeatChange(event, saveNewGameCollection));
+  if (!saved && newGameCollection.value === value) newGameCollection.value = previous;
+};
+const followNewGameCollection = (from: string, to: string) => {
+  if (newGameCollection.value.toLowerCase() === from.toLowerCase()) newGameCollection.value = to;
 };
 
 const addCollection = async () => {
@@ -1405,11 +1894,20 @@ const startCollectionRename = (name: string, kind: CollectionTabKind = "manual")
   collectionError.value = "";
   renamingCollection.value = { kind, name };
   renameCollectionDraft.value = name;
+  void focusCollection(kind, collectionIndex(kind, name), "input");
 };
 
-const cancelCollectionRename = () => {
+/** Close the rename form (cancelled or saved) and focus the row's Rename button. The row keeps its place. */
+const closeCollectionRename = (index: number) => {
+  const kind = renamingCollection.value?.kind;
   renamingCollection.value = null;
   renameCollectionDraft.value = "";
+  collectionError.value = "";
+  if (kind) void focusCollection(kind, index, "[data-collection-rename]");
+};
+const cancelCollectionRename = () => {
+  const target = renamingCollection.value;
+  if (target) closeCollectionRename(collectionIndex(target.kind, target.name));
 };
 
 const ensureSmartCollectionsLoaded = async (): Promise<boolean> => {
@@ -1468,9 +1966,9 @@ const commitCollectionRename = async () => {
       collectionError.value = result.error || "Could not rename the smart collection.";
       return;
     }
+    const index = collectionIndex("smart", oldName);
     smartCollectionList.value = next;
-    collectionError.value = "";
-    cancelCollectionRename();
+    closeCollectionRename(index);
     return;
   }
   const result = await api.renameCollection(oldName, newName);
@@ -1478,10 +1976,15 @@ const commitCollectionRename = async () => {
     collectionError.value = result.error || "Could not rename the collection.";
     return;
   }
+  const index = collectionIndex("manual", oldName);
   applyCollectionsResult(result);
-  collectionError.value = "";
-  cancelCollectionRename();
+  followNewGameCollection(oldName, newName);
+  closeCollectionRename(index);
 };
+
+// Stay on the same arrow; at the end of the list it is off, so take the other one.
+const focusMove = (kind: CollectionTabKind, index: number, offset: -1 | 1) =>
+  focusCollection(kind, index, `[data-collection-move="${offset}"]`, `[data-collection-move="${-offset}"]`);
 
 const moveCollection = async (name: string, offset: -1 | 1) => {
   const index = collectionList.value.indexOf(name);
@@ -1500,6 +2003,7 @@ const moveCollection = async (name: string, offset: -1 | 1) => {
   }
   applyCollectionsResult(result);
   collectionError.value = "";
+  await focusMove("manual", target, offset);
 };
 
 const moveSmartCollection = async (name: string, offset: -1 | 1) => {
@@ -1523,6 +2027,7 @@ const moveSmartCollection = async (name: string, offset: -1 | 1) => {
   }
   smartCollectionList.value = next;
   collectionError.value = "";
+  await focusMove("smart", target, offset);
 };
 
 const removeCollection = async (name: string) => {
@@ -1544,8 +2049,11 @@ const removeCollection = async (name: string) => {
     collectionError.value = result.error || "Could not remove the collection.";
     return;
   }
+  const index = collectionIndex("manual", name);
   applyCollectionsResult(result);
+  followNewGameCollection(name, "");
   collectionError.value = "";
+  await focusAfterCollectionRemoval("manual", index);
 };
 
 const removeSmartCollection = async (name: string) => {
@@ -1570,17 +2078,22 @@ const removeSmartCollection = async (name: string) => {
     collectionError.value = result.error || "Could not remove the smart collection.";
     return;
   }
+  const index = collectionIndex("smart", name);
   smartCollectionList.value = next;
   collectionError.value = "";
+  await focusAfterCollectionRemoval("smart", index);
 };
 
 const settingsRoot = useTemplateRef<HTMLElement>("settingsRoot");
+useKeepFocus(settingsRoot);
 const desktopSearch = useTemplateRef<HTMLInputElement>("desktopSearch");
 const mobileSearch = useTemplateRef<HTMLInputElement>("mobileSearch");
 // The search and section bar that stays at the top of narrow windows.
 const narrowBar = useTemplateRef<HTMLElement>("narrowBar");
 const narrowBarHeight = () => (narrowBar.value?.getClientRects().length ? narrowBar.value.getBoundingClientRect().height : 0);
 const searchQuery = ref("");
+// Settings that live on other pages. Only a search shows them.
+const pointers = computed(() => matchPointers(searchQuery.value, platformCapabilities.value.platform));
 const visibleRows = ref<Set<string> | null>(null);
 provide(settingsVisibleRows, visibleRows);
 // Search temporarily opens matching groups. User toggles during a search last until the next query.
@@ -1603,6 +2116,39 @@ const expandTarget = (target: HTMLElement | null) => {
 };
 const settingsRowVisible = (id: string) => !visibleRows.value || visibleRows.value.has(id);
 const activeSection = ref("library");
+let browserRowObserver: IntersectionObserver | null = null;
+watch(
+  [activeSection, visibleRows],
+  ([section, rows]) => {
+    if (section === "advanced" || (rows && rows.has("advanced-link-browser"))) {
+      void ensureBrowsersLoaded();
+    }
+  },
+);
+onMounted(() => {
+  onWebviewReady(() => {
+    const rowEl = settingsRoot.value?.querySelector<HTMLElement>('[data-settings-row="advanced-link-browser"]');
+    if (rowEl && typeof IntersectionObserver !== "undefined") {
+      browserRowObserver = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            void ensureBrowsersLoaded();
+            browserRowObserver?.disconnect();
+            browserRowObserver = null;
+          }
+        },
+        { rootMargin: "200px" },
+      );
+      browserRowObserver.observe(rowEl);
+    } else {
+      void ensureBrowsersLoaded();
+    }
+  });
+});
+onUnmounted(() => {
+  browserRowObserver?.disconnect();
+  browserRowObserver = null;
+});
 const shownSectionIds = ref<string[]>([]);
 const route = useRoute();
 // The top-level sections, in page order. Smaller groups inside a section
@@ -1713,10 +2259,54 @@ let searchObserver: MutationObserver | null = null;
 // so there is no timer.
 let jumpTop: number | null = null;
 let scrollFrame = 0;
-let narrowBarObserver: ResizeObserver | null = null;
+let stickyObserver: ResizeObserver | null = null;
 // Template refs are gone by onUnmounted; keep the scroller to remove its listener.
 let scroller: HTMLElement | null = null;
 let searchScheduled = false;
+const stickyHeadings = () => [...(settingsRoot.value?.querySelectorAll<HTMLElement>(".settings-sections > section[id] > :first-child") ?? [])];
+// Section headings stick under the narrow bar, and focus must stop below both:
+// without the scroll padding, a control focused while moving up lands under the
+// heading. The heights follow the interface scale and text size, so measure them.
+const updateStickyInsets = () => {
+  const bar = narrowBarHeight();
+  settingsRoot.value?.style.setProperty("--settings-sticky-top", `${toCssPx(bar)}px`);
+  const heading = Math.max(0, ...stickyHeadings().map(el => el.getBoundingClientRect().height));
+  // Search can hide every section: keep the last value until a heading shows again.
+  if (!heading) return;
+  stickyInset = stickyScrollPaddingTop(toCssPx(bar + heading), true);
+  settingsRoot.value?.style.setProperty("--settings-heading-height", `${toCssPx(heading)}px`);
+  setScrollPadding(document.activeElement);
+};
+// Controls in the sticky parts (search, section menu, Help links) are always in
+// view. With the padding on, focus or typing there would scroll the page up.
+let stickyInset = 0;
+const inStickyPart = (el: Element) => !!el.closest("[data-settings-sticky]") || stickyHeadings().some(heading => heading.contains(el));
+const setScrollPadding = (focused: EventTarget | null) => {
+  if (!scroller) return;
+  scroller.style.scrollPaddingTop = focused instanceof Element && inStickyPart(focused) ? "" : `${stickyInset}px`;
+};
+// This page has no scroll anchoring, so rows that change height above the focused control (a status or a font that
+// loads late) would push it away, also under the heading. Keep it where the user last saw it.
+// `offset` is its place in the scrolled content, so a normal scroll does not change it.
+let heldFocus: { el: Element; offset: number } | null = null;
+const contentOffset = (el: Element, main: HTMLElement) => toCssPx(el.getBoundingClientRect().top - main.getBoundingClientRect().top) + main.scrollTop;
+const holdFocus = () => {
+  const el = document.activeElement;
+  heldFocus = null;
+  if (!scroller || !el?.closest("[data-settings-content]") || inStickyPart(el) || !el.getClientRects().length) return;
+  heldFocus = { el, offset: contentOffset(el, scroller) };
+};
+const restoreHeldFocus = () => {
+  const held = heldFocus;
+  holdFocus();
+  // A jump keeps its own target in place (pinSection), and a control that is scrolled away stays away.
+  if (!held || !scroller || unpinSection || heldFocus?.el !== held.el) return;
+  const moved = heldFocus.offset - held.offset, seenAt = held.offset - scroller.scrollTop;
+  if (Math.abs(moved) > 1 && seenAt >= 0 && seenAt < scroller.clientHeight) scroller.scrollBy({ top: moved, behavior: "instant" });
+};
+// The browser scrolls to a control before its focus event, so choose when the old control loses focus.
+useEventListener(document, "focusout", event => setScrollPadding(event.relatedTarget));
+useEventListener(document, "focusin", event => { setScrollPadding(event.target); holdFocus(); });
 const originalDisplay = new WeakMap<HTMLElement, string>();
 const hiddenErrors = ref<HTMLElement[]>([]);
 const reviewHiddenError = async () => {
@@ -1744,11 +2334,14 @@ const refreshSearch = () => {
     if (!child.dataset.keywords) child.dataset.keywords = "";
     if (!originalDisplay.has(child)) originalDisplay.set(child, child.style.display);
     elements.set(id, child);
+    // The scope markers are not part of a setting: "sync" must not find every synced row.
+    let text = child.textContent || "";
+    for (const mark of child.querySelectorAll("[data-settings-scope]")) text = text.replace(mark.textContent || "", "");
     rows.push({
       id,
       label: child.querySelector(".setting-row-label, h4, h5")?.textContent || "",
       keywords: child.dataset.keywords,
-      context: `${extraKeywords} ${child.textContent || ""}`,
+      context: `${extraKeywords} ${text}`,
     });
     return id;
   };
@@ -1916,6 +2509,8 @@ watch(searchQuery, async (query, previous) => {
     }
     return;
   }
+  // The links to other pages come first in the results, so start there.
+  if (pointers.value.length) { main.scrollTo({ top: 0, behavior: "instant" }); return; }
   const section = best?.closest("section");
   if (!best || !section) return;
   const group = best.closest<HTMLElement>("[data-settings-group]");
@@ -1946,19 +2541,21 @@ onMounted(() => {
   if (settingsRoot.value) searchObserver.observe(settingsRoot.value, { childList: true, subtree: true });
   scroller = settingsRoot.value?.closest("main") || null;
   scroller?.addEventListener("scroll", onMainScroll, { passive: true });
-  // Section headings stick under the narrow bar. Its height follows the
-  // interface scale and text size, so measure it.
-  if (narrowBar.value && typeof ResizeObserver !== "undefined") {
-    narrowBarObserver = new ResizeObserver(() => settingsRoot.value?.style.setProperty("--settings-sticky-top", `${toCssPx(narrowBarHeight())}px`));
-    narrowBarObserver.observe(narrowBar.value);
+  if (typeof ResizeObserver !== "undefined") {
+    stickyObserver = new ResizeObserver(() => { updateStickyInsets(); restoreHeldFocus(); });
+    if (settingsRoot.value) stickyObserver.observe(settingsRoot.value);
+    if (narrowBar.value) stickyObserver.observe(narrowBar.value);
+    for (const heading of stickyHeadings()) stickyObserver.observe(heading);
   }
   scheduleSearch();
   void followSettingsHash();
 });
 onUnmounted(() => {
   searchObserver?.disconnect();
-  narrowBarObserver?.disconnect();
+  stickyObserver?.disconnect();
   scroller?.removeEventListener("scroll", onMainScroll);
+  // <main> is shared: the next page has no sticky headings.
+  if (scroller) scroller.style.scrollPaddingTop = "";
   if (scrollFrame) cancelAnimationFrame(scrollFrame);
   unpinSection?.();
 });
@@ -1970,7 +2567,7 @@ const browseUrm = async () => {
 </script>
 
 <template>
-  <div ref="settingsRoot" class="settings-page allow-text-selection mx-auto w-full p-8 max-w-7xl pb-12">
+  <div ref="settingsRoot" class="settings-page ui-page-column allow-text-selection">
     <header class="mb-8">
       <h2
         class="ui-page-heading text-3xl font-bold mb-2 tracking-tight"
@@ -1982,28 +2579,33 @@ const browseUrm = async () => {
       <p class="text-sm" style="color: var(--text-secondary)">
         Changes save automatically.
       </p>
+      <p class="settings-scope-legend" data-testid="settings-scope-legend">
+        <SettingsScopeMark scope="synced" /> goes to your other devices with <RouterLink to="/sync" class="settings-scope-link">Sync</RouterLink>.
+        <SettingsScopeMark scope="device" /> stays here.
+      </p>
     </header>
 
     <div
-      v-if="settingsLoadError"
+      v-if="loadProblem"
       class="settings-card rounded-xl p-4 mb-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"
       role="alert"
     >
       <p class="copyable-feedback text-sm" style="color: var(--danger-text)">
-        {{ settingsLoadError }}
+        {{ loadProblem }}
       </p>
       <button
         type="button"
+        ref="retryButton"
         class="ui-card-btn shrink-0"
-        :disabled="settingsLoading"
-        @click="loadSettings"
+        :aria-disabled="settingsLoading || undefined"
+        @click="retryLoad"
       >
         {{ settingsLoading ? "Retrying…" : "Retry" }}
       </button>
     </div>
 
     <div class="lg:grid lg:grid-cols-[13rem_minmax(0,1fr)] lg:gap-8 lg:items-start">
-      <aside class="hidden lg:block sticky top-4 space-y-3" aria-label="Settings navigation">
+      <aside data-settings-sticky class="hidden lg:block sticky top-4 space-y-3" aria-label="Settings navigation">
         <label class="block text-sm" for="settings-search-desktop">Search settings</label>
         <input id="settings-search-desktop" ref="desktopSearch" v-model="searchQuery" type="search" class="settings-input w-full" placeholder="Try “dark mode”" />
         <div role="status" v-show="hiddenErrors.length">
@@ -2015,8 +2617,8 @@ const browseUrm = async () => {
           <button v-for="section in shownSections" :key="section.id" :data-section-id="section.id" type="button" class="settings-nav-item text-left rounded-lg px-3 py-2 text-sm" :class="{ 'settings-nav-active': activeSection === section.id }" :aria-current="activeSection === section.id ? 'location' : undefined" @click="scrollToSection(section.id, $event.detail === 0)">{{ section.title }}</button>
         </nav>
       </aside>
-      <div data-settings-content class="min-w-0 max-w-4xl w-full">
-        <div ref="narrowBar" class="settings-narrow-bar lg:hidden flex flex-col gap-2 sm:flex-row sm:flex-wrap" role="search" aria-label="Settings search and sections">
+      <div data-settings-content class="min-w-0 w-full">
+        <div ref="narrowBar" data-settings-sticky class="settings-narrow-bar lg:hidden flex flex-col gap-2 sm:flex-row sm:flex-wrap" role="search" aria-label="Settings search and sections">
           <label class="sr-only" for="settings-search-mobile">Search settings</label>
           <input id="settings-search-mobile" ref="mobileSearch" v-model="searchQuery" type="search" class="settings-input w-full min-w-0 sm:flex-1" placeholder="Search settings" />
           <div role="status" v-show="hiddenErrors.length">
@@ -2031,10 +2633,27 @@ const browseUrm = async () => {
             </select>
           </template>
         </div>
-        <div v-if="!shownSections.length && searchQuery.trim()" class="settings-card rounded-xl p-6 mb-6 flex flex-wrap items-center justify-between gap-3">
-          <p role="status" class="text-sm">No settings match. Try another keyword.</p>
+        <div v-if="!shownSections.length && !pointers.length && searchQuery.trim()" class="settings-card rounded-xl p-6 mb-6 flex flex-wrap items-center justify-between gap-3">
+          <div role="status" class="min-w-0">
+            <p class="text-sm" style="color: var(--text-primary)">No settings match “{{ searchQuery.trim() }}”.</p>
+            <p class="text-xs mt-1" style="color: var(--text-secondary)">Try one short word, such as “proton”, “folder” or “theme”. To change one game only, open it in your library.</p>
+          </div>
           <button type="button" class="ui-card-btn" @click="clearSearch">Clear search</button>
         </div>
+        <section v-if="pointers.length" class="settings-card settings-pointers rounded-xl mb-6" aria-labelledby="settings-pointers-heading" data-testid="settings-pointers">
+          <h3 id="settings-pointers-heading" class="text-xs font-semibold px-6 pt-4 pb-1" style="color: var(--text-secondary)">On other pages</h3>
+          <ul>
+            <li v-for="pointer in pointers" :key="pointer.id">
+              <RouterLink :to="pointer.route" class="settings-pointer" :data-settings-pointer="pointer.id">
+                <span class="min-w-0">
+                  <span class="block text-sm font-medium" style="color: var(--text-primary)">{{ pointer.title }}</span>
+                  <span class="block text-xs mt-0.5" style="color: var(--text-muted)">{{ pointer.line }}</span>
+                </span>
+                <span class="settings-pointer-open">Open {{ pointer.page }}<IconChevronRight class="w-3.5 h-3.5" aria-hidden="true" /></span>
+              </RouterLink>
+            </li>
+          </ul>
+        </section>
         <fieldset :disabled="!!settingsLoadError || settingsLoading" class="settings-sections space-y-6 w-full min-w-0 border-0 p-0">
       <section v-show="sectionVisible('library')" id="library" class="settings-card rounded-xl p-6 space-y-5">
         <div class="settings-section-head">
@@ -2042,28 +2661,31 @@ const browseUrm = async () => {
             <IconLayout2 class="ui-section-icon" />
             Library
           </h3>
+          <SettingsScopeMark :scope="sectionScope('library')" />
           <SettingsHelpLink page="Getting-Started" anchor="1-set-your-folders" />
         </div>
 
         <SettingRow data-settings-row="library-downloads-static-1" data-settings-bound v-show="settingsRowVisible('library-downloads-static-1')"
           layout="stacked" label="Library folders"
           help="Choose the folders available for archive installs. New installs preselect the default."
-          :save-state="foldersSave.state.value" :save-error="foldersSave.error.value">
+          :save-state="foldersSave.state.value" :save-error="foldersSave.error.value" :save-retry="foldersSave.retry.value">
           <div class="space-y-3">
-            <div v-for="path in libraryFolders" :key="path" class="space-y-2 rounded-lg p-3" style="border: 1px solid var(--border)">
-              <div class="flex items-center gap-3">
-                <span class="font-mono text-sm break-all flex-1" :aria-label="path">{{ path }}</span>
-                <span v-if="path === libraryFolder" class="text-xs" style="color: var(--text-secondary)">Default</span>
-                <button v-else @click="libraryFolder = path; foldersSave.commit()" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">Make default</button>
-                <button @click="removeLibraryFolder(path)" :disabled="!!settingsLoadError || settingsLoading || (path === libraryFolder && libraryFolders.length > 1)" :title="path === libraryFolder && libraryFolders.length > 1 ? 'Choose another default first' : 'Remove from list'" class="ui-card-btn ui-card-btn--danger">Remove</button>
+            <div v-for="path in libraryFolders" :key="path" class="settings-list-item rounded-lg p-3" style="border: 1px solid var(--border)">
+              <div class="settings-list-name settings-list-name--path space-y-1">
+                <PathText class="block font-mono text-sm" :path="path" />
+                <div class="flex flex-wrap items-center gap-x-3 text-xs" style="color: var(--text-muted)">
+                  <PathStatus class="settings-list-status" :path="path" kind="dir" />
+                  <span>{{ folderFreeSpace(path) }}</span>
+                </div>
               </div>
-              <div class="flex gap-3 text-xs" style="color: var(--text-muted)">
-                <PathStatus :path="path" kind="dir" />
-                <span>{{ folderFreeSpace(path) }}</span>
+              <div class="settings-list-actions">
+                <span v-if="path === libraryFolder" class="text-xs" style="color: var(--text-secondary)">Default</span>
+                <button v-else @click="libraryFolder = path; foldersSave.commit()" :disabled="!!settingsLoadError || settingsLoading" :aria-label="`Make default: ${path}`" class="ui-card-btn">Make default</button>
+                <button data-remove-folder :aria-label="`Remove ${path}`" @click="removeLibraryFolder(path)" :disabled="!!settingsLoadError || settingsLoading || (path === libraryFolder && libraryFolders.length > 1)" :title="path === libraryFolder && libraryFolders.length > 1 ? 'Choose another default first' : 'Remove from list'" class="ui-card-btn ui-card-btn--danger">Remove</button>
               </div>
             </div>
             <p v-if="libraryFolders.length > 1" class="text-xs" style="color: var(--text-muted)">Choose another default before removing the default folder.</p>
-            <button @click="browseLibraryFolder" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">
+            <button id="settings-add-folder" @click="browseLibraryFolder" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">
               <IconFolderOpen class="w-3.5 h-3.5" aria-hidden="true" />Add library folder
             </button>
           </div>
@@ -2071,7 +2693,7 @@ const browseUrm = async () => {
 
         <SettingRow data-settings-row="library-downloads-static-2" data-settings-bound v-show="settingsRowVisible('library-downloads-static-2')"
           layout="stacked" label="Folder pattern" control-id="settings-folder-pattern"
-          :save-state="patternSave.state.value" :save-error="patternSave.error.value">
+          :save-state="patternSave.state.value" :save-error="patternSave.error.value" :save-retry="patternSave.retry.value">
           <template #help>
             Tokens: <code>{creator}</code> <code>{title}</code> <code>{version}</code> <code>{engine}</code>.
             Empty parts are skipped.
@@ -2087,7 +2709,13 @@ const browseUrm = async () => {
             class="settings-input w-full font-mono"
             placeholder="{creator}/{title}/{version}"
             aria-label="Library folder pattern"
+            :aria-invalid="savedPatternError || patternSave.state.value === 'error' ? 'true' : undefined"
+            :aria-describedby="savedPatternError ? 'settings-folder-pattern-problem' : undefined"
           />
+          <p v-if="savedPatternError" id="settings-folder-pattern-problem" class="save-status-error mt-2" role="status">
+            <IconAlertCircle class="w-3.5 h-3.5 shrink-0 mt-px" aria-hidden="true" />
+            <span class="min-w-0">{{ savedPatternError }}</span>
+          </p>
           <p class="text-xs font-mono break-all mt-2" style="color: var(--text-muted)">
             Example: {{ patternExample }}
           </p>
@@ -2096,9 +2724,9 @@ const browseUrm = async () => {
         <SettingRow data-settings-row="general-static-2" data-settings-bound v-show="settingsRowVisible('general-static-2')"
           layout="stacked" label="Play statuses" control-id="settings-new-status"
           help="Add custom statuses alongside the built-in choices."
-          :save-state="statusesSave.state.value" :save-error="statusesSave.error.value">
+          :save-state="statusesSave.state.value" :save-error="statusesSave.error.value" :save-retry="statusesSave.retry.value">
           <div class="space-y-3">
-            <div class="flex gap-3">
+            <div class="settings-field-line">
               <input
                 id="settings-new-status"
                 v-model="newStatus"
@@ -2106,27 +2734,27 @@ const browseUrm = async () => {
                 :disabled="!!settingsLoadError || settingsLoading"
                 @keydown.enter.prevent="addStatus"
                 type="text"
-                class="settings-input flex-1"
-                placeholder="Custom status name"
+                class="settings-input"
+                placeholder="Replay later"
                 aria-label="Custom status name"
               />
-              <button @click="addStatus" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">Add status</button>
+              <button type="button" @click="addStatus" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">Add status</button>
             </div>
             <p v-if="statusError" role="alert" class="save-status-error">{{ statusError }}</p>
             <div
               v-for="name in customStatuses"
               :key="name"
-              class="ui-card-row flex items-center justify-between gap-3"
+              class="ui-card-row settings-list-item"
             >
-              <span class="text-sm" style="color: var(--text-primary)">{{ name }}</span>
-              <button @click="removeStatus(name)" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn ui-card-btn--danger" :aria-label="`Remove ${name}`">
+              <span class="settings-list-name text-sm" style="color: var(--text-primary)">{{ name }}</span>
+              <button @click="removeStatus(name)" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn ui-card-btn--danger" :aria-label="`Remove play status ${name}`">
                 Remove
               </button>
             </div>
           </div>
         </SettingRow>
 
-        <SettingRow id="collections" data-settings-row="general-static-3" data-settings-bound data-keywords="smart collection smart collections saved filter saved filters tabs shelves" v-show="settingsRowVisible('general-static-3')"
+        <SettingRow id="collections" data-settings-row="general-static-3" data-settings-bound data-keywords="smart collection smart collections saved filter saved filters tabs shelves new games default inbox" v-show="settingsRowVisible('general-static-3')"
           layout="stacked" label="Collections" control-id="settings-new-collection"
           help="Manual and smart collections, shown as tabs above the library. Changes apply right away.">
           <div class="space-y-4">
@@ -2136,14 +2764,14 @@ const browseUrm = async () => {
               <h4 id="settings-manual-collections-heading" class="text-xs font-semibold uppercase tracking-wider" style="color: var(--text-muted)">
                 Manual
               </h4>
-              <div class="flex gap-3">
+              <div class="settings-field-line">
                 <input
                   id="settings-new-collection"
                   v-model="newCollectionName"
                   @keydown.enter.prevent="addCollection"
                   type="text"
-                  class="settings-input flex-1"
-                  placeholder="Collection name"
+                  class="settings-input"
+                  placeholder="Short games"
                   aria-label="New collection name"
                 />
                 <button @click="addCollection" class="ui-card-btn">Add collection</button>
@@ -2158,50 +2786,67 @@ const browseUrm = async () => {
               <div
                 v-for="(name, index) in collectionList"
                 :key="`manual:${name}`"
-                class="ui-card-row flex items-center justify-between gap-3"
+                data-collection-row="manual"
+                class="ui-card-row settings-list-item"
               >
                 <form
                   v-if="renamingCollection?.kind === 'manual' && renamingCollection.name === name"
-                  class="flex items-center gap-2 min-w-0 flex-1"
+                  class="settings-field-line w-full"
                   @submit.prevent="commitCollectionRename"
                 >
                   <input
                     v-model="renameCollectionDraft"
                     type="text"
-                    class="settings-input flex-1"
+                    class="settings-input"
                     :aria-label="`Rename ${name}`"
                     @keydown.escape.prevent="cancelCollectionRename"
                   />
                   <button type="submit" class="ui-card-btn ui-card-btn--primary" title="Save the new name">Save</button>
-                  <button type="button" class="ui-card-btn" @click="cancelCollectionRename">Cancel</button>
+                  <button type="button" class="ui-card-btn" aria-label="Cancel rename" @click="cancelCollectionRename">Cancel</button>
                 </form>
                 <template v-else>
-                  <span class="text-sm truncate" style="color: var(--text-primary)">{{ name }}</span>
-                  <div class="flex items-center gap-1.5 shrink-0">
+                  <span class="settings-list-name text-sm" style="color: var(--text-primary)">{{ name }}</span>
+                  <div class="settings-list-actions">
                     <button
-                      class="ui-card-btn"
+                      class="ui-card-btn settings-icon-btn"
                       :disabled="index === 0"
                       :aria-label="`Move ${name} up`"
                       title="Move up"
+                      data-collection-move="-1"
                       @click="moveCollection(name, -1)"
                     >
                       <IconArrowUp class="w-3.5 h-3.5" aria-hidden="true" />
                     </button>
                     <button
-                      class="ui-card-btn"
+                      class="ui-card-btn settings-icon-btn"
                       :disabled="index === collectionList.length - 1"
                       :aria-label="`Move ${name} down`"
                       title="Move down"
+                      data-collection-move="1"
                       @click="moveCollection(name, 1)"
                     >
                       <IconArrowDown class="w-3.5 h-3.5" aria-hidden="true" />
                     </button>
-                    <button class="ui-card-btn" @click="startCollectionRename(name, 'manual')">Rename</button>
-                    <button class="ui-card-btn ui-card-btn--danger" :aria-label="`Remove ${name}`" @click="removeCollection(name)">
+                    <button class="ui-card-btn" data-collection-rename :aria-label="`Rename ${name}`" @click="startCollectionRename(name, 'manual')">Rename</button>
+                    <button class="ui-card-btn ui-card-btn--danger" :aria-label="`Remove collection ${name}`" data-collection-remove @click="removeCollection(name)">
                       Remove
                     </button>
                   </div>
                 </template>
+              </div>
+              <div class="space-y-1">
+                <div class="flex items-center justify-between gap-2">
+                  <label for="settings-new-game-collection" class="settings-field-label">Add new games to</label>
+                  <FieldSaveFeedback part="status" :state="newGameCollectionStatus.state.value" :error="newGameCollectionStatus.error.value" />
+                </div>
+                <select id="settings-new-game-collection" class="settings-input w-full" :value="newGameCollection"
+                  :aria-invalid="newGameCollectionStatus.error.value ? 'true' : undefined" aria-describedby="settings-new-game-collection-help"
+                  :disabled="!!settingsLoadError || settingsLoading" @change="saveNewGameCollection">
+                  <option value="">None</option>
+                  <option v-for="name in collectionList" :key="name" :value="name">{{ name }}</option>
+                </select>
+                <p id="settings-new-game-collection-help" class="text-xs" style="color: var(--text-muted)">Every game you add goes into this collection, installed or not. Use it as an inbox and take games out when they are sorted. Games from sync, a backup or another launcher keep their own collections.</p>
+                <FieldSaveFeedback part="error" :state="newGameCollectionStatus.state.value" :error="newGameCollectionStatus.error.value" :retry="newGameCollectionStatus.retry.value" subject="Add new games to" />
               </div>
             </div>
 
@@ -2219,51 +2864,55 @@ const browseUrm = async () => {
               <div
                 v-for="(preset, index) in smartCollectionList"
                 :key="`smart:${preset.name}`"
-                class="ui-card-row flex items-center justify-between gap-3"
+                data-collection-row="smart"
+                class="ui-card-row settings-list-item"
               >
                 <form
                   v-if="renamingCollection?.kind === 'smart' && renamingCollection.name === preset.name"
-                  class="flex items-center gap-2 min-w-0 flex-1"
+                  class="settings-field-line w-full"
                   @submit.prevent="commitCollectionRename"
                 >
                   <input
                     v-model="renameCollectionDraft"
                     type="text"
-                    class="settings-input flex-1"
+                    class="settings-input"
                     :aria-label="`Rename smart collection ${preset.name}`"
                     @keydown.escape.prevent="cancelCollectionRename"
                   />
                   <button type="submit" class="ui-card-btn ui-card-btn--primary" title="Save the new name">Save</button>
-                  <button type="button" class="ui-card-btn" @click="cancelCollectionRename">Cancel</button>
+                  <button type="button" class="ui-card-btn" aria-label="Cancel rename" @click="cancelCollectionRename">Cancel</button>
                 </form>
                 <template v-else>
-                  <span class="flex items-center gap-2 min-w-0 text-sm" style="color: var(--text-primary)">
-                    <IconSparkles class="w-3.5 h-3.5 shrink-0" style="color: var(--brand)" aria-hidden="true" />
-                    <span class="truncate">{{ preset.name }}</span>
+                  <span class="settings-list-name flex items-start gap-2 text-sm" style="color: var(--text-primary)">
+                    <IconSparkles class="w-3.5 h-3.5 shrink-0 mt-[0.1875rem]" style="color: var(--brand)" aria-hidden="true" />
+                    <span class="min-w-0">{{ preset.name }}</span>
                   </span>
-                  <div class="flex items-center gap-1.5 shrink-0">
+                  <div class="settings-list-actions">
                     <button
-                      class="ui-card-btn"
+                      class="ui-card-btn settings-icon-btn"
                       :disabled="index === 0"
                       :aria-label="`Move smart collection ${preset.name} up`"
                       title="Move up"
+                      data-collection-move="-1"
                       @click="moveSmartCollection(preset.name, -1)"
                     >
                       <IconArrowUp class="w-3.5 h-3.5" aria-hidden="true" />
                     </button>
                     <button
-                      class="ui-card-btn"
+                      class="ui-card-btn settings-icon-btn"
                       :disabled="index === smartCollectionList.length - 1"
                       :aria-label="`Move smart collection ${preset.name} down`"
                       title="Move down"
+                      data-collection-move="1"
                       @click="moveSmartCollection(preset.name, 1)"
                     >
                       <IconArrowDown class="w-3.5 h-3.5" aria-hidden="true" />
                     </button>
-                    <button class="ui-card-btn" @click="startCollectionRename(preset.name, 'smart')">Rename</button>
+                    <button class="ui-card-btn" data-collection-rename :aria-label="`Rename smart collection ${preset.name}`" @click="startCollectionRename(preset.name, 'smart')">Rename</button>
                     <button
                       class="ui-card-btn ui-card-btn--danger"
                       :aria-label="`Remove smart collection ${preset.name}`"
+                      data-collection-remove
                       @click="removeSmartCollection(preset.name)"
                     >
                       Remove
@@ -2278,7 +2927,7 @@ const browseUrm = async () => {
         <SettingRow data-settings-row="general-static-1" data-settings-bound v-show="settingsRowVisible('general-static-1')"
           label="Save backups to keep per game" control-id="save-backup-keep"
           help="After a new backup succeeds, wLib deletes older backups beyond this limit."
-          :save-state="keepStatus.state.value" :save-error="keepStatus.error.value">
+          :save-state="keepStatus.state.value" :save-error="keepStatus.error.value" :save-retry="keepStatus.retry.value">
           <select
             id="save-backup-keep" ref="keepSelect"
             :value="keepChoice"
@@ -2310,10 +2959,94 @@ const browseUrm = async () => {
             aria-label="Number of save backups to keep"
           />
           <button v-if="keepInvalid || (keepChoice === 'custom' && keepStatus.state.value === 'error')"
-            type="button" ref="keepCancel" class="ui-card-btn" @click="cancelKeep">Cancel</button>
+            type="button" ref="keepCancel" class="ui-card-btn" aria-label="Cancel: Save backups to keep per game" @click="cancelKeep">Cancel</button>
           <template v-if="keepInvalid" #after>
             <p id="keep-error" data-save-error role="alert" class="save-status-error">
               Enter a whole number from 1 to 99. {{ savedKeep === 'all' ? 'All backups are still kept.' : `The limit is still ${savedKeep}.` }}
+            </p>
+          </template>
+        </SettingRow>
+
+        <SettingRow
+          data-settings-row="general-backup-saves-version-switch"
+          data-settings-bound
+          data-keywords="save backup version switch automatic before launch"
+          v-show="settingsRowVisible('general-backup-saves-version-switch')"
+          label="Back up saves before a version switch"
+          control-id="backup-saves-on-version-switch"
+          help="Before launching a different version of a game than the one last played, wLib backs up the saves folder. The save backup limit applies."
+          :save-state="backupOnSwitchStatus.state.value"
+          :save-error="backupOnSwitchStatus.error.value" :save-retry="backupOnSwitchStatus.retry.value"
+        >
+          <label class="relative inline-flex items-center cursor-pointer shrink-0">
+            <input
+              id="backup-saves-on-version-switch"
+              type="checkbox"
+              role="switch"
+              :checked="backupSavesOnVersionSwitch"
+              @change="saveBackupSavesOnVersionSwitch"
+              class="sr-only peer"
+              aria-label="Back up saves before a version switch"
+            />
+            <div class="ui-toggle"></div>
+          </label>
+        </SettingRow>
+
+        <SettingRow
+          data-settings-row="general-previous-versions-keep"
+          data-settings-bound
+          data-keywords="previous versions keep limit rollback update disk space"
+          v-show="settingsRowVisible('general-previous-versions-keep')"
+          label="Previous versions to keep per game"
+          control-id="previous-versions-keep"
+          help="After keeping a previous version during an update, wLib removes the oldest kept versions beyond this limit."
+          :save-state="prevKeepStatus.state.value"
+          :save-error="prevKeepStatus.error.value" :save-retry="prevKeepStatus.retry.value"
+        >
+          <select
+            id="previous-versions-keep"
+            ref="prevKeepSelect"
+            :value="prevKeepChoice"
+            :disabled="savingPrevKeep"
+            @change="onPrevKeepChoice"
+            class="settings-input"
+          >
+            <option value="all">Keep all</option>
+            <option v-for="count in PREV_VERSIONS_PRESETS" :key="count" :value="String(count)">
+              {{ count }}
+            </option>
+            <option value="custom">Custom…</option>
+          </select>
+          <input
+            v-if="prevKeepChoice === 'custom'"
+            ref="prevKeepInput"
+            v-model="prevKeepCustom"
+            type="text"
+            inputmode="numeric"
+            placeholder="1–99"
+            :disabled="savingPrevKeep"
+            :aria-invalid="prevKeepInvalid"
+            :aria-describedby="prevKeepInvalid ? 'prev-keep-error' : undefined"
+            @input="prevKeepInvalid = false; prevKeepStatus.clear()"
+            @blur="onPrevKeepCustom"
+            @keydown.enter.prevent="onPrevKeepCustom"
+            @keydown.esc.stop.prevent="cancelPrevKeep"
+            class="settings-input w-20"
+            aria-label="Number of previous versions to keep"
+          />
+          <button
+            v-if="prevKeepInvalid || (prevKeepChoice === 'custom' && prevKeepStatus.state.value === 'error')"
+            type="button"
+            ref="prevKeepCancel"
+            class="ui-card-btn"
+            aria-label="Cancel: Previous versions to keep per game"
+            @click="cancelPrevKeep"
+          >
+            Cancel
+          </button>
+          <template v-if="prevKeepInvalid" #after>
+            <p id="prev-keep-error" data-save-error role="alert" class="save-status-error">
+              Enter a whole number from 1 to 99. {{ savedPrevKeep === 'all' ? 'All previous versions are still kept.' : `The limit is still ${savedPrevKeep}.` }}
             </p>
           </template>
         </SettingRow>
@@ -2324,8 +3057,8 @@ const browseUrm = async () => {
           data-keywords="storage recount disk size install update move battery"
           v-show="settingsRowVisible('library-downloads-storage-recount')"
           label="Count a game's size again after install, update or move" control-id="settings-storage-recount"
-          help="Recounts only that game in the background at low priority when a storage report exists. Skipped on battery power and stored on this device only."
-          :save-state="storageRecountSave.state.value" :save-error="storageRecountSave.error.value"
+          help="Recounts only that game in the background at low priority when a storage report exists. Skipped on battery power."
+          :save-state="storageRecountSave.state.value" :save-error="storageRecountSave.error.value" :save-retry="storageRecountSave.retry.value"
         >
           <label class="relative inline-flex items-center cursor-pointer shrink-0">
             <input
@@ -2349,14 +3082,15 @@ const browseUrm = async () => {
             <IconDownload class="ui-section-icon" />
             Downloads
           </h3>
+          <SettingsScopeMark :scope="sectionScope('downloads')" />
           <SettingsHelpLink page="Updates-and-Downloads" />
         </div>
 
         <SettingRow data-settings-row="library-downloads-static-3" data-settings-bound v-show="settingsRowVisible('library-downloads-static-3')"
           layout="stacked" label="Browser downloads folder" control-id="settings-downloads-folder"
           help="wLib looks here for archives matching games with pending updates."
-          :save-state="downloadsSave.state.value" :save-error="downloadsSave.error.value">
-          <div class="flex gap-3">
+          :save-state="downloadsSave.state.value" :save-error="downloadsSave.error.value" :save-retry="downloadsSave.retry.value">
+          <div class="settings-field-line">
             <input
               id="settings-downloads-folder"
               v-model="downloadsFolder"
@@ -2365,11 +3099,11 @@ const browseUrm = async () => {
               :disabled="!!settingsLoadError || settingsLoading"
               data-settings-field="downloadsFolder"
               type="text"
-              class="settings-input flex-1 font-mono"
+              class="settings-input font-mono"
               placeholder="~/Downloads"
               aria-label="Browser downloads folder"
             />
-            <button @click="browseDownloadsFolder" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">
+            <button @click="browseDownloadsFolder" aria-label="Browse for the browser downloads folder" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">
               <IconFolderOpen class="w-3.5 h-3.5" aria-hidden="true" />Browse
             </button>
           </div>
@@ -2378,9 +3112,9 @@ const browseUrm = async () => {
 
         <SettingRow id="in-app-download-folder" data-settings-row="in-app-download-folder" data-keywords="drive location torrent rpdl staging space" data-settings-bound v-show="settingsRowVisible('in-app-download-folder')"
           layout="stacked" label="In-app download folder" control-id="settings-in-app-download-folder"
-          help="New in-app downloads and torrents go to a 'wLib downloads' folder here. Downloads that already exist stay where they are."
-          :save-state="inAppDownloadsSave.state.value" :save-error="inAppDownloadsSave.error.value">
-          <div class="flex gap-3">
+          help="New in-app downloads and torrents go to a 'wLib downloads' folder here. Leave empty to use the wLib data folder. Downloads that already exist stay where they are."
+          :save-state="inAppDownloadsSave.state.value" :save-error="inAppDownloadsSave.error.value" :save-retry="inAppDownloadsSave.retry.value">
+          <div class="settings-field-line">
             <input
               id="settings-in-app-download-folder"
               v-model="inAppDownloadFolder"
@@ -2389,11 +3123,11 @@ const browseUrm = async () => {
               :disabled="!!settingsLoadError || settingsLoading"
               data-settings-field="inAppDownloadFolder"
               type="text"
-              class="settings-input flex-1 font-mono"
-              placeholder="wLib data folder"
+              class="settings-input font-mono"
+              placeholder="Auto"
               aria-label="In-app download folder"
             />
-            <button @click="browseInAppDownloadFolder" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">
+            <button @click="browseInAppDownloadFolder" aria-label="Browse for the in-app download folder" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">
               <IconFolderOpen class="w-3.5 h-3.5" aria-hidden="true" />Browse
             </button>
           </div>
@@ -2403,7 +3137,7 @@ const browseUrm = async () => {
         <SettingRow data-settings-row="library-downloads-static-4" data-settings-bound v-show="settingsRowVisible('library-downloads-static-4')"
           label="Detect downloaded updates" control-id="settings-detect-downloads"
           help="Offer to install matching archives when the app starts, after update checks, and when the window regains focus."
-          :save-state="detectionSave.state.value" :save-error="detectionSave.error.value">
+          :save-state="detectionSave.state.value" :save-error="detectionSave.error.value" :save-retry="detectionSave.retry.value">
           <label class="relative inline-flex items-center cursor-pointer shrink-0">
             <input
               id="settings-detect-downloads"
@@ -2421,57 +3155,59 @@ const browseUrm = async () => {
 
         <SettingRow data-settings-row="library-downloads-queue" data-keywords="download queue speed limit bandwidth slots same time pause playing game battery" data-settings-bound v-show="settingsRowVisible('library-downloads-queue')" data-testid="settings-download-queue"
           layout="stacked" label="In-app downloads"
-          help="For file hosts and torrents together. The Downloads page shows the same settings. This device only.">
+          help="For file hosts and torrents together. The Downloads page shows the same settings.">
           <div class="space-y-3">
             <div class="grid gap-3 sm:grid-cols-2">
               <div class="space-y-1">
                 <div class="flex items-center justify-between gap-2">
                   <label for="settings-download-limit" class="settings-field-label">Speed limit (KiB/s, 0 for no limit)</label>
-                  <FieldSaveFeedback v-if="limitSave.state.value !== 'error'" :state="limitSave.state.value" :error="limitSave.error.value" />
+                  <FieldSaveFeedback part="status" :state="limitSave.state.value" :error="limitSave.error.value" />
                 </div>
-                <input id="settings-download-limit" v-model.number="downloadLimitKib" type="number" min="0" step="64" class="settings-input w-full" aria-describedby="settings-download-limit-mb" :disabled="!!settingsLoadError || settingsLoading" @change="downloadLimitKib = clampLimitKib(downloadLimitKib); limitSave.commit()" />
-                <p id="settings-download-limit-mb" class="text-xs" style="color: var(--text-muted)" data-testid="settings-download-limit-mb">{{ limitInMegabytes(downloadLimitKib) }}. 1024 KiB/s is 1 MB/s.</p>
-                <FieldSaveFeedback v-if="limitSave.state.value === 'error'" :state="limitSave.state.value" :error="limitSave.error.value" />
+                <input id="settings-download-limit" :aria-invalid="limitSave.error.value ? 'true' : undefined" v-model.number="downloadLimitKib" type="number" min="0" step="64" class="settings-input w-full" aria-describedby="settings-download-limit-size" :disabled="!!settingsLoadError || settingsLoading" @change="downloadLimitKib = clampLimitKib(downloadLimitKib); limitSave.commit()" />
+                <p id="settings-download-limit-size" class="text-xs" style="color: var(--text-muted)" data-testid="settings-download-limit-size">{{ limitInMebibytes(downloadLimitKib) }}. 1024 KiB/s is 1 MiB/s.</p>
+                <FieldSaveFeedback part="error" :state="limitSave.state.value" :error="limitSave.error.value" :retry="limitSave.retry.value" subject="Speed limit" />
               </div>
               <div class="space-y-1">
                 <div class="flex items-center justify-between gap-2">
                   <label for="settings-download-slots" class="settings-field-label">Downloads at the same time</label>
-                  <FieldSaveFeedback v-if="slotsSave.state.value !== 'error'" :state="slotsSave.state.value" :error="slotsSave.error.value" />
+                  <FieldSaveFeedback part="status" :state="slotsSave.state.value" :error="slotsSave.error.value" />
                 </div>
-                <select id="settings-download-slots" v-model.number="downloadMaxActive" class="settings-input w-full" :disabled="!!settingsLoadError || settingsLoading" @change="slotsSave.commit()">
+                <select id="settings-download-slots" :aria-invalid="slotsSave.error.value ? 'true' : undefined" v-model.number="downloadMaxActive" class="settings-input w-full" :disabled="!!settingsLoadError || settingsLoading" @change="slotsSave.commit()">
                   <option v-for="count in MAX_ACTIVE_DOWNLOADS" :key="count" :value="count">{{ count }}</option>
                 </select>
-                <FieldSaveFeedback v-if="slotsSave.state.value === 'error'" :state="slotsSave.state.value" :error="slotsSave.error.value" />
+                <FieldSaveFeedback part="error" :state="slotsSave.state.value" :error="slotsSave.error.value" :retry="slotsSave.retry.value" subject="Downloads at the same time" />
               </div>
             </div>
             <div class="space-y-1">
-              <label class="flex items-center justify-between gap-3 cursor-pointer">
+              <label class="settings-switch-line">
                 <span class="text-sm" style="color: var(--text-primary)">Pause downloads while a game runs</span>
                 <span class="flex items-center gap-3">
-                  <FieldSaveFeedback v-if="playingSave.state.value !== 'error'" class="save-status-slot" :state="playingSave.state.value" :error="playingSave.error.value" />
+                  <FieldSaveFeedback part="status" class="save-status-slot" :state="playingSave.state.value" :error="playingSave.error.value" />
                   <span class="relative inline-flex">
-                    <input v-model="downloadPauseWhilePlaying" type="checkbox" role="switch" class="sr-only peer" aria-label="Pause downloads while a game runs" :disabled="!!settingsLoadError || settingsLoading" @change="playingSave.commit()" />
+                    <input v-model="downloadPauseWhilePlaying" type="checkbox" role="switch" class="sr-only peer" aria-label="Pause downloads while a game runs" :aria-invalid="playingSave.error.value ? 'true' : undefined" :disabled="!!settingsLoadError || settingsLoading" @change="playingSave.commit()" />
                     <span class="ui-toggle"></span>
                   </span>
                 </span>
               </label>
-              <FieldSaveFeedback v-if="playingSave.state.value === 'error'" :state="playingSave.state.value" :error="playingSave.error.value" />
+              <FieldSaveFeedback part="error" :state="playingSave.state.value" :error="playingSave.error.value" :retry="playingSave.retry.value" subject="Pause downloads while a game runs" />
             </div>
             <div class="space-y-1">
-              <label class="flex items-center justify-between gap-3 cursor-pointer">
+              <label class="settings-switch-line">
                 <span class="text-sm" style="color: var(--text-primary)">Pause downloads on battery power</span>
                 <span class="flex items-center gap-3">
-                  <FieldSaveFeedback v-if="batterySave.state.value !== 'error'" class="save-status-slot" :state="batterySave.state.value" :error="batterySave.error.value" />
+                  <FieldSaveFeedback part="status" class="save-status-slot" :state="batterySave.state.value" :error="batterySave.error.value" />
                   <span class="relative inline-flex">
-                    <input v-model="downloadPauseOnBattery" type="checkbox" role="switch" class="sr-only peer" aria-label="Pause downloads on battery power" :disabled="!!settingsLoadError || settingsLoading" @change="batterySave.commit()" />
+                    <input v-model="downloadPauseOnBattery" type="checkbox" role="switch" class="sr-only peer" aria-label="Pause downloads on battery power" :aria-invalid="batterySave.error.value ? 'true' : undefined" :disabled="!!settingsLoadError || settingsLoading" @change="batterySave.commit()" />
                     <span class="ui-toggle"></span>
                   </span>
                 </span>
               </label>
-              <FieldSaveFeedback v-if="batterySave.state.value === 'error'" :state="batterySave.state.value" :error="batterySave.error.value" />
+              <FieldSaveFeedback part="error" :state="batterySave.state.value" :error="batterySave.error.value" :retry="batterySave.retry.value" subject="Pause downloads on battery power" />
             </div>
           </div>
         </SettingRow>
+
+        <DownloadSourceSettings />
 
         <FileHostAccounts />
 
@@ -2486,64 +3222,44 @@ const browseUrm = async () => {
             <IconPlayerPlay class="ui-section-icon" />
             Running games
           </h3>
+          <SettingsScopeMark :scope="sectionScope('running-games')" />
           <SettingsHelpLink page="Launching-Games" />
         </div>
 
-        <RunningGamesReadiness v-if="supportsLinuxRuntimes" data-settings-row="running-games-readiness" data-settings-bound
-          data-keywords="setup ready required optional status what do i need umu wine proton"
+        <RunningGamesReadiness v-if="supportsLinuxRuntimes || launchBlocked" data-settings-row="running-games-readiness" data-settings-bound
+          data-keywords="setup ready blocked required optional status what do i need umu wine proton"
           v-show="settingsRowVisible('running-games-readiness')"
-          :windows="windowsSetup" :optional="optionalTools" @go="goToSetup" />
+          :blocked="launchBlocked" :windows="supportsLinuxRuntimes ? windowsSetup : null" :optional="supportsLinuxRuntimes ? optionalTools : null" @go="goToSetup" />
 
-        <SettingsGroup id="wine-proton" title="Wine and Proton" :summary="runnerSummary" v-if="supportsLinuxRuntimes" data-keywords="wine proton prefix runner">
+        <SettingsGroup id="wine-proton" title="Wine and Proton" :summary="runnerSummary" :attention="windowsSetup.action?.target === 'wine-proton'" v-if="supportsLinuxRuntimes" data-keywords="wine proton prefix runner">
           <template #description>Windows games run in Wine or Proton. Wine works on its own. Proton also needs the umu setup below.</template>
           <template #actions><SettingsHelpLink page="Launching-Games" anchor="wine-and-proton-linux" /></template>
-          <SettingRow data-settings-row="wine-proton-static-2" data-settings-bound v-show="settingsRowVisible('wine-proton-static-2')" v-if="supportsLinuxRuntimes"
-            layout="stacked" label="Proton / Wine executable path" control-id="settings-proton-path" help-id="settings-proton-help"
-            help="Leave empty for system Wine, or UMU-Proton if Wine is unavailable. GE-Proton (latest) may check for updates when launching."
-            :save-state="protonSave.state.value" :save-error="protonSave.error.value">
-            <template #actions>
-              <button
-                type="button"
-                @click="downloadProton"
-                :disabled="downloadingProton"
-                class="ui-card-btn ui-card-btn--link"
-              >
+          <RunnerSetting ref="runnerSetting" data-settings-row="wine-proton-static-2" data-settings-bound
+            data-keywords="wine path proton path executable program custom ge-proton umu-proton download"
+            v-show="settingsRowVisible('wine-proton-static-2')"
+            :value="protonPath" :runners="runnersLoaded ? availableRunners : null" :disabled="!!settingsLoadError || settingsLoading"
+            :save-state="protonSave.state.value" :save-error="protonSave.error.value" :save-retry="protonSave.retry.value"
+            @change="chooseRunner">
+            <div class="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
+              <button ref="protonButton" type="button" @click="downloadProton" :disabled="downloadingProton" class="ui-card-btn shrink-0">
                 <IconLoader2 v-if="downloadingProton" class="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
                 <IconDownloadFilled v-else class="w-3.5 h-3.5" aria-hidden="true" />
-                {{ downloadingProton ? "Downloading GE-Proton…" : "Auto download latest GE-Proton" }}
+                {{ downloadingProton ? "Downloading GE-Proton…" : "Download GE-Proton and set as default" }}
               </button>
-            </template>
-            <div class="flex gap-3">
-              <input
-                id="settings-proton-path"
-                v-model="protonPath"
-                @blur="protonSave.commit()"
-                @keydown.enter.prevent="protonSave.commit()"
-                :disabled="!!settingsLoadError || settingsLoading"
-                data-settings-field="protonPath"
-                list="runner-paths"
-                aria-describedby="settings-proton-help"
-                type="text"
-                placeholder="/usr/bin/wine or /path/to/GE-Proton/proton"
-                class="settings-input flex-1"
-              />
-              <datalist id="runner-paths">
-                <option v-for="runner in availableRunners" :key="runner.path" :value="runner.path">{{ runner.name }}</option>
-              </datalist>
-              <button @click="browseProton" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">
-                <IconFolderOpen class="w-3.5 h-3.5" aria-hidden="true" />
-                Browse
-              </button>
+              <button v-if="protonDownload" type="button" class="ui-card-btn shrink-0" aria-label="Cancel: GE-Proton download" :aria-disabled="canCancelProton ? undefined : 'true'" @click="cancelProton">Cancel</button>
+              <p v-if="!protonDownload" class="text-xs flex-1 basis-56" style="color: var(--text-muted)">
+                Gets the newest build from GitHub, checks it and uses it as the default runner.
+              </p>
             </div>
-            <PathStatus :path="protonPath" kind="runner" />
             <div v-if="protonDownload" class="mt-3 space-y-1.5" role="status">
               <div class="flex justify-between gap-3 text-xs" style="color: var(--text-secondary)">
-                <span>{{ protonDownload.stage }}… It keeps downloading if you leave this page.</span>
+                <span v-if="protonDownload.cancelling">Cancelling…</span>
+                <span v-else>{{ protonDownload.stage }}… It keeps downloading if you leave this page.</span>
                 <span v-if="protonDownload.total" class="font-mono">
-                  {{ formatMegabytes(protonDownload.done) }} / {{ formatMegabytes(protonDownload.total) }}
+                  {{ formatSize(protonDownload.done) }} / {{ formatSize(protonDownload.total) }}
                 </span>
                 <span v-else-if="protonDownload.done" class="font-mono">
-                  {{ formatMegabytes(protonDownload.done) }}
+                  {{ formatSize(protonDownload.done) }}
                 </span>
               </div>
               <div class="w-full rounded-full h-1.5 overflow-hidden" style="background: var(--bg-raised)">
@@ -2559,16 +3275,17 @@ const browseUrm = async () => {
                 ></div>
               </div>
             </div>
+            <p v-if="protonNote" class="text-xs mt-2" style="color: var(--text-secondary)" role="status">{{ protonNote }}</p>
             <p v-if="protonError" class="copyable-feedback save-status-error mt-2" role="alert">
               {{ protonError }}
             </p>
-          </SettingRow>
+          </RunnerSetting>
 
           <SettingRow data-settings-row="wine-proton-static-3" data-settings-bound v-show="settingsRowVisible('wine-proton-static-3')" v-if="supportsLinuxRuntimes"
-            layout="stacked" label="Default Wine prefix path (WINEPREFIX)" control-id="settings-prefix-path" help-id="settings-prefix-help"
-            help="A Wine prefix is a folder that acts like a small Windows PC: its own C: drive, fonts and game saves. Games share this one unless a game sets its own. Leave empty and wLib manages it."
-            :save-state="prefixSave.state.value" :save-error="prefixSave.error.value">
-            <div class="flex gap-3">
+            layout="stacked" label="Default Wine prefix path (WINEPREFIX)" control-id="settings-prefix-path"
+            :help="`A Wine prefix is a folder that acts like a small Windows PC: its own C: drive, fonts and game saves. Games share this one unless a game sets its own. Leave empty to let wLib manage it${!prefixPath.trim() && installPrefix ? ` in ${installPrefix}` : ''}.`"
+            :save-state="prefixSave.state.value" :save-error="prefixSave.error.value" :save-retry="prefixSave.retry.value">
+            <div class="settings-field-line">
               <input
                 id="settings-prefix-path"
                 v-model="prefixPath"
@@ -2576,12 +3293,11 @@ const browseUrm = async () => {
                 @keydown.enter.prevent="prefixSave.commit()"
                 :disabled="!!settingsLoadError || settingsLoading"
                 data-settings-field="prefixPath"
-                aria-describedby="settings-prefix-help"
                 type="text"
-                placeholder="Auto-managed (~/.local/share/wLib/prefix) if left empty"
-                class="settings-input flex-1"
+                placeholder="Auto"
+                class="settings-input"
               />
-              <button @click="browsePrefix" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">
+              <button @click="browsePrefix" aria-label="Browse for the default Wine prefix" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">
                 <IconFolderOpen class="w-3.5 h-3.5" aria-hidden="true" />
                 Browse
               </button>
@@ -2607,29 +3323,28 @@ const browseUrm = async () => {
           <template v-if="supportsLinuxRuntimes" #description>All optional. Winetricks, RTP and Cheat Engine install into the default Wine prefix set under Wine and Proton.</template>
           <template #actions><SettingsHelpLink page="Launching-Games" anchor="runtime-installers" /></template>
           <SettingRow data-settings-row="wine-proton-static-5" data-keywords="rpg maker rpgm" data-settings-bound v-show="settingsRowVisible('wine-proton-static-5')" v-if="platformCapabilities.rpgmaker_linux"
-            layout="stacked" label="RPGMaker Linux Runner" label-id="settings-rpgm-label" help-id="settings-rpgm-help"
-            help="Optional. Runs RPG Maker XP, VX, VX Ace, MV and MZ games natively on Linux, often better than Wine. When installed, Auto detect uses it unless a game sets its own Wine or Proton options."
-            :save-state="runnerSave.state.value" :save-error="runnerSave.error.value">
+            layout="stacked" label="RPG Maker Linux runner" control-id="settings-rpgm-path"
+            help="Optional. Runs RPG Maker XP, VX, VX Ace, MV and MZ games natively on Linux, often better than Wine. When installed, Auto detect uses it unless a game sets its own Wine or Proton options. Leave the path empty to find it automatically."
+            :save-state="runnerSave.state.value" :save-error="runnerSave.error.value" :save-retry="runnerSave.retry.value">
             <template #actions>
               <button type="button" @click="openRpgmakerLinuxRepo" class="ui-card-btn shrink-0">
                 <IconExternalLink class="w-3.5 h-3.5" aria-hidden="true" />Open GitHub
               </button>
             </template>
             <div class="flex flex-col gap-3">
-              <div class="flex gap-3">
+              <div class="settings-field-line">
                 <input
+                  id="settings-rpgm-path"
                   v-model="rpgmakerLinuxRunnerPath"
-                @blur="runnerSave.commit()"
-                @keydown.enter.prevent="runnerSave.commit()"
-                :disabled="!!settingsLoadError || settingsLoading"
-                data-settings-field="rpgmakerLinuxRunnerPath"
-                  aria-labelledby="settings-rpgm-label"
-                  aria-describedby="settings-rpgm-help"
+                  @blur="runnerSave.commit()"
+                  @keydown.enter.prevent="runnerSave.commit()"
+                  :disabled="!!settingsLoadError || settingsLoading"
+                  data-settings-field="rpgmakerLinuxRunnerPath"
                   type="text"
-                  placeholder="Auto-detect or choose /path/to/rpgmaker-linux"
-                  class="settings-input flex-1"
+                  placeholder="Auto"
+                  class="settings-input"
                 />
-                <button @click="browseRpgmakerLinuxRunner" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">
+                <button @click="browseRpgmakerLinuxRunner" aria-label="Browse for the RPG Maker Linux runner" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">
                   <IconFolderOpen class="w-3.5 h-3.5" aria-hidden="true" />
                   Browse
                 </button>
@@ -2770,7 +3485,7 @@ const browseUrm = async () => {
                   </span>
                   <div class="min-w-0">
                     <h5 class="text-sm font-medium" style="color: var(--text-primary)">
-                      RPGMaker / Unity fix (Winetricks)
+                      RPG Maker and Unity fix (Winetricks)
                     </h5>
                     <p
                       v-if="!dllsInstalled && !installingDeps"
@@ -2780,7 +3495,9 @@ const browseUrm = async () => {
                       Adds Windows fonts, video parts and runtimes that many RPG Maker and
                       Unity games need. Fixes black screens in videos. Takes 30 minutes or more.
                     </p>
-                    <p v-if="installingDeps" class="text-xs mt-1" style="color: var(--text-secondary)" role="status">
+                    <p v-if="depsNote" class="text-xs mt-1 [overflow-wrap:anywhere]" style="color: var(--text-secondary)" role="status">{{ depsNote }}</p>
+                    <p v-if="installingDeps && depsProgress.cancelling" class="text-xs mt-1" style="color: var(--text-secondary)" role="status">Cancelling…</p>
+                    <p v-else-if="installingDeps" class="text-xs mt-1" style="color: var(--text-secondary)" role="status">
                       Installing <span class="font-mono">{{ depsProgress.current }}</span> ({{ depsProgress.done }}/{{
                         depsProgress.total
                       }})… This can take 30 minutes or more. It keeps running if you leave this page.
@@ -2797,14 +3514,19 @@ const browseUrm = async () => {
                     </p>
                   </div>
                 </div>
+                <div class="flex flex-wrap gap-2 shrink-0">
                 <button
+                  ref="depsButton"
                   @click="installDeps"
+                  :aria-label="dllsInstalled ? 'Installed: RPG Maker and Unity fix' : installingDeps ? 'Installing… RPG Maker and Unity fix' : depsAgain ? 'Install again: RPG Maker and Unity fix' : undefined"
                   :disabled="installingDeps || dllsInstalled"
                   class="ui-card-btn shrink-0"
                 >
                   <IconLoader2 v-if="installingDeps" class="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                  {{ dllsInstalled ? "Installed" : installingDeps ? "Installing…" : "Install DLLs" }}
+                  {{ dllsInstalled ? "Installed" : installingDeps ? "Installing…" : depsAgain ? "Install again" : "Install DLLs" }}
                 </button>
+                <button v-if="depsProgress.running" type="button" class="ui-card-btn shrink-0" aria-label="Cancel: RPG Maker and Unity fix" :aria-disabled="depsProgress.cancelling ? 'true' : undefined" @click="cancelInstall('deps')">Cancel</button>
+                </div>
               </div>
               <div v-if="installingDeps && depsProgress.total > 0" class="mt-3 ml-11">
                 <div class="w-full rounded-full h-1.5 overflow-hidden" style="background: var(--bg-surface)">
@@ -2828,7 +3550,7 @@ const browseUrm = async () => {
                   </span>
                   <div class="min-w-0">
                     <h5 class="text-sm font-medium" style="color: var(--text-primary)">
-                      RPGMaker RTP (VX Ace, VX, XP, 2003)
+                      RPG Maker RTP (VX Ace, VX, XP, 2003)
                     </h5>
                     <p
                       v-if="!rtpsInstalled && !installingRtps"
@@ -2836,9 +3558,12 @@ const browseUrm = async () => {
                       style="color: var(--text-muted)"
                     >
                       The RTP (Run Time Package) has the shared graphics, sounds and fonts
-                      that older RPG Maker games expect. Downloads and checks the official packages.
+                      that older RPG Maker games expect. Downloads the official packages, checks them and
+                      installs them in the default Wine prefix.
                     </p>
-                    <p v-if="installingRtps" class="text-xs mt-1" style="color: var(--text-secondary)" role="status">
+                    <p v-if="rtpNote" class="text-xs mt-1 [overflow-wrap:anywhere]" style="color: var(--text-secondary)" role="status">{{ rtpNote }}</p>
+                    <p v-if="installingRtps && rtpProgress.cancelling" class="text-xs mt-1" style="color: var(--text-secondary)" role="status">Cancelling…</p>
+                    <p v-else-if="installingRtps" class="text-xs mt-1" style="color: var(--text-secondary)" role="status">
                       Installing <span class="font-mono">{{ rtpProgress.current }}</span> ({{ rtpProgress.done }}/{{
                         rtpProgress.total
                       }})… It keeps running if you leave this page.
@@ -2848,14 +3573,19 @@ const browseUrm = async () => {
                     </p>
                   </div>
                 </div>
+                <div class="flex flex-wrap gap-2 shrink-0">
                 <button
+                  ref="rtpButton"
                   @click="installRtps"
+                  :aria-label="rtpsInstalled ? 'Installed: RPG Maker RTP' : installingRtps ? 'Installing… RPG Maker RTP' : rtpAgain ? 'Install again: RPG Maker RTP' : undefined"
                   :disabled="installingRtps || rtpsInstalled"
                   class="ui-card-btn shrink-0"
                 >
                   <IconLoader2 v-if="installingRtps" class="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                  {{ rtpsInstalled ? "Installed" : installingRtps ? "Installing…" : "Install RTPs" }}
+                  {{ rtpsInstalled ? "Installed" : installingRtps ? "Installing…" : rtpAgain ? "Install again" : "Install RTPs" }}
                 </button>
+                <button v-if="rtpProgress.running" type="button" class="ui-card-btn shrink-0" aria-label="Cancel: RPG Maker RTP" :aria-disabled="rtpProgress.cancelling ? 'true' : undefined" @click="cancelInstall('rtps')">Cancel</button>
+                </div>
               </div>
               <div v-if="installingRtps && rtpProgress.total > 0" class="mt-3 ml-11">
                 <div class="w-full rounded-full h-1.5 overflow-hidden" style="background: var(--bg-surface)">
@@ -2890,6 +3620,7 @@ const browseUrm = async () => {
                 </div>
                 <button
                   @click="downloadCe"
+                  :aria-label="ceInstalled ? 'Installed: Cheat Engine' : installingCe ? 'Downloading… Cheat Engine' : undefined"
                   :disabled="installingCe || ceInstalled"
                   class="ui-card-btn shrink-0"
                 >
@@ -2907,15 +3638,15 @@ const browseUrm = async () => {
           </div>
 
           <SettingRow id="renpy" data-settings-row="renpy-static-0" data-keywords="renpy ren'py mod" data-settings-bound v-show="settingsRowVisible('renpy-static-0')"
-            layout="stacked" label="Universal Ren'Py Mod (URM) source file (.rpa)" control-id="urm-source" help-id="settings-urm-help"
+            layout="stacked" label="Universal Ren'Py Mod (URM) source file (.rpa)" control-id="urm-source"
             help="URM is a mod that adds cheat and editing tools to Ren'Py games. Download it from its official page on 0x52.dev, choose the .rpa file you got (a Ren'Py archive), then turn on URM in a Ren'Py game's details."
-            :save-state="urmSave.state.value" :save-error="urmSave.error.value">
+            :save-state="urmSave.state.value" :save-error="urmSave.error.value" :save-retry="urmSave.retry.value">
             <template #actions>
-              <button type="button" @click="openUrmPage" class="ui-card-btn shrink-0">
+              <button type="button" @click="openUrmPage" aria-label="Open official page: Universal Ren'Py Mod" class="ui-card-btn shrink-0">
                 <IconExternalLink class="w-3.5 h-3.5" aria-hidden="true" />Open official page
               </button>
             </template>
-            <div class="flex gap-3">
+            <div class="settings-field-line">
               <input
                 id="urm-source"
                 v-model="urmPath"
@@ -2923,12 +3654,11 @@ const browseUrm = async () => {
                 @keydown.enter.prevent="urmSave.commit()"
                 :disabled="!!settingsLoadError || settingsLoading"
                 data-settings-field="urmPath"
-                aria-describedby="settings-urm-help"
                 type="text"
-                class="settings-input flex-1"
+                class="settings-input"
                 placeholder="/path/to/0x52_URM.rpa"
               />
-              <button @click="browseUrm" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">
+              <button @click="browseUrm" aria-label="Browse for the URM source file" :disabled="!!settingsLoadError || settingsLoading" class="ui-card-btn">
                 <IconFolderOpen class="w-3.5 h-3.5" aria-hidden="true" />Browse
               </button>
             </div>
@@ -2936,15 +3666,15 @@ const browseUrm = async () => {
           </SettingRow>
         </SettingsGroup>
 
-        <SettingsGroup v-if="platformCapabilities.wayland" id="display" title="Display" :summary="DISPLAY_SERVER_OPTIONS.find(option => option.value === gameDisplayServer)?.label || 'Auto'">
+        <SettingsGroup v-if="platformCapabilities.wayland" id="display" title="Display" :summary="formSummary || DISPLAY_SERVER_OPTIONS.find(option => option.value === gameDisplayServer)?.label || 'Auto'">
           <template #actions><SettingsHelpLink page="Launching-Games" anchor="display-server-linux" /></template>
           <SettingRow data-settings-row="game-display-server" data-settings-bound data-keywords="x11 wayland xwayland display server upscaler"
             v-show="settingsRowVisible('game-display-server')"
-            label="Display server" control-id="settings-game-display-server" help-id="settings-game-display-help"
+            label="Display server" control-id="settings-game-display-server"
             help="Choose X11 for tools that require X11 windows. Wayland uses native Wayland where supported and falls back to X11. Each game can override this on its Launch tab."
-            :save-state="gameDisplayServerStatus.state.value" :save-error="gameDisplayServerStatus.error.value">
+            :save-state="gameDisplayServerStatus.state.value" :save-error="gameDisplayServerStatus.error.value" :save-retry="gameDisplayServerStatus.retry.value">
             <select id="settings-game-display-server" class="settings-input w-full sm:w-auto" :value="gameDisplayServer"
-              aria-describedby="settings-game-display-help" :disabled="gameDisplayServerStatus.state.value === 'saving'" @change="saveGameDisplayServer">
+              :disabled="gameDisplayServerStatus.state.value === 'saving'" @change="saveGameDisplayServer">
               <option v-for="option in DISPLAY_SERVER_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
             </select>
           </SettingRow>
@@ -2959,52 +3689,43 @@ const browseUrm = async () => {
               <div v-for="tool in (['gamemode', 'mangohud'] as const)" :key="tool" class="space-y-1">
                 <div class="flex items-center justify-between gap-3 text-sm">
                   <span class="min-w-0">
-                    <span class="block" :style="{ color: performanceTools[tool] ? 'var(--text-primary)' : 'var(--text-secondary)' }">{{ tool === 'gamemode' ? 'GameMode' : 'MangoHud' }} <span v-if="!performanceTools[tool]" class="text-xs" style="color: var(--text-muted)">Optional · not installed</span></span>
-                    <span class="block text-xs mt-0.5" style="color: var(--text-muted)">{{ tool === 'gamemode'
+                    <span class="block" :style="{ color: performanceTools[tool] ? 'var(--text-primary)' : 'var(--text-secondary)' }">{{ tool === 'gamemode' ? 'GameMode' : 'MangoHud' }} <span v-if="performanceToolsLoaded && !performanceTools[tool]" class="text-xs" style="color: var(--text-muted)">Optional · not installed</span></span>
+                    <span :id="`settings-${tool}-help`" class="settings-note block text-xs mt-0.5" style="color: var(--text-muted)">{{ tool === 'gamemode'
                       ? 'Asks your computer to run at full speed while a game plays.'
                       : 'Shows FPS, CPU and GPU use over the game.' }}</span>
                   </span>
                   <span class="flex items-center gap-3">
-                    <FieldSaveFeedback v-if="performanceToolStatus[tool].state.value !== 'error'" class="save-status-slot" :state="performanceToolStatus[tool].state.value" :error="performanceToolStatus[tool].error.value" />
+                    <FieldSaveFeedback part="status" class="save-status-slot" :state="performanceToolStatus[tool].state.value" :error="performanceToolStatus[tool].error.value" />
                     <label class="relative inline-flex items-center shrink-0" :class="performanceTools[tool] ? 'cursor-pointer' : 'cursor-not-allowed'">
-                      <input type="checkbox" role="switch" :aria-label="tool === 'gamemode' ? 'GameMode' : 'MangoHud'" class="sr-only peer" :checked="tool === 'gamemode' ? gamemodeEnabled : mangohudEnabled" :disabled="!performanceTools[tool]" @change="savePerformanceTool(tool, $event)" />
+                      <input :id="`settings-${tool}`" :aria-describedby="`settings-${tool}-help`" type="checkbox" role="switch" :aria-label="tool === 'gamemode' ? 'GameMode' : 'MangoHud'" :aria-invalid="performanceToolStatus[tool].error.value ? 'true' : undefined" class="sr-only peer" :checked="tool === 'gamemode' ? gamemodeEnabled : mangohudEnabled" :disabled="!performanceTools[tool]" @change="savePerformanceTool(tool, $event)" />
                       <div class="ui-toggle"></div>
                     </label>
                   </span>
                 </div>
-                <FieldSaveFeedback v-if="performanceToolStatus[tool].state.value === 'error'" :state="performanceToolStatus[tool].state.value" :error="performanceToolStatus[tool].error.value" />
+                <FieldSaveFeedback part="error" :state="performanceToolStatus[tool].state.value" :error="performanceToolStatus[tool].error.value" :retry="performanceToolStatus[tool].retry.value" :subject="tool === 'gamemode' ? 'GameMode' : 'MangoHud'" />
+                <ToolInstallHint v-if="performanceToolsLoaded && !performanceTools[tool]" :data-testid="`settings-install-${tool}`" :name="tool === 'gamemode' ? 'GameMode' : 'MangoHud'"
+                  :hint="performanceToolHints[tool]" :checking="checkingTools" :failed="toolCheckFailed" @check="checkToolsAgain(`settings-${tool}`)" />
               </div>
             </div>
           </SettingRow>
 
           <SettingRow data-settings-row="wine-proton-static-6" data-settings-bound data-keywords="gamescope scaler scaling upscale resolution fsr nis integer pixel art fullscreen" v-show="settingsRowVisible('wine-proton-static-6')" v-if="supportsLinuxRuntimes"
-            label-id="settings-gamescope-label" help-id="settings-gamescope-help"
+            label="Gamescope" control-id="settings-gamescope"
             :help="gamescope.status.value && !gamescopeInstalled
               ? 'Scales small games to your screen. Install it to see its options.'
               : 'Run games in gamescope to scale small games to your screen. Each game can override this on its Launch tab. Scaling needs Fullscreen or an output resolution.'"
-            :save-state="gamescope.saveStatus.state.value" :save-error="gamescope.saveStatus.error.value">
+            :save-state="gamescope.saveStatus.state.value" :save-error="gamescope.saveStatus.error.value" :save-retry="gamescope.saveStatus.retry.value">
             <template #label>Gamescope <span v-if="gamescope.status.value && !gamescopeInstalled" class="text-xs font-normal" style="color: var(--text-muted)">Optional · not installed</span></template>
             <label class="relative inline-flex items-center shrink-0" :class="gamescopeInstalled ? 'cursor-pointer' : 'cursor-not-allowed'">
-              <input type="checkbox" role="switch" aria-labelledby="settings-gamescope-label" aria-describedby="settings-gamescope-help" class="sr-only peer"
+              <input id="settings-gamescope" type="checkbox" role="switch" class="sr-only peer"
                 :checked="gamescope.values.gamescope_enabled" :disabled="!gamescopeInstalled"
                 @change="gamescope.save('gamescope_enabled', ($event.target as HTMLInputElement).checked)" />
               <div class="ui-toggle"></div>
             </label>
             <template v-if="gamescope.status.value" #after>
             <div class="space-y-3">
-            <div v-if="gamescope.status.value && !gamescopeInstalled" class="rounded-lg p-3 space-y-2 text-xs" style="background: var(--bg-raised); border: 1px solid var(--border); color: var(--text-secondary)">
-              <template v-if="gamescope.status.value.command">
-                <p>{{ gamescope.status.value.nixos ? "Add this to your NixOS system configuration:" : "Install gamescope with this command:" }}</p>
-                <code class="block break-all rounded px-2 py-1" style="background: var(--bg-inset); color: var(--text-primary)">{{ gamescope.status.value.command }}</code>
-              </template>
-              <p v-else>Install gamescope from your distribution's packages.</p>
-              <div class="flex flex-wrap gap-2">
-                <button v-if="gamescope.status.value.command" type="button" class="ui-card-btn" @click="gamescope.copyInstallCommand()">Copy command</button>
-                <button type="button" class="ui-card-btn" :disabled="gamescope.checking.value" @click="gamescope.loadStatus(true)">
-                  {{ gamescope.checking.value ? "Checking…" : "Check again" }}
-                </button>
-              </div>
-            </div>
+            <ToolInstallHint v-if="gamescope.status.value && !gamescopeInstalled" data-testid="settings-install-gamescope" name="gamescope"
+              :hint="gamescope.status.value" :checking="checkingTools" :failed="toolCheckFailed" @check="checkToolsAgain('settings-gamescope')" />
             <fieldset v-if="gamescopeInstalled" class="settings-fieldset grid gap-3 sm:grid-cols-2">
               <legend class="sr-only">Gamescope options</legend>
               <label class="settings-field-label text-xs space-y-1">
@@ -3023,18 +3744,19 @@ const browseUrm = async () => {
               </label>
               <label class="settings-field-label text-xs space-y-1">
                 <span class="block">Output resolution</span>
-                <input v-model="gamescope.drafts.gamescope_output_resolution" type="text" class="settings-input w-full" placeholder="Auto (for example 2560x1440)"
+                <input v-model="gamescope.drafts.gamescope_output_resolution" type="text" class="settings-input w-full" placeholder="Auto" aria-describedby="settings-gamescope-size-help"
                   :aria-invalid="!!gamescope.errors.gamescope_output_resolution"
                   @input="gamescope.checkText('gamescope_output_resolution')" @blur="gamescope.commitText('gamescope_output_resolution')" @keydown.enter.prevent="gamescope.commitText('gamescope_output_resolution')" />
                 <span v-if="gamescope.errors.gamescope_output_resolution" class="block" role="alert" style="color: var(--danger-text)">{{ gamescope.errors.gamescope_output_resolution }}</span>
               </label>
               <label class="settings-field-label text-xs space-y-1">
                 <span class="block">Game resolution</span>
-                <input v-model="gamescope.drafts.gamescope_game_resolution" type="text" class="settings-input w-full" placeholder="Auto (the game's own size when wLib finds it, else the output)"
+                <input v-model="gamescope.drafts.gamescope_game_resolution" type="text" class="settings-input w-full" placeholder="Auto" aria-describedby="settings-gamescope-size-help"
                   :aria-invalid="!!gamescope.errors.gamescope_game_resolution"
                   @input="gamescope.checkText('gamescope_game_resolution')" @blur="gamescope.commitText('gamescope_game_resolution')" @keydown.enter.prevent="gamescope.commitText('gamescope_game_resolution')" />
                 <span v-if="gamescope.errors.gamescope_game_resolution" class="block" role="alert" style="color: var(--danger-text)">{{ gamescope.errors.gamescope_game_resolution }}</span>
               </label>
+              <p id="settings-gamescope-size-help" class="text-xs sm:col-span-2" style="color: var(--text-muted)">Width x height, such as 1920x1080. With both on Auto, the output is your screen size, and the game keeps its own size when wLib finds it and it fits.</p>
               <label class="settings-field-label text-xs space-y-1">
                 <span class="block">Scaler</span>
                 <select class="settings-input w-full" :value="gamescope.values.gamescope_scaler"
@@ -3051,7 +3773,7 @@ const browseUrm = async () => {
               </label>
               <label class="settings-field-label text-xs space-y-1 sm:col-span-2">
                 <span class="block">Extra arguments</span>
-                <input v-model="gamescope.drafts.gamescope_args" type="text" class="settings-input w-full font-mono" placeholder="For example --hdr-enabled"
+                <input v-model="gamescope.drafts.gamescope_args" type="text" class="settings-input w-full font-mono" placeholder="--hdr-enabled"
                   :aria-invalid="!!gamescope.errors.gamescope_args"
                   @input="gamescope.checkText('gamescope_args')" @blur="gamescope.commitText('gamescope_args')" @keydown.enter.prevent="gamescope.commitText('gamescope_args')" />
                 <span v-if="gamescope.errors.gamescope_args" class="block" role="alert" style="color: var(--danger-text)">{{ gamescope.errors.gamescope_args }}</span>
@@ -3062,12 +3784,12 @@ const browseUrm = async () => {
           </SettingRow>
         </SettingsGroup>
 
-        <SettingsGroup id="html-games" title="HTML and Flash games" :summary="htmlBuiltinPlayer ? 'Built-in player' : 'System browser'">
+        <SettingsGroup id="html-games" title="HTML and Flash games" :summary="formSummary || (htmlBuiltinPlayer ? 'Built-in player' : 'System browser')">
           <template #actions><SettingsHelpLink page="Launching-Games" anchor="html-and-flash-games" /></template>
           <SettingRow data-settings-row="general-static-5" data-settings-bound v-show="settingsRowVisible('general-static-5')"
             label="Play HTML games in the built-in player" control-id="settings-html-player"
             help="Runs HTML and Flash (.swf) games in a wLib window, so playtime, Stop, sandboxing and No internet work. Turn off to open HTML games in your system browser. Each game can override this."
-            :save-state="htmlPlayerStatus.state.value" :save-error="htmlPlayerStatus.error.value">
+            :save-state="htmlPlayerStatus.state.value" :save-error="htmlPlayerStatus.error.value" :save-retry="htmlPlayerStatus.retry.value">
             <label class="relative inline-flex items-center cursor-pointer shrink-0">
               <input
                 id="settings-html-player"
@@ -3085,7 +3807,7 @@ const browseUrm = async () => {
 
         <SandboxSettings data-keywords="isolation bubblewrap sandboxie" @status="onSandboxStatus" />
 
-        <LaunchCommandSettings :windows="platformCapabilities.platform === 'windows'" />
+        <LaunchCommandSettings :windows="platformCapabilities.platform === 'windows'" @blocked="launchBlocked = $event" />
 
         <EasyRpgSettings :windows="platformCapabilities.platform === 'windows'" />
 
@@ -3093,23 +3815,112 @@ const browseUrm = async () => {
       </section>
 
       <section v-show="sectionVisible('sources')" id="sources" class="settings-card rounded-xl p-6 space-y-5">
-        <h3 class="ui-section-heading text-lg font-semibold" style="color: var(--text-primary)">
-          <IconDatabase class="ui-section-icon" />
-          Sources
-        </h3>
+        <div class="settings-section-head">
+          <h3 class="ui-section-heading text-lg font-semibold" style="color: var(--text-primary)">
+            <IconDatabase class="ui-section-icon" />
+            Sources
+          </h3>
+          <SettingsScopeMark :scope="sectionScope('sources')" />
+        </div>
 
         <CatalogSettings />
 
-        <SettingsGroup id="source-sites" title="Sites">
+        <SettingsGroup id="network-policy" title="Network">
+          <SettingRow
+            data-settings-row="local_only" data-settings-bound
+            data-keywords="local only offline privacy network automatic traffic catalog covers screenshots downloads seeding device"
+            v-show="settingsRowVisible('local_only')" data-testid="settings-local-only"
+            label="Local only" label-id="settings-local-only-label" control-id="settings-local-only"
+            help="Stop automatic game network requests, including catalog checks, update checks, covers, screenshots, previews, queued transfers and seeding. Cached files and local workflows stay usable. App updates and library sync keep their own controls."
+            :save-state="localOnlyStatus.state.value" :save-error="localOnlyStatus.error.value" :save-retry="localOnlyStatus.retry.value">
+            <label class="relative inline-flex items-center cursor-pointer shrink-0">
+              <input
+                id="settings-local-only"
+                type="checkbox"
+                role="switch"
+                aria-labelledby="settings-local-only-label"
+                :checked="localOnly"
+                :disabled="settingsLoading || !!settingsLoadError || localOnlySaving"
+                class="sr-only peer"
+                @change="saveLocalOnly"
+              />
+              <div class="ui-toggle"></div>
+            </label>
+          </SettingRow>
+
+          <SettingRow
+            data-settings-row="sources_override_enabled" data-settings-bound :data-settings-context="sourcesOverrideEnabled || undefined"
+            data-keywords="sources sites override device local shared synchronized restore"
+            v-show="settingsRowVisible('sources_override_enabled')" data-testid="settings-sources-override-enabled"
+            label="Use different sites on this device" label-id="settings-sources-override-enabled-label" control-id="settings-sources-override-enabled"
+            help="Use your own list here in place of the synced Sites list below. Turn it off at any time to use the synced list again. Links stay on your games."
+            :save-state="overrideToggleStatus.state.value" :save-error="overrideToggleStatus.error.value" :save-retry="overrideToggleStatus.retry.value">
+            <label class="relative inline-flex items-center cursor-pointer shrink-0">
+              <input
+                id="settings-sources-override-enabled"
+                type="checkbox"
+                role="switch"
+                aria-labelledby="settings-sources-override-enabled-label"
+                :checked="sourcesOverrideEnabled"
+                :disabled="settingsLoading || !!settingsLoadError || overrideToggleSaving"
+                class="sr-only peer"
+                @change="saveOverrideEnabled"
+              />
+              <div class="ui-toggle"></div>
+            </label>
+            <template v-if="sourcesOverrideEnabled" #after>
+              <div class="space-y-3 pt-2" data-testid="settings-device-sites-override">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <p class="text-xs" style="color: var(--text-muted)">
+                    Sync never overwrites this list.
+                  </p>
+                  <button
+                    type="button"
+                    class="ui-card-btn shrink-0"
+                    data-testid="settings-restore-shared-sites"
+                    :disabled="settingsLoading || !!settingsLoadError || overrideToggleSaving"
+                    @click="restoreSharedSites"
+                  >Use the synced list</button>
+                </div>
+              </div>
+            </template>
+          </SettingRow>
+          <template v-if="sourcesOverrideEnabled">
+            <SettingRow v-for="site in siteRows" :key="`override-${site.id}`"
+              :data-settings-row="`site-override-${site.id}`" data-settings-bound :data-keywords="`device override sources sites ${site.label} ${site.id}`"
+              v-show="settingsRowVisible(`site-override-${site.id}`)" :data-testid="`settings-site-override-${site.id}`"
+              :label="`${site.label} on this device`" :label-id="`settings-site-override-${site.id}-label`" :control-id="`settings-site-override-${site.id}`" :help="site.help"
+              :save-state="overrideSiteRowStatus(site.id).state.value" :save-error="overrideSiteRowStatus(site.id).error.value" :save-retry="overrideSiteRowStatus(site.id).retry.value">
+              <label class="relative inline-flex items-center cursor-pointer shrink-0">
+                <input
+                  :id="`settings-site-override-${site.id}`"
+                  type="checkbox"
+                  role="switch"
+                  :aria-labelledby="`settings-site-override-${site.id}-label`"
+                  :checked="!sourcesOffOverride.includes(site.id)"
+                  :disabled="settingsLoading || !!settingsLoadError || overrideSiteSaving"
+                  class="sr-only peer"
+                  @change="saveOverrideSiteOn(site.id, $event)"
+                />
+                <div class="ui-toggle"></div>
+              </label>
+            </SettingRow>
+          </template>
+        </SettingsGroup>
+
+        <SettingsGroup id="source-sites" title="Sites" :summary="sitesSummary.text" :attention="sitesSummary.attention">
           <template #actions><SettingsHelpLink page="Getting-Started" anchor="sources" /></template>
           <p class="text-xs" style="color: var(--text-muted)">
             A site that is off gives no values, versions or downloads to any game. Its links stay on your games, so turning it on again uses them at once.
           </p>
+          <p v-if="sourcesOverrideEnabled" class="text-xs font-medium" style="color: var(--warning-text)" data-testid="settings-shared-sites-masked-note">
+            This device uses its own site list, under Network above. Changes here still go to your other devices.
+          </p>
           <SettingRow v-for="site in siteRows" :key="site.id"
-            :data-settings-row="`site-${site.id}`" data-settings-bound :data-keywords="`sources sites turn off ${site.label} ${site.id}`"
+            :data-settings-row="`site-${site.id}`" data-settings-bound :data-keywords="`sources sites shared synced turn off ${site.label} ${site.id}`"
             v-show="settingsRowVisible(`site-${site.id}`)" :data-testid="`settings-site-${site.id}`"
             :label="site.label" :label-id="`settings-site-${site.id}-label`" :control-id="`settings-site-${site.id}`" :help="site.help"
-            :save-state="siteRowStatus(site.id).state.value" :save-error="siteRowStatus(site.id).error.value">
+            :save-state="siteRowStatus(site.id).state.value" :save-error="siteRowStatus(site.id).error.value" :save-retry="siteRowStatus(site.id).retry.value">
             <label class="relative inline-flex items-center cursor-pointer shrink-0">
               <input
                 :id="`settings-site-${site.id}`"
@@ -3123,6 +3934,9 @@ const browseUrm = async () => {
               />
               <div class="ui-toggle"></div>
             </label>
+            <template v-if="siteHealth[site.id]" #after>
+              <SiteHealthLine :line="siteHealth[site.id]!" :data-testid="`settings-site-health-${site.id}`" />
+            </template>
           </SettingRow>
         </SettingsGroup>
 
@@ -3132,7 +3946,7 @@ const browseUrm = async () => {
             :data-settings-row="key" data-settings-bound data-keywords="lewdcorner thread lc plus premium"
             v-show="settingsRowVisible(key)"
             :label="label" :label-id="`settings-${key}-label`" :control-id="`settings-${key}`" :help="description"
-            :save-state="lcStatus[key].state.value" :save-error="lcStatus[key].error.value">
+            :save-state="lcStatus[key].state.value" :save-error="lcStatus[key].error.value" :save-retry="lcStatus[key].retry.value">
             <label class="relative inline-flex items-center cursor-pointer shrink-0">
               <input
                 :id="`settings-${key}`"
@@ -3152,7 +3966,7 @@ const browseUrm = async () => {
             v-show="settingsRowVisible('lc_plus')" data-testid="settings-lc-plus"
             label="LC Plus" label-id="settings-lc_plus-label" control-id="settings-lc-plus-mode"
             help="Also fill in LewdCorner Plus (Premium) threads. Auto checks your LewdCorner account through the browser extension."
-            :save-state="lcPlusStatus.state.value" :save-error="lcPlusStatus.error.value">
+            :save-state="lcPlusStatus.state.value" :save-error="lcPlusStatus.error.value" :save-retry="lcPlusStatus.retry.value">
             <select
               id="settings-lc-plus-mode"
               class="settings-input shrink-0"
@@ -3176,9 +3990,10 @@ const browseUrm = async () => {
                     class="ui-card-btn shrink-0"
                     :disabled="!!lcPlusCheckDisabled || lcPlusChecking || settingsLoading || !!settingsLoadError"
                     :title="lcPlusCheckDisabled || undefined"
+                    :aria-label="lcPlusChecking ? undefined : 'Check again: LC Plus'"
                     :aria-describedby="lcPlusCheckDisabled ? 'settings-lc_plus-reason' : undefined"
                     @click="checkLcPlus"
-                  >{{ lcPlusChecking ? "Checking…" : "Check now" }}</button>
+                  >{{ lcPlusChecking ? "Checking…" : "Check again" }}</button>
                 </div>
                 <p v-if="lcPlusCheckDisabled" id="settings-lc_plus-reason" class="text-xs" style="color: var(--text-muted)">{{ lcPlusCheckDisabled }}</p>
                 <p v-if="lcPlusMessage" role="status" class="text-xs" style="color: var(--warning-text)">{{ lcPlusMessage }}</p>
@@ -3187,13 +4002,17 @@ const browseUrm = async () => {
           </SettingRow>
         </SettingsGroup>
 
+        <FieldOrderSettings />
+
+        <TrackingSettings />
+
         <SettingsGroup id="source-tags" title="Tags">
           <template #actions><SettingsHelpLink page="Getting-Started" anchor="tags" /></template>
           <SettingRow data-settings-row="source_tags_enabled" data-settings-bound data-keywords="tags genres dlsite vndb steam itch lewdcorner lc merge sources"
             v-show="settingsRowVisible('source_tags_enabled')" data-testid="settings-source-tags"
             label="Add tags from LC, DLsite, VNDB, Steam and itch.io" label-id="settings-source_tags_enabled-label" control-id="settings-source_tags_enabled"
             help="Games also get the tags of their LewdCorner thread, DLsite work, VNDB entry, Steam app and itch.io game, with F95Zone names where they match. Tags you removed stay removed. Off removes the tags that only these sites gave."
-            :save-state="sourceTagsStatus.state.value" :save-error="sourceTagsStatus.error.value">
+            :save-state="sourceTagsStatus.state.value" :save-error="sourceTagsStatus.error.value" :save-retry="sourceTagsStatus.retry.value">
             <label class="relative inline-flex items-center cursor-pointer shrink-0">
               <input
                 id="settings-source_tags_enabled"
@@ -3210,35 +4029,81 @@ const browseUrm = async () => {
           </SettingRow>
         </SettingsGroup>
 
+        <SettingsGroup id="artwork-content" title="Store artwork">
+          <template #actions><SettingsHelpLink page="Getting-Started" anchor="screenshots-and-covers" /></template>
+          <SettingRow data-settings-row="artwork_show_mature" data-settings-bound
+            data-keywords="artwork screenshots covers gallery mature adult nsfw steam vndb content images hide"
+            v-show="settingsRowVisible('artwork_show_mature')" data-testid="settings-artwork-mature"
+            label="Show mature store artwork" label-id="settings-artwork_show_mature-label" control-id="settings-artwork_show_mature"
+            help="Steam and VNDB screenshots and covers marked as mature. Off hides them, and wLib does not load them. Forum screenshots and your own links always show."
+            :save-state="artworkStatus.artwork_show_mature.state.value" :save-error="artworkStatus.artwork_show_mature.error.value" :save-retry="artworkStatus.artwork_show_mature.retry.value">
+            <label class="relative inline-flex items-center cursor-pointer shrink-0">
+              <input
+                id="settings-artwork_show_mature"
+                type="checkbox"
+                role="switch"
+                aria-labelledby="settings-artwork_show_mature-label"
+                :checked="artworkValues.artwork_show_mature"
+                :disabled="settingsLoading || !!settingsLoadError || artworkSaving.artwork_show_mature"
+                class="sr-only peer"
+                @change="saveArtworkSwitch('artwork_show_mature', $event)"
+              />
+              <div class="ui-toggle"></div>
+            </label>
+          </SettingRow>
+          <SettingRow data-settings-row="artwork_show_unclassified" data-settings-bound
+            data-keywords="artwork screenshots covers gallery unclassified unknown unrated steam vndb itch dlsite content images hide"
+            v-show="settingsRowVisible('artwork_show_unclassified')" data-testid="settings-artwork-unclassified"
+            label="Show unclassified store artwork" label-id="settings-artwork_show_unclassified-label" control-id="settings-artwork_show_unclassified"
+            help="Store screenshots and covers with no content class, such as images the catalog has no rating for. Off hides them, and wLib does not load them."
+            :save-state="artworkStatus.artwork_show_unclassified.state.value" :save-error="artworkStatus.artwork_show_unclassified.error.value" :save-retry="artworkStatus.artwork_show_unclassified.retry.value">
+            <label class="relative inline-flex items-center cursor-pointer shrink-0">
+              <input
+                id="settings-artwork_show_unclassified"
+                type="checkbox"
+                role="switch"
+                aria-labelledby="settings-artwork_show_unclassified-label"
+                :checked="artworkValues.artwork_show_unclassified"
+                :disabled="settingsLoading || !!settingsLoadError || artworkSaving.artwork_show_unclassified"
+                class="sr-only peer"
+                @change="saveArtworkSwitch('artwork_show_unclassified', $event)"
+              />
+              <div class="ui-toggle"></div>
+            </label>
+          </SettingRow>
+        </SettingsGroup>
+
       </section>
 
       <!-- Appearance -->
       <section v-show="sectionVisible('appearance')" id="appearance" class="settings-card rounded-xl p-6 space-y-4">
-        <h3 class="ui-section-heading text-lg font-semibold" style="color: var(--text-primary)">
-          <IconPalette class="ui-section-icon" />
-          Appearance
-        </h3>
+        <div class="settings-section-head">
+          <h3 class="ui-section-heading text-lg font-semibold" style="color: var(--text-primary)">
+            <IconPalette class="ui-section-icon" />
+            Appearance
+          </h3>
+          <SettingsScopeMark :scope="sectionScope('appearance')" />
+        </div>
 
         <SettingRow data-settings-row="appearance-static-0" data-keywords="dark light system mode" data-settings-bound v-show="settingsRowVisible('appearance-static-0')"
           label="Theme" help="System follows your desktop's light or dark setting.">
-          <div class="motion-toggle inline-flex rounded-lg p-1 shrink-0" role="group" aria-label="Theme">
+          <div class="motion-toggle">
             <button
               v-for="option in themeOptions"
               :key="option.value"
               type="button"
-              class="motion-option px-3 py-1.5 rounded-md text-xs font-semibold"
-              :class="themePreference === option.value ? 'motion-option-active' : ''"
+              class="motion-option"
               :aria-pressed="themePreference === option.value"
               @click="setThemePreference(option.value)"
             >
-              {{ option.label }}
+              <IconCheck v-if="themePreference === option.value" class="motion-option-check" aria-hidden="true" />{{ option.label }}
             </button>
           </div>
         </SettingRow>
 
         <SettingRow data-settings-row="appearance-static-1" data-settings-bound v-show="settingsRowVisible('appearance-static-1')"
-          label="Accent" label-id="accent-label" help="Highlight color for buttons, tabs, and active items. Play buttons stay green.">
-          <div class="accent-swatches flex flex-wrap justify-end gap-2 shrink-0 max-w-full" role="radiogroup" aria-labelledby="accent-label">
+          label="Accent" help="Highlight color for buttons, tabs, and active items. Play buttons stay green.">
+          <div class="accent-swatches flex flex-wrap justify-end gap-2 shrink-0 max-w-full" role="radiogroup" aria-label="Preset colors">
             <button
               v-for="(option, index) in accentOptions"
               :key="option.value"
@@ -3273,25 +4138,24 @@ const browseUrm = async () => {
         </SettingRow>
 
         <SettingRow data-settings-row="appearance-static-2" data-keywords="font size" data-settings-bound v-show="settingsRowVisible('appearance-static-2')"
-          label="Text size" help="Makes text and the space around it larger or smaller. Works together with Interface scale. Kept on this device.">
-          <div class="motion-toggle inline-flex rounded-lg p-1 shrink-0" role="group" aria-label="Text size">
+          label="Text size" help="Makes text and the space around it larger or smaller. Works together with Interface scale.">
+          <div class="motion-toggle">
             <button
               v-for="option in TEXT_SIZE_OPTIONS"
               :key="option.value"
               type="button"
-              class="motion-option px-3 py-1.5 rounded-md text-xs font-semibold"
-              :class="textSizePreference === option.value ? 'motion-option-active' : ''"
+              class="motion-option"
               :aria-pressed="textSizePreference === option.value"
               @click="setTextSizePreference(option.value)"
             >
-              {{ option.label }}
+              <IconCheck v-if="textSizePreference === option.value" class="motion-option-check" aria-hidden="true" />{{ option.label }}
             </button>
           </div>
         </SettingRow>
 
-        <SettingRow data-settings-row="appearance-static-3" data-settings-bound v-show="settingsRowVisible('appearance-static-3')"
+        <SettingRow data-settings-row="appearance-static-3" data-keywords="controller gamepad joystick steam deck big picture couch" data-settings-bound v-show="settingsRowVisible('appearance-static-3')"
           label="TV mode" control-id="tv-mode">
-          <template #help>Larger controls for a TV or Steam Deck. While on, it uses 150% in place of Interface scale. Kept on this device.<span v-if="tvPreference === 'auto'" class="block mt-0.5" data-testid="tv-mode-state">{{ gamingMode ? 'On now: Steam Gaming Mode is running.' : 'Off now. Auto turns it on in Steam Gaming Mode.' }}</span></template>
+          <template #help>Larger controls for a TV or Steam Deck. While on, it uses 150% in place of Interface scale.<span v-if="tvPreference === 'auto'" class="block mt-0.5" data-testid="tv-mode-state">{{ gamingMode ? 'On now: Steam Gaming Mode is running.' : 'Off now. Auto turns it on in Steam Gaming Mode.' }}</span></template>
           <select id="tv-mode" class="settings-input" :value="tvPreference" @change="setTvPreference(($event.target as HTMLSelectElement).value)">
             <option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option>
           </select>
@@ -3299,36 +4163,21 @@ const browseUrm = async () => {
 
         <SettingRow data-settings-row="appearance-static-4" data-settings-bound v-show="settingsRowVisible('appearance-static-4')"
           label="Interface scale" control-id="interface-scale">
-          <template #help>Zooms the whole window, images included. Kept on this device.<span v-if="tvModeActive" class="block mt-0.5">TV mode is on, so 150% is used now.</span></template>
+          <template #help>Zooms the whole window, images included.<span v-if="tvModeActive" class="block mt-0.5">TV mode is on, so 150% is used now.</span></template>
           <select id="interface-scale" class="settings-input"
             :value="interfaceScale" @change="setInterfaceScale(($event.target as HTMLSelectElement).value)">
             <option v-for="option in INTERFACE_SCALE_OPTIONS" :key="option" :value="option">{{ option }}%</option>
           </select>
-          <button v-if="interfaceScale !== 100" type="button" class="ui-card-btn" @click="setInterfaceScale(100)">Reset</button>
+          <button v-if="interfaceScale !== 100" type="button" class="ui-card-btn" aria-label="Reset interface scale" @click="setInterfaceScale(100)">Reset</button>
         </SettingRow>
 
         <SettingRow data-settings-row="appearance-static-5" data-settings-bound v-show="settingsRowVisible('appearance-static-5')"
-          label="Animations" help="Turn non-essential UI motion on or off. Loading indicators stay visible either way.">
-          <div class="motion-toggle inline-flex rounded-lg p-1 shrink-0" role="group" aria-label="Animations">
-            <button
-              type="button"
-              class="motion-option px-3 py-1.5 rounded-md text-xs font-semibold"
-              :class="motionEnabled ? 'motion-option-active' : ''"
-              :aria-pressed="motionEnabled"
-              @click="saveMotionPreference(true)"
-            >
-              On
-            </button>
-            <button
-              type="button"
-              class="motion-option px-3 py-1.5 rounded-md text-xs font-semibold"
-              :class="!motionEnabled ? 'motion-option-active' : ''"
-              :aria-pressed="!motionEnabled"
-              @click="saveMotionPreference(false)"
-            >
-              Off
-            </button>
-          </div>
+          label="Animations" control-id="settings-animations" help="Turn non-essential UI motion on or off. Loading indicators stay visible either way.">
+          <label class="relative inline-flex items-center cursor-pointer shrink-0">
+            <input id="settings-animations" type="checkbox" role="switch" class="sr-only peer" aria-label="Animations" :checked="motionEnabled"
+              @change="saveMotionPreference(($event.target as HTMLInputElement).checked)" />
+            <div class="ui-toggle"></div>
+          </label>
         </SettingRow>
 
         <SettingRow data-settings-row="appearance-static-6" data-keywords="gif cover covers animate animated hover" data-settings-bound v-show="settingsRowVisible('appearance-static-6')"
@@ -3336,18 +4185,17 @@ const browseUrm = async () => {
           :help="motionEnabled
             ? 'When animated covers play. They always stay still while a game is running.'
             : 'Covers stay still while Animations are off.'">
-          <div class="motion-toggle inline-flex rounded-lg p-1 shrink-0" role="group" aria-label="Animate covers">
+          <div class="motion-toggle">
             <button
               v-for="option in coverAnimationOptions"
               :key="option.value"
               type="button"
-              class="motion-option px-3 py-1.5 rounded-md text-xs font-semibold"
-              :class="coverAnimation === option.value ? 'motion-option-active' : ''"
+              class="motion-option"
               :aria-pressed="coverAnimation === option.value"
               :disabled="!motionEnabled"
               @click="saveCoverAnimation(option.value)"
             >
-              {{ option.label }}
+              <IconCheck v-if="coverAnimation === option.value" class="motion-option-check" aria-hidden="true" />{{ option.label }}
             </button>
           </div>
         </SettingRow>
@@ -3361,6 +4209,7 @@ const browseUrm = async () => {
             <IconTool class="ui-section-icon" />
             Advanced
           </h3>
+          <SettingsScopeMark :scope="sectionScope('advanced')" />
           <SettingsHelpLink page="Troubleshooting" />
         </div>
 
@@ -3369,7 +4218,7 @@ const browseUrm = async () => {
           :help="supportsLinuxRuntimes
             ? 'Saves Wine/Proton launch output to a .log file next to the game executable.'
             : 'Saves native launch output to a .log file next to the game executable.'"
-          :save-state="loggingStatus.state.value" :save-error="loggingStatus.error.value">
+          :save-state="loggingStatus.state.value" :save-error="loggingStatus.error.value" :save-retry="loggingStatus.retry.value">
           <label class="relative inline-flex items-center cursor-pointer shrink-0">
             <input
               id="settings-enable-logging"
@@ -3388,7 +4237,7 @@ const browseUrm = async () => {
         <SettingRow data-settings-row="general-static-6" data-settings-bound v-show="settingsRowVisible('general-static-6')"
           label="Web player DevTools (F12)" control-id="settings-web-devtools"
           help="F12 opens DevTools in the built-in player. Turn off if a game uses F12. Applies to the next launch."
-          :save-state="devtoolsStatus.state.value" :save-error="devtoolsStatus.error.value">
+          :save-state="devtoolsStatus.state.value" :save-error="devtoolsStatus.error.value" :save-retry="devtoolsStatus.retry.value">
           <label class="relative inline-flex items-center cursor-pointer shrink-0">
             <input
               id="settings-web-devtools"
@@ -3405,23 +4254,105 @@ const browseUrm = async () => {
 
         <SettingRow data-settings-row="advanced-graphics-rendering" data-settings-bound data-keywords="gpu graphics rendering software hardware acceleration opengl driver crash"
           v-show="settingsRowVisible('advanced-graphics-rendering')"
-          label="Graphics rendering" control-id="settings-graphics-rendering" help-id="settings-graphics-rendering-help"
+          label="Graphics rendering" control-id="settings-graphics-rendering"
           help="Automatic uses the GPU. Software works without a GPU driver but is slower. Choose Software if the wLib window stays blank, flickers or crashes."
-          :save-state="graphicsRenderingStatus.state.value" :save-error="graphicsRenderingStatus.error.value">
+          :save-state="graphicsRenderingStatus.state.value" :save-error="graphicsRenderingStatus.error.value" :save-retry="graphicsRenderingStatus.retry.value">
           <select id="settings-graphics-rendering" class="settings-input w-full sm:w-auto" :value="graphicsRendering"
-            aria-describedby="settings-graphics-rendering-help" :disabled="graphicsRenderingStatus.state.value === 'saving'" @change="saveGraphicsRendering">
+            :disabled="graphicsRenderingStatus.state.value === 'saving'" @change="saveGraphicsRendering">
             <option v-for="option in GRAPHICS_RENDERING_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
           </select>
           <template v-if="graphicsRenderingChanged || (graphicsFallback && graphicsRendering === 'software')" #after>
-            <p v-if="graphicsFallback && graphicsRendering === 'software'" class="text-xs mt-1 max-w-prose" style="color: var(--text-secondary)" data-testid="graphics-fallback-note">{{ fallbackNote(graphicsFallback) }}</p>
+            <p v-if="graphicsFallback && graphicsRendering === 'software'" class="text-xs mt-1" style="color: var(--text-secondary)" data-testid="graphics-fallback-note">{{ fallbackNote(graphicsFallback) }}</p>
             <p v-if="graphicsRenderingChanged" class="text-xs mt-1" style="color: var(--text-secondary)" role="status" data-testid="graphics-restart-note">Restart wLib to apply.</p>
           </template>
         </SettingRow>
 
-        <SettingRow data-settings-row="library-downloads-static-0" data-settings-bound v-show="settingsRowVisible('library-downloads-static-0')"
-          :label="`Cover cache: ${coverCache.count ? `${coverCache.count} covers, ${formatCoverCacheSize(coverCache.bytes)}` : 'Empty'}`"
-          help="Cached covers stay on this device. After purging, downloads resume next launch.">
-          <button class="ui-card-btn ui-card-btn--danger" :disabled="coverCacheBusy || !coverCache.count" @click="purgeCoverCache">Purge</button>
+        <SettingRow
+          data-settings-row="advanced-link-browser"
+          data-settings-bound
+          data-keywords="browser link open default private privacy incognito inprivate window"
+          v-show="settingsRowVisible('advanced-link-browser')"
+          label="Open links in"
+          control-id="settings-link-browser"
+          help="Browser used for game threads and external links. Download and account links always open in a normal window."
+          :save-state="linkBrowserStatus.state.value"
+          :save-error="linkBrowserStatus.error.value" :save-retry="linkBrowserStatus.retry.value"
+          @focusin="ensureBrowsersLoaded"
+          @pointerenter="ensureBrowsersLoaded"
+        >
+          <select
+            id="settings-link-browser"
+            data-testid="settings-link-browser"
+            class="settings-input w-full sm:w-auto"
+            :value="linkBrowser"
+            :disabled="linkBrowserStatus.state.value === 'saving'"
+            @change="saveLinkBrowser"
+          >
+            <option v-for="option in linkBrowserOptions" :key="option.value" :value="option.value">
+              {{ option.label }}
+            </option>
+          </select>
+          <template #after>
+            <div class="pt-3 mt-1 border-t space-y-1.5" style="border-color: var(--border)">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div class="min-w-0 grow basis-56">
+                  <label
+                    for="settings-link-private-window"
+                    class="block text-sm font-medium"
+                    :style="{ color: browsersLoaded && !privateWindowState.available ? 'var(--text-muted)' : 'var(--text-primary)' }"
+                  >
+                    Open in a private window
+                  </label>
+                  <p
+                    v-if="browsersLoaded && !privateWindowState.available"
+                    id="settings-link-private-reason"
+                    data-testid="link-private-reason"
+                    class="text-xs mt-0.5"
+                    style="color: var(--text-muted)"
+                  >
+                    {{ privateWindowState.reason }}
+                  </p>
+                  <p
+                    v-else
+                    id="settings-link-private-reason"
+                    class="text-xs mt-0.5"
+                    style="color: var(--text-muted)"
+                  >
+                    Applies to game threads and web pages. Download and account links stay in a normal window.
+                  </p>
+                </div>
+                <div class="flex items-center gap-3 shrink-0">
+                  <FieldSaveFeedback part="status" class="save-status-slot" :state="linkPrivateStatus.state.value" :error="linkPrivateStatus.error.value" />
+                  <label
+                    class="relative inline-flex items-center shrink-0"
+                    :class="browsersLoaded && !privateWindowState.available ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'"
+                  >
+                    <input
+                      id="settings-link-private-window"
+                      data-testid="settings-link-private-window"
+                      type="checkbox"
+                      role="switch"
+                      :checked="linkPrivateWindow && (!browsersLoaded || privateWindowState.available)"
+                      :disabled="!browsersLoaded || !privateWindowState.available || linkPrivateStatus.state.value === 'saving'"
+                      aria-describedby="settings-link-private-reason"
+                      aria-label="Open in a private window"
+                      :aria-invalid="linkPrivateStatus.error.value ? 'true' : undefined"
+                      class="sr-only peer"
+                      @change="saveLinkPrivateWindow"
+                    />
+                    <div class="ui-toggle"></div>
+                  </label>
+                </div>
+              </div>
+              <FieldSaveFeedback part="error" :state="linkPrivateStatus.state.value" :error="linkPrivateStatus.error.value" :retry="linkPrivateStatus.retry.value" subject="Open in a private window" />
+            </div>
+          </template>
+        </SettingRow>
+
+        <SettingRow data-settings-row="library-downloads-static-0" data-settings-bound data-keywords="purge clear" v-show="settingsRowVisible('library-downloads-static-0')"
+          :label="`Cover cache: ${coverCache.count ? `${coverCache.count} covers, ${formatSize(coverCache.bytes)}` : 'Empty'}`"
+          help="Copies of covers that wLib downloaded.">
+          <button class="ui-card-btn ui-card-btn--danger" :disabled="coverCacheBusy || !coverCache.count" @click="deleteCachedCovers">Delete cached covers</button>
           <template v-if="coverCacheError" #after>
             <p class="save-status-error" role="alert">{{ coverCacheError }}</p>
           </template>
@@ -3434,7 +4365,7 @@ const browseUrm = async () => {
 
         <SettingRow data-settings-row="advanced-release-notes" data-settings-bound data-keywords="release notes changelog what's new whats new version update" v-show="settingsRowVisible('advanced-release-notes')"
           label="Release notes" help="What changed in each wLib version.">
-          <RouterLink to="/whats-new" class="ui-card-btn" data-testid="settings-release-notes-open">Open</RouterLink>
+          <RouterLink to="/whats-new" class="ui-card-btn" aria-label="Open release notes" data-testid="settings-release-notes-open">Open</RouterLink>
         </SettingRow>
 
         <SettingRow data-settings-row="onboarding-replay" data-settings-bound data-keywords="onboarding setup welcome tour guide" v-show="settingsRowVisible('onboarding-replay')"
@@ -3444,7 +4375,7 @@ const browseUrm = async () => {
 
         <SettingsGroup id="keyboard-shortcuts" title="Keyboard shortcuts" data-keywords="keys hotkeys shortcut">
           <div data-settings-row="keyboard-shortcuts-static-0" data-settings-bound v-show="settingsRowVisible('keyboard-shortcuts-static-0')">
-            <dl class="grid gap-x-6 gap-y-2 text-xs sm:grid-cols-2">
+            <dl class="settings-columns gap-x-6 gap-y-2 text-xs">
               <div
                 v-for="shortcut in shortcuts"
                 :key="shortcut.action"
@@ -3473,8 +4404,8 @@ const browseUrm = async () => {
 .settings-page { overflow-anchor: none; --settings-target: 36px; }
 .settings-nav-item { color: var(--text-secondary); }
 .settings-nav-item:hover { color: var(--text-primary); background: var(--bg-raised); }
-/* A filled state: the accent and its paired text color (as on primary buttons) clear 4.5:1 for the text and 3:1 against the page. */
-.settings-nav-active, .settings-nav-active:hover { color: var(--on-brand); background: var(--brand); font-weight: 600; }
+/* The current section looks like the current page in the sidebar. */
+.settings-nav-active, .settings-nav-active:hover { color: var(--brand-text); background: var(--brand-glow); font-weight: 600; }
 /* Narrow windows have no section list: search and the section menu stay at the top of the page. */
 .settings-narrow-bar {
   position: sticky;
@@ -3484,6 +4415,36 @@ const browseUrm = async () => {
   padding-block: 0.75rem;
   background: var(--bg-base);
   border-bottom: 1px solid var(--border);
+}
+.settings-scope-legend {
+  max-width: none !important; /* One line, not two: it is no help text. */
+  margin-top: 0.5rem;
+  font-size: 0.75rem;
+  line-height: 1.625rem;
+  color: var(--text-muted);
+}
+.settings-scope-legend .settings-scope { vertical-align: middle; margin-right: 0.125rem; }
+.settings-scope-link { color: var(--brand-text); text-decoration: underline; }
+.settings-pointer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem 1rem;
+  min-height: var(--settings-target);
+  padding: 0.625rem 1.5rem;
+}
+.settings-pointers li:last-child .settings-pointer { padding-bottom: 1rem; border-radius: 0 0 0.75rem 0.75rem; }
+.settings-pointer:hover { background: var(--bg-raised); }
+.settings-pointer:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+.settings-pointer-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--brand-text);
 }
 .settings-card {
   background: var(--bg-surface);
@@ -3533,45 +4494,60 @@ const browseUrm = async () => {
   cursor: pointer;
 }
 
+/* One choice of a few, side by side (Theme, Text size, Animate covers). The chosen one has the look of a chosen
+   filter pill: an accent edge on the accent glow, and a check so it does not depend on the color. --brand-mark keeps
+   the edge at 3:1 or more for each accent, also a custom one. The border is always there, so nothing moves. */
 .motion-toggle {
-  background: var(--bg-raised);
-  border: 1px solid var(--border);
+  display: inline-flex;
   /* In a phone-width window the options wrap inside the card instead of running past its edge. */
   flex-wrap: wrap;
   max-width: 100%;
+  padding: 0.25rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--bg-raised);
 }
-/* Wrapped options share each line's width, so the second line does not hang off one side. */
-.motion-toggle > .motion-option { flex: 1 1 auto; }
+.motion-option {
+  display: inline-flex;
+  /* Wrapped options share each line's width, so the second line does not hang off one side. */
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  padding: 0.375rem 0.75rem;
+  border: 1px solid transparent;
+  border-radius: 0.375rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1rem;
+  color: var(--text-secondary);
+  transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease, color var(--motion-fast) ease;
+}
+.motion-option-check { width: 0.875rem; height: 0.875rem; flex-shrink: 0; stroke-width: 2.5; }
+.motion-option:hover:not(:disabled) { color: var(--text-primary); background: var(--surface-hover); }
+.motion-option[aria-pressed="true"],
+.motion-option[aria-pressed="true"]:hover:not(:disabled) {
+  border-color: var(--brand-mark);
+  background: var(--brand-glow);
+  color: var(--text-primary);
+}
+.motion-option:disabled { color: var(--text-muted); cursor: not-allowed; }
+/* Disabled (DESIGN.md): a dashed edge and muted text; the check still shows the choice. */
+.motion-option[aria-pressed="true"]:disabled {
+  border: 1px dashed var(--text-muted);
+  background: transparent;
+  color: var(--text-muted);
+}
 
 kbd {
   font-family: ui-monospace, monospace;
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   padding: 0.1rem 0.4rem;
-  border-radius: 0.3rem;
+  border-radius: 0.25rem;
   background: var(--bg-overlay);
   border: 1px solid var(--border-hover);
   color: var(--text-primary);
 }
-
-.motion-option {
-  color: var(--text-secondary);
-  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
-}
-
-.motion-option-active {
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  box-shadow: var(--shadow-card);
-}
-
-.motion-option:disabled {
-  color: var(--text-muted);
-  cursor: not-allowed;
-}
-.motion-option-active:disabled {
-  box-shadow: inset 0 0 0 1px var(--border);
-}
-
 </style>
 
 <style>
@@ -3582,34 +4558,19 @@ kbd {
 .settings-page :is(.ui-card-btn, .settings-nav-item, .settings-group-toggle, .settings-input) {
   min-height: var(--settings-target);
 }
+/* Buttons with only an icon. */
+.settings-page :is(.settings-icon-btn, .ui-icon-btn) { min-width: var(--settings-target); min-height: var(--settings-target); }
+.settings-page .settings-icon-btn { padding-inline: 0.5rem; }
+/* Focus from outside the page has no focusout, so the scroll padding is still on: this margin cancels it here. */
+.settings-section-head :is(a, button) { scroll-margin-top: calc(-1 * var(--settings-heading-height, 0px)); }
 /* A section heading with its quiet Help link on the right. */
 .settings-section-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
+  gap: 0 0.5rem;
 }
-/* "What the installer changes" and similar: long details stay one click away. Native <details>, so
-   Enter and Space open it. Settings search opens one whose text matches. */
-.settings-disclosure > summary {
-  width: fit-content;
-  padding-block: calc((var(--settings-target) - 1rem) / 2);
-  cursor: pointer;
-  font-size: 0.75rem;
-  line-height: 1rem;
-  font-weight: 500;
-  color: var(--text-secondary);
-  border-radius: 0.25rem;
-}
-.settings-disclosure > summary:hover { color: var(--text-primary); }
-.settings-disclosure > summary:focus-visible { outline: 2px solid var(--text-primary); outline-offset: 2px; }
-.settings-disclosure-body {
-  margin-top: 0.375rem;
-  font-size: 0.75rem;
-  line-height: 1.125rem;
-  color: var(--text-secondary);
-  max-width: 70ch;
-}
+.settings-section-head > .settings-help-link { margin-left: auto; }
 /* Each section's heading block stays at the top of the content area while
    its section scrolls; the next card pushes it away. Not scoped, so it also
    reaches the sections that live in child components. */
@@ -3631,8 +4592,8 @@ kbd {
   line-height: 1.75rem;
   font-weight: 700;
 }
-/* Collapsed launch options form a compact list. The entire row is a toggle. */
-.settings-sections > #running-games > .settings-group.settings-group-collapsed:not(:first-child):not(:empty) {
+/* Closed groups form a compact list. The entire row is a toggle. */
+.settings-sections > section[id] > .settings-group.settings-group-collapsed:not(:first-child):not(:empty) {
   padding-top: 0;
   margin-block-end: 0;
 }
@@ -3640,7 +4601,7 @@ kbd {
 /* Every block in a section draws its own top line (the same as .ui-card-row), so a block that settings search
    hides with v-show also hides its line. No sibling selectors: hidden blocks stay in the DOM. A table continues
    the block above it and gets no line. An empty block (nothing to show yet) draws no line either. */
-.settings-sections > section[id] > :not(:first-child):not(table):not(:empty) {
+.settings-sections > section[id] > :not(:first-child):not(table):not(:empty):not(.ui-callout) {
   border-top: 1px solid var(--border);
   padding-top: var(--row-gap, 1.25rem);
 }

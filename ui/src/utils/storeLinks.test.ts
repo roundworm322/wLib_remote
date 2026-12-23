@@ -45,6 +45,15 @@ test("LC thread identity survives extension add and takes priority over store li
   const query = extensionAddQuery({ lc_url: lc, lc_suggested: lc, title: "Game", thread_completed: false });
   assert.equal(query.lcurl, lc);
   assert.equal(query.lcSuggested, lc);
+  const partners = extensionAddQuery({
+    url: f95,
+    title: "Game",
+    f95_suggested: f95,
+    suggested_links: [link],
+  });
+  assert.equal(partners.f95Suggested, f95);
+  assert.deepEqual(JSON.parse(partners.suggestedLinks ?? "[]"), [link]);
+  assert.equal(extensionAddQuery({ url: f95, title: "Game" }).suggestedLinks, undefined);
   assert.equal(query.threadCompleted, "false");
   assert.equal(gamePage({ f95_url: f95, lc_url: lc, links: [link] })?.url, f95);
   assert.equal(gamePage({ lc_url: lc, links: [link] })?.url, lc);
@@ -81,4 +90,17 @@ test("page labels and update-site overrides follow the game's own links", () => 
   assert.equal(gamePage(game, "both")?.url, lc);
   assert.equal(gamePage({ links: [{ ...link, source: "dlsite" }] })?.label, "DLsite page");
   assert.equal(gamePage({ links: [{ ...link, source: "steam" }] })?.label, "store page");
+});
+
+test("personal bookmarks never infer a primary game page", () => {
+  const bookmarkOnly = {
+    f95_url: "",
+    lc_url: "",
+    links: [],
+    personal_bookmarks: [
+      { label: "Creator blog", url: "https://indie.example/blog#post" },
+      { label: "Wiki", url: "https://wiki.example/game" },
+    ],
+  };
+  assert.equal(gamePage(bookmarkOnly), undefined);
 });

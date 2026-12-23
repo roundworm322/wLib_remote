@@ -14,9 +14,12 @@ from html.parser import HTMLParser
 from http.client import HTTPException, HTTPResponse
 from typing import Protocol, cast, override
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from core.network_policy import open_game_request as urlopen
 
 from core import extension_bridge, lewdcorner
+from core.network_policy import NetworkPolicyBlockedError, assert_network_allowed
 from core.store_links import StoreLink, parse_store_link
 from .f95_rating import attribute as _attribute
 from .f95_rating import blocks as _blocks
@@ -213,6 +216,10 @@ def _decode_body(body: bytes, charset: str | None) -> str:
 
 
 def _urllib_f95_get(url: str) -> tuple[int, str]:
+    try:
+        assert_network_allowed(site="f95", url=url)
+    except NetworkPolicyBlockedError as exc:
+        raise _F95RequestError(exc.code, exc.message) from exc
     request = Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
         with cast(
@@ -252,6 +259,12 @@ def _note_rate_limit(status: int) -> None:
         _f95_cooldown_until = time.monotonic() + RATE_LIMIT_COOLDOWN_SECONDS
 
 
+def f95_cooldown_remaining() -> float:
+    """Seconds left in the shared F95 429 cooldown, or 0.0 when inactive."""
+    remaining = _f95_cooldown_until - time.monotonic()
+    return remaining if remaining > 0 else 0.0
+
+
 def _f95_get(url: str) -> tuple[int, str]:
     def _transport() -> tuple[int, str]:
         status, body = _urllib_f95_get(url)
@@ -266,6 +279,10 @@ def _f95_get_via_extension(url: str) -> tuple[int, str]:
     """Fetch one F95 URL through the connected extension, paced like HTTP."""
 
     def _transport() -> tuple[int, str]:
+        try:
+            assert_network_allowed(site="f95", url=url)
+        except NetworkPolicyBlockedError as exc:
+            raise _F95RequestError(exc.code, exc.message) from exc
         try:
             response = extension_bridge.fetch(url, timeout=30)
         except extension_bridge.BridgeFailed as exc:
@@ -530,7 +547,12 @@ class Scraper:
         return screenshots
 
     def _error(
-        self, code: str, message: str, browser_fallback: str | None = None
+        self,
+        code: str,
+        message: str,
+        browser_fallback: str | None = None,
+        *,
+        http_status: int | None = None,
     ) -> ScraperResult:
         result: ScraperResultDict = {
             "success": False,
@@ -539,6 +561,8 @@ class Scraper:
         }
         if browser_fallback in ("unavailable", "failed", "logged_out"):
             result["browser_fallback"] = browser_fallback
+        if http_status is not None:
+            result["http_status"] = http_status
         return result
 
     def _fetch_with_fallback(self, url: str) -> tuple[int, str, str | None]:
@@ -877,6 +901,7 @@ class Scraper:
         the browser's F95 login. Any failure keeps the guest page.
         """
         try:
+            assert_network_allowed(site="f95", url=url)
             if not extension_bridge.is_available():
                 return guest_html
             ext_status, ext_body = _f95_get_via_extension(url)
@@ -896,10 +921,17 @@ class Scraper:
             issue = self._classify_page_issue(status, self._page_title(html), html)
             if issue:
                 return self._error(
-                    issue["code"], issue["error"], browser_fallback=fallback
+                    issue["code"],
+                    issue["error"],
+                    browser_fallback=fallback,
+                    http_status=status if status >= 400 else None,
                 )
             if status != 200:
-                return self._error("scraper_error", f"F95Zone returned HTTP {status}")
+                return self._error(
+                    "scraper_error",
+                    f"F95Zone returned HTTP {status}",
+                    http_status=status,
+                )
             from core.game_lookup import f95_thread_cover
 
             catalog_cover: str | None = None
@@ -948,7 +980,9 @@ class Scraper:
                 }
             if issue and issue["code"] == "rate_limited":
                 return {
-                    thread_id: self._error(issue["code"], issue["error"])
+                    thread_id: self._error(
+                        issue["code"], issue["error"], http_status=429
+                    )
                     for thread_id in ids
                 }
             if issue and issue["code"] == "login_required" and fallback is not None:
@@ -968,6 +1002,7 @@ class Scraper:
                     thread_id: self._error(
                         "server_error",
                         f"F95Zone's version checker returned HTTP {status}. Try again later.",
+                        http_status=status,
                     )
                     for thread_id in ids
                 }
@@ -1074,6 +1109,7 @@ class Scraper:
 
 def f95_get_bytes(url: str, max_bytes: int) -> bytes:
     def transport() -> bytes:
+        assert_network_allowed(url=url)
         logging.getLogger(__name__).info("Downloading cover image")
         request = Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with cast(
@@ -1104,7 +1140,10 @@ def _fetch_lc_thread_download_links(url: str) -> dict[str, object]:
             "error": "Invalid LewdCorner thread URL",
         }
     try:
+        assert_network_allowed(site="lc", url=thread)
         response = extension_bridge.fetch(thread, site="lc")
+    except NetworkPolicyBlockedError as exc:
+        return {"success": False, "code": exc.code, "error": exc.message}
     except (extension_bridge.BridgeFailed, extension_bridge.BridgeUnavailable):
         return {
             "success": False,
@@ -1150,6 +1189,10 @@ def fetch_thread_download_links(
             "code": "invalid_url",
             "error": "Invalid F95Zone thread URL",
         }
+    try:
+        assert_network_allowed(site="f95", url=f95_url)
+    except NetworkPolicyBlockedError as exc:
+        return {"success": False, "code": exc.code, "error": exc.message}
     if not extension_bridge.is_available():
         return {
             "success": False,
@@ -1215,6 +1258,7 @@ def resolve_download_link(
     site: lewdcorner.Site = "f95",
 ) -> dict[str, object]:
     """Pace only the start of a browser resolve, not its user interaction."""
+    assert_network_allowed(site=site, url=url)
     return extension_bridge.resolve(
         url,
         host,

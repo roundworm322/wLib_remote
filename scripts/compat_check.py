@@ -39,6 +39,33 @@ network access, and checks:
    those values here without a duplicate game; the sync file holds no launch
    command; the baseline opens and edits that database without changing a
    launch mode; a mixed-version folder sync keeps the series here.
+8. catalog patch: this tree's builder publishes two cores and a core patch to
+   a local server (127.0.0.1, never the production bucket). The baseline
+   installs the second core from the full snapshot whether the manifest
+   advertises the patch or not; this tree installs the same bytes from the
+   patch, and falls back to the full snapshot once when the patch is damaged
+   or missing.
+9. source rich: a library with every per-game preference column of the
+   multisource milestone, protected blanks, two DLsite editions, an offline
+   local game and device-local account data. The baseline reads new backup
+   and sync files; its legacy edit comes back by file, database downgrade and
+   re-upgrade and mixed folder sync without losing a newer choice; this tree
+   reads the baseline's files of the same library; latest sites stay ones the
+   baseline knows; account data never leaves its device.
+10. catalog delivery: core-only, enriched (gallery package), stale package,
+   damaged package, interrupted patch and a new device without a base. Every
+   device ends on the same core; the baseline never asks for optional data and
+   finds the patched game; this tree shows the same Discover cards,
+   identities, tags, values and indexes in every case, and removing the
+   packages leaves the core and no gallery reference.
+11. game versions: a game with default 0.9, a kept version folder "v0.8", an
+   installed version "JP 0.9", an ordinary target "Config", version events and
+   both version settings. The baseline imports the backup (with version targets
+   as ordinary targets keeping name and executable), exports it back without
+   losing version data on this tree, opens the database and launches "v0.8" as
+   an ordinary target, and when this tree reopens the database every target the
+   baseline did not delete keeps its version, install folder and version kind,
+   along with version events and both settings.
 
 Usage: python scripts/compat_check.py [--baseline v1.3.0] [--only NAME ...]
 """
@@ -48,10 +75,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import shutil
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -59,9 +88,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from compat_tools import (  # noqa: E402
     BASELINE_TAG,
+    FIXTURES_DIR,
+    PROBE,
     Home,
+    NotIsolated,
     Tree,
     TreeBuildError,
+    check_isolated,
     current_tree,
     new_home,
     probe,
@@ -262,34 +295,118 @@ def _ignored_keys(game: Mapping[str, object]) -> set[str]:
     return {str(item) for item in value} if isinstance(value, list) else set()
 
 
+def _json_list(raw: object) -> list[object]:
+    try:
+        value = json.loads(raw) if isinstance(raw, str) and raw else raw
+    except ValueError:
+        return []
+    return cast(list[object], value) if isinstance(value, list) else []
+
+
+def _effective_sites_off(settings: Mapping[str, object]) -> set[str]:
+    """The sites turned off on this device, as `core.source_choices` resolves
+    them: the device override when it is on, else the shared choice."""
+    override = str(settings.get("sources_override_enabled") or "").strip().lower()
+    key = (
+        "sources_off_override"
+        if override in ("true", "1", "yes", "on")
+        else "sources_off"
+    )
+    return {str(site).strip().lower() for site in _json_list(settings.get(key))}
+
+
+def _f95_key(game: Mapping[str, object]) -> str:
+    """The `f95:<thread id>` key of the game's saved F95 URL, or ""."""
+    url = str(game.get("f95_url") or "").strip()
+    match = re.search(r"/threads/(?:[^/]*\.)?(\d+)/?", url)
+    return f"f95:{int(match.group(1))}" if match else ""
+
+
+@dataclass(frozen=True)
+class _SourceChoice:
+    """Why a game may use fewer sources here than in the baseline."""
+
+    reason: str
+    # Source keys and whole sites the game's explicit choices leave out.
+    keys: frozenset[str]
+    sites: frozenset[str]
+
+
 def _source_choice_reasons(
     games: Sequence[Mapping[str, object]], settings: Mapping[str, object]
-) -> dict[str, str]:
-    """Why each game may use other sources here than in the baseline."""
-    raw_off = settings.get("sources_off")
-    try:
-        off = json.loads(raw_off) if isinstance(raw_off, str) and raw_off else []
-    except ValueError:
-        off = []
-    sites_off = {str(site) for site in off} if isinstance(off, list) else set()
-    reasons: dict[str, str] = {}
+) -> dict[str, _SourceChoice]:
+    """The explicit choice behind each game that may use other sources here."""
+    sites_off = _effective_sites_off(settings)
+    reasons: dict[str, _SourceChoice] = {}
     for game in games:
-        links = {f"{site}:{external_id}" for site, external_id in _links(game)}
-        turned_off = sorted(links & _ignored_keys(game))
-        sites = {key.partition(":")[0] for key in links}
-        if game.get("f95_url"):
-            sites.add("f95")
+        keys = {f"{site}:{external_id}" for site, external_id in _links(game)}
+        if f95_key := _f95_key(game):
+            keys.add(f95_key)
+        turned_off = sorted(keys & _ignored_keys(game))
+        sites = {key.partition(":")[0] for key in keys}
         if game.get("lc_url"):
             sites.add("lc")
         off_here = sorted(sites & sites_off)
-        parts = []
+        parts: list[str] = []
         if turned_off:
-            parts.append("own link turned off: " + ", ".join(turned_off))
+            parts.append("own source turned off: " + ", ".join(turned_off))
         if off_here:
             parts.append("site turned off: " + ", ".join(off_here))
         if parts:
-            reasons[str(game.get("title"))] = "; ".join(parts)
+            reasons[str(game.get("title"))] = _SourceChoice(
+                "; ".join(parts), frozenset(turned_off), frozenset(off_here)
+            )
     return reasons
+
+
+def _explained_by(used: object, old: object, choice: _SourceChoice) -> bool:
+    """True when `used` is `old` without the sources `choice` leaves out.
+
+    Sources of sites older wLib does not use may be added; nothing else may
+    differ. The latest site follows the remaining sources.
+    """
+    if not isinstance(used, Mapping) or not isinstance(old, Mapping):
+        return False
+    here, there = cast(Mapping[str, object], used), cast(Mapping[str, object], old)
+    new_sources, old_sources = here.get("sources"), there.get("sources")
+    if not isinstance(new_sources, list) or not isinstance(old_sources, list):
+        return False
+
+    def left_out(key: str) -> bool:
+        return key in choice.keys or key.partition(":")[0] in choice.sites
+
+    kept_new = sorted(
+        str(item)
+        for item in cast(list[object], new_sources)
+        if str(item).partition(":")[0] not in _LATER_SOURCE_SITES
+    )
+    if any(left_out(str(key)) for key in cast(list[object], new_sources)):
+        return False
+    expected = sorted(
+        str(item) for item in cast(list[object], old_sources) if not left_out(str(item))
+    )
+    if kept_new != expected:
+        return False
+    previous = str(there.get("latest_site") or "")
+    latest = str(here.get("latest_site") or "")
+    if latest == previous:
+        return True
+    # The source-use probe reports LC separately. Only dropping a previous
+    # latest site can explain switching to another remaining provider.
+    removed = {
+        str(key).partition(":")[0]
+        for key in cast(list[object], old_sources)
+        if left_out(str(key))
+    }
+    if "lc" in choice.sites:
+        removed.add("lc")
+    previous_sites = {"f95", "lc"} if previous == "both" else {previous}
+    if not previous_sites.intersection(removed):
+        return False
+    remaining = {key.partition(":")[0] for key in expected}
+    if previous == "both" and "lc" not in removed:
+        remaining.add("lc")
+    return not latest or latest in remaining
 
 
 # Sites that became sources after wLib 1.1.0. The baseline keeps their links
@@ -320,7 +437,7 @@ def _only_later_sites(used: object, old: object) -> bool:
 def _source_use_problems(
     current_use: Mapping[str, object],
     baseline_use: Mapping[str, object],
-    reasons: Mapping[str, str],
+    reasons: Mapping[str, _SourceChoice],
     untouched: set[str],
 ) -> list[str]:
     problems: list[str] = []
@@ -328,10 +445,11 @@ def _source_use_problems(
         old = baseline_use.get(title)
         if old == used:
             continue
-        if title in reasons:
-            print(f"source use: {title} differs ({reasons[title]})")
+        choice = reasons.get(title)
+        if choice is not None and _explained_by(used, old, choice):
+            print(f"source use: {title} differs ({choice.reason})")
             continue
-        if _only_later_sites(used, old):
+        if choice is None and _only_later_sites(used, old):
             print(
                 f"source use: {title} differs only by sources wLib 1.1.0 does not use"
             )
@@ -578,6 +696,57 @@ def _schema_problems(
     return problems
 
 
+# Additive schema introduced by Milestone 3 (game versions). Checking it here
+# ensures dropping or renaming a version column fails the schema diff even while
+# BASELINE_TAG precedes Milestone 3.
+REQUIRED_VERSION_SCHEMA: Mapping[str, Mapping[str, object]] = {
+    "table:game_launch_targets": {
+        "type": "table",
+        "columns": {
+            "version": "TEXT",
+            "install_root": "TEXT",
+            "version_kind": "TEXT",
+        },
+    },
+    "table:game_version_events": {
+        "type": "table",
+        "columns": {
+            "id": "INTEGER",
+            "game_id": "INTEGER",
+            "version": "TEXT",
+            "kind": "TEXT",
+            "at": "TEXT",
+        },
+    },
+    "index:idx_game_version_events_game_at": {
+        "type": "index",
+        "columns": ["game_id", "at"],
+    },
+}
+
+
+def _added_columns(
+    baseline_schema: Mapping[str, object], schema: Mapping[str, object]
+) -> list[str]:
+    added: list[str] = []
+    for object_key, current_entry in sorted(schema.items()):
+        baseline_entry = baseline_schema.get(object_key)
+        if not isinstance(current_entry, Mapping) or not isinstance(
+            baseline_entry, Mapping
+        ):
+            continue
+        if current_entry.get("type") != "table":
+            continue
+        old_cols = baseline_entry.get("columns")
+        new_cols = current_entry.get("columns")
+        if not isinstance(old_cols, Mapping) or not isinstance(new_cols, Mapping):
+            continue
+        table = object_key.partition(":")[2]
+        for col in sorted(set(new_cols) - set(old_cols)):
+            added.append(f"{table}.{col}")
+    return added
+
+
 def check_schema(scratch: Path, baseline: Tree, current: Tree) -> list[str]:
     old_home = new_home(scratch, "schema-baseline")
     baseline_schema = probe_json(baseline, old_home, "schema")
@@ -593,8 +762,13 @@ def check_schema(scratch: Path, baseline: Tree, current: Tree) -> list[str]:
             problems.append(f"schema {name}: probe returned no object")
             continue
         problems += _schema_problems(f"schema {name}", baseline_schema, schema)
+        problems += _schema_problems(
+            f"schema {name} (game versions)", REQUIRED_VERSION_SCHEMA, schema
+        )
         added = sorted(set(schema) - set(baseline_schema))
+        added_cols = _added_columns(baseline_schema, schema)
         print(f"schema {name}: only here: {', '.join(added) or 'nothing'}")
+        print(f"schema {name}: added columns: {', '.join(added_cols) or 'nothing'}")
     return problems
 
 
@@ -1094,8 +1268,24 @@ def _fixture_catalog(path: Path, *, new_sites: bool) -> None:
                     "title": "Itch",
                     "url": "i",
                     "tag_slugs": ["romance"],
+                    # Newer feed fields: an older app must read past them.
+                    "platforms": ["windows", "linux"],
+                    "updated_at": "2026-12-09T22:11:02Z",
+                    "created_at": "2026-12-02T00:46:23Z",
+                    # The revision the gallery package binds to (an opaque
+                    # value; the builder writes a screenshot digest).
+                    "asset_revision": GALLERY_REVISION,
                 },
-                {"id": "other/game", "title": "Itch 2", "url": "i", "tag_slugs": []},
+                {
+                    "id": "other/game",
+                    "title": "Itch 2",
+                    "url": "i",
+                    "tag_slugs": [],
+                    "platforms": [],
+                    "updated_at": None,
+                    "created_at": None,
+                    "asset_revision": None,
+                },
             ],
             now,
         )
@@ -1181,6 +1371,976 @@ def check_catalog(scratch: Path, baseline: Tree, current: Tree) -> list[str]:
     return problems
 
 
+class _DirStorage:
+    """A bucket in a local folder, for the builder's `publish()`."""
+
+    def __init__(self, root: Path) -> None:
+        self.root: Path = root
+
+    def _path(self, key: str) -> Path:
+        return self.root / key
+
+    def put_file(
+        self, key: str, path: str, content_type: str, cache_control: str
+    ) -> None:
+        self._path(key).parent.mkdir(parents=True, exist_ok=True)
+        _ = shutil.copyfile(path, self._path(key))
+
+    def put_bytes(
+        self, key: str, data: bytes, content_type: str, cache_control: str
+    ) -> None:
+        self._path(key).parent.mkdir(parents=True, exist_ok=True)
+        _ = self._path(key).write_bytes(data)
+
+    def list_keys(self, prefix: str) -> list[str]:
+        return sorted(
+            path.relative_to(self.root).as_posix()
+            for path in self.root.rglob("*")
+            if path.is_file()
+            and path.relative_to(self.root).as_posix().startswith(prefix)
+        )
+
+    def delete(self, key: str) -> None:
+        self._path(key).unlink()
+
+    def get_bytes(self, key: str) -> bytes | None:
+        path = self._path(key)
+        return path.read_bytes() if path.is_file() else None
+
+
+@dataclass
+class _CatalogHome(Home):
+    """A device whose catalog manifest is on the local test server."""
+
+    manifest_url: str = ""
+
+    def env(self) -> dict[str, str]:
+        env = super().env()
+        env["WLIB_CATALOG_MANIFEST_URL"] = self.manifest_url
+        # Only the local test server is reachable; everything else still
+        # goes to the dead proxy.
+        env["no_proxy"] = env["NO_PROXY"] = "127.0.0.1"
+        return env
+
+
+GALLERY_REVISION = "compat-gallery-1"
+GALLERY_URLS = (
+    "https://img.itch.zone/compat/screenshot-1.png",
+    "https://img.itch.zone/compat/screenshot-2.png",
+)
+
+
+@dataclass
+class _PatchFixture:
+    first_manifest: bytes
+    second_manifest: bytes
+    second_db_sha256: str
+    snapshot_key: str
+    patch_key: str
+
+
+def _patch_fixture(
+    scratch: Path, bucket: Path, *, gallery: bool = False
+) -> _PatchFixture:
+    """Publish two cores and a patch between them with this tree's builder.
+
+    `gallery` also publishes an optional gallery package for the second core
+    with two itch.io screenshots of `studio/compat`.
+    """
+    # Builder files of one fixture; a run may build several.
+    scratch = Path(tempfile.mkdtemp(prefix="patch-fixture-", dir=scratch))
+    root = str(Path(__file__).resolve().parent.parent)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from catalog_server.core_patch import build_core_patch, keep_base, load_base
+    from catalog_server.publish import publish, published_core
+    from catalog_server.snapshot import build_snapshot
+    from catalog_server.store import CatalogStore
+    from core.catalog_format import MANIFEST_KEY, SNAPSHOT_PREFIX
+
+    source = scratch / "patch-catalog.sqlite"
+    _fixture_catalog(source, new_sites=True)
+    store = CatalogStore(str(source))
+    out = scratch / "patch-out"
+    work = scratch / "patch-work"
+    storage = _DirStorage(bucket)
+    sources = {"f95": {"count": 2, "updated_at": CATALOG_BUILT_AT}}
+    try:
+        first = build_snapshot(store, str(out), "2026-12-10T00:00:00Z", keep_raw=True)
+        _ = publish(storage, first, sources)
+        keep_base(
+            str(work),
+            first.raw_path,
+            SNAPSHOT_PREFIX + first.name,
+            first.sha256,
+            first.db_sha256,
+        )
+        first_manifest = storage.get_bytes(MANIFEST_KEY) or b""
+        store.upsert(
+            "f95_threads",
+            "thread_id",
+            [{"thread_id": 3, "title": "Compat F95 Patched Game", "url": "f", "ts": 3}],
+            "2026-12-10T06:00:00Z",
+        )
+        second = build_snapshot(store, str(out), "2026-12-10T06:00:00Z", keep_raw=True)
+    finally:
+        store.close()
+    patch = build_core_patch(
+        load_base(str(work)),
+        published_core(storage),
+        target_path=second.raw_path,
+        target_core_sha256=second.sha256,
+        target_sha256=second.db_sha256,
+        full_size=second.size,
+        out_dir=str(scratch / "patch-files"),
+    )
+    if patch is None:
+        raise CheckFailed("catalog patch: the builder made no patch for the fixture")
+    packages = []
+    if gallery:
+        from catalog_server.packages import GalleryListing, build_gallery_package
+
+        package = build_gallery_package(
+            [
+                GalleryListing(
+                    "itch",
+                    "studio/compat",
+                    GALLERY_REVISION,
+                    GALLERY_URLS,
+                )
+            ],
+            str(scratch / "package-files"),
+        )
+        if package is None:
+            raise CheckFailed("catalog delivery: the builder made no gallery package")
+        packages.append(package)
+    manifest = publish(storage, second, sources, packages=packages, core_patch=patch)
+    patches = cast(list[dict[str, object]], manifest.get("core_patches") or [])
+    if not patches:
+        raise CheckFailed("catalog patch: the manifest does not advertise the patch")
+    return _PatchFixture(
+        first_manifest,
+        storage.get_bytes(MANIFEST_KEY) or b"",
+        second.db_sha256,
+        SNAPSHOT_PREFIX + second.name,
+        str(patches[0]["path"]),
+    )
+
+
+def _installed(home: Home) -> tuple[str, Mapping[str, object]]:
+    import hashlib
+
+    data = (home.data_dir / "catalog.db").read_bytes()
+    sidecar = json.loads((home.data_dir / "catalog.json").read_text(encoding="utf-8"))
+    return hashlib.sha256(data).hexdigest(), cast(Mapping[str, object], sidecar)
+
+
+def check_catalog_patch(scratch: Path, baseline: Tree, current: Tree) -> list[str]:
+    """Baseline and this tree install the same core from a manifest with a
+    core patch; this tree recovers from a damaged or missing patch."""
+    import functools
+    import threading
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    bucket = scratch / "patch-bucket"
+    bucket.mkdir()
+    fixture = _patch_fixture(scratch, bucket)
+    manifest_file = bucket / "v1" / "manifest.json"
+    patch_file = bucket / fixture.patch_key
+    patch_bytes = patch_file.read_bytes()
+    requests: list[str] = []
+
+    class Handler(SimpleHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - http.server API
+            requests.append(self.path)
+            super().do_GET()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            pass
+
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(Handler, directory=str(bucket))
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/v1/manifest.json"
+    problems: list[str] = []
+
+    def update(
+        tree: Tree, name: str, second: bytes
+    ) -> tuple[list[str], str, Mapping[str, object]]:
+        base = new_home(scratch, name)
+        home = _CatalogHome(base.path, url)
+        _ = manifest_file.write_bytes(fixture.first_manifest)
+        first = cast(Mapping[str, object], probe_json(tree, home, "catalog-install"))
+        if cast(Mapping[str, object], first.get("check")).get("updated") is not True:
+            raise CheckFailed(
+                f"catalog patch: {tree.name} did not install the first core: {first}"
+            )
+        requests.clear()
+        _ = manifest_file.write_bytes(second)
+        result = cast(Mapping[str, object], probe_json(tree, home, "catalog-install"))
+        if cast(Mapping[str, object], result.get("check")).get("updated") is not True:
+            raise CheckFailed(f"catalog patch: {tree.name} did not update: {result}")
+        digest, sidecar = _installed(home)
+        return list(requests), digest, sidecar
+
+    plain = json.loads(fixture.second_manifest)
+    _ = plain.pop("core_patches", None)
+    without_patch = json.dumps(plain, indent=2).encode()
+    full = ["/v1/manifest.json", "/" + fixture.snapshot_key]
+    try:
+        for label, manifest in (
+            ("with", fixture.second_manifest),
+            ("without", without_patch),
+        ):
+            seen, digest, _ = update(baseline, f"patch-baseline-{label}", manifest)
+            if seen != full or digest != fixture.second_db_sha256:
+                problems.append(
+                    f"catalog patch: {baseline.name} {label} the patch requested {seen} "
+                    + f"and installed {digest[:12]}, not the full snapshot"
+                )
+        seen, digest, sidecar = update(
+            current, "patch-current", fixture.second_manifest
+        )
+        delivery = cast(Mapping[str, object], sidecar.get("last_delivery") or {})
+        if (
+            seen != ["/v1/manifest.json", "/" + fixture.patch_key]
+            or digest != fixture.second_db_sha256
+            or delivery.get("method") != "patch"
+        ):
+            problems.append(
+                f"catalog patch: this tree requested {seen}, delivery {dict(delivery)}"
+            )
+        damaged = bytearray(patch_bytes)
+        damaged[len(damaged) // 2] ^= 0xFF
+        for label, data in (("damaged", bytes(damaged)), ("missing", None)):
+            if data is None:
+                patch_file.unlink()
+            else:
+                _ = patch_file.write_bytes(data)
+            seen, digest, sidecar = update(
+                current, f"patch-{label}", fixture.second_manifest
+            )
+            delivery = cast(Mapping[str, object], sidecar.get("last_delivery") or {})
+            if (
+                seen
+                != [
+                    "/v1/manifest.json",
+                    "/" + fixture.patch_key,
+                    "/" + fixture.snapshot_key,
+                ]
+                or digest != fixture.second_db_sha256
+                or delivery.get("method") != "full"
+            ):
+                problems.append(
+                    f"catalog patch: a {label} patch requested {seen}, delivery {dict(delivery)}"
+                )
+            _ = patch_file.write_bytes(patch_bytes)
+    finally:
+        server.shutdown()
+        server.server_close()
+    return problems
+
+
+VIEW_PARTS = ("cards", "entry_ids", "tags", "values", "indexes")
+PATCHED_TITLE = "Compat F95 Patched Game"
+
+
+def check_catalog_delivery(scratch: Path, baseline: Tree, current: Tree) -> list[str]:
+    """Core-only, enriched, stale and corrupt publications and an interrupted
+    patch (verify-multisource-metadata-integration).
+
+    Every device ends on the same core bytes. The baseline never asks for
+    optional data and finds the patched game in Discover. This tree asks for
+    the gallery package only while optional data is on, never for a package
+    built for another core or a patch whose base it lacks, rejects a damaged
+    package without touching the core, falls back to the full snapshot once
+    when a patch download breaks off, and shows the same Discover cards,
+    identities, tags, catalog values and indexes in every case.
+    """
+    import functools
+    import threading
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    bucket = scratch / "delivery-bucket"
+    bucket.mkdir()
+    fixture = _patch_fixture(scratch, bucket, gallery=True)
+    manifest_file = bucket / "v1" / "manifest.json"
+    enriched = cast(dict[str, object], json.loads(fixture.second_manifest))
+    descriptors = cast(list[dict[str, object]], enriched.get("packages") or [])
+    if len(descriptors) != 1:
+        return [f"catalog delivery: the manifest advertises {descriptors}"]
+    package_key = str(descriptors[0]["path"])
+    package_file = bucket / package_key
+    package_bytes = package_file.read_bytes()
+    requests: list[str] = []
+    interrupt: dict[str, bool] = {"patch": False}
+
+    class Handler(SimpleHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - http.server API
+            requests.append(self.path)
+            if interrupt["patch"] and self.path == "/" + fixture.patch_key:
+                # Half the body, then the connection drops.
+                data = (bucket / fixture.patch_key).read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                _ = self.wfile.write(data[: len(data) // 2])
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            super().do_GET()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            pass
+
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(Handler, directory=str(bucket))
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/v1/manifest.json"
+    problems: list[str] = []
+
+    def install(
+        tree: Tree,
+        name: str,
+        second: bytes,
+        *,
+        optional: bool = False,
+        first: bool = True,
+    ) -> tuple[list[str], Home, Mapping[str, object]]:
+        home = _CatalogHome(new_home(scratch, name).path, url)
+        args = ("--optional",) if optional else ()
+        if first:
+            _ = manifest_file.write_bytes(fixture.first_manifest)
+            _ = probe_json(tree, home, "catalog-install", *args)
+        requests.clear()
+        _ = manifest_file.write_bytes(second)
+        result = cast(
+            Mapping[str, object], probe_json(tree, home, "catalog-install", *args)
+        )
+        digest, _sidecar = _installed(home)
+        if digest != fixture.second_db_sha256:
+            problems.append(
+                f"catalog delivery: {name} installed {digest[:12]}, not the second core"
+            )
+        return list(requests), home, result
+
+    def view(tree: Tree, home: Home) -> Mapping[str, object]:
+        return cast(Mapping[str, object], probe_json(tree, home, "catalog-view"))
+
+    def same_view(
+        name: str, want: Mapping[str, object], got: Mapping[str, object]
+    ) -> None:
+        for part in VIEW_PARTS:
+            if want.get(part) != got.get(part):
+                problems.append(f"catalog delivery: {name}: {part} differs")
+
+    def gallery_urls(result: Mapping[str, object]) -> list[str]:
+        refs = cast(
+            Mapping[str, list[Mapping[str, object]]], result.get("gallery") or {}
+        )
+        return [str(ref.get("url")) for ref in refs.get("studio/compat", [])]
+
+    patch_path = "/" + fixture.patch_key
+    snapshot_path = "/" + fixture.snapshot_key
+    package_path = "/" + package_key
+    try:
+        # The baseline: enriched publication, core only, legacy lookups work.
+        seen, home, _ = install(baseline, "delivery-baseline", fixture.second_manifest)
+        if package_path in seen or patch_path in seen:
+            problems.append(f"catalog delivery: {baseline.name} requested {seen}")
+        titles = {
+            str(card.get("title"))
+            for card in cast(list[Mapping[str, object]], view(baseline, home)["cards"])
+        }
+        if PATCHED_TITLE not in titles:
+            problems.append(
+                f"catalog delivery: {baseline.name} Discover lacks {PATCHED_TITLE!r}"
+            )
+
+        # This tree with optional data off: core patch only.
+        seen, home, result = install(current, "delivery-core", fixture.second_manifest)
+        if seen != ["/v1/manifest.json", patch_path]:
+            problems.append(f"catalog delivery: core only requested {seen}")
+        reference = view(current, home)
+
+        # Optional data on: the gallery package arrives for this core.
+        seen, home, result = install(
+            current, "delivery-enriched", fixture.second_manifest, optional=True
+        )
+        if package_path not in seen:
+            problems.append(f"catalog delivery: enriched requested {seen}")
+        if gallery_urls(result) != list(GALLERY_URLS):
+            problems.append(
+                f"catalog delivery: enriched gallery {result.get('gallery')}"
+            )
+        same_view("enriched", reference, view(current, home))
+        removed = cast(
+            Mapping[str, object], probe_json(current, home, "catalog-remove-packages")
+        )
+        if removed.get("packages") or removed.get("files") or removed.get("gallery"):
+            problems.append(f"catalog delivery: package removal left {removed}")
+        if _installed(home)[0] != fixture.second_db_sha256:
+            problems.append("catalog delivery: package removal changed the core")
+        same_view("after package removal", reference, view(current, home))
+
+        # A package built for another core is never requested or used.
+        stale = json.loads(fixture.second_manifest)
+        stale["packages"][0]["core_sha256"] = "0" * 64
+        seen, home, result = install(
+            current, "delivery-stale", json.dumps(stale).encode(), optional=True
+        )
+        if package_path in seen or result.get("packages") or gallery_urls(result):
+            problems.append(
+                f"catalog delivery: a stale package was used: {seen} {result.get('packages')}"
+            )
+        same_view("stale package", reference, view(current, home))
+
+        # A damaged package is rejected; the core stays.
+        damaged = bytearray(package_bytes)
+        damaged[len(damaged) // 2] ^= 0xFF
+        _ = package_file.write_bytes(bytes(damaged))
+        seen, home, result = install(
+            current, "delivery-corrupt", fixture.second_manifest, optional=True
+        )
+        _ = package_file.write_bytes(package_bytes)
+        if result.get("packages") or gallery_urls(result):
+            problems.append(
+                f"catalog delivery: a damaged package was activated: {result.get('packages')}"
+            )
+        same_view("damaged package", reference, view(current, home))
+
+        # The patch download breaks off: one full snapshot, same core.
+        interrupt["patch"] = True
+        try:
+            seen, home, _ = install(
+                current, "delivery-interrupted", fixture.second_manifest
+            )
+        finally:
+            interrupt["patch"] = False
+        if seen != ["/v1/manifest.json", patch_path, snapshot_path]:
+            problems.append(f"catalog delivery: an interrupted patch requested {seen}")
+        delivery = cast(
+            Mapping[str, object], _installed(home)[1].get("last_delivery") or {}
+        )
+        if delivery.get("method") != "full":
+            problems.append(f"catalog delivery: interrupted delivery {dict(delivery)}")
+        same_view("interrupted patch", reference, view(current, home))
+
+        # No base: a new device never asks for the patch.
+        seen, home, _ = install(
+            current, "delivery-new-device", fixture.second_manifest, first=False
+        )
+        if seen != ["/v1/manifest.json", snapshot_path]:
+            problems.append(f"catalog delivery: a new device requested {seen}")
+        same_view("new device", reference, view(current, home))
+    except (CheckFailed, RuntimeError) as exc:
+        problems.append(f"catalog delivery: {exc}")
+    finally:
+        server.shutdown()
+        server.server_close()
+    return problems
+
+
+def _probe_constants() -> Mapping[str, object]:
+    """The source-rich fixture constants of `tests/compat/probe.py`."""
+    namespace: dict[str, object] = {"__name__": "compat_probe_constants"}
+    source = PROBE.read_text(encoding="utf-8").split("\ndef main(", 1)[0]
+    exec(compile(source, str(PROBE), "exec"), namespace)  # noqa: S102
+    return namespace
+
+
+_PROBE = _probe_constants()
+RICH_COLUMNS = tuple(cast(Sequence[str], _PROBE["RICH_COLUMNS"]))
+RICH_TITLES = tuple(
+    str(game["title"])
+    for game in cast(Sequence[Mapping[str, object]], _PROBE["SOURCE_RICH_GAMES"])
+)
+RICH_SETTINGS = ("metadata_field_order", "game_tracking_policy", "download_policy")
+RICH_GAME = "Compat Rich Choices"
+RICH_THREAD = "100201"
+ACCOUNT_MARKER = str(_PROBE["ACCOUNT_MARKER"])
+SEEDED_ACCOUNT = {"settings": ["dlsite_session", "pixeldrain_api_key"], "purchases": 1}
+NO_ACCOUNT = {"settings": [], "purchases": 0}
+
+
+def _decoded(raw: object) -> object:
+    """A stored value in comparable form; blank stays apart from `{}`."""
+    if isinstance(raw, str) and raw.strip()[:1] in ("{", "["):
+        try:
+            return cast(object, json.loads(raw))
+        except ValueError:
+            return raw
+    return raw
+
+
+def _rich_state(dump: object) -> dict[str, object]:
+    """Rich columns per game and the rich settings; fails on a duplicate title."""
+    games = _by([g for g in _games(dump) if g.get("title") in RICH_TITLES], "title")
+    settings = dump.get("settings") if isinstance(dump, Mapping) else None
+    settings = settings if isinstance(settings, Mapping) else {}
+    return {
+        "games": {
+            title: {col: _decoded(game.get(col)) for col in RICH_COLUMNS}
+            for title, game in games.items()
+        },
+        "settings": {key: _decoded(settings.get(key)) for key in RICH_SETTINGS},
+    }
+
+
+def _rich_problems(
+    name: str, want: Mapping[str, object], dump: object, *, play_status: str = ""
+) -> list[str]:
+    try:
+        got = _rich_state(dump)
+    except CheckFailed as exc:
+        return [f"{name}: {exc}"]
+    problems: list[str] = []
+    want_games = cast(Mapping[str, Mapping[str, object]], want["games"])
+    got_games = cast(Mapping[str, Mapping[str, object]], got["games"])
+    for title, columns in want_games.items():
+        game = got_games.get(title)
+        if game is None:
+            problems.append(f"{name}: {title!r} is missing")
+            continue
+        for column, value in columns.items():
+            if game.get(column) != value:
+                problems.append(
+                    f"{name}: {title}: {column} {game.get(column)!r}, expected {value!r}"
+                )
+    if got["settings"] != want["settings"]:
+        problems.append(
+            f"{name}: settings {got['settings']!r}, expected {want['settings']!r}"
+        )
+    if play_status:
+        game = _by(_games(dump), "title").get(RICH_GAME) or {}
+        if game.get("play_status") != play_status:
+            problems.append(
+                f"{name}: the older device's play status did not arrive: "
+                + repr(game.get("play_status"))
+            )
+    return problems
+
+
+def _account_problems(name: str, tree: Tree, home: Home, want: object) -> list[str]:
+    state = probe_json(tree, home, "account")
+    if state != want:
+        return [f"{name}: account data on {tree.name} is {state!r}, expected {want!r}"]
+    return []
+
+
+def _baseline_edit(baseline: Tree, home: Home) -> None:
+    """The older device marks the rich game completed (a legacy-only edit)."""
+    _ = probe(
+        baseline,
+        home,
+        "edit",
+        "--thread",
+        RICH_THREAD,
+        "--title",
+        RICH_GAME,
+        "--finished",
+        "1.1",
+        "--latest",
+        "1.1",
+        "--play-status",
+        "Completed",
+    )
+
+
+def check_source_rich(scratch: Path, baseline: Tree, current: Tree) -> list[str]:
+    """Source-rich library across versions (verify-multisource-metadata-integration).
+
+    Every per-game preference column of the multisource milestone, protected
+    blanks, two DLsite editions, an offline local game and device-local
+    account data: the baseline reads new files, an older device's legacy edit
+    comes back without losing a newer choice (backup, sync file, database
+    downgrade and re-upgrade, mixed folder sync), every latest site stays one
+    the baseline knows, and account data never leaves its device.
+    """
+    here = new_home(scratch, "rich")
+    _ = probe(current, here, "seed", "--source-rich")
+    original = _rich_state(probe_json(current, here, "dump"))
+    if set(cast(Mapping[str, object], original["games"])) != set(RICH_TITLES):
+        return [f"source rich: seeded games are {sorted(original['games'])}"]
+    problems = _account_problems("source rich: seed", current, here, SEEDED_ACCOUNT)
+    backup = here.path / "rich-backup.json"
+    sync = here.path / "rich-sync.json"
+    _ = probe(current, here, "export", str(backup), str(sync))
+    for path in (backup, sync):
+        if ACCOUNT_MARKER in path.read_text(encoding="utf-8"):
+            problems.append(f"source rich: {path.name} holds device-local account data")
+    problems += [
+        f"source rich: {problem}"
+        for problem in _latest_site_problems(scratch, baseline, (backup, sync))
+    ]
+    fields = [
+        *_field_names(baseline, new_home(scratch, "rich-fields"), ("metadata",)),
+        "links",
+    ]
+    new_games = _games(probe_json(current, here, "dump"))
+
+    # New files into the baseline, its legacy edit back into this library.
+    for kind, path in (("backup", backup), ("sync", sync)):
+        there = new_home(scratch, f"rich-{kind}")
+        try:
+            _ = probe(baseline, there, "import", str(path), "--mode", kind)
+            old_games = _games(probe_json(baseline, there, "dump"))
+            problems += _compare(
+                f"source rich: {kind} into {baseline.name}",
+                [g for g in new_games if g.get("title") in RICH_TITLES],
+                [g for g in old_games if g.get("title") in RICH_TITLES],
+                fields,
+            )
+            problems += _account_problems(
+                f"source rich: {kind} into {baseline.name}", baseline, there, NO_ACCOUNT
+            )
+            _baseline_edit(baseline, there)
+            back, back_sync = there.path / "back.json", there.path / "back-sync.json"
+            _ = probe(baseline, there, "export", str(back), str(back_sync))
+            back_home = new_home(scratch, f"rich-{kind}-back")
+            _ = shutil.copytree(here.data_dir, back_home.data_dir, dirs_exist_ok=True)
+            _ = probe(
+                current,
+                back_home,
+                "import",
+                str(back if kind == "backup" else back_sync),
+                "--mode",
+                kind,
+            )
+            dump = probe_json(current, back_home, "dump")
+        except (RuntimeError, CheckFailed) as exc:
+            problems.append(f"source rich: {kind} round trip: {exc}")
+            continue
+        problems += _rich_problems(
+            f"source rich: {kind} back", original, dump, play_status="Completed"
+        )
+        problems += _account_problems(
+            f"source rich: {kind} back", current, back_home, SEEDED_ACCOUNT
+        )
+
+    # Old files: the baseline seeds the legacy part of the same library; this
+    # tree imports them into an empty library with the same legacy values.
+    old = new_home(scratch, "rich-old")
+    try:
+        _ = probe(baseline, old, "seed", "--source-rich")
+        old_backup, old_sync = old.path / "old.json", old.path / "old-sync.json"
+        _ = probe(baseline, old, "export", str(old_backup), str(old_sync))
+        old_games = _games(probe_json(baseline, old, "dump"))
+        for kind, path in (("backup", old_backup), ("sync", old_sync)):
+            fresh = new_home(scratch, f"rich-old-{kind}")
+            _ = probe(current, fresh, "import", str(path), "--mode", kind)
+            problems += _compare(
+                f"source rich: {baseline.name} {kind} into {current.name}",
+                [g for g in old_games if g.get("title") in RICH_TITLES],
+                [
+                    g
+                    for g in _games(probe_json(current, fresh, "dump"))
+                    if g.get("title") in RICH_TITLES
+                ],
+                fields,
+            )
+    except (RuntimeError, CheckFailed) as exc:
+        problems.append(f"source rich: old files: {exc}")
+
+    # Database downgrade and re-upgrade.
+    down = new_home(scratch, "rich-downgrade")
+    shutil.rmtree(down.data_dir)
+    _ = shutil.copytree(here.data_dir, down.data_dir)
+    # Two cycles: the second downgrade opens a database this tree upgraded again.
+    for cycle in (1, 2):
+        name = f"source rich: downgrade {cycle}"
+        try:
+            _baseline_edit(baseline, down)
+            dump = probe_json(current, down, "dump")
+        except (RuntimeError, CheckFailed) as exc:
+            problems.append(f"{name}: {exc}")
+            break
+        problems += _rich_problems(name, original, dump, play_status="Completed")
+        problems += _account_problems(name, current, down, SEEDED_ACCOUNT)
+
+    problems += _rich_sync_problems(scratch, baseline, current, original)
+    return problems
+
+
+def _rich_sync_problems(
+    scratch: Path, baseline: Tree, current: Tree, original: Mapping[str, object]
+) -> list[str]:
+    """A baseline device edits a legacy field; the newer choices stay here."""
+    folder = scratch / "rich-sync-folder"
+    folder.mkdir(exist_ok=True)
+    new = new_home(scratch, "rich-sync-current")
+    old = new_home(scratch, "rich-sync-baseline")
+    _ = probe(current, new, "seed", "--source-rich")
+    _ = probe(baseline, old, "dump", str(old.path / "init.json"))
+    try:
+        _sync(current, new, folder)
+        _sync(baseline, old, folder)
+        _baseline_edit(baseline, old)
+        _sync(baseline, old, folder)
+        _sync(current, new, folder)
+        _sync(baseline, old, folder)
+        dump = probe_json(current, new, "dump")
+    except (CheckFailed, RuntimeError) as exc:
+        return [f"source rich: mixed sync: {exc}"]
+    problems = _rich_problems(
+        "source rich: mixed sync", original, dump, play_status="Completed"
+    )
+    problems += _account_problems("source rich: mixed sync", baseline, old, NO_ACCOUNT)
+    problems += _account_problems(
+        "source rich: mixed sync", current, new, SEEDED_ACCOUNT
+    )
+    for path in folder.rglob("*"):
+        if path.is_file() and ACCOUNT_MARKER.encode() in path.read_bytes():
+            problems.append(f"source rich: mixed sync: {path.name} holds account data")
+    return problems
+
+
+GAME_VERSIONS_TITLE = str(_PROBE["GAME_VERSIONS_TITLE"])
+GAME_VERSIONS_EVENTS = tuple(
+    cast(Sequence[tuple[str, str, str]], _PROBE["GAME_VERSIONS_EVENTS"])
+)
+
+
+def _targets_by_label(state: object) -> dict[str, dict[str, object]]:
+    if not isinstance(state, Mapping):
+        raise CheckFailed("versions-state probe returned no object")
+    raw = state.get("launch_targets")
+    if not isinstance(raw, list):
+        raise CheckFailed("versions-state probe returned no launch_targets")
+    result: dict[str, dict[str, object]] = {}
+    for item in raw:
+        if isinstance(item, Mapping):
+            label = str(item.get("label") or "")
+            result[label] = dict(item)
+    return result
+
+
+def _event_tuples(state: object) -> list[tuple[str, str, str]]:
+    if not isinstance(state, Mapping):
+        return []
+    raw = state.get("version_events")
+    if not isinstance(raw, list):
+        return []
+    return [
+        (
+            str(item.get("version") or ""),
+            str(item.get("kind") or ""),
+            str(item.get("at") or ""),
+        )
+        for item in raw
+        if isinstance(item, Mapping)
+    ]
+
+
+def check_game_versions(scratch: Path, baseline: Tree, current: Tree) -> list[str]:
+    """Game versions across releases (verify-game-version-integration).
+
+    Checks:
+    1. Backup with version targets (both generated here and the committed
+       fixture) imports into the baseline with each version target as an
+       ordinary target keeping the same name and executable; exporting back
+       into this tree keeps version data. Sync never carries launch targets
+       or device-local version data.
+    2. Downgrade and back: the baseline opens a database with default 0.9,
+       kept "v0.8", installed "JP 0.9" and plain "Config", launches "v0.8"
+       as an ordinary target, deletes "Config", and when this tree reopens
+       the database, "v0.8" and "JP 0.9" keep their version, install folder
+       and kind, along with version events and both settings.
+    """
+    problems: list[str] = []
+    here = new_home(scratch, "versions-current")
+    folders_root = scratch / "versions-folders"
+    _ = probe(
+        current,
+        here,
+        "seed",
+        "--game-versions",
+        "--versions-root",
+        str(folders_root),
+    )
+    original_state = probe_json(current, here, "versions-state")
+    original_targets = _targets_by_label(original_state)
+    if set(original_targets) != {"v0.8", "JP 0.9", "Config"}:
+        return [f"game versions: seeded targets {sorted(original_targets)}"]
+    if _event_tuples(original_state) != list(GAME_VERSIONS_EVENTS):
+        problems.append("game versions: seeded version events did not match")
+
+    backup = here.path / "versions-backup.json"
+    sync = here.path / "versions-sync.json"
+    _ = probe(current, here, "export", str(backup), str(sync))
+    for path in (backup, sync):
+        text = path.read_text(encoding="utf-8")
+        if "previous_versions_keep" in text:
+            problems.append(f"game versions: {path.name} holds previous_versions_keep")
+        if "game_version_events" in text or "version_events" in text:
+            problems.append(f"game versions: {path.name} holds version events")
+    backup_data = json.loads(backup.read_text(encoding="utf-8"))
+    sync_data = json.loads(sync.read_text(encoding="utf-8"))
+    for label, data in (("backup", backup_data), ("sync", sync_data)):
+        general = (data.get("settings") or {}).get("general") or {}
+        if general.get("backup_saves_on_version_switch") != "false":
+            problems.append(
+                f"game versions: {label} missing backup_saves_on_version_switch='false'"
+            )
+    if any("launch_targets" in g for g in sync_data.get("games") or []):
+        problems.append("game versions: sync file carries launch_targets")
+
+    # 1. Backup into the baseline: generated backup and committed fixture.
+    backup_inputs: list[tuple[str, Path, Mapping[str, dict[str, object]] | None]] = [
+        ("generated backup", backup, original_targets)
+    ]
+    committed = FIXTURES_DIR / "backup-game-versions.json"
+    if committed.is_file():
+        backup_inputs.append(("committed fixture", committed, None))
+    else:
+        problems.append(f"game versions: missing committed fixture {committed.name}")
+
+    for label, path, expected_targets in backup_inputs:
+        there = new_home(scratch, f"versions-baseline-{label.replace(' ', '-')}")
+        try:
+            _ = probe(baseline, there, "import", str(path), "--mode", "backup")
+            state = probe_json(baseline, there, "versions-state")
+            got_targets = _targets_by_label(state)
+        except (RuntimeError, CheckFailed) as exc:
+            problems.append(f"game versions: {label} into {baseline.name}: {exc}")
+            continue
+        if set(got_targets) != {"v0.8", "JP 0.9", "Config"}:
+            problems.append(
+                f"game versions: {label} into {baseline.name} targets {sorted(got_targets)}"
+            )
+            continue
+        if expected_targets is not None:
+            for name, want in expected_targets.items():
+                got = got_targets[name]
+                if got.get("exe_path") != want.get("exe_path"):
+                    problems.append(
+                        f"game versions: {label}: {name} exe_path "
+                        + f"{got.get('exe_path')!r} != {want.get('exe_path')!r}"
+                    )
+            # Round trip back from baseline into current library keeps version fields.
+            back = there.path / "back.json"
+            back_sync = there.path / "back-sync.json"
+            try:
+                _ = probe(baseline, there, "export", str(back), str(back_sync))
+                back_home = new_home(scratch, "versions-back")
+                _ = shutil.copytree(
+                    here.data_dir, back_home.data_dir, dirs_exist_ok=True
+                )
+                _ = probe(current, back_home, "import", str(back), "--mode", "backup")
+                back_targets = _targets_by_label(
+                    probe_json(current, back_home, "versions-state")
+                )
+            except (RuntimeError, CheckFailed) as exc:
+                problems.append(f"game versions: backup back into current: {exc}")
+                continue
+            for name in ("v0.8", "JP 0.9", "Config"):
+                for col in ("exe_path", "version", "install_root", "version_kind"):
+                    if back_targets.get(name, {}).get(col) != expected_targets[
+                        name
+                    ].get(col):
+                        problems.append(
+                            f"game versions: backup back: {name}.{col} "
+                            + f"{back_targets.get(name, {}).get(col)!r} != "
+                            + f"{expected_targets[name].get(col)!r}"
+                        )
+
+    # Sync file into baseline succeeds.
+    sync_there = new_home(scratch, "versions-baseline-sync")
+    try:
+        _ = probe(baseline, sync_there, "import", str(sync), "--mode", "sync")
+    except RuntimeError as exc:
+        problems.append(f"game versions: sync into {baseline.name}: {exc}")
+
+    # 2. Downgrade and back: baseline opens DB, launches "v0.8" as an ordinary
+    #    target, deletes "Config", then current reopens the DB.
+    down = new_home(scratch, "versions-downgrade")
+    shutil.rmtree(down.data_dir)
+    _ = shutil.copytree(here.data_dir, down.data_dir)
+    try:
+        base_state = probe_json(baseline, down, "versions-state")
+        base_targets = _targets_by_label(base_state)
+        if set(base_targets) != {"v0.8", "JP 0.9", "Config"}:
+            problems.append(
+                f"game versions: downgrade: {baseline.name} sees {sorted(base_targets)}"
+            )
+        launched = probe_json(
+            baseline,
+            down,
+            "launch-target",
+            "--title",
+            GAME_VERSIONS_TITLE,
+            "--label",
+            "v0.8",
+        )
+        if not isinstance(launched, Mapping) or not isinstance(
+            launched.get("launch_result"), Mapping
+        ):
+            problems.append(f"game versions: downgrade launch returned {launched!r}")
+        elif (
+            cast(Mapping[str, object], launched["launch_result"]).get("success")
+            is not True
+        ):
+            problems.append(
+                f"game versions: {baseline.name} failed to launch v0.8: "
+                + repr(launched["launch_result"])
+            )
+        deleted = probe_json(
+            baseline,
+            down,
+            "delete-target",
+            "--title",
+            GAME_VERSIONS_TITLE,
+            "--label",
+            "Config",
+        )
+        if (
+            not isinstance(deleted, Mapping)
+            or not isinstance(deleted.get("result"), Mapping)
+            or cast(Mapping[str, object], deleted["result"]).get("success") is not True
+        ):
+            problems.append(
+                f"game versions: downgrade delete Config failed: {deleted!r}"
+            )
+        reopened = probe_json(current, down, "versions-state")
+    except (RuntimeError, CheckFailed) as exc:
+        return [*problems, f"game versions: downgrade: {exc}"]
+
+    reopened_targets = _targets_by_label(reopened)
+    if set(reopened_targets) != {"v0.8", "JP 0.9"}:
+        problems.append(
+            f"game versions: reopened targets {sorted(reopened_targets)}, "
+            + "expected ['JP 0.9', 'v0.8']"
+        )
+    else:
+        for name in ("v0.8", "JP 0.9"):
+            for col in ("exe_path", "version", "install_root", "version_kind"):
+                if reopened_targets[name].get(col) != original_targets[name].get(col):
+                    problems.append(
+                        f"game versions: reopened {name}.{col} is "
+                        + f"{reopened_targets[name].get(col)!r}, expected "
+                        + f"{original_targets[name].get(col)!r}"
+                    )
+    if _event_tuples(reopened) != list(GAME_VERSIONS_EVENTS):
+        problems.append("game versions: downgrade lost or changed version events")
+    reopened_settings = (
+        reopened.get("settings") if isinstance(reopened, Mapping) else {}
+    )
+    if reopened_settings != {
+        "previous_versions_keep": "2",
+        "backup_saves_on_version_switch": "false",
+    }:
+        problems.append(
+            f"game versions: reopened settings {reopened_settings!r} changed"
+        )
+    if not (folders_root / "kept-0.8" / "kept-marker.txt").is_file():
+        problems.append("game versions: kept version folder was lost")
+    return problems
+
+
 CHECKS: dict[str, Callable[[Path, Tree, Tree], list[str]]] = {
     "new-files": check_new_files_into_baseline,
     "downgrade": check_database_downgrade,
@@ -1189,6 +2349,10 @@ CHECKS: dict[str, Callable[[Path, Tree, Tree], list[str]]] = {
     "catalog": check_catalog,
     "link-sites": check_link_sites_round_trip,
     "library-features": check_library_features,
+    "catalog-patch": check_catalog_patch,
+    "source-rich": check_source_rich,
+    "catalog-delivery": check_catalog_delivery,
+    "game-versions": check_game_versions,
 }
 
 
@@ -1204,6 +2368,10 @@ def main(argv: list[str]) -> int:
         try:
             with release_tree(str(args.baseline), scratch) as baseline:
                 current = current_tree()
+                # No check runs unless both trees stay in their temporary
+                # data folders.
+                for tree in (baseline, current):
+                    check_isolated(tree, new_home(scratch, f"where-{tree.name}"))
                 for name in names:
                     print(f"==> {name}", flush=True)
                     try:
@@ -1216,7 +2384,11 @@ def main(argv: list[str]) -> int:
                     if not problems:
                         print("ok", flush=True)
         except TreeBuildError as exc:
+            # A missing baseline never counts as a pass.
             print(f"FAIL could not build {args.baseline}: {exc}", file=sys.stderr)
+            return 1
+        except NotIsolated as exc:
+            print(f"FAIL {exc}", file=sys.stderr)
             return 1
     print("Compatibility check failed." if failed else "Compatibility check passed.")
     return 1 if failed else 0

@@ -3,9 +3,18 @@
 import { computed, nextTick, ref, useTemplateRef, watch } from "vue";
 import { IconLink, IconX } from "@tabler/icons-vue";
 import type { GameMatchCandidate, GameMatchMode, GameMatchResult, GameRecord } from "../services/api";
-import { formatCandidateLabel } from "../utils/gameMatch";
+import {
+  defaultSelection,
+  candidateIdentities,
+  formatCandidateLabel,
+  formatMatchReasons,
+  toggleSelection,
+} from "../utils/gameMatch";
+import { formatMatchEvidence } from "../utils/matchReview";
+import { candidateBenefitText, migrationSkip } from "../utils/gameSources";
+import MatchIdentityPicker from "./MatchIdentityPicker.vue";
 import { useModalKeyboard } from "../utils/modalKeyboard";
-import { compareVersions } from "../utils/versionOrder";
+import { useSitesOff } from "../composables/useSitesOff";
 
 export interface FindLinksReviewEntry {
   game: GameRecord;
@@ -21,6 +30,8 @@ export type FindLinksReviewSelection =
       key: string;
       mode: GameMatchMode;
       allowLive: boolean;
+      /** Identity keys to store; the rest stay catalog partners. */
+      selected: string[];
     }
   | {
       game: GameRecord;
@@ -30,20 +41,38 @@ export type FindLinksReviewSelection =
     };
 
 const UNLINK_PICK = "__unlink__";
-const NON_ACTIONABLE_VERSIONS = new Set(["", "unknown", "n/a", "na", "none", "null"]);
+const sitesOff = useSitesOff();
 
 const isOpen = defineModel<boolean>({ required: true });
 const props = defineProps<{
   entries: FindLinksReviewEntry[];
   title?: string | undefined;
   submitLabel?: string | undefined;
+  /** Background suggestions: show evidence, Not this game and Keep local only. */
+  reviewMode?: boolean | undefined;
+  description?: string | undefined;
+  cancelLabel?: string | undefined;
 }>();
 const emit = defineEmits<{
   (event: "apply", selections: FindLinksReviewSelection[]): void;
+  (event: "reject", game: GameRecord, key: string): void;
+  (event: "exclude", game: GameRecord): void;
 }>();
 
 const dialog = useTemplateRef<HTMLElement>("dialog");
+// Keep large reviews responsive and keep picks across pages.
+const pageSize = 50;
+const page = ref(0);
+const pageCount = computed(() => props.reviewMode ? Math.max(1, Math.ceil(props.entries.length / pageSize)) : 1);
+const shownEntries = computed(() => props.reviewMode
+  ? props.entries.slice(page.value * pageSize, (page.value + 1) * pageSize)
+  : props.entries);
+const rowsPanel = useTemplateRef<HTMLElement>("rowsPanel");
+watch(page, () => rowsPanel.value?.scrollTo?.(0, 0));
+watch(pageCount, count => { page.value = Math.min(page.value, count - 1); });
 const picks = ref<Record<number, string>>({});
+// Selected identity keys of each game's picked candidate.
+const identityPicks = ref<Record<number, string[]>>({});
 
 const entryMode = (entry: FindLinksReviewEntry): GameMatchMode =>
   entry.result.mode === "replace" ? "replace" : "add";
@@ -60,7 +89,7 @@ const unlinkSitesFor = (entry: FindLinksReviewEntry): ("f95" | "lc")[] => {
 };
 
 const canUnlink = (entry: FindLinksReviewEntry): boolean =>
-  entryMode(entry) === "replace" && unlinkSitesFor(entry).length > 0;
+  (entry.allowLive === true || entryMode(entry) === "replace") && unlinkSitesFor(entry).length > 0;
 
 const unlinkSitesLabel = (entry: FindLinksReviewEntry): string =>
   unlinkSitesFor(entry)
@@ -72,19 +101,20 @@ const rowModeLabel = (entry: FindLinksReviewEntry): "Add" | "Replace" | "Unlink"
   return entryMode(entry) === "replace" ? "Replace" : "Add";
 };
 
-const willSkipVersion = (game: GameRecord, cand: GameMatchCandidate): boolean => {
-  const installed = (game.version || "").trim();
-  const catalog = (cand.version || "").trim();
-  if (!installed || !catalog) return false;
-  if (NON_ACTIONABLE_VERSIONS.has(catalog.toLowerCase())) return false;
-  return compareVersions(installed, catalog) === null;
-};
+const skippedVersion = (game: GameRecord, cand: GameMatchCandidate): string =>
+  migrationSkip(game, cand, picks.value[game.id] === cand.key
+    ? identityPicks.value[game.id] ?? defaultSelection(cand)
+    : defaultSelection(cand), sitesOff.value);
 
 const resetPicks = () => {
   const next: Record<number, string> = {};
   for (const entry of props.entries) {
+    // A replacement or a useful addition to a linked game starts picked;
+    // the user still confirms it with Apply.
+    const preselect = entryMode(entry) === "replace"
+      || (entry.result.review_required === true && entry.result.match?.useful === true);
     if (
-      entryMode(entry) === "replace" &&
+      preselect &&
       entry.result.status === "sure" &&
       entry.result.match &&
       !entry.result.match.conflict
@@ -95,6 +125,35 @@ const resetPicks = () => {
     }
   }
   picks.value = next;
+  identityPicks.value = {};
+  for (const entry of props.entries) {
+    const key = next[entry.game.id];
+    const cand = entry.result.candidates.find((c) => c.key === key);
+    if (cand) identityPicks.value[entry.game.id] = defaultSelection(cand);
+  }
+};
+
+const pickedCandidate = (entry: FindLinksReviewEntry): GameMatchCandidate | null =>
+  entry.result.candidates.find((c) => c.key === picks.value[entry.game.id]) ?? null;
+
+const toggleIdentity = (entry: FindLinksReviewEntry, key: string) => {
+  const cand = pickedCandidate(entry);
+  if (!cand) return;
+  identityPicks.value = {
+    ...identityPicks.value,
+    [entry.game.id]: toggleSelection(cand, identityPicks.value[entry.game.id] ?? [], key),
+  };
+};
+
+/** Sites the game has that a pick in this mode cannot replace. */
+const lockedSites = (entry: FindLinksReviewEntry): string[] => {
+  const own = [
+    ...((entry.game.f95_url || "").trim() ? ["f95"] : []),
+    ...((entry.game.lc_url || "").trim() ? ["lc"] : []),
+    ...(entry.game.links ?? []).map((link) => link.source),
+  ];
+  if (entryMode(entry) !== "replace") return own;
+  return own.filter((site) => site !== "f95" && site !== "lc");
 };
 
 const close = () => {
@@ -104,9 +163,10 @@ const close = () => {
 useModalKeyboard(dialog, () => isOpen.value, close);
 
 watch(
-  () => [isOpen.value, props.entries] as const,
-  async ([open]) => {
+  () => isOpen.value,
+  async (open) => {
     if (!open) return;
+    page.value = 0;
     resetPicks();
     await nextTick();
     dialog.value?.focus();
@@ -114,12 +174,39 @@ watch(
   { immediate: true },
 );
 
+// Rows can change while the dialog is open (a review rejection): keep the
+// picks that still exist, so other rows keep their choices.
+watch(
+  () => props.entries,
+  () => {
+    if (!isOpen.value) return;
+    const nextPicks: Record<number, string> = {};
+    const nextIdentities: Record<number, string[]> = {};
+    for (const entry of props.entries) {
+      const id = entry.game.id;
+      const pick = picks.value[id] ?? "";
+      const stillThere =
+        pick === UNLINK_PICK || entry.result.candidates.some((cand) => cand.key === pick && !cand.conflict);
+      nextPicks[id] = stillThere ? pick : "";
+      const identities = identityPicks.value[id];
+      if (stillThere && identities) nextIdentities[id] = identities;
+    }
+    picks.value = nextPicks;
+    identityPicks.value = nextIdentities;
+  },
+);
+
 const chosenCount = computed(
-  () => props.entries.filter((entry) => Boolean(picks.value[entry.game.id])).length,
+  () => props.entries.filter(({ game }) =>
+    picks.value[game.id] === UNLINK_PICK || Boolean(picks.value[game.id] && identityPicks.value[game.id]?.length),
+  ).length,
 );
 
 const setPick = (gameId: number, key: string) => {
   picks.value = { ...picks.value, [gameId]: key };
+  const entry = props.entries.find((item) => item.game.id === gameId);
+  const cand = entry?.result.candidates.find((c) => c.key === key) ?? null;
+  identityPicks.value = { ...identityPicks.value, [gameId]: defaultSelection(cand) };
 };
 
 const submit = () => {
@@ -140,12 +227,15 @@ const submit = () => {
     }
     const candidate = entry.result.candidates.find((c) => c.key === pick);
     if (!candidate || candidate.conflict) continue;
+    const selected = identityPicks.value[entry.game.id] ?? defaultSelection(candidate);
+    if (!selected.length) continue;
     selections.push({
       game: entry.game,
       action: "apply",
       key: pick,
       mode: entryMode(entry),
       allowLive: !!entry.allowLive,
+      selected,
     });
   }
   emit("apply", selections);
@@ -178,7 +268,10 @@ const submit = () => {
                 {{ title || "Review source links" }}
               </h3>
               <p class="mt-1 text-xs" style="color: var(--text-muted)">
-                Pick a catalog match for each game you want to update, unlink a dead thread, or leave it at None of these.
+                {{
+                  description ||
+                    "Pick a catalog match for each game you want to update, unlink a dead thread, or leave it at None of these."
+                }}
               </p>
             </div>
           </div>
@@ -193,9 +286,14 @@ const submit = () => {
           </button>
         </div>
 
-        <div class="px-6 py-4 overflow-y-auto flex-1 min-h-0 space-y-4">
+        <nav v-if="pageCount > 1" aria-label="Suggested matches pages" class="flex items-center justify-between gap-2 px-6 pt-3">
+          <button type="button" class="ui-card-btn" :disabled="page === 0" @click="page--">Previous</button>
+          <span class="text-sm" aria-live="polite">Page {{ page + 1 }} of {{ pageCount }}</span>
+          <button type="button" class="ui-card-btn" :disabled="page + 1 >= pageCount" @click="page++">Next</button>
+        </nav>
+        <div ref="rowsPanel" class="px-6 py-4 overflow-y-auto flex-1 min-h-0 space-y-4">
           <fieldset
-            v-for="entry in entries"
+            v-for="entry in shownEntries"
             :key="entry.game.id"
             role="radiogroup"
             :aria-label="entry.game.title"
@@ -218,7 +316,18 @@ const submit = () => {
                   {{ entry.folder }}
                 </div>
               </div>
+              <button
+                v-if="reviewMode"
+                type="button"
+                class="review-row-action shrink-0"
+                data-review-exclude
+                title="Do not suggest catalog matches for this game"
+                @click="emit('exclude', entry.game)"
+              >
+                Keep local only
+              </button>
               <span
+                v-else
                 class="review-mode-tag shrink-0"
                 :class="`review-mode-tag--${rowModeLabel(entry).toLowerCase()}`"
                 data-review-mode-tag
@@ -255,11 +364,15 @@ const submit = () => {
                 No catalog matches found.
               </p>
 
-              <label
+              <div
                 v-for="cand in entry.result.candidates"
                 :key="cand.key"
-                class="review-option"
-                :class="{ 'review-option--disabled': !!cand.conflict }"
+                class="flex items-start gap-2"
+                :data-review-candidate="cand.key"
+              >
+              <label
+                class="review-option flex-1 min-w-0"
+                :class="{ 'review-option--disabled ui-choice-disabled': !!cand.conflict }"
               >
                 <input
                   type="radio"
@@ -280,17 +393,59 @@ const submit = () => {
                     Installed: {{ (entry.game.version || "").trim() || "none" }}
                     · Catalog: {{ (cand.version || "").trim() || "unknown" }}
                     <span
-                      v-if="willSkipVersion(entry.game, cand)"
+                      v-if="skippedVersion(entry.game, cand)"
                       class="review-version-skip"
                     >
-                      — will be skipped
+                      — {{ skippedVersion(entry.game, cand) }} will be skipped
                     </span>
+                  </span>
+                  <span
+                    v-if="reviewMode && formatMatchEvidence(cand.evidence)"
+                    class="block text-xs review-versions"
+                    data-review-evidence
+                  >
+                    {{ formatMatchEvidence(cand.evidence) }}
+                  </span>
+                  <span
+                    v-if="candidateBenefitText(cand)"
+                    class="block text-xs review-versions"
+                    data-review-benefits
+                  >
+                    {{ candidateBenefitText(cand) }}
                   </span>
                   <span v-if="cand.conflict" class="block text-xs review-conflict">
                     Already in your library as {{ cand.conflict.title }}
                   </span>
                 </span>
               </label>
+              <button
+                v-if="reviewMode"
+                type="button"
+                class="review-row-action shrink-0 mt-1"
+                data-review-reject
+                :aria-label="`Not this game: ${cand.title}`"
+                title="Never suggest this catalog game for this library game"
+                @click="emit('reject', entry.game, cand.key)"
+              >
+                Not this game
+              </button>
+              </div>
+              <MatchIdentityPicker
+                v-if="pickedCandidate(entry) && !pickedCandidate(entry)!.conflict"
+                class="pl-7"
+                :identities="candidateIdentities(pickedCandidate(entry)!)"
+                :selected="identityPicks[entry.game.id] ?? []"
+                :locked-sites="lockedSites(entry)"
+                @toggle="toggleIdentity(entry, $event)"
+              />
+              <p
+                v-if="entry.result.status === 'unsure' && entry.result.reasons?.length"
+                class="text-xs"
+                style="color: var(--text-muted)"
+                data-match-reasons
+              >
+                {{ formatMatchReasons(entry.result.reasons) }}
+              </p>
 
               <label v-if="canUnlink(entry)" class="review-option">
                 <input
@@ -318,20 +473,22 @@ const submit = () => {
           style="border-top: 1px solid var(--border); background: var(--bg-inset)"
         >
           <span class="text-xs" style="color: var(--text-muted)">
-            {{ chosenCount }} selected
+            {{ chosenCount }} selected<span v-if="reviewMode && chosenCount > 500">. Select up to 500 games at a time.</span>
           </span>
           <div class="flex items-center gap-3">
             <button
               type="button"
               class="px-4 py-2 rounded-lg text-sm font-medium review-cancel"
+              data-review-cancel
               @click="close"
             >
-              Cancel
+              {{ cancelLabel || "Cancel" }}
             </button>
             <button
               type="button"
               class="ui-btn-solid px-5 py-2 rounded-lg text-sm font-bold"
               style="background: var(--brand); color: var(--on-brand); box-shadow: var(--shadow-brand)"
+              :disabled="reviewMode && (!chosenCount || chosenCount > 500)"
               @click="submit"
             >
               {{ submitLabel || "Apply selected" }}
@@ -386,7 +543,7 @@ const submit = () => {
   align-items: center;
   padding: 0.125rem 0.5rem;
   border-radius: 9999px;
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   font-weight: 600;
   line-height: 1.4;
   border: 1px solid var(--border);
@@ -411,7 +568,7 @@ const submit = () => {
   align-items: flex-start;
   gap: 0.5rem;
   padding: 0.35rem 0.5rem;
-  border-radius: 0.45rem;
+  border-radius: 0.5rem;
   cursor: pointer;
 }
 .review-option:hover:not(.review-option--disabled) {
@@ -420,10 +577,6 @@ const submit = () => {
 .review-option input {
   margin-top: 0.2rem;
   flex-shrink: 0;
-}
-.review-option--disabled {
-  cursor: not-allowed;
-  opacity: 0.65;
 }
 
 .review-versions {
@@ -441,6 +594,24 @@ const submit = () => {
 
 .review-cancel {
   color: var(--text-secondary);
+}
+
+.review-row-action {
+  padding: 0.2rem 0.55rem;
+  border-radius: 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
+.review-row-action:hover {
+  color: var(--text-primary);
+  background: var(--bg-overlay);
+}
+.review-row-action:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
 }
 .review-cancel:hover {
   color: var(--text-primary);

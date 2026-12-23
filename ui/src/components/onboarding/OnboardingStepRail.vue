@@ -1,10 +1,9 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
 import { computed } from "vue";
-import { IconCheck, IconMinus } from "@tabler/icons-vue";
+import AppLogo from "../AppLogo.vue";
+import { IconCheck } from "@tabler/icons-vue";
 import type { OnboardingStepId } from "../../services/api";
-import { useOnboarding } from "../../composables/useOnboarding";
-import { gamesStore } from "../../composables/useGamesStore";
 import { ONBOARDING_STEPS, railStepStates, stepIndex, stepMeta, stepNumber } from "../../utils/onboarding";
 
 const props = defineProps<{
@@ -12,20 +11,11 @@ const props = defineProps<{
   compact: boolean;
 }>();
 
-const onboarding = useOnboarding();
-
 const currentIdx = computed(() => stepIndex(props.step));
 const currentNum = computed(() => stepNumber(props.step));
 const currentMeta = computed(() => stepMeta(props.step));
-// A passed step shows a check only when it is set. Import with an empty
-// library and an unpaired extension show a hollow "not set" marker.
-const railItems = computed(() =>
-  railStepStates(props.step, {
-    importedCount: onboarding.importedCount.value,
-    pairedBrowsers: onboarding.pairedBrowsers.value,
-    libraryCount: gamesStore.games.value.length,
-  }),
-);
+// Passed steps show a check, the current one its number.
+const railItems = computed(() => railStepStates(props.step));
 const progressPercent = computed(() => {
   const spans = ONBOARDING_STEPS.length - 1;
   return spans > 0 ? (currentIdx.value / spans) * 100 : 0;
@@ -37,7 +27,7 @@ const progressPercent = computed(() => {
   <div v-if="props.compact" class="rail-compact" role="group" aria-label="Setup progress">
     <div class="rail-compact-head">
       <div class="rail-brand-mini">
-        <img src="/icon.svg" alt="" class="rail-logo rail-logo--mini" aria-hidden="true" />
+        <AppLogo class="rail-logo rail-logo--mini" aria-hidden="true" />
         <span class="rail-compact-step">
           Step {{ currentNum }} of {{ ONBOARDING_STEPS.length }} · {{ currentMeta.label }}
         </span>
@@ -61,7 +51,7 @@ const progressPercent = computed(() => {
   <!-- Wide vertical step rail -->
   <aside v-else class="rail-wide" aria-label="Setup steps">
     <div class="rail-brand">
-      <img src="/icon.svg" alt="" class="rail-logo" aria-hidden="true" />
+      <AppLogo class="rail-logo" aria-hidden="true" />
       <div class="min-w-0">
         <p class="rail-brand-title">wLib setup</p>
         <p class="rail-brand-count">
@@ -86,7 +76,6 @@ const progressPercent = computed(() => {
         >
           <span class="rail-dot" aria-hidden="true">
             <IconCheck v-if="item.state === 'done'" class="w-3.5 h-3.5" :stroke-width="2.5" />
-            <IconMinus v-else-if="item.state === 'not-set'" class="w-3.5 h-3.5" :stroke-width="2.5" />
             <span v-else class="rail-dot-num">{{ idx + 1 }}</span>
           </span>
           <span class="rail-label" aria-hidden="true">{{ item.label }}</span>
@@ -117,29 +106,19 @@ const progressPercent = computed(() => {
   padding: 0 0.25rem;
 }
 
-/* The logo is dark ink: a light plate keeps it readable on the dark rail. */
 .rail-logo {
   width: 1.75rem;
   height: 1.75rem;
   flex: 0 0 auto;
-  padding: 0.125rem;
-  border-radius: 0.4375rem;
-  background: color-mix(in srgb, var(--brand) 14%, var(--text-primary));
 }
 
 .rail-logo--mini {
   width: 1.375rem;
   height: 1.375rem;
-  padding: 0.0625rem;
-  border-radius: 0.3125rem;
-}
-
-.light .rail-logo {
-  background: color-mix(in srgb, var(--brand) 14%, var(--bg-surface));
 }
 
 .rail-brand-title {
-  font-size: 0.9375rem;
+  font-size: 1rem;
   font-weight: 700;
   color: var(--text-primary);
   line-height: 1.25;
@@ -230,12 +209,6 @@ const progressPercent = computed(() => {
   color: var(--on-brand);
 }
 
-.rail-item--not-set .rail-dot {
-  border-style: dashed;
-  border-color: var(--border-hover);
-  color: var(--text-muted);
-}
-
 .rail-item--current .rail-dot {
   background: var(--bg-surface);
   border-color: var(--brand);
@@ -310,12 +283,6 @@ const progressPercent = computed(() => {
 .rail-segment--done,
 .rail-segment--current {
   background: var(--brand);
-}
-
-/* Not set: a hollow segment, so it does not read as done or as upcoming. */
-.rail-segment--not-set {
-  background: transparent;
-  box-shadow: inset 0 0 0 1px var(--text-muted);
 }
 
 .rail-segment--current {

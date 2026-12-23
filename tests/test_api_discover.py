@@ -127,7 +127,12 @@ def test_game_details_prefer_the_f95_overview(tmp_path, monkeypatch) -> None:
         ("lc", "Premium"),
     ]
     assert entries[0]["url"] == "https://f95zone.to/threads/100/"
-    assert game["download"] == {"available": True, "reason": ""}
+    assert game["download"] == {
+        "available": True,
+        "reason": "",
+        "site": "f95",
+        "identity": "f95:100",
+    }
     dlsite = cast(dict[str, object], api.get_discover_game("dlsite:RJ01234567")["game"])
     assert "overview" not in dlsite
     assert dlsite["dlsite_genres"] == ["Big Breasts"]
@@ -147,7 +152,68 @@ def test_lc_plus_thread_needs_lc_plus(tmp_path, monkeypatch) -> None:
     assert game["download"] == {"available": False, "reason": "Needs LC Plus"}
     update_setting("lc_plus_mode", "yes")
     game = cast(dict[str, object], api.get_discover_game("lc:400")["game"])
-    assert game["download"] == {"available": True, "reason": ""}
+    assert game["download"] == {
+        "available": True,
+        "reason": "",
+        "site": "lc",
+        "identity": "lc:400",
+    }
+
+
+def test_discover_uses_the_library_games_actual_builds(tmp_path, monkeypatch):
+    api = _api(tmp_path, monkeypatch)
+    gid = database.add_game("Manual title", "", "https://f95zone.to/threads/100/")
+    assert gid is not None
+    database.update_game(gid, {"ignored_sources": ["f95:100"]})
+    game = api.get_discover_game("f95:100")["game"]
+    assert game["library"]["game_id"] == gid
+    assert game["download"] == {"available": False, "reason": ""}
+    database.update_game(gid, {"ignored_sources": []})
+    assert api.get_discover_game("f95:100")["game"]["download"]["site"] == "f95"
+
+
+def test_download_follows_build_providers(tmp_path, monkeypatch) -> None:
+    from core.database import replace_dlsite_purchases
+    from core.downloads import credentials
+
+    api = _api(tmp_path, monkeypatch)
+
+    def download(key: str) -> dict[str, object]:
+        game = cast(dict[str, object], api.get_discover_game(key)["game"])
+        return cast(dict[str, object], game["download"])
+
+    # A DLsite and VNDB game without a purchase: Wishlist only.
+    assert download("dlsite:RJ01234567") == {"available": False, "reason": ""}
+    # A purchase read on this device, but no stored account: still no build.
+    replace_dlsite_purchases([{"workno": "RJ01234567"}])
+    assert download("dlsite:RJ01234567")["available"] is False
+    monkeypatch.setattr(
+        credentials,
+        "get",
+        lambda key: "cookie" if key == credentials.DLSITE_SESSION else "",
+    )
+    owned = download("dlsite:RJ01234567")
+    assert owned == {
+        "available": True,
+        "reason": "",
+        "site": "dlsite",
+        "identity": "dlsite:RJ01234567",
+    }
+    # Download saves only that identity: no forum partner is added.
+    added = api.add_discover_game("dlsite:RJ01234567", [owned["identity"]])
+    game_id = cast(int, added["game_id"])
+    assert _links(game_id) == {("dlsite", "RJ01234567")}
+    assert not cast(dict[str, object], get_game(game_id))["f95_url"]
+
+    # A Ryuugames post offers its builds.
+    assert download("ryuugames:5")["site"] == "ryuugames"
+    # A site turned off in Settings offers nothing.
+    update_setting("sources_off", '["ryuugames"]')
+    from core.source_choices import forget_sites_off
+
+    forget_sites_off()
+    assert download("ryuugames:5")["available"] is False
+    forget_sites_off()
 
 
 def test_screenshots_use_the_preview_host_and_local_lc_addresses(
@@ -198,9 +264,10 @@ def test_wishlist_an_f95_game_from_catalog_data(tmp_path, monkeypatch) -> None:
     assert game["engine"] == "Ren'Py"
     assert game["rating_count"] == 1200
     assert game["thread_completed"]
-    # "Use LewdCorner" is off by default: no LC thread.
+    # "Use LewdCorner" is off by default: no LC thread. Only the selected
+    # identity (the default F95 thread) is saved; store partners stay derived.
     assert not game.get("lc_url")
-    assert {("dlsite", "RJ01234567"), ("steam", "943700")} <= _links(game_id)
+    assert _links(game_id) == set()
     # No metadata scrape thread.
     assert started == []
     # A second add returns the same game.
@@ -216,8 +283,13 @@ def test_lc_partner_follows_the_lc_rules(tmp_path, monkeypatch) -> None:
     assert not cast(dict[str, object], get_game(cast(int, first["game_id"])))["lc_url"]
     assert api.delete_game(first["game_id"])["success"]
     update_setting("lc_plus_mode", "yes")
+    # With LC Plus the Premium partner can be selected; unselected it stays unsaved.
     second = api.add_discover_game("f95:100")
     game = cast(dict[str, object], get_game(cast(int, second["game_id"])))
+    assert not game["lc_url"]
+    assert api.delete_game(second["game_id"])["success"]
+    third = api.add_discover_game("f95:100", ["f95:100", "lc:300"])
+    game = cast(dict[str, object], get_game(cast(int, third["game_id"])))
     assert game["lc_url"] == "https://lewdcorner.com/threads/300/"
 
 
@@ -236,8 +308,7 @@ def test_wishlist_a_dlsite_only_game(tmp_path, monkeypatch) -> None:
     game_id = cast(int, result["game_id"])
     game = cast(dict[str, object], get_game(game_id))
     assert game["title"] == "English Title" and game["exe_path"] == ""
-    assert ("dlsite", "RJ01234567") in _links(game_id)
-    assert ("vndb", "v77") in _links(game_id)
+    assert _links(game_id) == {("dlsite", "RJ01234567")}
 
 
 def test_wishlist_a_fanza_only_animesharing_game(tmp_path, monkeypatch) -> None:
@@ -260,7 +331,7 @@ def test_wishlist_a_fanza_only_animesharing_game(tmp_path, monkeypatch) -> None:
     game_id = cast(int, result["game_id"])
     game = get_game(game_id)
     assert game is not None and game["exe_path"] == ""
-    assert _links(game_id) == {("animesharing", "500"), ("fanza", "d_123456")}
+    assert _links(game_id) == {("animesharing", "500")}
     assert api.add_discover_game("animesharing:500") == {
         "success": True,
         "game_id": game_id,
@@ -306,7 +377,9 @@ def test_wishlist_creates_a_separate_f95_game_with_a_shared_itch_link(
     assert second != first and _game_count() == 2
     game = get_game(second)
     assert game is not None and game["f95_url"] == "https://f95zone.to/threads/200/"
-    assert _links(first) == _links(second) == {("itch", "dev/game-a")}
+    assert _links(first) == {("itch", "dev/game-a")}
+    # The shared itch page is a catalog partner of the add: not saved.
+    assert _links(second) == set()
     for thread, game_id in ((100, first), (200, second)):
         card = cast(dict[str, object], api.get_discover_game(f"f95:{thread}")["game"])
         assert card["library"] == {"game_id": game_id, "state": "wishlisted"}
@@ -375,3 +448,183 @@ def test_sites_turned_off_hide_games_found_only_on_them(tmp_path, monkeypatch) -
     assert {
         game["key"] for game in cast(list[dict[str, object]], chosen["games"])
     } == keys
+
+
+# --- Effective site selection (respect-source-and-network-preferences 3.1) ---
+
+
+def _wait_ready(api: Api) -> None:
+    import time
+
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if api.discover_index.ready() and api.discover_index.is_current("sha"):
+            return
+        time.sleep(0.02)
+    raise AssertionError("The Discover index was not rebuilt")
+
+
+def test_site_change_rebuilds_the_index_and_stale_keys_fail(
+    tmp_path, monkeypatch
+) -> None:
+    api = _api(tmp_path, monkeypatch)
+    try:
+        assert api.get_discover_game("f95:200")["success"] is True
+        assert api.save_settings({"sources_off": ["f95"]})["success"] is True
+        _wait_ready(api)
+
+        # A preview key of a group that now has only turned-off entries.
+        stale = api.get_discover_game("f95:200")
+        assert stale["success"] is False and stale["error_code"] == "unknown_game"
+        assert api.add_discover_game("f95:200")["error_code"] == "unknown_game"
+
+        # A mixed group shows its enabled entry only, with no F95 action.
+        mixed = api.get_discover_game("f95:100")
+        game = cast(dict[str, object], mixed["game"])
+        assert game["f95_id"] is None and game["sites"] == ["lc"]
+        assert "f95" not in {
+            str(row.get("site"))
+            for row in cast(list[dict[str, object]], game.get("found_on") or [])
+        }
+        found = api.search_discover({"search": "echo town"})
+        assert found["success"] is True and found["total"] == 0
+
+        # A device override changes the index the same way, and clearing it
+        # restores the shared selection.
+        assert api.save_settings({"sources_off": []})["success"] is True
+        _wait_ready(api)
+        assert api.get_discover_game("f95:200")["success"] is True
+        assert (
+            api.save_settings(
+                {"sources_override_enabled": True, "sources_off_override": ["f95"]}
+            )["success"]
+            is True
+        )
+        _wait_ready(api)
+        assert api.get_discover_game("f95:200")["error_code"] == "unknown_game"
+        assert api.save_settings({"sources_override_enabled": False})["success"] is True
+        _wait_ready(api)
+        assert api.get_discover_game("f95:200")["success"] is True
+    finally:
+        api.source_resolver.shutdown()
+        api._download_queue.close()  # pyright: ignore[reportPrivateUsage]
+
+
+def test_add_from_a_mixed_group_keeps_turned_off_partners_out(
+    tmp_path, monkeypatch
+) -> None:
+    api = _api(tmp_path, monkeypatch)
+    try:
+        assert api.save_settings({"sources_off": ["f95", "steam"]})["success"] is True
+        _wait_ready(api)
+        added = api.add_discover_game("dlsite:RJ01234567")
+        assert added["success"] is True
+        game_id = cast(int, added["game_id"])
+        stored = get_game(game_id)
+        assert stored is not None and not stored.get("f95_url")
+        assert {source for source, _id in _links(game_id)} <= {"dlsite", "vndb"}
+    finally:
+        api.source_resolver.shutdown()
+        api._download_queue.close()  # pyright: ignore[reportPrivateUsage]
+
+
+def test_preview_lists_identities_and_saves_only_the_selection(
+    tmp_path, monkeypatch
+) -> None:
+    api = _api(tmp_path, monkeypatch)
+    card = cast(dict[str, object], api.get_discover_game("f95:100")["game"])
+    keys = [
+        cast(dict[str, str], item)["key"]
+        for item in cast(list[object], card["identities"])
+    ]
+    assert keys == ["f95:100", "dlsite:RJ01234567", "steam:943700"]
+    assert card["selected"] == "f95:100"
+
+    # Store selected: the work is saved without its partner thread.
+    result = api.add_discover_game("f95:100", ["dlsite:RJ01234567"])
+    assert result["success"] and result["created"] is True
+    game = cast(dict[str, object], get_game(cast(int, result["game_id"])))
+    assert not game["f95_url"] and not game["lc_url"]
+    assert _links(cast(int, result["game_id"])) == {("dlsite", "RJ01234567")}
+    assert game["title"] == "Echo Park"
+
+    # The same group again, by any identity: the game itself, no second add.
+    again = api.add_discover_game("f95:100", ["steam:943700"])
+    assert again == {"success": True, "game_id": result["game_id"], "created": False}
+    assert _game_count() == 1
+
+
+def test_discover_add_refuses_a_selection_outside_the_game(
+    tmp_path, monkeypatch
+) -> None:
+    api = _api(tmp_path, monkeypatch)
+    # LC is off, so the LC partner is not eligible.
+    refused = api.add_discover_game("f95:100", ["lc:300"])
+    assert refused["error_code"] == "not_eligible"
+    assert api.add_discover_game("f95:100", "f95:100")["success"] is False
+    assert _game_count() == 0
+
+
+def test_store_link_match_attaches_a_selected_thread_without_partners(
+    tmp_path, monkeypatch
+) -> None:
+    api = _api(tmp_path, monkeypatch)
+    existing = api.add_game(
+        "Store game",
+        "",
+        links=[
+            {
+                "source": "steam",
+                "id": "943700",
+                "url": "https://store.steampowered.com/app/943700/",
+            }
+        ],
+    )
+    result = api.add_discover_game("f95:100", ["f95:100"])
+    assert result == {"success": True, "game_id": existing["id"], "created": False}
+    game = cast(dict[str, object], get_game(cast(int, existing["id"])))
+    assert game["f95_url"] == "https://f95zone.to/threads/100/"
+    # The DLsite partner was not saved by the attach.
+    assert _links(cast(int, existing["id"])) == {("steam", "943700")}
+    assert _game_count() == 1
+
+
+def test_premium_metadata_stays_out_of_previews_and_drafts_without_access(
+    tmp_path, monkeypatch
+):
+    api = _api(
+        tmp_path,
+        monkeypatch,
+        sql="""
+        UPDATE lc_threads SET tier = 'Premium',
+            screens = '["https://lewdcorner.com/attachments/shot-jpg.123/"]'
+            WHERE thread_id = 400;
+        INSERT OR REPLACE INTO lc_thread_details (thread_id, fetched_at, status, overview)
+          VALUES (400, '2026-01-01', 'ok', 'Premium story');
+    """,
+    )
+    url = "https://lewdcorner.com/threads/400/"
+    try:
+        assert not api.get_discover_game("lc:400")["game"].get("overview")
+        assert not api.get_discover_screenshots("lc:400")["screenshots"]
+        assert not api.lookup_lc_partner(url).get("catalog_entry")
+        update_setting("lc_plus_mode", "yes")
+        assert api.get_discover_game("lc:400")["game"]["overview"] == "Premium story"
+        assert api.get_discover_screenshots("lc:400")["screenshots"]
+        assert (
+            api.lookup_lc_partner(url)["catalog_entry"]["overview"] == "Premium story"
+        )
+    finally:
+        api.source_resolver.shutdown()
+
+
+def test_a_discover_add_joins_the_collection_for_new_games(
+    tmp_path, monkeypatch
+) -> None:
+    api = _api(tmp_path, monkeypatch)
+    _ = database.create_collection("Inbox")
+    update_setting("new_game_collection", "Inbox")
+    result = api.add_discover_game("f95:100")
+    assert result["success"] and result["created"] is True
+    game = next(g for g in database.get_all_games() if g["id"] == result["game_id"])
+    assert game["collections"] == ["Inbox"]

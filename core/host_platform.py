@@ -10,6 +10,8 @@ from collections.abc import Mapping, MutableMapping, Sequence
 from typing import Literal, TypedDict, cast, final
 
 
+MOD_CHANGES_FILE = "mod-changes.json"
+
 HostName = Literal["linux", "windows", "unsupported"]
 
 
@@ -213,13 +215,13 @@ RUNNER_INSTALL_CONFIG_REL = os.path.join(".config", "defrpgmakerlinuxpath.txt")
 
 
 def runner_install_config_path(home: str | None = None) -> str:
-    """Path to the upstream RPGMaker Linux runner's custom install folder file."""
+    """Path to the upstream RPG Maker Linux runner's custom install folder file."""
     base_home = os.path.expanduser("~") if home is None else home
     return os.path.join(base_home, RUNNER_INSTALL_CONFIG_REL)
 
 
 def runner_install_dir(home: str | None = None) -> str:
-    """The RPGMaker Linux runner's install folder: `~/.config/defrpgmakerlinuxpath.txt` or `~/desktopapps`."""
+    """The RPG Maker Linux runner's install folder: `~/.config/defrpgmakerlinuxpath.txt` or `~/desktopapps`."""
     base_home = os.path.expanduser("~") if home is None else home
     default_dir = os.path.abspath(os.path.join(base_home, "desktopapps"))
     config_path = runner_install_config_path(base_home)
@@ -243,7 +245,7 @@ def runner_install_dir(home: str | None = None) -> str:
 
 
 def mkxpz_dir(install_dir: str | None = None, *, home: str | None = None) -> str:
-    """Path to the RPGMaker Linux runner's mkxp-z module folder."""
+    """Path to the RPG Maker Linux runner's mkxp-z module folder."""
     base_dir = runner_install_dir(home=home) if install_dir is None else install_dir
     return os.path.join(base_dir, "mkxp-z")
 
@@ -273,6 +275,8 @@ _HOST_SUPERVISOR_SCRIPT = (
     'trap "kill -TERM -$g 2>/dev/null; (sleep 4; kill -KILL -$g 2>/dev/null) &" TERM INT HUP; '
     "while kill -0 $g 2>/dev/null || kill -0 -$g 2>/dev/null; do sleep 1; done"
 )
+# The loop above always ends with 0. This gives the command's own exit code.
+_HOST_SUPERVISOR_EXIT_CODE = '; wait "$g"'
 
 
 def is_flatpak() -> bool:
@@ -286,6 +290,36 @@ def is_flatpak() -> bool:
         return os.path.isfile(FLATPAK_INFO_PATH)
     except OSError:
         return False
+
+
+def _host_xdg_home(
+    variable: str,
+    fallback_parts: tuple[str, ...],
+    environ: Mapping[str, str] | None = None,
+    home: str | None = None,
+) -> str:
+    env = _environment(environ)
+    key = f"HOST_{variable}" if is_flatpak() else variable
+    value = str(env.get(key) or "").strip()
+    if value and os.path.isabs(value):
+        return value
+    return os.path.join(_home(home), *fallback_parts)
+
+
+def host_data_home(
+    environ: Mapping[str, str] | None = None,
+    home: str | None = None,
+) -> str:
+    """The host's XDG data folder, ignoring the Flatpak sandbox's override."""
+    return _host_xdg_home("XDG_DATA_HOME", (".local", "share"), environ, home)
+
+
+def host_config_home(
+    environ: Mapping[str, str] | None = None,
+    home: str | None = None,
+) -> str:
+    """The host's XDG config folder, ignoring the Flatpak sandbox's override."""
+    return _host_xdg_home("XDG_CONFIG_HOME", (".config",), environ, home)
 
 
 def _is_sandbox_only_env_var(name: str) -> bool:
@@ -415,6 +449,45 @@ def _reap_in_background(process: subprocess.Popen[bytes]) -> None:
     ).start()
 
 
+def _start_and_wait_host_process(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    label: str,
+) -> tuple[bool, str]:
+    """Start a Linux host process and wait briefly for an early exit error.
+
+    Counts as started when it exits with code 0, or is still running after
+    OPENER_START_WAIT_SECONDS.
+    """
+    import time
+
+    cmd = [str(part) for part in argv]
+    if not cmd:
+        return False, "No command to run"
+    try:
+        process = subprocess.Popen(
+            cmd,
+            env=dict(env),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return False, f"{cmd[0]}: {exc}"
+    deadline = time.monotonic() + OPENER_START_WAIT_SECONDS
+    returncode = process.poll()
+    while returncode is None and time.monotonic() < deadline:
+        time.sleep(_OPENER_POLL_SECONDS)
+        returncode = process.poll()
+    if returncode is None:
+        _reap_in_background(process)
+        return True, ""
+    if returncode == 0:
+        return True, ""
+    return False, f"{label or cmd[0]} exited with code {returncode}"
+
+
 def open_on_host(target: str, missing_opener_error: str) -> tuple[bool, str]:
     """Open a path or URL with the first host opener that works (Linux).
 
@@ -422,39 +495,52 @@ def open_on_host(target: str, missing_opener_error: str) -> tuple[bool, str]:
     running after OPENER_START_WAIT_SECONDS. When it exits with another code
     first (kde-open that aborts, for example), the next opener is tried.
     """
-    import time
-
     env = host_open_env()
     errors: list[str] = []
     for command in _HOST_OPENERS:
         binary = shutil.which(command[0], path=env.get("PATH"))
         if not binary:
             continue
-        try:
-            process = subprocess.Popen(
-                [binary, *command[1:], target],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            errors.append(f"{binary}: {exc}")
-            continue
-        deadline = time.monotonic() + OPENER_START_WAIT_SECONDS
-        returncode = process.poll()
-        while returncode is None and time.monotonic() < deadline:
-            time.sleep(_OPENER_POLL_SECONDS)
-            returncode = process.poll()
-        if returncode is None:
-            _reap_in_background(process)
+        opened, error = _start_and_wait_host_process(
+            [binary, *command[1:], target],
+            env=env,
+            label=command[0],
+        )
+        if opened:
             return True, ""
-        if returncode == 0:
-            return True, ""
-        errors.append(f"{command[0]} exited with code {returncode}")
+        errors.append(error)
     if errors:
         return False, "; ".join(errors)
     return False, missing_opener_error
+
+
+def launch_browser_on_host(argv: Sequence[str], *, label: str = "") -> tuple[bool, str]:
+    """Start a chosen browser on Linux with ``host_open_env()`` (host in Flatpak)."""
+    env = host_open_env()
+    # No --watch-bus: the browser must stay open when wLib quits.
+    cmd = host_command(argv, watch_bus=False)
+    return _start_and_wait_host_process(
+        cmd,
+        env=env,
+        label=label or (argv[0] if argv else "browser"),
+    )
+
+
+def launch_browser_on_windows(argv: Sequence[str]) -> tuple[bool, str]:
+    """Start a chosen browser executable on Windows without a console window."""
+    cmd = [str(part) for part in argv]
+    if not cmd:
+        return False, "No browser command to run"
+    try:
+        _ = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=no_console_window(),
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    return True, ""
 
 
 def host_which(name: str) -> str | None:
@@ -608,23 +694,39 @@ def host_command(
     env: Mapping[str, str] | None = None,
     cwd: str | None = None,
     supervise: bool = False,
+    *,
+    keep_exit_code: bool = False,
+    watch_bus: bool = True,
 ) -> list[str]:
     """Prefix `cmd` so it runs on the host when inside Flatpak (design D4/D5).
+
+    `watch_bus=False` leaves out `--watch-bus`, so the host process keeps
+    running after wLib quits (a browser that wLib started, for example).
 
     Outside Flatpak the command is returned unchanged. Inside, the result is
     `env -u LD_LIBRARY_PATH flatpak-spawn --host --watch-bus --directory=<cwd or home>
     [--env=K=V ...] -- <cmd>`, where only env vars that differ from `os.environ` are passed and
     sandbox-only vars are never forwarded. With `supervise=True` the host-side
     command is wrapped in a small `sh`/`setsid` supervisor so process-group
-    tracking keeps working across the sandbox boundary.
+    tracking keeps working across the sandbox boundary. The supervisor exits
+    with 0; with `keep_exit_code=True` it exits with the command's exit code.
+    A caller that reads the exit code needs that, or each failure looks like a
+    success.
     """
     base = [str(part) for part in cmd]
     if not is_flatpak():
         return base
     inner: list[str] = base
     if supervise:
-        inner = ["sh", "-c", _HOST_SUPERVISOR_SCRIPT, "sh", *base]
-    argv: list[str] = [*_FLATPAK_SPAWN, "--watch-bus", _host_directory_arg(cwd)]
+        script = _HOST_SUPERVISOR_SCRIPT
+        if keep_exit_code:
+            script += _HOST_SUPERVISOR_EXIT_CODE
+        inner = ["sh", "-c", script, "sh", *base]
+    argv: list[str] = [
+        *_FLATPAK_SPAWN,
+        *(["--watch-bus"] if watch_bus else []),
+        _host_directory_arg(cwd),
+    ]
     if env:
         for key, value in env.items():
             if _is_sandbox_only_env_var(key):

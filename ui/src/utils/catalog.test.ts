@@ -2,7 +2,13 @@
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { catalogSourceLines, catalogSummary, formatCatalogTime } from './catalog.ts';
+import {
+  catalogOptionalBytes,
+  catalogOptionalSummary,
+  catalogSourceLines,
+  catalogSummary,
+  formatCatalogTime,
+} from './catalog.ts';
 
 test('catalog summary covers off, missing, downloading and installed', () => {
   assert.match(catalogSummary(null), /Loading/);
@@ -48,4 +54,31 @@ test('the new catalog sources follow the older ones with their labels', () => {
     },
   });
   assert.deepEqual(lines.map((line) => line.label), ['F95Zone', 'Steam', 'itch.io', 'Anime-Sharing']);
+});
+
+test('catalogOptionalSummary follows the switch, the package and its binding', () => {
+  const base = { success: true, enabled: true, installed: true };
+  assert.equal(catalogOptionalSummary(null), '');
+  assert.equal(catalogOptionalSummary({ success: false, error: 'x' }), '');
+  assert.equal(catalogOptionalSummary({ ...base, enabled: false }), 'Turn on the game catalog to use optional data.');
+  assert.equal(catalogOptionalSummary(base), 'Off. wLib downloads no optional data.');
+  const on = { enabled: true, packages: {} };
+  assert.equal(catalogOptionalSummary({ ...base, optional: on }), 'Not downloaded yet.');
+  assert.equal(catalogOptionalSummary({ ...base, checking: true, optional: on }), 'Downloading optional data…');
+  const gallery = { size: 3_407_872, rows: 4120, active: true };
+  const active = { ...base, optional: { enabled: true, packages: { gallery } } };
+  assert.match(catalogOptionalSummary(active), /^Image links for 4[,.\u202f\u00a0]?120 listings, /);
+  assert.equal(catalogOptionalBytes(active), 3_407_872);
+  const single = { ...base, optional: { enabled: true, packages: { gallery: { ...gallery, rows: 1 } } } };
+  assert.match(catalogOptionalSummary(single), /^Image links for 1 listing, /);
+  const stale = { ...base, optional: { enabled: true, packages: { gallery: { ...gallery, active: false } } } };
+  assert.equal(catalogOptionalSummary(stale), 'Waiting for data that matches the installed catalog.');
+  assert.equal(catalogOptionalBytes(null), 0);
+  // VNDB release evidence is a second package; both sizes count.
+  const releases = { size: 1_048_576, rows: 2, active: true };
+  const both = { ...base, optional: { enabled: true, packages: { gallery, releases } } };
+  assert.match(catalogOptionalSummary(both), /^Image links for 4[,.\u202f\u00a0]?120 listings; VNDB releases for 2 visual novels, /);
+  assert.equal(catalogOptionalBytes(both), 3_407_872 + 1_048_576);
+  const onlyReleases = { ...base, optional: { enabled: true, packages: { releases: { ...releases, rows: 1 } } } };
+  assert.match(catalogOptionalSummary(onlyReleases), /^VNDB releases for 1 visual novel, /);
 });

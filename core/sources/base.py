@@ -9,6 +9,7 @@ from enum import StrEnum
 from typing import Literal, Protocol, TypedDict, cast
 
 from core.source_choices import BUILTIN_PROVIDER_ORDER
+from core.sources.fields import FieldContract
 
 # These providers keep their URL in the legacy games row.
 THREAD_COLUMNS: dict[str, str] = {"f95": "f95_url", "lc": "lc_url"}
@@ -209,6 +210,10 @@ class SourceValues(TypedDict, total=False):
     # only when the source has a tag list; it does not join the field choice.
     tags: list[str]
     values_at: str
+    # When each field was observed at the source, by field name ('' or absent
+    # when unknown). Catalog reads give the row's `last_seen` (detail fields
+    # their `fetched_at`), never the snapshot publication time.
+    observed_at: dict[str, str]
 
 
 def format_rating(rating: float, count: int | None = None) -> str:
@@ -227,6 +232,9 @@ class SourceProvider(Protocol):
     display_name: str
     order: int
     capabilities: frozenset[Capability]
+    # What each supported field is and how it can be read (`core/sources/fields.py`).
+    # A field outside this mapping is unsupported at this provider.
+    fields: Mapping[str, FieldContract]
 
     def identify(self, url: str) -> SourceRef | None:
         """Identify a URL belonging to this site, or return None."""
@@ -259,6 +267,8 @@ class CheckError:
 
     message: str
     code: str = ""
+    http_status: int | None = None
+    browser_fallback: str | None = None
 
 
 class CheckSink(Protocol):
@@ -302,12 +312,29 @@ class CheckSink(Protocol):
         self, game: Mapping[str, object], site: str, error: CheckError
     ) -> None: ...
 
+    def report_source_failure(
+        self,
+        site: str,
+        operation: str,
+        state: str,
+        game_ids: Sequence[int] = (),
+        *,
+        code: str = "",
+        retry_at: str = "",
+    ) -> None: ...
+
+    def report_source_success(
+        self,
+        site: str,
+        operation: str,
+    ) -> None: ...
+
 
 @dataclass(frozen=True)
 class CheckOptions:
     """What one update check covers.
 
-    `archived_games` are left out of the check; the LC checker still stores
+    `muted_games` are left out of the check; the LC checker still stores
     their feed items. `earlier_results` holds each earlier checker's
     `CheckRunResult.game_results` by site (the F95 checker reads LC's).
     """
@@ -317,7 +344,7 @@ class CheckOptions:
     catalog_enabled: bool
     refresh_info: bool
     automatic: bool
-    archived_games: Sequence[Mapping[str, object]] = ()
+    muted_games: Sequence[Mapping[str, object]] = ()
     single: bool = False
     earlier_results: Mapping[str, Mapping[int, object]] = field(
         default_factory=lambda: dict[str, Mapping[int, object]]()

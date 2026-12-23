@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import errno
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -85,3 +87,17 @@ def test_a_permission_error_says_what_to_change():
     assert f"runs as {common.identity()}" in hint
     assert permission_hint(ArchiveInstallError("[Errno 13] Permission denied: '/x'"))
     assert permission_hint(ValueError("bad archive")) == ""
+
+
+def test_local_only_never_applies_to_the_worker():
+    """The policy lives in the database, which the worker must not open, and a
+    policy that cannot be read turns every download off."""
+    code = """
+from worker.main import _guard_database
+_guard_database()
+from core.network_policy import request_allowed
+from core.source_choices import local_only
+assert not local_only()
+assert request_allowed(url="https://pixeldrain.com/api/file/x")[0]
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)

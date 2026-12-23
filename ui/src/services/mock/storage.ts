@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import type {
+  LaunchTarget,
   StorageCategoryReport,
   StorageCleanupAction,
   StorageCleanupActionId,
@@ -60,6 +61,14 @@ const MOCK_ACTION_META: Record<
     what_stays: "Installed BepInEx files inside game folders stay.",
     warning: "",
   },
+  catalog_optional: {
+    label: "Optional catalog data",
+    tier: "review",
+    what_stays:
+      "The game catalog, Discover, your covers and your screenshots stay. "
+      + "Optional catalog downloads turn off until you turn them on again.",
+    warning: "",
+  },
 };
 
 const ACTION_ORDER: StorageCleanupActionId[] = [
@@ -70,6 +79,7 @@ const ACTION_ORDER: StorageCleanupActionId[] = [
   "proton_builds",
   "cover_cache",
   "bepinex_cache",
+  "catalog_optional",
 ];
 
 function recalculatePercents(report: StorageReport): void {
@@ -80,7 +90,18 @@ function recalculatePercents(report: StorageReport): void {
   }
 }
 
-export function buildMockStorageReport(): StorageReport {
+/** Bytes the mock optional catalog data uses while it is on. */
+export const MOCK_CATALOG_OPTIONAL_BYTES = 3_407_872;
+
+/** The optional catalog switch, from the mock settings (backend.ts). */
+export interface MockOptionalCatalog {
+  on: () => boolean;
+  turnOff: () => void;
+}
+
+const OPTIONAL_CATALOG_OFF: MockOptionalCatalog = { on: () => false, turnOff: () => {} };
+
+export function buildMockStorageReport(optionalBytes = 0, targets: LaunchTarget[] = []): StorageReport {
   const nowEpoch = Math.floor(Date.now() / 1000) - 3600 * 3;
   const games: Record<string, StorageGameRow> = {
     "1": {
@@ -151,8 +172,21 @@ export function buildMockStorageReport(): StorageReport {
     },
   };
 
+  for (const t of targets) {
+    const row = games[String(t.game_id)];
+    if (!row || !t.version_kind) continue;
+    const root = t.install_root || t.exe_path.replace(/[/\\][^/\\]*$/, "");
+    // Like the backend: a version inside the default folder counts with it.
+    const inside = !!row.root && (root === row.root || root.startsWith(`${row.root}/`));
+    const bytes = inside ? 0 : GB;
+    (row.versions ??= []).push({ target_id: t.id, label: t.label, root, nested: inside ? "This folder is inside the default version's folder." : "", bytes });
+    row.parts.game += bytes;
+    row.total_bytes += bytes;
+  }
+
+  // Only while optional catalog data is on: no reclaimable space otherwise.
   const categories: StorageCategoryReport[] = [
-    { id: "games", label: "Games", bytes: Math.round(19.3 * GB), files: 28410, percent: 0 },
+    { id: "games", label: "Games", bytes: Math.round(19.3 * GB) + Object.values(games).reduce((sum, row) => sum + (row.versions?.length ?? 0) * GB, 0), files: 28410, percent: 0 },
     { id: "download_archives", label: "Download archives", bytes: Math.round(3.1 * GB), files: 4, percent: 0 },
     { id: "torrent_data", label: "Torrent data", bytes: Math.round(4.1 * GB), files: 12, percent: 0 },
     { id: "proton_builds", label: "Proton builds", bytes: Math.round(2.4 * GB), files: 9120, percent: 0 },
@@ -165,6 +199,13 @@ export function buildMockStorageReport(): StorageReport {
     { id: "cover_cache", label: "Cover cache", bytes: Math.round(145 * MB), files: 520, percent: 0 },
     { id: "other_caches", label: "Other caches", bytes: Math.round(210 * MB), files: 430, percent: 0 },
     { id: "catalog", label: "Catalog", bytes: Math.round(88 * MB), files: 2, percent: 0 },
+    {
+      id: "catalog_optional",
+      label: "Optional catalog data",
+      bytes: optionalBytes,
+      files: optionalBytes > 0 ? 2 : 0,
+      percent: 0,
+    },
     { id: "logs_and_backups", label: "Logs and database backups", bytes: Math.round(34 * MB), files: 9, percent: 0 },
   ];
 
@@ -185,6 +226,7 @@ export function buildMockStorageReport(): StorageReport {
       proton_builds: { bytes: Math.round(1.1 * GB), count: 1 },
       cover_cache: { bytes: Math.round(145 * MB), count: 520 },
       bepinex_cache: { bytes: Math.round(64 * MB), count: 2 },
+      catalog_optional: { bytes: optionalBytes, count: optionalBytes > 0 ? 1 : 0 },
     },
   };
   recalculatePercents(report);
@@ -206,6 +248,7 @@ const MOCK_ITEM_NAMES: Partial<Record<StorageCleanupActionId, string[]>> = {
   ],
   proton_builds: ["GE-Proton9-20"],
   bepinex_cache: ["BepInEx_win_x64_5.4.23.2", "BepInEx-Unity.IL2CPP-6.0.0-be.733"],
+  catalog_optional: ["Gallery references"],
 };
 
 function mockPreviewItems(
@@ -257,18 +300,26 @@ export class MockStorage {
   private stoppedReason: "" | "user" | "game" = "";
   private previews = new Map<string, MockPreview>();
   private gameRunning: () => boolean;
+  private optionalCatalog: MockOptionalCatalog;
+  private targets: () => LaunchTarget[];
 
-  constructor(gameRunning: () => boolean) {
+  constructor(gameRunning: () => boolean, optionalCatalog: MockOptionalCatalog = OPTIONAL_CATALOG_OFF, targets: () => LaunchTarget[] = () => []) {
+    this.targets = targets;
     this.gameRunning = gameRunning;
+    this.optionalCatalog = optionalCatalog;
     // Allow browser preview URLs or tests to pre-seed a finished report via localStorage.
     try {
       const mode = localStorage.getItem("wlib-mock-storage-mode");
       if (mode === "report") {
-        this.report = buildMockStorageReport();
+        this.report = buildMockStorageReport(this.optionalBytes(), this.targets());
       }
     } catch {
       // Ignore storage access errors in headless contexts.
     }
+  }
+
+  private optionalBytes(): number {
+    return this.optionalCatalog.on() ? MOCK_CATALOG_OPTIONAL_BYTES : 0;
   }
 
   private buildActions(): StorageCleanupAction[] {
@@ -303,7 +354,7 @@ export class MockStorage {
       this.scanStep += 1;
       if (this.scanStep >= this.scanTotalSteps) {
         this.task = "idle";
-        this.report = buildMockStorageReport();
+        this.report = buildMockStorageReport(this.optionalBytes(), this.targets());
         this.stoppedReason = "";
       }
     }
@@ -409,7 +460,12 @@ export class MockStorage {
         proton_builds: "proton_builds",
         cover_cache: "cover_cache",
         bepinex_cache: "other_caches",
+        catalog_optional: "catalog_optional",
       };
+      if (entry.action === "catalog_optional") {
+        // Like the backend: removal turns the download switch off first.
+        this.optionalCatalog.turnOff();
+      }
       const catId = catByAction[entry.action];
       const cat = this.report.categories.find((c) => c.id === catId);
       if (cat) {

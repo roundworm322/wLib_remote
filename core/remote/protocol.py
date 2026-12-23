@@ -20,15 +20,8 @@ from collections.abc import Iterable, Mapping
 from typing import cast
 
 from core.app_version import APP_VERSION
-from core.archive_install import (
-    ArchiveInstallError,
-    ArchivePasswordRequired,
-    ArchivePasswordWrong,
-    InstallCancelled,
-    NoLauncherChosenError,
-)
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 # An empty file an app puts in a library folder to ask the worker where it is.
 MARKER_PREFIX = ".wlib-marker-"
 # The largest request body the worker accepts: a new download can carry a
@@ -58,8 +51,8 @@ MOVE_CANCELLED = "cancelled"
 # dialog already handles.
 CODE_CANCELLED = "install_cancelled"
 CODE_NO_LAUNCHER = "no_launcher_chosen"
-CODE_PASSWORD_REQUIRED = ArchivePasswordRequired.error_code
-CODE_PASSWORD_WRONG = ArchivePasswordWrong.error_code
+CODE_PASSWORD_REQUIRED = "archive_password_required"
+CODE_PASSWORD_WRONG = "archive_password_wrong"
 CODE_INSTALL_ERROR = "archive_install_error"
 CODE_INTERNAL = "internal_error"
 CODE_UNAUTHORIZED = "unauthorized"
@@ -171,6 +164,14 @@ def build_note(theirs: Mapping[str, object]) -> str:
 
 def error_payload(exc: BaseException) -> dict[str, object]:
     """An exception from the install code as a job's error fields."""
+    from core.archive_install import (
+        ArchiveInstallError,
+        ArchivePasswordRequired,
+        ArchivePasswordWrong,
+        InstallCancelled,
+        NoLauncherChosenError,
+    )
+
     payload: dict[str, object] = {"error": str(exc)}
     if isinstance(exc, InstallCancelled):
         payload["error_code"] = CODE_CANCELLED
@@ -188,6 +189,14 @@ def error_payload(exc: BaseException) -> dict[str, object]:
 
 def raise_job_error(payload: Mapping[str, object]) -> None:
     """Raise the install exception a job's error fields stand for."""
+    from core.archive_install import (
+        ArchiveInstallError,
+        ArchivePasswordRequired,
+        ArchivePasswordWrong,
+        InstallCancelled,
+        NoLauncherChosenError,
+    )
+
     message = str(payload.get("error") or "The remote worker reported an error.")
     code = str(payload.get("error_code") or "")
     if code == CODE_CANCELLED:

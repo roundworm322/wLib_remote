@@ -41,12 +41,43 @@ from core.database import (
     normalize_play_status,
 )
 from core.f95_rating import parse_f95_rating_text_count
-from core.f95zone import normalize_thread_url, thread_match_key, thread_urls_match
+from core.f95zone import (
+    extract_thread_id,
+    normalize_thread_url,
+    thread_match_key,
+    thread_urls_match,
+)
 from core.host_platform import is_windows
 from core.store_links import MATCHABLE_SOURCES, coerce_store_links
+from core.download_policy import (
+    DOWNLOAD_POLICY_COLUMN,
+    DOWNLOAD_POLICY_SETTING,
+    encode_download_policy,
+    encode_global_download_policy,
+    normalize_download_policy,
+)
+from core.tracking_policy import (
+    TRACKING_POLICY_COLUMN,
+    TRACKING_POLICY_SETTING,
+    encode_global_policy,
+    encode_tracking_policy,
+    normalize_tracking_policy,
+)
+from core.gallery_choice import (
+    GALLERY_CHOICE_COLUMN,
+    encode_gallery_choice,
+    normalize_gallery_choice,
+)
 from core.source_tags import normalize_source_tags
 from core.launch_commands import COMMAND_MAX
 from core.series import SERIES_NAME_MAX, SERIES_ORDER_MAX, clean_series_text
+from core.metadata_preferences import (
+    FIELD_ORDER_SETTING,
+    encode_field_orders,
+    normalize_field_choices,
+    normalize_field_orders,
+    normalize_personal_fields,
+)
 from core.source_choices import (
     SOURCES_OFF_SETTING,
     forget_sites_off,
@@ -106,6 +137,23 @@ METADATA_FIELDS = (
     "user_f95_tags",
     # The last LC, DLsite and VNDB tag lists, so imported tags merge right.
     "source_tags",
+    # The tag contributor policy and the user's explicit tag edits: objects,
+    # `{}` for an explicit policy reset, null when never written (older wLib
+    # ignores both keys and an older file without them keeps these).
+    source_tags.TAG_POLICY_COLUMN,
+    source_tags.TAG_EDITS_COLUMN,
+    # The gallery choice (core/artwork.py): an object, `{}` for an explicit
+    # return to automatic, null when never written. The device's content
+    # switches stay out of every file.
+    GALLERY_CHOICE_COLUMN,
+    # The version and status tracking policy (core/tracking_policy.py): an
+    # object, `{}` for an explicit clear, null when never written. Only the
+    # intent travels; what each source reported stays on the device.
+    TRACKING_POLICY_COLUMN,
+    # The download source order and purchase preference
+    # (core/download_policy.py): an object, `{}` for an explicit clear, null
+    # when never written. DLsite sign-in and purchases stay on the device.
+    DOWNLOAD_POLICY_COLUMN,
     "f95_url",
     "lc_url",
     "lc_mode",
@@ -123,20 +171,37 @@ METADATA_FIELDS = (
     "cover_image_path",
     "screenshots",
     *THREAD_DETAIL_FIELDS,
+    *database.MANUAL_DETAIL_FIELDS,
+    "personal_bookmarks",
+    database.METADATA_LOCKED_COLUMN,
+    database.LOCKED_FIELDS_COLUMN,
     # Kept with the details so the catalog never overwrites restored edits.
     BASELINE_COLUMN,
     "primary_source",
     "ignored_sources",
+    # The default listing chosen per provider: an object, `{}` for an explicit
+    # clear, null when never chosen (older wLib ignores the key).
+    database.SOURCE_LISTINGS_COLUMN,
+    # Field preferences: the source each field follows (an object) and the
+    # fields copied as personal values (a list). `{}` / `[]` clear them, null
+    # means never written (older wLib ignores both keys).
+    database.FIELD_CHOICES_COLUMN,
+    database.PERSONAL_FIELDS_COLUMN,
+    # Catalog match review choices (wLib 1.1.0 ignores both keys).
+    database.MATCH_EXCLUDED_COLUMN,
+    database.MATCH_REJECTIONS_COLUMN,
     "links",
 )
 USER_STATE_FIELDS = (
     "block_network",
     "html_player",
     "display_server",
+    "ownership",
     "play_status",
     "finished_version",
     "last_played_version",
     "skipped_version",
+    database.UPDATE_CHECKS_OFF_COLUMN,
     "is_favorite",
     "rating",
     "rating_count",
@@ -181,7 +246,16 @@ LAUNCH_CONFIG_FIELDS = (
 )
 COMMAND_FIELDS = ("pre_launch_command", "post_exit_command")
 EXECUTABLE_PATH_FIELDS = ("exe_path",)
-LAUNCH_TARGET_FIELDS = ("label", "exe_path", "sort_order", "created_at", "updated_at")
+LAUNCH_TARGET_FIELDS = (
+    "label",
+    "exe_path",
+    "sort_order",
+    "version",
+    "install_root",
+    "version_kind",
+    "created_at",
+    "updated_at",
+)
 PLAY_SESSION_FIELDS = ("version", "started_at", "ended_at", "duration_seconds")
 PATH_SETTINGS_KEYS = (
     "proton_path",
@@ -216,6 +290,7 @@ BOOLEAN_SETTINGS_KEYS = frozenset(
         "web_player_devtools",
         "f95_list_tag_colors_seeded",
         "source_tags_enabled",
+        "backup_saves_on_version_switch",
     }
 )
 # Exported with the path settings but not filesystem paths, so never host-checked.
@@ -237,6 +312,9 @@ BOOLEAN_GAME_FIELDS = (
     "sandbox_enabled",
     "block_network",
     "is_favorite",
+    database.METADATA_LOCKED_COLUMN,
+    database.MATCH_EXCLUDED_COLUMN,
+    database.UPDATE_CHECKS_OFF_COLUMN,
 )
 INTEGER_GAME_FIELDS = ("playtime_seconds",)
 REAL_GAME_FIELDS = (
@@ -514,6 +592,28 @@ def _zone_times(record: dict[str, object]) -> dict[str, object]:
     return record
 
 
+def _portable_metadata(game: Mapping[str, object]) -> dict[str, object]:
+    from core.artwork import temporary_artwork_url
+
+    metadata = _pick_fields(game, METADATA_FIELDS)
+    if temporary_artwork_url(metadata.get("cover_image_path")):
+        metadata["cover_image_path"] = ""
+    images = metadata.get("screenshots")
+    if isinstance(images, list):
+        metadata["screenshots"] = [
+            url for url in cast(list[object], images) if not temporary_artwork_url(url)
+        ]
+    baseline = metadata.get(BASELINE_COLUMN)
+    if isinstance(baseline, str) and "?" in baseline:
+        fields = _coerce_mapping(
+            cast(object, json.loads(normalize_baseline(baseline) or "{}"))
+        )
+        if temporary_artwork_url(fields.get("cover_image_path")):
+            del fields["cover_image_path"]
+            metadata[BASELINE_COLUMN] = json.dumps(fields, ensure_ascii=False)
+    return metadata
+
+
 def build_library_backup(
     options: Mapping[str, object] | None = None,
     *,
@@ -527,7 +627,7 @@ def build_library_backup(
     )
     for game in get_all_games():
         exported_game: dict[str, object] = {
-            "metadata": _pick_fields(game, METADATA_FIELDS),
+            "metadata": _portable_metadata(game),
         }
         sync_uid = _sync_uid(game.get("sync_uid"))
         if sync_uid:
@@ -1516,13 +1616,35 @@ def _build_backup_warnings(backup: Mapping[str, object]) -> list[dict[str, objec
         for raw_target in _coerce_sequence(game.get(SECTION_LAUNCH_TARGETS)):
             target = _coerce_mapping(raw_target)
             target_label = _coerce_text(target.get("label")).strip()
+            target_title = f"{title}: {target_label}" if target_label else title
             _path_warning(
                 warnings,
                 scope="launch_target",
                 field="exe_path",
                 path=target.get("exe_path"),
-                title=f"{title}: {target_label}" if target_label else title,
+                title=target_title,
             )
+            install_root_text = _coerce_text(target.get("install_root")).strip()
+            if install_root_text:
+                if not _is_host_path_setting(install_root_text):
+                    warnings.append(
+                        {
+                            "type": "foreign_path",
+                            "scope": "launch_target",
+                            "field": "install_root",
+                            "title": target_title,
+                            "path": install_root_text,
+                            "message": f"install_root is not a valid path on this system and will not be imported: {install_root_text}",
+                        }
+                    )
+                else:
+                    _path_warning(
+                        warnings,
+                        scope="launch_target",
+                        field="install_root",
+                        path=install_root_text,
+                        title=target_title,
+                    )
 
     settings = _coerce_mapping(backup.get("settings"))
     path_settings = _coerce_mapping(settings.get("paths"))
@@ -1668,7 +1790,7 @@ def _collections_json_text(value: object) -> str:
     return json.dumps(names)
 
 
-def _screenshots_json_text(value: object) -> str:
+def _screenshots_json_text(value: object, *, limit: int = 20) -> str:
     parsed_value: object = None
     if isinstance(value, str):
         try:
@@ -1685,7 +1807,7 @@ def _screenshots_json_text(value: object) -> str:
             stripped = item.strip()
             if stripped.startswith(("https://", "http://")):
                 urls.append(stripped)
-                if len(urls) >= 20:
+                if len(urls) >= limit:
                     break
     return json.dumps(urls)
 
@@ -1714,8 +1836,20 @@ def _normalize_game_field(field: str, value: object) -> object:
     if field == "source_tags":
         # NULL means "no list from LC, DLsite or VNDB yet".
         return normalize_source_tags(value)
+    if field == source_tags.TAG_POLICY_COLUMN:
+        return source_tags.encode_tag_policy(source_tags.normalize_tag_policy(value))
+    if field == source_tags.TAG_EDITS_COLUMN:
+        return source_tags.encode_tag_edits(source_tags.normalize_tag_edits(value))
+    if field == GALLERY_CHOICE_COLUMN:
+        return encode_gallery_choice(normalize_gallery_choice(value))
+    if field == TRACKING_POLICY_COLUMN:
+        return encode_tracking_policy(normalize_tracking_policy(value))
+    if field == DOWNLOAD_POLICY_COLUMN:
+        return encode_download_policy(normalize_download_policy(value))
     if field == "rating_count":
         return database.coerce_rating_count(value)
+    if field == "ownership":
+        return database.parse_ownership(value)
     if field == "play_status":
         return normalize_play_status(value)
     if field in {"gamemode", "mangohud", "gamescope"}:
@@ -1746,6 +1880,12 @@ def _normalize_game_field(field: str, value: object) -> object:
         return _screenshots_json_text(value)
     if field in THREAD_DETAIL_FIELDS:
         return thread_detail_column_value(field, value)
+    if field in database.MANUAL_DETAIL_FIELDS:
+        return database.coerce_manual_field(field, value)
+    if field == "personal_bookmarks":
+        return database.coerce_personal_bookmarks(value)
+    if field == database.LOCKED_FIELDS_COLUMN:
+        return database.encode_locked_fields(database.normalize_locked_fields(value))
     if field == BASELINE_COLUMN:
         # NULL means "never filled from the catalog".
         return normalize_baseline(value)
@@ -1753,6 +1893,14 @@ def _normalize_game_field(field: str, value: object) -> object:
         return database.normalize_primary_source(value)
     if field == "ignored_sources":
         return json.dumps(database.normalize_ignored_sources(value))
+    if field == database.SOURCE_LISTINGS_COLUMN:
+        return json.dumps(database.normalize_source_listings(value))
+    if field == database.FIELD_CHOICES_COLUMN:
+        return json.dumps(normalize_field_choices(value))
+    if field == database.PERSONAL_FIELDS_COLUMN:
+        return json.dumps(normalize_personal_fields(value))
+    if field == database.MATCH_REJECTIONS_COLUMN:
+        return json.dumps(database.normalize_match_rejections(value))
     if field in database.THREAD_STATE_COLUMNS:
         # NULL keeps the "not known yet" state.
         return database.coerce_thread_state(value)
@@ -1772,8 +1920,12 @@ def _normalize_game_field(field: str, value: object) -> object:
 def _normalized_fields(
     source: Mapping[str, object], fields: Sequence[str]
 ) -> dict[str, object]:
+    from core.metadata_locks import is_field_locked
+
     return {
-        field: _normalize_game_field(field, source.get(field))
+        field: _screenshots_json_text(source[field], limit=256)
+        if field == "screenshots" and is_field_locked(source, field)
+        else _normalize_game_field(field, source.get(field))
         for field in fields
         if field in source
     }
@@ -1787,11 +1939,70 @@ def _import_fields_for_game(
 ) -> dict[str, object]:
     fields: dict[str, object] = {}
     if include_metadata:
-        fields.update(
-            _normalized_fields(
-                _game_section(imported_game, SECTION_METADATA), METADATA_FIELDS
+        metadata_section = _game_section(imported_game, SECTION_METADATA)
+        fields.update(_normalized_fields(metadata_section, METADATA_FIELDS))
+        incoming_listings = metadata_section.get(database.SOURCE_LISTINGS_COLUMN)
+        if not isinstance(incoming_listings, dict) or (
+            incoming_listings and fields.get(database.SOURCE_LISTINGS_COLUMN) == "{}"
+        ):
+            # Only an explicit empty object clears the choices. A missing key,
+            # null (never chosen) or an object with no usable entry keeps them.
+            _ = fields.pop(database.SOURCE_LISTINGS_COLUMN, None)
+        incoming_choices = metadata_section.get(database.FIELD_CHOICES_COLUMN)
+        if not isinstance(incoming_choices, dict) or (
+            incoming_choices and fields.get(database.FIELD_CHOICES_COLUMN) == "{}"
+        ):
+            # Same rule: a missing key or null keeps this device's choices.
+            _ = fields.pop(database.FIELD_CHOICES_COLUMN, None)
+        for column in (
+            source_tags.TAG_POLICY_COLUMN,
+            source_tags.TAG_EDITS_COLUMN,
+            GALLERY_CHOICE_COLUMN,
+        ):
+            if not isinstance(metadata_section.get(column), dict):
+                # A missing key or null (never written) keeps this device's value.
+                _ = fields.pop(column, None)
+        incoming_tracking = metadata_section.get(TRACKING_POLICY_COLUMN)
+        if not isinstance(incoming_tracking, dict) or (
+            incoming_tracking and fields.get(TRACKING_POLICY_COLUMN) == "{}"
+        ):
+            # Only an explicit empty object clears the tracking policy; a
+            # missing key, null or wholly unknown sources keep this device's.
+            _ = fields.pop(TRACKING_POLICY_COLUMN, None)
+        incoming_download = metadata_section.get(DOWNLOAD_POLICY_COLUMN)
+        if not isinstance(incoming_download, dict) or (
+            incoming_download and fields.get(DOWNLOAD_POLICY_COLUMN) == "{}"
+        ):
+            # Only an explicit empty object clears the download policy; a
+            # missing key, null or wholly unknown sites keep this device's.
+            _ = fields.pop(DOWNLOAD_POLICY_COLUMN, None)
+        incoming_personal = metadata_section.get(database.PERSONAL_FIELDS_COLUMN)
+        if not isinstance(incoming_personal, list) or (
+            incoming_personal and fields.get(database.PERSONAL_FIELDS_COLUMN) == "[]"
+        ):
+            # Only an explicit empty list clears the Copy markers.
+            _ = fields.pop(database.PERSONAL_FIELDS_COLUMN, None)
+        incoming_bookmarks = metadata_section.get("personal_bookmarks")
+        if not isinstance(incoming_bookmarks, list) or (
+            incoming_bookmarks and fields.get("personal_bookmarks") == "[]"
+        ):
+            # Only an explicit empty list is a deletion. A corrupt list with
+            # no usable entries must not clear the local bookmarks.
+            _ = fields.pop("personal_bookmarks", None)
+        if database.METADATA_LOCKED_COLUMN in metadata_section and not (
+            database.is_valid_imported_metadata_locked(
+                metadata_section.get(database.METADATA_LOCKED_COLUMN)
             )
-        )
+        ):
+            _ = fields.pop(database.METADATA_LOCKED_COLUMN, None)
+        if database.LOCKED_FIELDS_COLUMN in metadata_section:
+            incoming_locked = metadata_section.get(database.LOCKED_FIELDS_COLUMN)
+            if not isinstance(incoming_locked, list) or (
+                incoming_locked and fields.get(database.LOCKED_FIELDS_COLUMN) == "[]"
+            ):
+                # Only an explicit empty list clears field locks; a corrupt or
+                # unrecognized-only list keeps existing local locks intact.
+                _ = fields.pop(database.LOCKED_FIELDS_COLUMN, None)
         # An empty title means the source could not read it, not a request to
         # clear the local title. New games still get the insert default.
         if not _coerce_text(
@@ -1806,6 +2017,9 @@ def _import_fields_for_game(
     if SECTION_USER_STATE in sections:
         user_state = _game_section(imported_game, SECTION_USER_STATE)
         fields.update(_normalized_fields(user_state, USER_STATE_FIELDS))
+        if not fields.get("ownership"):
+            # Missing or invalid ownership in older data preserves local choice.
+            _ = fields.pop("ownership", None)
         if not _coerce_text(fields.get("last_installed_at")).strip():
             _ = fields.pop("last_installed_at", None)
         if "rating_count" not in user_state and "rating" in user_state:
@@ -1858,6 +2072,9 @@ def _insert_game(cursor: sqlite3.Cursor, fields: Mapping[str, object]) -> int:
         insert_fields["latest_site"] = "f95"
     _ = insert_fields.setdefault("title", "Imported Game")
     _ = insert_fields.setdefault("exe_path", "")
+    insert_fields["ownership"] = database.resolve_ownership(
+        insert_fields.get("ownership"), insert_fields.get("exe_path")
+    )
     for column in ("f95_url", "lc_url", "lc_mode", "lc_dismissed"):
         _ = insert_fields.setdefault(column, "")
     _ = insert_fields.setdefault("play_status", DEFAULT_PLAY_STATUS)
@@ -1917,6 +2134,41 @@ def _update_game_row(
                 safe_fields["lc_thread_completed"] = None
                 safe_fields["lc_thread_completed_at"] = None
 
+    if "f95_url" in safe_fields or "lc_url" in safe_fields:
+        row = cast(
+            sqlite3.Row | None,
+            cursor.execute(
+                "SELECT f95_url, lc_url FROM games WHERE id = ?", (game_id,)
+            ).fetchone(),
+        )
+        if row is not None and any(
+            new_thread != extract(cast(object, row[column]))
+            for column, extract in (
+                ("f95_url", extract_thread_id),
+                ("lc_url", lewdcorner.extract_thread_id),
+            )
+            if (new_thread := extract(safe_fields.get(column)))
+        ):
+            # No check on this device has read the incoming thread.
+            safe_fields[database.UPDATE_CHECKED_AT_COLUMN] = ""
+            safe_fields[database.UPDATE_CHECK_FAILED_AT_COLUMN] = ""
+
+    if "exe_path" in safe_fields and "ownership" not in safe_fields:
+        row = cast(
+            sqlite3.Row | None,
+            cursor.execute(
+                "SELECT ownership, exe_path FROM games WHERE id = ?",
+                (game_id,),
+            ).fetchone(),
+        )
+        if row is not None and not database.parse_ownership(
+            cast(object, row["ownership"])
+        ):
+            was_installed = database.is_installed_path(cast(object, row["exe_path"]))
+            now_installed = database.is_installed_path(safe_fields["exe_path"])
+            if was_installed != now_installed:
+                safe_fields["ownership"] = database.OWNERSHIP_OWNED
+
     set_clause = ", ".join(f"{key} = ?" for key in safe_fields)
     values = tuple(safe_fields.values()) + (game_id,)
     _ = cursor.execute(f"UPDATE games SET {set_clause} WHERE id = ?", values)
@@ -1932,10 +2184,37 @@ def _normalize_launch_target(raw_target: object) -> dict[str, object] | None:
     exe_path = _coerce_text(target.get("exe_path")).strip()
     if not label or not exe_path:
         return None
+    for optional_key in ("version", "install_root", "version_kind"):
+        if (
+            optional_key in target
+            and target[optional_key] is not None
+            and not isinstance(target[optional_key], str)
+        ):
+            return None
+    has_version = "version" in target and target["version"] is not None
+    has_install_root = "install_root" in target and target["install_root"] is not None
+    has_version_kind = "version_kind" in target and target["version_kind"] is not None
+    version = _coerce_text(target.get("version")).strip() if has_version else ""
+    install_root = (
+        _coerce_text(target.get("install_root")).strip() if has_install_root else ""
+    )
+    if install_root and not _is_host_path_setting(install_root):
+        install_root = ""
+    version_kind = (
+        database.normalize_launch_target_version_kind(target.get("version_kind"))
+        if has_version_kind
+        else ""
+    )
     return {
         "label": label,
         "exe_path": exe_path,
         "sort_order": _coerce_non_negative_int(target.get("sort_order")),
+        "version": version,
+        "install_root": install_root,
+        "version_kind": version_kind,
+        "_has_version": has_version,
+        "_has_install_root": has_install_root,
+        "_has_version_kind": has_version_kind,
         "created_at": _coerce_text(target.get("created_at")).strip()
         or database.local_now_iso(),
         "updated_at": _coerce_text(target.get("updated_at")).strip()
@@ -1954,17 +2233,53 @@ def _replace_launch_targets(
     ]
     if any(target is None for target in targets):
         raise BackupValidationError("Invalid launch targets.")
+    existing_rows = cast(
+        list[sqlite3.Row],
+        cursor.execute(
+            "SELECT exe_path, version, install_root, version_kind FROM game_launch_targets WHERE game_id = ?",
+            (game_id,),
+        ).fetchall(),
+    )
+    existing_by_exe: dict[str, tuple[str, str, str]] = {}
+    for row in existing_rows:
+        exe = str(cast(object, row[0]) or "").strip()
+        if exe and exe not in existing_by_exe:
+            existing_by_exe[exe] = (
+                str(cast(object, row[1]) or ""),
+                str(cast(object, row[2]) or ""),
+                database.normalize_launch_target_version_kind(cast(object, row[3])),
+            )
     _ = cursor.execute("DELETE FROM game_launch_targets WHERE game_id = ?", (game_id,))
     for target in targets:
         if target is None:
             continue
+        exe_key = str(target["exe_path"])
+        local = existing_by_exe.get(exe_key)
+        version = (
+            str(target["version"])
+            if target["_has_version"]
+            else (local[0] if local is not None else "")
+        )
+        install_root = (
+            str(target["install_root"])
+            if target["_has_install_root"]
+            else (local[1] if local is not None else "")
+        )
+        version_kind = (
+            str(target["version_kind"])
+            if target["_has_version_kind"]
+            else (local[2] if local is not None else "")
+        )
         _ = cursor.execute(
-            "INSERT INTO game_launch_targets (game_id, label, exe_path, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO game_launch_targets (game_id, label, exe_path, sort_order, version, install_root, version_kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 game_id,
                 target["label"],
                 target["exe_path"],
                 target["sort_order"],
+                version,
+                install_root,
+                version_kind,
                 target["created_at"],
                 target["updated_at"],
             ),
@@ -2326,6 +2641,47 @@ def _import_setting_groups(
             if key == SOURCES_OFF_SETTING and not blank:
                 # Unknown provider ids (from a newer wLib) are dropped.
                 value = json.dumps(normalize_sources_off(value))
+            if key == FIELD_ORDER_SETTING:
+                # Only an explicit empty object resets the order. Blank,
+                # malformed or wholly unknown preferences carry no intent.
+                try:
+                    decoded_orders = cast(object, json.loads(value))
+                except ValueError:
+                    continue
+                if not isinstance(decoded_orders, dict):
+                    continue
+                orders = normalize_field_orders(cast(dict[str, object], decoded_orders))
+                if decoded_orders and not orders:
+                    continue
+                value = encode_field_orders(orders)
+            if key == TRACKING_POLICY_SETTING:
+                # Same rule: only an explicit empty object resets the policy.
+                try:
+                    decoded_policy = cast(object, json.loads(value))
+                except ValueError:
+                    continue
+                if not isinstance(decoded_policy, dict):
+                    continue
+                policy = normalize_tracking_policy(
+                    cast(dict[str, object], decoded_policy)
+                )
+                if decoded_policy and not policy:
+                    continue
+                value = encode_global_policy(policy)
+            if key == DOWNLOAD_POLICY_SETTING:
+                # Same rule: only an explicit empty object resets the policy.
+                try:
+                    decoded_download = cast(object, json.loads(value))
+                except ValueError:
+                    continue
+                if not isinstance(decoded_download, dict):
+                    continue
+                download = normalize_download_policy(
+                    cast(dict[str, object], decoded_download)
+                )
+                if decoded_download and download.empty:
+                    continue
+                value = encode_global_download_policy(download)
             if (
                 group_name == "paths"
                 and key not in NON_PATH_SETTINGS_KEYS
@@ -2468,10 +2824,31 @@ def _filter_fill_missing(
 
 def _is_fill_missing_empty(field: str, local_value: object) -> bool:
     """True when a local value counts as missing for fill-missing merges."""
+    if field in (
+        database.SOURCE_LISTINGS_COLUMN,
+        database.FIELD_CHOICES_COLUMN,
+        database.PERSONAL_FIELDS_COLUMN,
+        source_tags.TAG_POLICY_COLUMN,
+        source_tags.TAG_EDITS_COLUMN,
+        GALLERY_CHOICE_COLUMN,
+        TRACKING_POLICY_COLUMN,
+        DOWNLOAD_POLICY_COLUMN,
+    ):
+        # Blank is "never chosen"; "{}" / "[]" is an explicit choice of none.
+        return _coerce_text(local_value).strip() == ""
     if field in ("collections", "note_links"):
         # Membership and note links are JSON lists; "[]" means none yet.
         return _coerce_text(local_value).strip() in ("", "[]")
-    if field in ("screenshots", "aliases", "external_links", "ignored_sources"):
+    if field in (
+        "screenshots",
+        "user_screenshots",
+        "personal_bookmarks",
+        "aliases",
+        "external_links",
+        "ignored_sources",
+        database.MATCH_REJECTIONS_COLUMN,
+        database.LOCKED_FIELDS_COLUMN,
+    ):
         return _coerce_text(local_value).strip() in ("", "[]")
     if field == "launch_mode":
         # New games start on the default mode, which nobody chose.
@@ -2489,6 +2866,9 @@ def _is_fill_missing_empty(field: str, local_value: object) -> bool:
         or field == "rating_count"
     ):
         return local_value is None
+    if field == "ownership":
+        # Every existing entry already has an explicit or legacy classification.
+        return False
     if field == "play_status":
         if local_value is None:
             return True
@@ -2654,35 +3034,22 @@ def _merge_imported_lc_tags(
     row = cast(
         sqlite3.Row | None,
         cursor.execute(
-            "SELECT tags, f95_tags, source_tags, user_f95_tags, tags_user_edited "
+            "SELECT tags, f95_tags, source_tags, user_f95_tags, tags_user_edited, "
+            + f"{source_tags.TAG_POLICY_COLUMN}, {source_tags.TAG_EDITS_COLUMN}, "
+            + f"{database.METADATA_LOCKED_COLUMN}, {database.LOCKED_FIELDS_COLUMN} "
             + "FROM games WHERE id = ?",
             (game_id,),
         ).fetchone(),
     )
     if row is None:
         return
-    last = source_tags.last_lists(
-        cast(object, row["f95_tags"]), cast(object, row["source_tags"])
+    values = {str(key): cast(object, row[key]) for key in row.keys()}
+    if database.is_field_locked(values, "tags"):
+        return
+    # Only called while "Add tags from other sources" is on.
+    tag_updates = source_tags.reconcile_row(
+        values, {"lc": lc_tags}, others_enabled=True
     )
-    stored_tags = source_tags.split_tags(cast(object, row["tags"])) or []
-    stored_kept = source_tags.split_tags(cast(object, row["user_f95_tags"])) or []
-    merged = source_tags.merge_source_tags(
-        stored_tags,
-        last,
-        {"lc": lc_tags},
-        bool(cast(object, row["tags_user_edited"])),
-        stored_kept,
-    )
-    tag_updates: dict[str, object] = {}
-    if source_tags.join_tags(merged.tags) != source_tags.join_tags(stored_tags):
-        tag_updates["tags"] = source_tags.join_tags(merged.tags)
-    lists = source_tags.encode_source_tags(
-        {site: merged.last[site] for site in source_tags.OTHER_SITES}
-    )
-    if lists != normalize_source_tags(cast(object, row["source_tags"])):
-        tag_updates[source_tags.SOURCE_TAGS_COLUMN] = lists
-    if source_tags.join_tags(merged.kept) != source_tags.join_tags(stored_kept):
-        tag_updates["user_f95_tags"] = source_tags.join_tags(merged.kept)
     if tag_updates:
         _update_game_row(cursor, game_id, tag_updates)
 
@@ -3337,7 +3704,7 @@ def import_external_library(
             1
             for row in _local_games()
             if int(str(row.get("id", 0))) in created_ids
-            and not _coerce_text(row.get("exe_path")).strip()
+            and database.is_game_wishlisted(row)
         )
         if created_ids
         else 0

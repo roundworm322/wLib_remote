@@ -53,7 +53,7 @@ Allows the extension to decorate a supported page based on library ownership.
     "exists": true,
     "playStatus": "Playing",
     "wishlisted": false,
-    "app_version": "1.3.0",
+    "app_version": "2.0.0",
     "extension_version": "1.3.1"
   }
   ```
@@ -94,6 +94,7 @@ Sends scraped metadata directly to wLib to preemptively fill the "Add Game" moda
   ```
 
 - **Store pages:** The body also accepts `pageUrl` and `links: [{source, id, url}]`. A title and either an F95 thread URL or at least one valid HTTP(S) link are required. With a catalog, metadata for the page’s own ID takes priority over fallback page metadata. Without it, the extension’s title and cover are used.
+- **Saved and suggested identities:** The payload keeps only the page's own identities: `url` is the page's F95 thread, `lc_url` its LC thread, and `links` the links the page supplied plus the IDs it states itself (`resolve_page(...)["page_ids"]`: the store page's own link, the IDs a Ryuugames post names, the stated links of the LC thread; for an F95 page without links, the F95 post's own store links). A catalog partner thread goes in `lc_suggested` (F95 page) or `f95_suggested` (LC page), and catalog-only store IDs (the `links` table expansion, partner posts) in `suggested_links`. The Add dialog shows them as offers ("Add this link too" and partner chips); they are saved only when the user selects them. Request bodies and responses are unchanged, so older extensions (bridge protocol 1) keep working.
 - **Action:** Emits `wlib-extension-add` payload to the Vue frontend, which catches the event and displays the UI form pre-populated with the data above.
 - **Errors:** `{"success": false, "error": "..."}` with HTTP 400 for an invalid body or `Content-Length`, HTTP 413 for a body over the 1 MB limit, or HTTP 503 while the app window is not ready yet.
 - **Response:**
@@ -106,7 +107,7 @@ Sends scraped metadata directly to wLib to preemptively fill the "Add Game" moda
 ### 4. Save to Wishlist
 **`POST /api/wishlist`**
 Saves the thread or store page directly as a library game with an empty executable path. The body uses the same 1 MB limit and origin rules as `/api/add`.
-- **Request Body (JSON):** Also accepts `pageUrl` and `links` with the same catalog enrichment as `/api/add`. `title`, `url`, `version`, `coverImage`, `tags`, `rating`, `developer`, and `engine` are string fields. `tags` is a comma-separated string.
+- **Request Body (JSON):** Also accepts `pageUrl` and `links` with the same catalog enrichment as `/api/add`. Only the page's own identities are saved (see `/api/add`). The suggestions are duplicate evidence only: `suggested_links` go to `add_game(match_links=...)`, and a library game that owns the `lc_suggested` thread answers HTTP 409 `duplicate_url`, so a page of a game already in wLib never adds a second game. `title`, `url`, `version`, `coverImage`, `tags`, `rating`, `developer`, and `engine` are string fields. `tags` is a comma-separated string.
   ```json
   {
     "title": "Example Visual Novel",
@@ -132,7 +133,7 @@ Lets a running browser retry a challenged or login-gated F95 request with its ow
 - **Protocol (JSON text messages):** the current extension sends protocol 2; the app also accepts protocol 1 for older clients.
   ```json
   // ext -> app (on connect, and on permission change)
-  {"type": "hello", "protocol": 2, "extension_version": "1.3.1", "can_fetch": true, "can_fetch_lists": true, "can_fetch_lc": true, "can_resolve": true, "f95_user_handoff": true, "can_resolve_lc": true, "can_fetch_lc_images": true}
+  {"type": "hello", "protocol": 2, "extension_version": "1.3.4", "can_fetch": true, "can_fetch_lists": true, "can_fetch_lc": true, "can_resolve": true, "f95_user_handoff": true, "can_open_downloads": true, "can_resolve_lc": true, "can_fetch_lc_images": true}
   {"type": "status", "can_fetch": false, "can_fetch_lc": true, "can_resolve_lc": false, "can_fetch_lc_images": true}
   {"type": "ping"}
   // app -> ext
@@ -187,11 +188,11 @@ Each returns a small static HTML completion page with `Cache-Control: no-store` 
 
 ## Installed Extension Files
 
-The bundled manifest is `1.3.2` and targets wLib `1.3.0`.
+The bundled manifest is `1.3.4` and targets wLib `2.0.0`.
 
 Extension version `1.1.0` adds the fetch-fallback bridge: `host_permissions` gains `https://f95zone.to/*` and `permissions` gains `alarms` (manifest `storage, alarms`; hosts `http://localhost:8183/*`, `https://f95zone.to/*`; no `tabs` or `cookies`). It keeps a WebSocket to `GET /api/bridge`, sends `hello` with `can_fetch` from `permissions.contains`, pings every 20 seconds, and reconnects on a 1-minute alarm with 5–60 second backoff. Firefox shows a host-permission prompt when updating from `1.0.x` to `1.1.0`; declining leaves `can_fetch=false`, so fallback reports `unavailable` with no errors on F95 pages. `MIN_APP_VERSION` stays `0.3.9`: older apps return 404 for `/api/bridge` and the extension backs off, with all other behavior unchanged.
 
-Extension version `1.0.12` updates itself without manual steps. In Chromium browsers the background worker reloads the unpacked extension once per synced version after a library check reports a newer `extension_version`, so the next F95Zone page runs the new files. In Firefox the manifest declares `browser_specific_settings.gecko.update_url` (`https://github.com/kirin-3/wLib/releases/latest/download/updates.json`) and each tagged release publishes the signed XPI plus an `updates.json` manifest, so Firefox installs new versions on its own update schedule. `1.0.12` also introduced an update warning when the reachable app is older than its `MIN_APP_VERSION` floor (`0.3.9` originally, raised to `0.4.6` in extension `1.2.5`, to `0.4.8` in extension `1.2.10`, to `0.4.9` in extension `1.2.14`, and to `1.2.0` in extension `1.3.1`, for LewdCorner pages too): the thread widget shows "Your wLib app is out of date. Some actions may not work." while keeping the buttons enabled. A response with no `app_version` counts as outdated; an unreachable app shows no warning.
+Extension version `1.0.12` updates itself without manual steps. In Chromium browsers the background worker reloads the unpacked extension once per synced version after a library check reports a newer `extension_version`, so the next F95Zone page runs the new files. In Firefox the manifest declares `browser_specific_settings.gecko.update_url` (`https://github.com/kirin-3/wLib/releases/latest/download/updates.json`) and each tagged release publishes the signed XPI plus an `updates.json` manifest, so Firefox installs new versions on its own update schedule. `1.0.12` also introduced an update warning when the reachable app is older than its `MIN_APP_VERSION` floor (`0.3.9` originally, raised to `0.4.6` in extension `1.2.5`, to `0.4.8` in extension `1.2.10`, to `0.4.9` in extension `1.2.14`, to `1.2.0` in extension `1.3.1`, to `1.3.0` in extension `1.3.2`, and to `2.0.0` in extension `1.3.4`, for LewdCorner pages too): the thread widget shows "Your wLib app is out of date. Some actions may not work." while keeping the buttons enabled. A response with no `app_version` counts as outdated; an unreachable app shows no warning.
 
 Extension version `1.0.7` adds non-numeric title versions: after numeric/chapter/bare-v parsing fails, titles with at least two brackets use the trimmed first bracket as version. `Game [Final] [Dev]` sends version `Final` and developer `Dev`; a single developer bracket does not supply a version. The backend uses the same fallback and string comparison for updates. Release packaging requires a newly signed Firefox XPI.
 
@@ -279,6 +280,11 @@ Extension `1.3.2` takes LewdCorner `/masked/out` redirects that come from
 LC's service worker (see the LC resolve below) and raises the minimum wLib
 version to `1.3.0`.
 
+Extension `1.3.4` advertises `can_open_downloads: true` in `hello` so wLib can
+open any `http:`/`https:` download link (without credentials) in a kept
+extension window, not only F95 `/dl/` links. It raises the minimum wLib
+version to `2.0.0`.
+
 ### Download resolution bridge messages
 
 Extensions supporting the user-driven F95 hand-off send
@@ -303,13 +309,20 @@ copy, including for 10 seconds after a successful F95 resolve, only when the
 browser created the tab while the resolve was opening or running.
 
 For browser-managed downloads, the app sends
-`{ "type": "open_download", "id": "...", "url": "https://f95zone.to/dl/…" }`
-to an extension reporting `f95_user_handoff`. The extension accepts F95
-`/dl/` URLs and replies with `open_download_result`, the request `id` and
-`ok` (plus `error` on failure). The window stays open through the hand-off
-and closes on `{ "type": "close_download", "id": "..." }` or after 30 minutes.
-The extension remembers the window in browser session storage and schedules
-the close with an alarm that survives an extension worker restart.
+`{ "type": "open_download", "id": "...", "url": "..." }`. F95 `/dl/` links use
+the newest connection reporting `f95_user_handoff`; all other download links
+(such as LewdCorner mirrors or direct file-host links) use the newest
+connection reporting `can_open_downloads`. Older extensions do not send
+`can_open_downloads`, so wLib never sends non-F95 links to them. The extension
+accepts F95 `/dl/` URLs and any other `http:`/`https:` URL without a user name
+or password, refusing other schemes or credentialed URLs with
+`open_download_result` (`ok: false`). On success it replies with
+`open_download_result`, the request `id` and `ok: true`. The window stays open
+through the hand-off and closes on `{ "type": "close_download", "id": "..." }`
+(sent to connections reporting either `f95_user_handoff` or
+`can_open_downloads`) or after 30 minutes. The extension remembers the window
+in browser session storage and schedules the close with an alarm that survives
+an extension worker restart.
 
 The LewdCorner downloads switch requests the optional `webRequest` permission and
 is available while LewdCorner site access is enabled. The extension reports

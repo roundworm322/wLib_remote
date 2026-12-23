@@ -11,13 +11,13 @@ threads from 53% of the machine's total RAM, without looking at the memory
 that is free or at a container's limit, so on a small NAS or in a container
 with a memory limit it can ask for more than there is and be killed.
 
-`GATE.budget()` measures the memory that is free and returns the budget to
+`budget()` measures the memory that is free and returns the budget to
 hand 7-Zip as `-mmemuse` (7-Zip 21.06 and later; older builds run as they
 always did). 7-Zip then uses fewer threads, or one, which needs little more
 than the dictionary. On Linux, where a process that runs out of memory is
 killed, an archive that cannot fit even on one thread is refused before
-anything is unpacked. Extractions in this process share the memory: one that
-would not fit next to the others waits for them.
+anything is unpacked. Extractions in this process take turns, so each one
+measures the memory with the one before it finished.
 """
 
 from __future__ import annotations
@@ -43,11 +43,6 @@ OVERHEAD = 16 * MiB
 # 128 MiB.
 _RESERVE_MIN = 128 * MiB
 _RESERVE_SHARE = 8
-# 7-Zip's multithreaded LZMA2 decoder: per thread, an output block, an
-# input block a 16th larger, and small buffers.
-_MIN_BLOCK = MiB
-_MAX_BLOCK = 256 * MiB
-_THREAD_EXTRA = (1 << 18) + (1 << 16)
 # -mmemuse arrived in 7-Zip 21.06.
 _MEMUSE_VERSION = (21, 6)
 _POLL_SECONDS = 0.5
@@ -184,13 +179,6 @@ def dictionary_size(listing: str) -> int:
     return largest
 
 
-def window_size(listing: str) -> int:
-    """The largest dictionary as written, without the cap of the data it
-    unpacks: what 7-Zip sizes each decoding thread's blocks from."""
-    header, members = _records(listing)
-    return max(_record_memory(record)[0] for record in [header, *members])
-
-
 def seven_zip_version(listing: str) -> tuple[int, int] | None:
     match = _VERSION_RE.search(listing)
     return (int(match[1]), int(match[2])) if match else None
@@ -200,25 +188,6 @@ def is_7z_archive(listing: str) -> bool:
     """Only 7z (and xz) archives are decoded on several threads."""
     kinds: list[str] = _TYPE_RE.findall(listing)
     return any(kind.strip().lower() in ("7z", "xz") for kind in kinds)
-
-
-def _thread_cost(dictionary: int) -> int:
-    """What 7-Zip's multithreaded LZMA2 decoder holds for each thread."""
-    block = min(max(dictionary * 4, _MIN_BLOCK), _MAX_BLOCK)
-    block = max(block, dictionary)
-    block = (block + _MIN_BLOCK - 1) // _MIN_BLOCK * _MIN_BLOCK
-    return block + block + block // 16 + _THREAD_EXTRA
-
-
-def estimated_use(dictionary: int, window: int, budget: int, cpus: int) -> int:
-    """About what 7-Zip will take with this budget: the threads that fit,
-    or one thread on the dictionary alone."""
-    single = dictionary + OVERHEAD
-    cost = _thread_cost(max(window, dictionary))
-    threads = min(cpus, budget // cost)
-    if threads <= 1:
-        return single
-    return max(single, threads * cost + OVERHEAD)
 
 
 def seven_zip_switches(version: tuple[int, int] | None, budget: int) -> list[str]:
@@ -236,7 +205,7 @@ class Room:
     """Memory an extraction can use now."""
 
     free: int  # RAM, counting cache the kernel can drop
-    possible: int  # free plus free swap
+    possible: int  # free plus free swap and ZFS's cache
     container: bool  # a cgroup limit is the tighter bound
     # Linux kills a process that runs out of memory. Windows refuses the
     # allocation instead (7-Zip then says so), and can grow its page file,
@@ -244,11 +213,12 @@ class Room:
     kills: bool = True
 
     def tighter(self, other: Room | None) -> Room:
+        """Both bounds hold at once: the least of each figure. One can have
+        less RAM free and the other less with swap counted."""
         if other is None:
             return self
-        tight = other if other.possible < self.possible else self
-        # A container with room left cannot use RAM the machine does not have.
-        return replace(tight, free=min(self.free, other.free))
+        tightest = other if other.possible < self.possible else self
+        return replace(tightest, free=min(self.free, other.free))
 
 
 def _read(path: str) -> str | None:
@@ -289,8 +259,8 @@ def _droppable_cache(stats: dict[str, int], prefix: str) -> int:
     return max(0, cache - waiting)
 
 
-def _zfs_arc(path: str = "/proc/spl/kstat/zfs/arcstats") -> int:
-    """What ZFS's cache would give back: the kernel counts it as used, not
+def _zfs_cache(path: str) -> int:
+    """What ZFS's cache (the ARC) can give back. Linux counts it as used, not
     in MemAvailable, though it shrinks when memory runs short."""
     values: dict[str, int] = {}
     for line in (_read(path) or "").splitlines():
@@ -304,7 +274,9 @@ def _meminfo(
     path: str = "/proc/meminfo", arcstats: str = "/proc/spl/kstat/zfs/arcstats"
 ) -> tuple[Room | None, int]:
     """The machine's free memory, and its free swap. MemAvailable already
-    counts the page cache the kernel can drop."""
+    counts the page cache the kernel can drop. ZFS's cache shrinks more
+    slowly, so it only keeps an archive from being refused: 7-Zip's threads
+    are not planned on it."""
     values: dict[str, int] = {}
     for line in (_read(path) or "").splitlines():
         name, _, rest = line.partition(":")
@@ -314,8 +286,9 @@ def _meminfo(
     if "MemAvailable" not in values:
         return None, 0
     swap = values.get("SwapFree", 0)
-    free = values["MemAvailable"] + _zfs_arc(arcstats)
-    return Room(free, free + swap, container=False), swap
+    free = values["MemAvailable"]
+    possible = free + swap + _zfs_cache(arcstats)
+    return Room(free, possible, container=False), swap
 
 
 def _cgroup_dirs(proc_cgroup: str, root: str) -> Iterator[tuple[int, str]]:
@@ -425,7 +398,7 @@ def measure(platform: str | None = None) -> Room | None:
         return None
 
 
-# --- Sharing it between extractions ----------------------------------------
+# --- One extraction at a time -----------------------------------------------
 
 
 def describe(size: int) -> str:
@@ -434,79 +407,48 @@ def describe(size: int) -> str:
     return f"{max(1, size // MiB)} MiB"
 
 
-class _Gate:
-    def __init__(self) -> None:
-        self._changed: threading.Condition = threading.Condition()
-        self._held: dict[int, int] = {}
-        self._next: int = 0
-        # What was possible when no extraction held any.
-        self._alone: int = 0
-
-    @contextlib.contextmanager
-    def budget(
-        self,
-        dictionary: int,
-        cancel: threading.Event | None,
-        cancelled: Callable[[], BaseException],
-        *,
-        window: int = 0,
-        threads: int = 1,
-        room: Callable[[], Room | None] | None = None,
-    ) -> Generator[int | None]:
-        """Yield the memory budget for one extraction, waiting while other
-        extractions hold what it needs; None when no limit is known.
-
-        ``threads`` is how many the tool may decode on (7-Zip on a 7z
-        archive), ``window`` the dictionary that sizes their blocks."""
-        need = dictionary + OVERHEAD
-        with self._changed:
-            while True:
-                found = room() if room is not None else measure()
-                others = sum(self._held.values())
-                if found is None:
-                    budget, use = None, need
-                    break
-                if not others:
-                    self._alone = found.possible
-                # Other extractions may not have taken all of theirs yet.
-                spare = min(found.possible, self._alone - others)
-                if need <= spare:
-                    if others:
-                        # Next to others, one thread: the least it needs.
-                        budget = need
-                    else:
-                        reserve = max(_RESERVE_MIN, found.free // _RESERVE_SHARE)
-                        budget = max(need, found.free - reserve)
-                    use = estimated_use(dictionary, window, budget, threads)
-                    break
-                if not others and not found.kills:
-                    # Windows: one thread, and 7-Zip reports a failed
-                    # allocation itself.
-                    budget = need
-                    use = estimated_use(dictionary, window, budget, 1)
-                    break
-                if not others:
-                    where = (
-                        "this container can give"
-                        if found.container
-                        else "this machine has free"
-                    )
-                    raise NotEnoughMemory(
-                        f"it needs about {describe(need)} of memory, and {where} "
-                        + f"about {describe(found.possible)}, swap included"
-                    )
-                if cancel is not None and cancel.is_set():
-                    raise cancelled()
-                _ = self._changed.wait(_POLL_SECONDS)
-            key = self._next
-            self._next += 1
-            self._held[key] = use
-        try:
-            yield budget
-        finally:
-            with self._changed:
-                del self._held[key]
-                self._changed.notify_all()
+def budget_for(dictionary: int, found: Room | None) -> int | None:
+    """The memory 7-Zip may take for an archive with this dictionary; None
+    when the memory is unknown. Raises NotEnoughMemory when it cannot fit
+    on one thread and running out would get it killed."""
+    if found is None:
+        return None
+    need = dictionary + OVERHEAD
+    if need > found.possible:
+        if found.kills:
+            where = (
+                "this container can give"
+                if found.container
+                else "this machine has free"
+            )
+            raise NotEnoughMemory(
+                f"it needs about {describe(need)} of memory, and {where} "
+                + f"about {describe(found.possible)}, swap included"
+            )
+        # Windows: one thread, and 7-Zip reports a failed allocation itself.
+        return need
+    reserve = max(_RESERVE_MIN, found.free // _RESERVE_SHARE)
+    return max(need, found.free - reserve)
 
 
-GATE = _Gate()
+_TURN = threading.Lock()
+
+
+@contextlib.contextmanager
+def budget(
+    dictionary: int,
+    cancel: threading.Event | None,
+    cancelled: Callable[[], BaseException],
+    *,
+    room: Callable[[], Room | None] | None = None,
+) -> Generator[int | None]:
+    """Wait for the extraction before this one to end, then yield this
+    one's budget (see `budget_for`). Two extractions measuring the same free
+    memory would each plan to use it."""
+    while not _TURN.acquire(timeout=_POLL_SECONDS):
+        if cancel is not None and cancel.is_set():
+            raise cancelled()
+    try:
+        yield budget_for(dictionary, room() if room is not None else measure())
+    finally:
+        _TURN.release()

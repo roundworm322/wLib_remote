@@ -58,11 +58,15 @@ LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 def _guard_database() -> None:
     """Make any library database access fail loudly in this process."""
     import core.database as database
+    from core.source_choices import register_policy_reader
 
     def refuse(*_args: object, **_kwargs: object) -> object:
         raise RuntimeError("The remote worker must not open a library database.")
 
     database.get_connection = refuse
+    # The network policy ("Local only") lives there too, and a failed read
+    # turns the network off. It is each device's own: the worker has none.
+    register_policy_reader(dict, str)
 
 
 def installed_folder(raw: str | None) -> str | None:

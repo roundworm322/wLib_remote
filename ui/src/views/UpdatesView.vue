@@ -2,19 +2,20 @@
 <script setup lang="ts">
 import { refreshEventGameIds } from "../utils/libraryRefresh";
 import { useSitesOff } from "../composables/useSitesOff";
-import { gameCoverSrc } from "../utils/gameCover";
-import CoverImage from "../components/CoverImage.vue";
-import CoverPlaceholder from "../components/CoverPlaceholder.vue";
+import RowCover from "../components/RowCover.vue";
 import { refreshRunningGames } from "../composables/useRunningGames";
 import { ref, useTemplateRef, onMounted, onUnmounted, computed, watch, nextTick } from "vue";
 import { useEventListener } from "../composables/useEventListener";
 import MenuButton, { type MenuButtonItem } from "../components/MenuButton.vue";
 import UpdateSettingsDialog from "../components/UpdateSettingsDialog.vue";
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
+import { UPDATE_SETTINGS_HASH } from "../utils/settingsPointers";
 import {
   IconAlertTriangle,
   IconArrowUp,
   IconCheck,
+  IconChevronDown,
+  IconChevronRight,
   IconClock,
   IconCopy,
   IconDownload,
@@ -56,8 +57,16 @@ import {
   updateCheckSummary,
   updatesEmptyState,
   type UpdateCheckTone,
+  updateTrackingNote,
 } from "../utils/updateCheck";
-import type { BulkUpdateStartResponse, DownloadOffer, GameRecord, UpdateStatusResponse } from "../services/api";
+import {
+  foldedResultIds,
+  isSilentProviderLine,
+  retryDisabledReason,
+  sourceFailureLines,
+  type SourceFailureLine,
+} from "../utils/sourceHealth";
+import type { BulkUpdateStartResponse, DownloadOffer, GameRecord, SourceHealthRow, UpdateStatusResponse } from "../services/api";
 import { renderReleaseNotes } from "../utils/releaseNotesHtml";
 import { useAppUpdate } from "../composables/useAppUpdate";
 import { appUpdateCardView, type AppUpdateAction } from "../utils/appUpdateView";
@@ -78,6 +87,7 @@ interface AppUpdateState {
 }
 
 const router = useRouter();
+const route = useRoute();
 const games = gamesStore.games;
 const markingUpdatedIds = ref(new Set<number>());
 const recheckingIds = ref(new Set<number>());
@@ -127,6 +137,8 @@ const recheck = async (game: GameRecord) => {
       // Same plain words as the failed checks list; technical text in brackets.
       const { message, detail } = updateCheckErrorText(result ?? {});
       notifyError(`${game.title}: ${message}${detail ? ` (${detail})` : ""}`);
+      // The game's record has the time of the failed check.
+      void gamesStore.refreshGames([game.id]);
       return;
     }
     if (result.no_version) {
@@ -173,7 +185,7 @@ const skipVersion = async (game: GameRecord) => {
     return () => api.updateGame(item.id, { skipped_version: previous });
   });
   if (result.failed) notifyError(`Could not skip the new version of ${game.title}. Try again.`);
-  else notifyUndo(`${game.title}: skipping version ${game.latest_version}.`, result.undo);
+  else notifyUndo(`${game.title}: skipping version ${game.latest_version}.`, result.undo, { key: `skip-version:${game.id}` });
 };
 const status = ref<UpdateStatusResponse>({
   running: false,
@@ -181,8 +193,35 @@ const status = ref<UpdateStatusResponse>({
   checked: 0,
   current: "",
   results: [],
+  source_failures: [],
   delay_seconds: 2,
 });
+const sourceHealthRows = ref<SourceHealthRow[]>([]);
+const expandedSites = ref(new Set<string>());
+const nowMs = ref(Date.now());
+let retryClock: ReturnType<typeof setInterval> | null = null;
+
+const loadSourceHealth = async () => {
+  try {
+    const res = await api.getSourceHealth();
+    if (res && res.success !== false) {
+      sourceHealthRows.value = res.rows ?? [];
+    }
+  } catch (e) {
+    console.error("Failed to load source health", e);
+  }
+};
+
+const handleSourceHealthEvent = () => {
+  void loadSourceHealth();
+};
+
+const toggleProviderLine = (site: string) => {
+  const next = new Set(expandedSites.value);
+  if (next.has(site)) next.delete(site);
+  else next.add(site);
+  expandedSites.value = next;
+};
 const lastCheckTime = ref("");
 const autoCheckFreq = ref("weekly");
 const desktopNotifications = ref(true);
@@ -358,6 +397,7 @@ const pollStatus = async () => {
         await loadGames();
         await loadAutoCheckSetting();
         await loadDownloadOffers();
+        await loadSourceHealth();
       }
     }
   } catch (e) {
@@ -428,6 +468,65 @@ const failedChecks = computed(() => gamesWithErrors.value.map((result) => {
   return { id: result.id, title: result.title, raw: result.error, ...text };
 }));
 
+const providerLines = computed(() =>
+  sourceFailureLines(
+    status.value.source_failures ?? [],
+    sourceHealthRows.value,
+    games.value,
+    nowMs.value,
+  ),
+);
+
+const foldedBySite = computed(() => {
+  const byId = new Map(failedChecks.value.map((item) => [item.id, item]));
+  const map = new Map<string, typeof failedChecks.value>();
+  for (const line of providerLines.value) {
+    const ids = foldedResultIds(line, status.value.results);
+    const items = ids
+      .map((id) => byId.get(id))
+      .filter((item): item is (typeof failedChecks.value)[number] => !!item);
+    map.set(line.site, items);
+  }
+  return map;
+});
+
+const foldedRows = (line: SourceFailureLine) => foldedBySite.value.get(line.site) ?? [];
+
+const unfoldedFailedChecks = computed(() => {
+  const folded = new Set<number>();
+  for (const items of foldedBySite.value.values()) {
+    for (const item of items) folded.add(item.id);
+  }
+  return failedChecks.value.filter((item) => !folded.has(item.id));
+});
+
+const lineRetryReason = (line: SourceFailureLine): string => {
+  if (bulkDownloading.value) return BULK_DOWNLOAD_REASON;
+  return retryDisabledReason(line, status.value.running || startingCheck.value, nowMs.value);
+};
+
+const recheckSourceLine = (event: MouseEvent, line: SourceFailureLine) => {
+  if (lineRetryReason(line) || !line.retryGameIds.length) return;
+  void startCheckFrom(event, line.retryGameIds);
+};
+
+const syncRetryClock = () => {
+  const hasFutureRetry = providerLines.value.some((line) => {
+    const ms = Date.parse(line.retryAt);
+    return Number.isFinite(ms) && ms > nowMs.value;
+  });
+  if (hasFutureRetry && retryClock === null && !disposed) {
+    retryClock = setInterval(() => {
+      nowMs.value = Date.now();
+      syncRetryClock();
+    }, 1000);
+  } else if (!hasFutureRetry && retryClock !== null) {
+    clearInterval(retryClock);
+    retryClock = null;
+  }
+};
+watch(providerLines, syncRetryClock, { immediate: true });
+
 // The one statement of a finished check (see updateCheckSummary); the
 // announcer starts with the same words.
 const checkSummary = computed(() => (status.value.running ? null : updateCheckSummary({
@@ -445,8 +544,8 @@ const TONE_COLOR: Record<UpdateCheckTone, string> = {
 };
 
 const gamesWithNotes = computed(() => status.value.results.filter((result) => result.note));
-// Archived games are checked only when chosen; their update is not offered.
-const archivedResults = computed(() => status.value.results.filter((result) => result.archived && !result.error));
+// Muted games are checked only when chosen; their update is not offered.
+const mutedResults = computed(() => status.value.results.filter((result) => (result.archived || result.checks_off) && !result.error));
 
 const persistedUpdates = computed(() => {
   return games.value.filter((game) => !isPendingRemoval(game.id) && hasAvailableUpdate(game));
@@ -686,6 +785,12 @@ watch(() => updateDownloads.selectedGame.value?.id, async (now, previous) => {
 });
 
 const settingsOpen = ref(false);
+// Settings search links to this dialog. Drop the hash, so Back does not open it again.
+watch(() => route.hash, (hash) => {
+  if (hash !== UPDATE_SETTINGS_HASH || route.path !== "/updates") return;
+  settingsOpen.value = true;
+  void router.replace({ path: "/updates" });
+}, { immediate: true });
 const frequencyLabel = computed(() => autoCheckText(autoCheckFreq.value));
 const hasStatusContent = computed(() =>
   bulkDownloading.value
@@ -904,6 +1009,7 @@ onMounted(() => {
     }
     await loadAutoCheckSetting();
     await loadDownloadOffers();
+    await loadSourceHealth();
     let s: UpdateStatusResponse | null;
     const request = ++statusRequest;
     try {
@@ -928,10 +1034,15 @@ onMounted(() => {
   });
 });
 useEventListener(window, "wlib-refresh-library", handleLibraryRefresh);
+useEventListener(window, "wlib-source-health", handleSourceHealthEvent);
 
 onUnmounted(() => {
   disposed = true;
   clearTimeout(commandCopiedTimer);
+  if (retryClock !== null) {
+    clearInterval(retryClock);
+    retryClock = null;
+  }
   offersRequest++;
   statusRequest++;
   stopPolling();
@@ -939,7 +1050,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="mx-auto w-full p-8 max-w-4xl pb-12">
+  <div class="ui-page-column">
     <p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-testid="update-check-announcer">{{ announcement }}</p>
     <header class="mb-6 flex flex-wrap items-start justify-between gap-x-6 gap-y-4">
       <div class="min-w-0">
@@ -1305,18 +1416,15 @@ onUnmounted(() => {
             <span v-if="bulkRecheckReason" id="bulk-recheck-reason" :class="bulkDisabledReason ? 'sr-only' : undefined">{{ bulkRecheckReason }}</span>
           </p>
         </div>
-        <TransitionGroup name="list" tag="div" class="space-y-2">
+        <TransitionGroup name="list" tag="div" class="ui-flat-rows">
           <div
             v-for="game in persistedUpdates"
             :key="game.id"
             :data-update-row="game.id"
-            class="update-row flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg px-4 py-3"
+            class="update-row flex flex-wrap items-center gap-x-3 gap-y-2 py-3"
           >
             <label class="flex items-center"><input type="checkbox" :aria-label="`Select ${game.title}`" :checked="selectedUpdateIds.has(game.id)" @change="cancelReview(); ($event.target as HTMLInputElement).checked ? selectedUpdateIds.add(game.id) : selectedUpdateIds.delete(game.id)" /></label>
-            <span v-if="gameCoverSrc(game)" class="cover-thumb w-10 h-10 shrink-0">
-              <CoverImage :game="game" img-class="w-10 h-10 rounded-lg object-cover" />
-            </span>
-            <CoverPlaceholder v-else :title="game.title" class="w-10 h-10 rounded-lg shrink-0" />
+            <RowCover :game="game" :title="game.title" />
             <div class="min-w-[10rem] flex-1">
               <p class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-base">
                 <button
@@ -1336,6 +1444,9 @@ onUnmounted(() => {
                   <span class="update-version-new font-bold" style="color: var(--success-text)">{{ game.latest_version }}</span>
                   <span v-if="latestSiteLabel(game)" class="ml-1 whitespace-nowrap text-xs" style="color: var(--text-muted)">{{ latestSiteLabel(game) }}</span>
                 </span>
+              </p>
+              <p v-if="updateTrackingNote(game)" class="text-xs" style="color: var(--text-muted)" data-testid="update-tracking-note">
+                {{ updateTrackingNote(game) }}
               </p>
               <p class="flex flex-wrap items-center gap-x-2 text-xs" style="color: var(--text-secondary)">
                 <span v-if="game.developer" class="truncate">{{ game.developer }}</span>
@@ -1428,9 +1539,9 @@ onUnmounted(() => {
           No updates found.
         </p>
       </section>
-      <!-- Last check results -->
+      <!-- Last check results and recorded source issues -->
       <section
-        v-if="!status.running && status.results.length > 0"
+        v-if="!status.running && (status.results.length > 0 || providerLines.length > 0)"
         class="section-card rounded-xl p-6"
       >
         <h3
@@ -1438,10 +1549,10 @@ onUnmounted(() => {
           style="color: var(--text-primary)"
         >
           <IconInfoCircle class="ui-section-icon" aria-hidden="true" />
-          Last check results
+          {{ status.results.length > 0 ? "Last check results" : "Source check issues" }}
         </h3>
 
-        <div class="grid grid-cols-3 gap-2 sm:gap-4 mb-4">
+        <div v-if="status.results.length > 0" class="grid grid-cols-3 gap-2 sm:gap-4 mb-4">
           <div
             class="min-w-0 rounded-lg px-1.5 py-3 text-center sm:px-3"
             style="
@@ -1484,9 +1595,9 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <ul v-if="archivedResults.length" class="mb-3 space-y-1 text-xs" style="color: var(--text-muted)">
-          <li v-for="result in archivedResults" :key="`archived-${result.id}`">
-            <span class="font-medium">{{ result.title }}</span> · Archived, so the update is not shown.<template v-if="result.latest_version"> Latest version: {{ result.latest_version }}.</template>
+        <ul v-if="mutedResults.length" class="mb-3 space-y-1 text-xs" style="color: var(--text-muted)">
+          <li v-for="result in mutedResults" :key="`muted-${result.id}`">
+            <span class="font-medium">{{ result.title }}</span> · {{ result.archived ? "Archived" : "Update checks off" }}, so the update is not shown.<template v-if="result.latest_version"> Latest version: {{ result.latest_version }}.</template>
           </li>
         </ul>
         <ul v-if="gamesWithNotes.length" class="mb-3 space-y-1 text-xs" style="color: var(--text-muted)">
@@ -1494,7 +1605,108 @@ onUnmounted(() => {
             <span class="font-medium">{{ result.title }}</span> · {{ result.note }}
           </li>
         </ul>
-        <div v-if="failedChecks.length" data-testid="failed-checks">
+        <div v-if="providerLines.length" class="mb-4 space-y-2" data-testid="source-failure-lines">
+          <div
+            v-for="line in providerLines"
+            :key="line.site"
+            class="source-failure-card rounded-lg px-3.5 py-2.5"
+            :data-testid="`source-failure-${line.site}`"
+            :data-source-failure="line.site"
+          >
+            <div class="flex flex-wrap items-start gap-x-3 gap-y-2">
+              <button
+                v-if="foldedRows(line).length > 0"
+                type="button"
+                class="source-failure-toggle flex-1 min-w-[12rem] flex items-start gap-2 text-left rounded-md"
+                :aria-expanded="expandedSites.has(line.site)"
+                :aria-controls="`source-failure-list-${line.site}`"
+                data-controller-focusable
+                :data-testid="`source-failure-toggle-${line.site}`"
+                @click="toggleProviderLine(line.site)"
+              >
+                <IconChevronDown
+                  v-if="expandedSites.has(line.site)"
+                  class="w-4 h-4 mt-0.5 shrink-0"
+                  style="color: var(--text-muted)"
+                  aria-hidden="true"
+                />
+                <IconChevronRight
+                  v-else
+                  class="w-4 h-4 mt-0.5 shrink-0"
+                  style="color: var(--text-muted)"
+                  aria-hidden="true"
+                />
+                <IconAlertTriangle
+                  class="w-4 h-4 mt-0.5 shrink-0"
+                  :style="{ color: line.endedFailed ? 'var(--danger-text)' : 'var(--warning-text)' }"
+                  aria-hidden="true"
+                />
+                <span class="min-w-0 flex-1 text-xs">
+                  <span class="font-semibold" style="color: var(--text-primary)">{{ line.siteName }}</span>
+                  <span class="ml-1.5 tabular-nums" style="color: var(--text-muted)">· {{ line.affectedCount }} {{ line.affectedCount === 1 ? "game" : "games" }}</span>
+                  <span class="block mt-0.5 break-words" style="color: var(--text-secondary)">{{ line.message }}</span>
+                </span>
+              </button>
+              <div v-else class="flex-1 min-w-[12rem] flex items-start gap-2 text-left">
+                <IconAlertTriangle
+                  class="w-4 h-4 mt-0.5 shrink-0"
+                  style="color: var(--warning-text)"
+                  aria-hidden="true"
+                />
+                <div class="min-w-0 flex-1 text-xs">
+                  <span class="font-semibold" style="color: var(--text-primary)">{{ line.siteName }}</span>
+                  <span class="ml-1.5 tabular-nums" style="color: var(--text-muted)">· {{ line.affectedCount }} {{ line.affectedCount === 1 ? "game" : "games" }}</span>
+                  <p class="mt-0.5 break-words" style="color: var(--text-secondary)">
+                    {{ line.message }}<template v-if="isSilentProviderLine(line, 0)"> {{ line.affectedCount }} {{ line.affectedCount === 1 ? "game" : "games" }} kept {{ line.affectedCount === 1 ? "its" : "their" }} stored details.</template>
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="ui-card-btn shrink-0"
+                :aria-disabled="!!lineRetryReason(line) || undefined"
+                :aria-describedby="lineRetryReason(line) ? `source-retry-reason-${line.site}` : undefined"
+                :title="lineRetryReason(line) || undefined"
+                data-controller-focusable
+                :data-testid="`source-failure-retry-${line.site}`"
+                @click="recheckSourceLine($event, line)"
+              >
+                <IconReload class="ui-action-icon" aria-hidden="true" />
+                Check these games again
+              </button>
+              <p
+                v-if="lineRetryReason(line)"
+                :id="`source-retry-reason-${line.site}`"
+                class="w-full text-xs"
+                style="color: var(--text-muted)"
+                :data-testid="`source-failure-retry-reason-${line.site}`"
+              >
+                {{ lineRetryReason(line) }}
+              </p>
+            </div>
+            <ul
+              v-if="foldedRows(line).length > 0 && expandedSites.has(line.site)"
+              :id="`source-failure-list-${line.site}`"
+              class="mt-2.5 pt-2.5 space-y-1 text-xs border-t max-h-64 overflow-y-auto"
+              style="border-color: var(--border)"
+              :data-testid="`source-failure-games-${line.site}`"
+            >
+              <li
+                v-for="failed in foldedRows(line)"
+                :key="failed.id"
+                class="break-words"
+                data-testid="failed-check"
+              >
+                <span class="font-medium" style="color: var(--text-secondary)">{{ failed.title }}:</span>
+                {{ " " }}<span style="color: var(--danger-text)" :title="failed.raw !== failed.message ? failed.raw : undefined">{{ failed.message }}</span>
+                <template v-if="failed.detail">
+                  {{ " " }}<span class="font-mono" style="color: var(--text-muted)">({{ failed.detail }})</span>
+                </template>
+              </li>
+            </ul>
+          </div>
+        </div>
+        <div v-if="unfoldedFailedChecks.length" data-testid="failed-checks">
           <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
             <p id="failed-checks-label" class="text-xs" style="color: var(--text-muted)">
               Failed checks:
@@ -1516,7 +1728,7 @@ onUnmounted(() => {
           </div>
           <ul class="space-y-1 text-xs" aria-labelledby="failed-checks-label">
             <li
-              v-for="failed in failedChecks"
+              v-for="failed in unfoldedFailedChecks"
               :key="failed.id"
               class="break-words"
               data-testid="failed-check"
@@ -1543,6 +1755,18 @@ onUnmounted(() => {
 .section-card {
   background: var(--bg-surface);
   border: 1px solid var(--border);
+}
+.source-failure-card {
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+}
+.source-failure-toggle {
+  cursor: pointer;
+  padding: 0.125rem 0.25rem;
+  margin: -0.125rem -0.25rem;
+}
+.source-failure-toggle:hover {
+  background: var(--bg-inset);
 }
 
 /* The header and first-run buttons: the shared .ui-card-btn set one size up. */
@@ -1592,10 +1816,6 @@ onUnmounted(() => {
   :deep([data-update-row-action] .menu-button-main) { flex: 1 1 auto; min-width: 0; }
 }
 
-.update-row {
-  background: var(--bg-raised);
-  border: 1px solid var(--border);
-}
 .update-entry { color: var(--text-primary); }
 .update-entry:hover { color: var(--brand); }
 .update-entry:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
@@ -1627,5 +1847,6 @@ onUnmounted(() => {
 }
 .list-leave-active {
   position: absolute;
+  width: 100%;
 }
 </style>

@@ -43,6 +43,7 @@ import { countGamesWithoutRatingData, formatUnratedExcludedNote } from "../utils
 import {
   installPillDisplay,
   isQuickFilterLocked,
+  ownershipPillDisplay,
   pinnedTagKeysWithLocked,
   ratingPillDisplay,
   sourceIssuePillDisplay,
@@ -75,6 +76,8 @@ import LibraryViewMenu from "../components/library/LibraryViewMenu.vue";
 import { runningGameIds, refreshRunningGames } from "../composables/useRunningGames";
 import { ref, shallowRef, useTemplateRef, computed, nextTick, onMounted, onUnmounted, toRaw, watch } from "vue";
 import { useEventListener } from "../composables/useEventListener";
+import { openModalCount, takeDropFor, useLibraryDropHost } from "../composables/useNativeDrop";
+import { DROP_MESSAGES, type DropSurface } from "../utils/nativeDrop";
 import { gamesStore } from "../composables/useGamesStore";
 import {
   FOCUS_HOLD_MS,
@@ -123,6 +126,7 @@ import {
   IconLayoutListFilled,
   IconFolderPlus,
   IconPlus,
+  IconLink,
   IconSparkles,
   IconZoom,
   IconHeartFilled,
@@ -133,6 +137,7 @@ import {
   IconX,
   IconAlertTriangle,
   IconRefresh,
+  IconRefreshOff,
   IconChevronRight,
   IconCompass,
   IconExternalLink,
@@ -140,8 +145,11 @@ import {
   IconPuzzle,
 } from "@tabler/icons-vue";
 import { api, onWebviewReady } from "../services/api";
-import type { CompanionTool, GameRecord, LaunchMode, StoreLink } from "../services/api";
+import type { AddGameExtra, CatalogMatchSelection, CompanionTool, GameRecord, LaunchMode, OwnershipReviewCandidate, PersonalBookmark, StoreLink } from "../services/api";
 import AddGameModal from "../components/modals/AddGameModal.vue";
+import OwnershipReviewDialog from "../components/modals/OwnershipReviewDialog.vue";
+import { useOnboarding } from "../composables/useOnboarding";
+import { ownershipReviewBannerSummary } from "../utils/ownershipReview";
 import {
   ADD_GAME_FAILED,
   addedGameMessage,
@@ -185,6 +193,7 @@ import {
   type FilterSections,
   type SourceIssueFilter,
   SOURCE_ISSUE_FILTER_LABELS,
+  SOURCE_ISSUE_FILTER_GROUPS,
   SOURCE_ISSUE_FILTER_VALUES,
   type ThreadStateFilter,
   THREAD_STATE_FILTER_LABELS,
@@ -193,6 +202,7 @@ import {
   type CardSize,
   type LibraryFilterPreset,
   type LibraryViewState,
+  type FilterOwnership,
   type SortDir,
   type SortField,
 } from "../utils/libraryViewState";
@@ -201,7 +211,17 @@ import { filtersPaneMode, libraryFiltersPaneOpen } from "../utils/navLayout";
 import { useWindowCssWidth } from "../utils/windowWidth";
 import { notify, notifyError, notifyUndo } from "../utils/toast";
 import {
-  addTagCsv, applyBulkGameMatches, engineSnapshot, formatMigrateToast, isUnlinkedForFindLinks, launchModeApplicable, launchModeSnapshot,
+  approveItems,
+  formatApproveOutcome,
+  formatUndoOutcome,
+  reviewButtonLabel,
+  reviewEntries,
+  withoutCandidate,
+  withoutGame,
+  type MatchReviewEntry,
+} from "../utils/matchReview";
+import {
+  addTagCsv, applyBulkGameMatches, checksSnapshot, engineSnapshot, findLinksNothingMessage, formatMigrateToast, isAutoApplyMatch, launchModeApplicable, launchModeSnapshot,
   removeTagCsv, runBulk, runBulkSaveBackup, runtimeSnapshot, sandboxSnapshot, statusSnapshot, tagsSnapshot,
   versionSnapshot, wineApplicable, type FindLinksCatalogState, type GameMatchApplyEntry,
 } from "../utils/bulkActions";
@@ -210,7 +230,7 @@ import FindLinksReviewDialog, {
   type FindLinksReviewEntry,
   type FindLinksReviewSelection,
 } from "../components/FindLinksReviewDialog.vue";
-import { chunkArray, folderNameFromExePath } from "../utils/gameMatch";
+import { chunkArray, defaultSelection, folderNameFromExePath } from "../utils/gameMatch";
 import { isEngine } from "../utils/engines";
 import BulkWineDialog, { type WineChoice } from "../components/BulkWineDialog.vue";
 import { isPendingRemoval, scheduleRemoval } from "../utils/pendingRemovals";
@@ -239,11 +259,15 @@ import {
   buildTagFilterOptions,
   compareLibraryGames,
   gameFolder,
+  gameOwnership,
   formatLibrarySummary,
   gameTags,
   hasAvailableUpdate,
+  isInstalled,
   isUpdateSkipped,
   isWishlisted,
+  OWNERSHIP_LABELS,
+  OWNERSHIP_VALUES,
   matchesGameSearch,
   engineFilterKey,
   toggleExcludedFilterValue,
@@ -267,16 +291,27 @@ import { extensionGameId, readStoreLinks, gamePage } from "../utils/storeLinks";
 import { copyLink } from "../utils/copyLink";
 import { launchNoticeMessage } from "../utils/webPlayer";
 import { updateCheckRunning } from "../composables/useUpdateCheckState";
+import { updateCheckErrorText } from "../utils/updateCheck";
 import { useUpdateDownloads } from "../composables/useUpdateDownloads";
 import { awaitsSeedAnswer, gameDownloadStatus } from "../utils/downloadQueue";
 import { downloadReviewIds, openDownloadReview } from "../utils/downloadReview";
 import { resolveLibraryUpdateAction } from "../utils/libraryUpdateAction";
+import {
+  LIBRARY_FIRST_RUN_LEAD,
+  LIBRARY_FIRST_RUN_LOCAL_NOTE,
+  LIBRARY_FIRST_RUN_OPTIONAL_HEADING,
+  libraryFirstRunActions,
+  type LibraryFirstRunActionId,
+} from "../utils/libraryFirstRun";
 
 interface AddGamePayload {
+  catalog_match?: CatalogMatchSelection;
   links?: (StoreLink | string)[];
+  personal_bookmarks?: PersonalBookmark[];
   title: string;
   original_title?: string;
   exe_path: string;
+  ownership?: Exclude<FilterOwnership, "">;
   f95_url?: string;
   lc_url?: string;
   lc_dismissed?: string;
@@ -293,6 +328,11 @@ interface AddGamePayload {
   launch_mode?: LaunchMode;
   command_line_args?: string;
   screenshots?: string[];
+  cleared_fields?: AddGameExtra["cleared_fields"];
+  request_id?: string;
+  entered_identities?: string[];
+  dropped_cover_stage?: string;
+  collections?: string[];
 }
 
 interface PlaytimeTickDetail {
@@ -381,10 +421,22 @@ const smartEditSaveAsNewButton = useTemplateRef<HTMLButtonElement>("smartEditSav
 const showAddModal = ref(false);
 const showImportModal = ref(false);
 const showDetailModal = ref(false);
+interface DroppedCover { stageId: string; previewUrl: string; name: string }
 const detailModal = ref<{
   requestClose: (options?: { force?: boolean }) => Promise<boolean>;
   showTab: (tab: "Mods", seed?: ModSeed | null) => void;
+  useDroppedCover: (cover: DroppedCover & { gameId: number }) => boolean;
 } | null>(null);
+const addModal = useTemplateRef<{
+  acceptsDrops: () => boolean;
+  hasGameFile: () => boolean;
+  useDroppedFile: (path: string) => boolean;
+  useDroppedCover: (cover: DroppedCover) => boolean;
+}>("addModal");
+const importModal = useTemplateRef<{
+  acceptsDroppedFolder: () => boolean;
+  useDroppedFolder: (path: string) => boolean;
+}>("importModal");
 const selectedGame = ref<GameRecord | null>(null);
 const openLaunchTargetMenuId = ref<number | null>(null);
 const searchInput = useTemplateRef<HTMLInputElement>("searchInput");
@@ -454,6 +506,7 @@ const collections: Array<{
   { value: "All", label: "No quick filter", icon: IconLayoutGridFilled },
   { value: "Favorites", label: "Favorites", icon: IconHeartFilled },
   { value: "Updates available", label: "Updates available", description: "A different release is available.", icon: IconArrowUp },
+  { value: "Update checks off", label: "Update checks off", description: "Games you stopped checking for updates.", icon: IconRefreshOff },
   { value: "New since finished", label: "New since finished", description: "Version differs from the one you finished.", icon: IconSparkles },
   { value: "Unplayed update", label: "Unplayed update", description: "Installed version differs from the one you last played.", icon: IconCircleDot },
   { value: "Recently played", label: "Recently played", icon: IconHistory },
@@ -543,13 +596,16 @@ function openTagColorPicker(event: MouseEvent | KeyboardEvent, tag: string) {
   event.preventDefault();
   tagColorPicker.value = { tag, anchor: event.currentTarget as HTMLElement };
 }
+const filterOwnership = ref<FilterOwnership>(DEFAULT_LIBRARY_VIEW_STATE.filterOwnership);
 const filterInstallState = ref<FilterInstallState>(DEFAULT_LIBRARY_VIEW_STATE.filterInstallState);
 const filterMinRating = ref<FilterMinRating>(DEFAULT_LIBRARY_VIEW_STATE.filterMinRating);
 const filterThreadStates = ref<ThreadStateFilter[]>([...DEFAULT_LIBRARY_VIEW_STATE.filterThreadStates]);
 const filterSourceIssues = ref<SourceIssueFilter[]>([...DEFAULT_LIBRARY_VIEW_STATE.filterSourceIssues]);
-const sourceIssueOptions = SOURCE_ISSUE_FILTER_VALUES.map((value) => ({
-  value,
-  label: SOURCE_ISSUE_FILTER_LABELS[value],
+// Suggestions apart from source problems (`SOURCE_ISSUE_FILTER_GROUPS`).
+const sourceIssueGroups = SOURCE_ISSUE_FILTER_GROUPS.map((group) => ({
+  id: group.id,
+  label: group.label,
+  options: group.values.map((value) => ({ value, label: SOURCE_ISSUE_FILTER_LABELS[value] })),
 }));
 // The Thread state section's options, in the order of the stored values.
 const threadStateIcons: Record<ThreadStateFilter, typeof IconCircleCheck> = {
@@ -575,6 +631,13 @@ const paneFilterStatuses = computed<string[]>({
   set: (value) => {
     if (smartEdit.value) selectedSmartEditGroup(smartEdit.value).filterStatuses = value;
     else filterStatuses.value = value;
+  },
+});
+const paneFilterOwnership = computed<FilterOwnership>({
+  get: () => (smartEdit.value ? selectedSmartEditGroup(smartEdit.value).filterOwnership : filterOwnership.value),
+  set: (value) => {
+    if (smartEdit.value) selectedSmartEditGroup(smartEdit.value).filterOwnership = value;
+    else filterOwnership.value = value;
   },
 });
 const paneFilterInstallState = computed<FilterInstallState>({
@@ -842,13 +905,20 @@ const viewSortOptions = computed(() =>
       effectiveSort.value.sortBy === field,
   ).map((field) => ({ value: field, label: SORT_FIELD_LABELS[field] })),
 );
-const addMenuItems: MenuButtonItem[] = [
+// Every way to add games besides the Add Game dialog. "Browse catalog" shows only while the catalog is on.
+const addMenuItems = computed<MenuButtonItem[]>(() => [
   { id: "import", label: "Import folder", icon: IconFolderPlus },
   { id: "archive", label: "Install from archive", icon: IconArchive },
-];
+  { id: "external", label: "Import another library", icon: IconFileImport },
+  ...(catalogEnabled.value ? [{ id: "discover", label: "Browse catalog", icon: IconCompass }] : []),
+  ...(matchReviewCount.value ? [{ id: "suggestions", label: "Suggested matches", icon: IconLink }] : []),
+]);
 const chooseAddMenuItem = (id: string) => {
   if (id === "import") showImportModal.value = true;
   else if (id === "archive") openInstallArchive();
+  else if (id === "external") void router.push({ path: "/import-export", hash: "#external" });
+  else if (id === "discover") void router.push("/discover");
+  else if (id === "suggestions") void openMatchReview();
 };
 
 // Rules locked by the active smart collection tab (cleared while editing its rules,
@@ -862,6 +932,8 @@ const quickFilterLocked = (value: FilterCollection): boolean =>
   isQuickFilterLocked(lockedSmartRules.value, value);
 const statusPill = (status: string) =>
   statusPillDisplay(lockedSmartRules.value, paneFilterStatuses.value, status);
+const ownershipPill = (value: Exclude<FilterOwnership, "">) =>
+  ownershipPillDisplay(lockedSmartRules.value, paneFilterOwnership.value, value);
 const installPill = (value: Exclude<FilterInstallState, "">) =>
   installPillDisplay(lockedSmartRules.value, paneFilterInstallState.value, value);
 const ratingPill = (value: Exclude<FilterMinRating, "">) =>
@@ -944,11 +1016,16 @@ const toggleStatusFilterValue = (status: string): void => {
   );
 };
 
-// Install state and rating are single-choice pills: a click picks the value,
+// Ownership, install state and rating are single-choice pills: a click picks the value,
 // and a click on the picked value clears the filter.
+const ownershipOptions: Array<{ value: Exclude<FilterOwnership, "">; label: string }> =
+  OWNERSHIP_VALUES.map((value) => ({ value, label: OWNERSHIP_LABELS[value] }));
+const toggleOwnership = (value: FilterOwnership): void => {
+  paneFilterOwnership.value = paneFilterOwnership.value === value ? "" : value;
+};
 const installStateOptions: Array<{ value: Exclude<FilterInstallState, "">; label: string }> = [
   { value: "installed", label: "Installed" },
-  { value: "wishlist", label: "Wishlist" },
+  { value: "not_installed", label: "Not installed" },
 ];
 const toggleInstallState = (value: FilterInstallState): void => {
   paneFilterInstallState.value = paneFilterInstallState.value === value ? "" : value;
@@ -1172,6 +1249,7 @@ const smartRuleChipUnits = computed(() => {
 const userFilterSet = computed<LibraryFilterSet>(() => ({
   filterCollection: filterCollection.value,
   filterStatuses: filterStatuses.value,
+  filterOwnership: filterOwnership.value,
   filterInstallState: filterInstallState.value,
   filterMinRating: filterMinRating.value,
   filterThreadStates: filterThreadStates.value,
@@ -1556,29 +1634,20 @@ const openGettingStarted = async () => {
   }
 };
 // The first-run ways to add games, after the primary "Import a folder".
-const firstRunActions: Array<{ id: string; label: string; detail: string; icon: typeof IconClock; run: () => void }> = [
-  {
-    id: "extension",
-    label: "Use the browser extension",
-    detail: "Add a game from its F95Zone page with one click.",
-    icon: IconPuzzle,
-    run: () => void router.push("/extension"),
-  },
-  {
-    id: "external",
-    label: "Import from another app",
-    detail: "F95Checker, Atlas, Playnite and more.",
-    icon: IconFileImport,
-    run: () => void router.push("/import-export#external"),
-  },
-  {
-    id: "manual",
-    label: "Add one game",
-    detail: "Enter a title, an executable or a thread link.",
-    icon: IconPlus,
-    run: () => { showAddModal.value = true; },
-  },
-];
+// Local ways first, then the optional site integrations (utils/libraryFirstRun.ts).
+const FIRST_RUN_ICONS: Record<LibraryFirstRunActionId, typeof IconClock> = {
+  add: IconPlus,
+  external: IconFileImport,
+  extension: IconPuzzle,
+  discover: IconCompass,
+};
+const runFirstRunAction = (id: LibraryFirstRunActionId) => {
+  if (id === "add") showAddModal.value = true;
+  else if (id === "external") void router.push("/import-export#external");
+  else if (id === "extension") void router.push("/extension");
+  else void router.push("/discover");
+};
+const firstRunGroups = computed(() => libraryFirstRunActions({ catalogEnabled: catalogEnabled.value }));
 
 // Sticky context bar (F13): shown once the header, tabs and toolbar scroll out of view.
 const libraryHeaderContext = useTemplateRef<HTMLElement>("libraryHeaderContext");
@@ -1859,6 +1928,7 @@ const bulkBusy = ref(false);
 const bulkChecking = updateCheckRunning;
 const bulkSavesBusy = ref(false);
 const bulkWineOpen = ref(false);
+const uninstallVersion = ref<number>();
 const uninstallOpen = ref(false);
 const uninstallTargets = ref<GameRecord[]>([]);
 const uninstallHiddenIds = ref<ReadonlySet<number>>(new Set());
@@ -1874,15 +1944,16 @@ const webMediaInfo = ref<WebMediaInfo | null>(null);
 const webMediaCode = ref("");
 const webMediaDialog = ref<InstanceType<typeof WebMediaDialog> | null>(null);
 const webMediaJobs = useWebMediaConversion();
-const openUninstall = (targets: GameRecord[], hiddenIds: ReadonlySet<number> = new Set()) => {
-  const installed = targets.filter((game) => !isWishlisted(game));
+const openUninstall = (targets: GameRecord[], hiddenIds: ReadonlySet<number> = new Set(), targetId?: number) => {
+  uninstallVersion.value = targetId;
+  const installed = targets.filter((game) => isInstalled(game));
   if (!installed.length) { notifyError("No selected game is installed."); return; }
   uninstallTargets.value = installed;
   uninstallHiddenIds.value = new Set(installed.filter((game) => hiddenIds.has(game.id)).map((game) => game.id));
   uninstallOpen.value = true;
 };
 const openMove = (targets: GameRecord[], hiddenIds: ReadonlySet<number> = new Set()) => {
-  const installed = targets.filter((game) => !isWishlisted(game));
+  const installed = targets.filter((game) => isInstalled(game));
   if (!installed.length) { notifyError("No selected game is installed."); return; }
   moveTargets.value = installed;
   moveHiddenIds.value = new Set(installed.filter((game) => hiddenIds.has(game.id)).map((game) => game.id));
@@ -2008,20 +2079,19 @@ const runBulkGameMatchApply = async (
   entries: GameMatchApplyEntry[],
   alreadySkipped: number,
   openReviewCount: number,
+  noAdditions = 0,
 ) => {
   if (!entries.length) {
     if (!openReviewCount) {
-      notify(
-        `No games linked; ${alreadySkipped} skipped.`,
-        "info",
-      );
+      notify(findLinksNothingMessage(alreadySkipped, noAdditions), "info");
     }
     return;
   }
   const result = await api.withLibraryBatch(() =>
     applyBulkGameMatches(
       entries,
-      (gameId, key, mode, allowLive) => api.applyGameMatch(gameId, key, mode, allowLive),
+      (gameId, key, mode, allowLive, selected) =>
+        api.applyGameMatch(gameId, key, mode, allowLive, selected),
       (gameId, added, token) => api.undoGameMatch(gameId, added, token),
       (gameId, site, allowLive) => api.unlinkGameThread(gameId, site, allowLive),
     ),
@@ -2039,19 +2109,20 @@ const runBulkGameMatchApply = async (
 };
 
 const bulkFindLinks = async (allSelected: GameRecord[]) => {
-  const applicable = allSelected.filter((game) => isUnlinkedForFindLinks(game, sitesOff.value));
-  const alreadyLinked = allSelected.length - applicable.length;
+  // Every selected game: linked games can gain sources, never lose threads.
+  const applicable = allSelected;
   if (!applicable.length) return;
   bulkBusy.value = true;
   try {
     const matchedById: Record<string, NonNullable<Awaited<ReturnType<typeof api.matchLibraryGames>>["results"]>[string]> = {};
     let backendSkipped = 0;
+    let noAdditions = 0;
     for (const chunk of chunkArray(applicable.map((game) => game.id))) {
       const resp = await api.matchLibraryGames(chunk);
       if (!resp?.success) {
         if (resp?.error_code === "catalog_off") {
           findLinksCatalogState.value = "off";
-          notifyError("Find or migrate sources needs the game catalog.");
+          notifyError("Find or change sources needs the game catalog.");
         } else if (resp?.error_code === "not_ready") {
           findLinksCatalogState.value = "preparing";
           notifyError("The catalog is still being prepared.");
@@ -2064,6 +2135,7 @@ const bulkFindLinks = async (allSelected: GameRecord[]) => {
         Object.assign(matchedById, resp.results);
       }
       backendSkipped += resp.skipped?.length ?? 0;
+      noAdditions += resp.no_additions?.length ?? 0;
     }
 
     const sureEntries: GameMatchApplyEntry[] = [];
@@ -2071,10 +2143,12 @@ const bulkFindLinks = async (allSelected: GameRecord[]) => {
     for (const game of applicable) {
       const result = matchedById[String(game.id)];
       if (!result) continue;
-      const mode = result.mode === "replace" ? "replace" : "add";
-      const conflict = result.conflict ?? result.match?.conflict ?? null;
-      if (mode === "add" && result.status === "sure" && result.match && !conflict) {
-        sureEntries.push({ game, action: "apply", key: result.match.key, mode: "add" });
+      if (isAutoApplyMatch(result) && result.match) {
+        const selected = defaultSelection(result.match);
+        // A sure match that adds nothing new (every site taken) needs no write.
+        if (selected.length) {
+          sureEntries.push({ game, action: "apply", key: result.match.key, mode: "add", selected });
+        }
       } else {
         reviewEntries.push({
           game,
@@ -2084,7 +2158,7 @@ const bulkFindLinks = async (allSelected: GameRecord[]) => {
       }
     }
 
-    await runBulkGameMatchApply(sureEntries, alreadyLinked + backendSkipped, reviewEntries.length);
+    await runBulkGameMatchApply(sureEntries, backendSkipped, reviewEntries.length, noAdditions);
 
     if (reviewEntries.length) {
       findLinksReviewEntries.value = reviewEntries;
@@ -2124,6 +2198,14 @@ const bulkAction = async (action: string, value = "") => {
   if (action === "uninstall") { openUninstall(games, hiddenSelectedIds.value); return; }
   if (action === "move") { openMove(games, hiddenSelectedIds.value); return; }
   if (action === "backup-saves") { await bulkBackupSaves(games); return; }
+  if (action === "stop-checks" || action === "resume-checks") {
+    const off = action === "stop-checks";
+    await runBulkFields(games, (game) => {
+      if (off ? game.update_checks_off || !canCheckGame(game) : !game.update_checks_off) return null;
+      return bulkUpdate(game.id, { update_checks_off: off });
+    }, (game) => checksSnapshot(game, bulkUpdate));
+    return;
+  }
   if (action === "launch-mode") {
     const running = runningGameIds.value;
     await runBulkFields(games, (game) => launchModeApplicable(game, value, running) ? bulkUpdate(game.id, { launch_mode: value }) : null, (game) => launchModeSnapshot(game, bulkUpdate));
@@ -2318,6 +2400,7 @@ const ensurePresetsLoadedForSave = async (): Promise<boolean> => {
 const applyUserFilterSet = (set: LibraryFilterSet) => {
   filterCollection.value = set.filterCollection;
   filterStatuses.value = [...set.filterStatuses];
+  filterOwnership.value = set.filterOwnership;
   filterInstallState.value = set.filterInstallState;
   filterMinRating.value = set.filterMinRating;
   filterThreadStates.value = [...set.filterThreadStates];
@@ -3121,6 +3204,223 @@ const handleLibraryRefresh = (event: Event) => {
   void loadGames(ids);
   void loadRunningGames();
   if (!ids) void loadLibrarySettings();
+  if (ownershipReviewCandidates.value.length > 0) {
+    void loadOwnershipReview();
+  }
+};
+
+// --- One-time legacy ownership upgrade review -------------------------------
+const onboarding = useOnboarding();
+// Setup can change the catalog while this view stays mounted behind it.
+// Update both entry points immediately and supersede any older settings read.
+watch(onboarding.open, (open) => {
+  if (open) return;
+  catalogEnabled.value = onboarding.catalogEnabled.value;
+  void loadLibrarySettings();
+});
+const openSourcesFromIntro = () => {
+  void onboarding.dismissIntro();
+  void router.push({ path: "/settings", hash: "#sources" });
+};
+const ownershipReviewCandidates = ref<OwnershipReviewCandidate[]>([]);
+const ownershipReviewOpen = ref(false);
+const ownershipReviewSubmitting = ref(false);
+const ownershipReviewError = ref("");
+
+const loadOwnershipReview = async () => {
+  try {
+    const res = await api.getOwnershipReview();
+    if (res.success && !res.dismissed && Array.isArray(res.candidates)) {
+      ownershipReviewCandidates.value = res.candidates;
+      if (res.candidates.length === 0) ownershipReviewOpen.value = false;
+    } else {
+      ownershipReviewCandidates.value = [];
+      ownershipReviewOpen.value = false;
+    }
+  } catch (err) {
+    console.error("Failed to load ownership review", err);
+  }
+};
+
+const openOwnershipReview = () => {
+  ownershipReviewError.value = "";
+  ownershipReviewOpen.value = true;
+};
+
+const applyOwnershipReview = async (gameIds: number[]) => {
+  if (ownershipReviewSubmitting.value) return;
+  ownershipReviewSubmitting.value = true;
+  ownershipReviewError.value = "";
+  try {
+    const res = await api.applyOwnershipReview(gameIds);
+    if (!res.success) {
+      ownershipReviewError.value = res.error || "Could not update ownership.";
+      return;
+    }
+    ownershipReviewCandidates.value = [];
+    ownershipReviewOpen.value = false;
+    const count = res.updated ?? 0;
+    if (count > 0) {
+      notify(
+        count === 1 ? "Marked 1 game as Owned." : `Marked ${count} games as Owned.`,
+        "success",
+        "Ownership updated",
+      );
+    }
+  } catch (err) {
+    ownershipReviewError.value = err instanceof Error ? err.message : "Could not update ownership.";
+  } finally {
+    ownershipReviewSubmitting.value = false;
+  }
+};
+
+const dismissOwnershipReview = async () => {
+  if (ownershipReviewSubmitting.value) return;
+  ownershipReviewSubmitting.value = true;
+  ownershipReviewError.value = "";
+  try {
+    const res = await api.dismissOwnershipReview();
+    if (!res.success) {
+      ownershipReviewError.value = res.error || "Could not dismiss ownership review.";
+      return;
+    }
+    ownershipReviewCandidates.value = [];
+    ownershipReviewOpen.value = false;
+  } catch (err) {
+    ownershipReviewError.value = err instanceof Error ? err.message : "Could not dismiss ownership review.";
+  } finally {
+    ownershipReviewSubmitting.value = false;
+  }
+};
+
+// --- Catalog match review ------------------------------------------------------
+// Background suggestions for unlinked games (core/match_review.py). Nothing is
+// saved until the user applies; Later hides the bar until new suggestions come.
+const matchReviewCount = ref(0);
+const matchReviewHiddenAt = ref(-1);
+const matchReviewOpen = ref(false);
+const matchReviewBusy = ref(false);
+const matchReviewProgress = ref("");
+const matchReviewEntries = ref<MatchReviewEntry[]>([]);
+const showMatchReviewBar = computed(
+  () => !!matchReviewProgress.value || (matchReviewCount.value > 0 && matchReviewCount.value > matchReviewHiddenAt.value),
+);
+
+const loadMatchReviewCount = async () => {
+  try {
+    const res = await api.getMatchReview(false);
+    matchReviewCount.value = res.success ? (res.count ?? 0) : 0;
+  } catch (err) {
+    console.error("Failed to load match review", err);
+  }
+};
+
+const handleMatchReviewEvent = (event: Event) => {
+  const detail = (event as CustomEvent<{ count?: unknown }>).detail;
+  const count = typeof detail?.count === "number" ? detail.count : 0;
+  matchReviewCount.value = count;
+  if (count === 0) matchReviewHiddenAt.value = -1;
+};
+
+const openMatchReview = async () => {
+  if (matchReviewBusy.value || matchReviewProgress.value) return;
+  matchReviewBusy.value = true;
+  try {
+    const res = await api.getMatchReview(true);
+    if (!res.success) {
+      notifyError(res.error || "Could not load suggested matches.");
+      return;
+    }
+    const byId = new Map(games.value.map((game) => [game.id, game]));
+    matchReviewEntries.value = reviewEntries(res.rows ?? [], byId);
+    matchReviewCount.value = matchReviewEntries.value.length;
+    if (!matchReviewEntries.value.length) {
+      notify("No suggested matches right now.", "info");
+      return;
+    }
+    matchReviewOpen.value = true;
+  } finally {
+    matchReviewBusy.value = false;
+  }
+};
+
+const hideMatchReview = () => {
+  matchReviewHiddenAt.value = matchReviewCount.value;
+};
+
+const rejectMatchSuggestion = async (game: GameRecord, key: string) => {
+  const row = matchReviewEntries.value.find(entry => entry.game.id === game.id);
+  if (!row) return;
+  const res = await api.rejectMatchSuggestion(game.id, key, row.revision);
+  if (!res.success) {
+    notifyError(res.error || "Could not save the rejection.");
+    return;
+  }
+  matchReviewEntries.value = withoutCandidate(matchReviewEntries.value, game.id, key, res.revision);
+  matchReviewCount.value = matchReviewEntries.value.length;
+  if (!matchReviewEntries.value.length) matchReviewOpen.value = false;
+};
+
+const excludeFromMatchReview = async (game: GameRecord) => {
+  const res = await api.setGameMatchExcluded(game.id, true);
+  if (!res.success) {
+    notifyError(res.error || "Could not save the choice.");
+    return;
+  }
+  matchReviewEntries.value = withoutGame(matchReviewEntries.value, game.id);
+  matchReviewCount.value = matchReviewEntries.value.length;
+  if (!matchReviewEntries.value.length) matchReviewOpen.value = false;
+  notifyUndo(`${game.title} stays local only.`, async () => {
+    await api.setGameMatchExcluded(game.id, false);
+  });
+};
+
+const runReviewChange = async <T,>(progress: string, action: () => Promise<T>) => {
+  matchReviewProgress.value = progress;
+  try {
+    return await action();
+  } catch (err) {
+    notifyError(err instanceof Error ? err.message : "Could not update suggested matches.");
+    return null;
+  } finally {
+    matchReviewProgress.value = "";
+    void loadMatchReviewCount();
+  }
+};
+
+const applyMatchReview = async (selections: FindLinksReviewSelection[]) => {
+  if (matchReviewProgress.value) return;
+  const revisions = new Map(matchReviewEntries.value.map(entry => [entry.game.id, entry.revision]));
+  const items = approveItems(selections.flatMap(pick => {
+    const revision = revisions.get(pick.game.id);
+    return pick.action === "apply" && revision
+      ? [{ game: pick.game, key: pick.key, selected: pick.selected, revision }]
+      : [];
+  }));
+  if (!items.length) return;
+  const res = await runReviewChange("Linking selected games…", () => api.approveMatchReview(items));
+  if (!res) return;
+  if (!res.success) {
+    notifyError(res.error || "Could not link the games.");
+    return;
+  }
+  const applied = res.applied ?? [];
+  const failed = res.failed ?? [];
+  const message = formatApproveOutcome(applied.length, failed);
+  if (applied.length && res.undo_token) {
+    const token = res.undo_token;
+    notifyUndo(message, async () => {
+      const undo = await runReviewChange("Undoing selected links…", () => api.undoMatchReview(token));
+      if (!undo) return;
+      if (!undo.success) {
+        notifyError(undo.error || "Could not undo.");
+        return;
+      }
+      if (undo.kept?.length) notify(formatUndoOutcome(undo.restored?.length ?? 0, undo.kept), "info");
+    });
+  } else if (failed.length) {
+    notifyError(message);
+  }
 };
 
 // --- Random game -------------------------------------------------------------
@@ -3176,6 +3476,10 @@ const runSingleGameUpdateCheck = async (game: GameRecord) => {
     const result = await api.checkGameForUpdates(game.id);
     if (result && result.success) {
       await loadGames();
+      if (result.checks_off) {
+        const latest = result.version ? ` Latest version: ${result.version}.` : "";
+        return { type: "success" as const, message: `${game.title}: Update checks are off for this game, so the update is not shown.${latest}` };
+      }
       if (result.no_version) {
         return {
           type: "success" as const,
@@ -3201,7 +3505,10 @@ const runSingleGameUpdateCheck = async (game: GameRecord) => {
       };
     }
 
-    const reason = result?.error || "Update check failed";
+    // The game's record has the time of the failed check.
+    await loadGames([game.id]);
+    const { message, detail } = updateCheckErrorText(result ?? {});
+    const reason = `${message}${detail ? ` (${detail})` : ""}`;
     return {
       type: "error" as const,
       message: `${game.title}: ${reason}`,
@@ -3218,6 +3525,20 @@ const runSingleGameUpdateCheck = async (game: GameRecord) => {
 };
 
 const launchGuard = createLaunchGuard();
+const backingUpGameIds = ref<Set<number>>(new Set());
+const setGameBackingUp = (gameId: number, active: boolean) => {
+  const has = backingUpGameIds.value.has(gameId);
+  if (has === active) return;
+  const next = new Set(backingUpGameIds.value);
+  if (active) next.add(gameId);
+  else next.delete(gameId);
+  backingUpGameIds.value = next;
+};
+useEventListener(window, "wlib-launch-stage", (event: Event) => {
+  const detail = (event as CustomEvent<{ gameId?: number | null; stage?: string }>).detail;
+  if (typeof detail?.gameId !== "number") return;
+  setGameBackingUp(detail.gameId, detail.stage === "backing_up_saves");
+});
 const stoppingGameIds = new Set<number>();
 let previousRunningIds = new Set<number>();
 watch(
@@ -3236,8 +3557,8 @@ watch(
   () => refreshControllerHints(),
 );
 
-const launchGameFast = async (game: GameRecord, exePath = game.exe_path) => {
-  if (isWishlisted(game)) {
+const launchGameFast = async (game: GameRecord, exePath = game.exe_path, skipSwitchBackup = false) => {
+  if (!isInstalled(game)) {
     openDetail(game);
     return;
   }
@@ -3256,9 +3577,24 @@ const launchGameFast = async (game: GameRecord, exePath = game.exe_path) => {
       game.proton_version || "",
       game.launch_mode || "auto",
       game.display_server,
+      skipSwitchBackup,
     );
+    setGameBackingUp(game.id, false);
     if (result && !result.success) {
       launchGuard.clear(game.id);
+      if (result.error_code === "save_backup_failed" || result.code === "save_backup_failed") {
+        const launchAnyway = await confirmAction({
+          title: "Could not back up saves",
+          message: `${result.error || "Save backup failed."}\n\nLaunch anyway without backing up saves?`,
+          confirmLabel: "Launch anyway",
+          cancelLabel: "Cancel",
+          danger: true,
+        });
+        if (launchAnyway) {
+          await launchGameFast(game, exePath, true);
+        }
+        return;
+      }
       if (result.code === WEB_MEDIA_UNSUPPORTED || result.code === WEB_MEDIA_CONVERTING) {
         openWebMediaDialog(game, exePath, result);
         return;
@@ -3294,6 +3630,7 @@ const launchGameFast = async (game: GameRecord, exePath = game.exe_path) => {
       launchGuard.clear(game.id);
     }
   } catch (e) {
+    setGameBackingUp(game.id, false);
     launchGuard.clear(game.id);
     console.error("Launch failed", e);
   }
@@ -3379,7 +3716,7 @@ const stopGame = async (gameId: number) => {
 };
 
 const toggleGame = async (game: GameRecord): Promise<void> => {
-  if (isWishlisted(game)) {
+  if (!isInstalled(game)) {
     openDetail(game);
     return;
   }
@@ -3432,6 +3769,11 @@ watch(
       showAddModal.value = true;
       void router.replace({ path: "/", query: {} });
     }
+    // "Scan a folder" at the end of setup.
+    if (action === "scan") {
+      showImportModal.value = true;
+      void router.replace({ path: "/", query: {} });
+    }
     if (action === "open" && (queryUrl || extensionGameId(q.gameId))) {
       // Fetch directly: on mount, the view's own loadGames() supersedes one awaited here.
       try {
@@ -3475,6 +3817,68 @@ watch(
   { immediate: true },
 );
 
+// Desktop drops (App.vue sends them here): each kind opens its normal preview;
+// nothing launches, imports or installs before the user confirms there.
+const librarySurface = (): DropSurface => {
+  const modals = openModalCount();
+  if (showDetailModal.value && selectedGame.value) {
+    return modals > 1 ? { kind: "busy" } : { kind: "game_editor", gameId: selectedGame.value.id };
+  }
+  if (showAddModal.value) {
+    return modals > 1 || !addModal.value?.acceptsDrops() ? { kind: "busy" } : { kind: "add_game", hasFile: addModal.value?.hasGameFile() ?? true };
+  }
+  if (showImportModal.value) {
+    return modals > 1 ? { kind: "busy" } : { kind: "import_folder", idle: importModal.value?.acceptsDroppedFolder() === true };
+  }
+  if (modals > 0 || contextMenu.value || createCollectionMenu.value || collectionTabMenu.value) return { kind: "busy" };
+  return { kind: "library" };
+};
+useLibraryDropHost({
+  surface: librarySurface,
+  handle: async (route, detail) => {
+    const result = await takeDropFor(detail, route);
+    if (!result) return;
+    const path = result.path || "";
+    const cover = result.kind === "image" && result.stage_id && result.preview_url
+      ? { stageId: result.stage_id, previewUrl: result.preview_url, name: result.name || "" }
+      : null;
+    const changed = () => {
+      if (cover) void api.discardDroppedCover(cover.stageId).catch(() => undefined);
+      notify(DROP_MESSAGES.busy, "error");
+    };
+    if (route.use === "cover") {
+      if (!cover || route.gameId === undefined || !detailModal.value?.useDroppedCover({ ...cover, gameId: route.gameId })) {
+        changed();
+      }
+      return;
+    }
+    if (route.use === "add_game") {
+      if (!showAddModal.value) return changed();
+      if (cover) {
+        if (!addModal.value?.useDroppedCover(cover)) changed();
+      } else if (!addModal.value?.useDroppedFile(path)) notify(DROP_MESSAGES.addGameHasFile, "error");
+      return;
+    }
+    if (route.use === "import_folder") {
+      if (!showImportModal.value || !importModal.value?.useDroppedFolder(path)) changed();
+      return;
+    }
+    if (route.use !== "library" || librarySurface().kind !== "library") return changed();
+    if (result.kind === "folder") {
+      showImportModal.value = true;
+      await nextTick();
+      if (!importModal.value?.useDroppedFolder(path)) notify(DROP_MESSAGES.importBusy, "error");
+    } else if (result.kind === "archive") {
+      openInstallArchive({ archivePath: path });
+    } else if (result.kind === "game") {
+      showAddModal.value = true;
+      await nextTick();
+      // A kept draft with its own file stays as it is.
+      if (!addModal.value?.useDroppedFile(path)) notify(DROP_MESSAGES.addGameHasFile, "error");
+    }
+  },
+});
+
 const addingGame = ref(false);
 // The last failed add; the dialog shows it at the field it belongs to.
 const addGameError = ref<AddGameError | null>(null);
@@ -3512,6 +3916,16 @@ const handleAddGame = async (gameData: AddGamePayload) => {
       gameData.thread_abandoned,
       gameData.thread_states_seen_at || "",
       gameData.original_title || "",
+      gameData.ownership || "",
+      gameData.personal_bookmarks,
+      gameData.catalog_match,
+      {
+        cleared_fields: gameData.cleared_fields,
+        request_id: gameData.request_id,
+        entered_identities: gameData.entered_identities,
+        dropped_cover_stage: gameData.dropped_cover_stage,
+        collections: gameData.collections,
+      },
     );
     if (result && result.success === false) {
       addGameError.value = addGameErrorFromResult(result, gameData, games.value);
@@ -3519,6 +3933,7 @@ const handleAddGame = async (gameData: AddGamePayload) => {
     }
 
     if (result && result.id) {
+      if (result.cover_error) notify(`The game was added without its local cover. ${result.cover_error}`, "error");
       showAddModal.value = false;
       router.replace({ path: "/", query: {} });
       await loadGames();
@@ -3617,6 +4032,18 @@ const startGameUpdate = (game: GameRecord) => {
   }
 };
 
+const toggleUpdateChecks = async (game: GameRecord) => {
+  const off = !game.update_checks_off;
+  const result = await runBulk([game], item => bulkUpdate(item.id, { update_checks_off: off }),
+    item => checksSnapshot(item, bulkUpdate));
+  if (!result.changed) {
+    notifyError("Could not change update checks.");
+    return;
+  }
+  await loadGames([game.id]);
+  notifyUndo(`${game.title}: update checks ${off ? "stopped" : "resumed"}.`, result.undo, { key: `update-checks:${game.id}` });
+};
+
 const checkUpdate = async (game: GameRecord) => {
   if (updatingId.value !== null) return;
   const feedback = await runSingleGameUpdateCheck(game);
@@ -3649,7 +4076,7 @@ const toggleSkippedVersion = async (game: GameRecord) => {
   });
   if (result.failed) throw new Error("Could not change skipped version");
   notifyUndo(skipped ? `${game.title}: stopped skipping ${game.skipped_version}.`
-    : `${game.title}: skipping version ${game.latest_version}.`, result.undo);
+    : `${game.title}: skipping version ${game.latest_version}.`, result.undo, { key: `skip-version:${game.id}` });
 };
 
 const closeContextMenu = (restoreFocus = true) => {
@@ -3732,13 +4159,15 @@ const runContextAction = async (
     | "download-update"
     | "check"
     | "mark-updated"
+    | "toggle-checks"
     | "skip-version"
     | "favorite"
     | "move"
     | "uninstall"
     | "remove"
-    | "status",
-  status = "",
+    | "status"
+    | "ownership",
+  value = "",
 ) => {
   const game = contextMenu.value?.game;
   if (!game) return;
@@ -3749,6 +4178,7 @@ const runContextAction = async (
     if (action === "download-update") { startGameUpdate(game); return; }
     if (action === "check") return await checkUpdate(game);
     if (action === "mark-updated") return await markAsUpdated(game);
+    if (action === "toggle-checks") return await toggleUpdateChecks(game);
     if (action === "skip-version") return await toggleSkippedVersion(game);
     if (action === "move") { openMove([game]); return; }
     if (action === "uninstall") { openUninstall([game]); return; }
@@ -3762,7 +4192,9 @@ const runContextAction = async (
                 game.id,
                 action === "favorite"
                   ? { is_favorite: !game.is_favorite }
-                  : { play_status: status },
+                  : action === "ownership"
+                    ? { ownership: value as Exclude<FilterOwnership, ""> }
+                    : { play_status: value },
               );
     if (!result.success) notifyError(result.error || "Game action failed");
   } catch (error) {
@@ -3873,6 +4305,7 @@ watch(
     sortDir,
     filterCollection,
     filterStatuses,
+    filterOwnership,
     filterInstallState,
     filterMinRating,
     filterThreadStates,
@@ -4036,9 +4469,12 @@ onMounted(() => {
     void loadGames();
     void loadRunningGames();
     void loadLibrarySettings();
+    void loadOwnershipReview();
+    void loadMatchReviewCount();
   });
 });
 useEventListener(window, "wlib-refresh-library", handleLibraryRefresh);
+useEventListener(window, "wlib-match-review", handleMatchReviewEvent);
 useEventListener(window, "wlib-playtime-tick", handlePlaytimeTick);
 useEventListener(document, "click", handleDocumentClick);
 useEventListener(document, "keydown", handleLibraryKeyboard);
@@ -4235,6 +4671,38 @@ onUnmounted(() => {
                 <component :is="s.icon" class="filter-status-icon" :class="s.toneClass" aria-hidden="true" />
               </template>
             </FilterPill>
+          </div>
+        </div>
+
+        <div class="px-4 pb-2 pt-4">
+          <div class="filter-section-head">
+            <button
+              type="button"
+              class="filter-section-toggle ui-hover-surface"
+              :aria-expanded="filterSections.ownership"
+              aria-controls="library-filter-ownership"
+              @click="toggleFilterSection('ownership')"
+            >
+              <IconChevronDown class="filter-section-chevron" aria-hidden="true" />
+              <span id="library-filter-ownership-label">Ownership</span>
+            </button>
+            <span class="filter-rule" title="Click the picked value again to show all games">one of</span>
+          </div>
+          <div
+            v-show="filterSections.ownership"
+            id="library-filter-ownership"
+            role="group"
+            aria-labelledby="library-filter-ownership-label"
+            class="filter-pill-list mt-3"
+          >
+            <FilterPill
+              v-for="option in ownershipOptions"
+              :key="option.value"
+              :label="option.label"
+              :state="ownershipPill(option.value).state"
+              :locked="ownershipPill(option.value).locked"
+              @activate="toggleOwnership(option.value)"
+            />
           </div>
         </div>
 
@@ -4451,16 +4919,26 @@ onUnmounted(() => {
             id="library-filter-source-issues"
             role="group"
             aria-labelledby="library-filter-source-issues-label"
-            class="filter-pill-list mt-3"
+            class="mt-3 space-y-2"
           >
-            <FilterPill
-              v-for="option in sourceIssueOptions"
-              :key="option.value"
-              :label="option.label"
-              :state="sourceIssuePill(option.value).state"
-              :locked="sourceIssuePill(option.value).locked"
-              @activate="toggleSourceIssueFilter(option.value)"
-            />
+            <div
+              v-for="group in sourceIssueGroups"
+              :key="group.id"
+              role="group"
+              :aria-labelledby="`library-filter-source-issues-${group.id}`"
+            >
+              <p :id="`library-filter-source-issues-${group.id}`" class="filter-subgroup-label">{{ group.label }}</p>
+              <div class="filter-pill-list">
+                <FilterPill
+                  v-for="option in group.options"
+                  :key="option.value"
+                  :label="option.label"
+                  :state="sourceIssuePill(option.value).state"
+                  :locked="sourceIssuePill(option.value).locked"
+                  @activate="toggleSourceIssueFilter(option.value)"
+                />
+              </div>
+            </div>
           </div>
         </div>
 
@@ -4765,7 +5243,7 @@ onUnmounted(() => {
             <IconDeviceGamepad2 class="ui-page-heading-icon" />
             <span>Your library</span>
           </h2>
-          <p v-if="librarySummary" class="library-subtitle text-sm pl-3">
+          <p v-if="librarySummary" class="library-subtitle text-sm">
             {{ librarySummary }}
           </p>
           <!-- Always secondary: the first-run panel owns the primary action of an empty
@@ -5005,6 +5483,8 @@ onUnmounted(() => {
       </div>
 
       <!-- Search, Filters, Select and the View menu share one row; narrow columns put search on its own row. -->
+      <!-- Holds the toolbar's place while the library loads, so the cards do not move down. -->
+      <div v-if="displayState === 'loading'" class="library-toolbar-skeleton mb-5" aria-hidden="true"></div>
       <div v-if="showLibraryTools" class="library-toolbar relative mb-5">
         <div v-if="hasGames" class="library-toolbar-search relative">
           <IconZoom
@@ -5106,6 +5586,123 @@ onUnmounted(() => {
           >
         </div>
       </div>
+      </div>
+
+      <!-- One-time introduction of the new setup for existing installs.
+           It never stacks with the ownership review: that banner waits and
+           stays available after this one is dismissed. -->
+      <div
+        v-if="onboarding.introVisible.value"
+        class="smart-edit-bar mb-3 shrink-0"
+        role="region"
+        aria-label="What is new in setup"
+        data-testid="setup-intro-banner"
+        data-controller-group
+      >
+        <div class="smart-edit-bar-title">
+          <IconSparkles class="w-4 h-4 shrink-0 collection-smart-mark" aria-hidden="true" />
+          <span class="text-sm">
+            Setup is now three short steps. Your settings did not change. Choose the catalog,
+            the sites and Local only in <strong>Settings → Sources</strong>.
+            <span v-if="onboarding.introError.value" role="alert" class="block">{{ onboarding.introError.value }}</span>
+          </span>
+        </div>
+        <div class="smart-edit-bar-actions">
+          <button
+            type="button"
+            class="smart-edit-btn smart-edit-btn--primary"
+            data-controller-primary
+            data-testid="setup-intro-sources"
+            @click="openSourcesFromIntro"
+          >
+            Open Sources
+          </button>
+          <button
+            type="button"
+            class="smart-edit-btn"
+            data-testid="setup-intro-dismiss"
+            @click="void onboarding.dismissIntro()"
+          >
+            Dismiss
+          </button>
+        </div>
+      </div>
+
+      <!-- One-time legacy ownership review banner -->
+      <div
+        v-else-if="ownershipReviewCandidates.length > 0"
+        class="smart-edit-bar mb-3 shrink-0"
+        role="region"
+        aria-label="Review past games"
+        data-testid="ownership-review-banner"
+        data-controller-group
+      >
+        <div class="smart-edit-bar-title">
+          <IconSparkles class="w-4 h-4 shrink-0 collection-smart-mark" aria-hidden="true" />
+          <span class="text-sm">
+            {{ ownershipReviewBannerSummary(ownershipReviewCandidates.length) }}
+            Review and mark any you own as <strong>Owned</strong>.
+          </span>
+        </div>
+        <div class="smart-edit-bar-actions">
+          <button
+            type="button"
+            class="smart-edit-btn smart-edit-btn--primary"
+            data-controller-primary
+            data-testid="ownership-review-open"
+            @click="openOwnershipReview"
+          >
+            Review games
+          </button>
+          <button
+            type="button"
+            class="smart-edit-btn"
+            :disabled="ownershipReviewSubmitting"
+            data-testid="ownership-review-banner-dismiss"
+            @click="dismissOwnershipReview"
+          >
+            Dismiss
+          </button>
+        </div>
+      </div>
+
+      <!-- Catalog match review: background suggestions wait for approval -->
+      <div
+        v-if="showMatchReviewBar"
+        class="smart-edit-bar mb-3 shrink-0"
+        role="region"
+        aria-label="Suggested catalog matches"
+        data-testid="match-review-bar"
+        data-controller-group
+      >
+        <div class="smart-edit-bar-title">
+          <IconLink class="w-4 h-4 shrink-0 collection-smart-mark" aria-hidden="true" />
+          <span v-if="matchReviewProgress" role="status" class="text-sm">{{ matchReviewProgress }}</span>
+          <span v-else class="text-sm">
+            The game catalog found {{ reviewButtonLabel(matchReviewCount) }} for games without a source.
+            Nothing changes until you approve.
+          </span>
+        </div>
+        <div v-if="!matchReviewProgress" class="smart-edit-bar-actions">
+          <button
+            type="button"
+            class="smart-edit-btn smart-edit-btn--primary"
+            data-controller-primary
+            data-testid="match-review-open"
+            :disabled="matchReviewBusy"
+            @click="openMatchReview"
+          >
+            {{ matchReviewBusy ? "Loading…" : "Review" }}
+          </button>
+          <button
+            type="button"
+            class="smart-edit-btn"
+            data-testid="match-review-later"
+            @click="hideMatchReview"
+          >
+            Later
+          </button>
+        </div>
       </div>
 
       <!-- Smart collection edit mode bar -->
@@ -5378,9 +5975,19 @@ onUnmounted(() => {
       </div>
       <div v-else-if="displayState === 'loading'" class="library-skeletons grid gap-4 pb-12"
         :class="layoutMode === 'list' ? 'library-skeletons--list' : `library-cards--${layoutMode}`"
+        :style="{ '--card-scale': cardScales[cardSize] }"
         role="status" aria-label="Loading library" aria-busy="true">
         <div v-for="n in 12" :key="n" class="library-skeleton rounded-xl"
-          :class="`library-skeleton--${layoutMode}`" aria-hidden="true"></div>
+          :class="`library-skeleton--${layoutMode}`" aria-hidden="true">
+          <template v-if="layoutMode === 'grid'">
+            <div class="library-skeleton-cover"></div>
+            <div class="ui-cover-card-text">
+              <div class="library-skeleton-line text-base">&nbsp;</div>
+              <div class="library-skeleton-line library-skeleton-line--byline">&nbsp;</div>
+              <div class="library-skeleton-line library-skeleton-line--facts">&nbsp;</div>
+            </div>
+          </template>
+        </div>
       </div>
       <section
         v-else-if="displayState === 'empty'"
@@ -5389,9 +5996,8 @@ onUnmounted(() => {
       >
         <IconDeviceGamepad2Filled class="empty-state-icon" aria-hidden="true" />
         <h3 id="library-first-run-title" class="empty-state-title">Add your games</h3>
-        <p class="empty-state-subtext library-first-run-lead">
-          wLib keeps each game's version, updates and playtime in one place.
-        </p>
+        <p class="empty-state-subtext library-first-run-lead">{{ LIBRARY_FIRST_RUN_LEAD }}</p>
+        <p class="empty-state-hint library-first-run-lead">{{ LIBRARY_FIRST_RUN_LOCAL_NOTE }}</p>
         <button
           type="button"
           class="library-first-run-primary"
@@ -5406,9 +6012,24 @@ onUnmounted(() => {
           Each subfolder that holds a game becomes one game.
         </p>
         <ul class="library-first-run-list" aria-label="Other ways to add games">
-          <li v-for="action in firstRunActions" :key="action.id">
-            <button type="button" class="library-first-run-option" @click="action.run()">
-              <component :is="action.icon" class="library-first-run-option-icon" aria-hidden="true" />
+          <li v-for="action in firstRunGroups.local" :key="action.id">
+            <button type="button" class="library-first-run-option" @click="runFirstRunAction(action.id)">
+              <component :is="FIRST_RUN_ICONS[action.id]" class="library-first-run-option-icon" aria-hidden="true" />
+              <span class="library-first-run-option-text">
+                <span class="library-first-run-option-label">{{ action.label }}</span>
+                <span class="library-first-run-option-detail">{{ action.detail }}</span>
+              </span>
+              <IconChevronRight class="library-first-run-option-chevron" aria-hidden="true" />
+            </button>
+          </li>
+        </ul>
+        <h4 id="library-first-run-optional" class="library-first-run-group">
+          {{ LIBRARY_FIRST_RUN_OPTIONAL_HEADING }}
+        </h4>
+        <ul class="library-first-run-list library-first-run-list--optional" aria-labelledby="library-first-run-optional">
+          <li v-for="action in firstRunGroups.optional" :key="action.id">
+            <button type="button" class="library-first-run-option" @click="runFirstRunAction(action.id)">
+              <component :is="FIRST_RUN_ICONS[action.id]" class="library-first-run-option-icon" aria-hidden="true" />
               <span class="library-first-run-option-text">
                 <span class="library-first-run-option-label">{{ action.label }}</span>
                 <span class="library-first-run-option-detail">{{ action.detail }}</span>
@@ -5551,6 +6172,7 @@ onUnmounted(() => {
               :selected="selectedIds.has(game.id)"
               :selection-mode="selectionMode"
               :running="runningGameIds.has(game.id)"
+              :backing-up-saves="backingUpGameIds.has(game.id)"
               :can-download-update="canDownloadGameUpdate(game)"
               :download-status="downloadStatusForGame(game.id)"
               :download-running="isDownloadRunningForGame(game.id)"
@@ -5595,6 +6217,7 @@ onUnmounted(() => {
           :layout-mode="layoutMode"
           :selected="selectedIds.has(game.id)"
           :running="runningGameIds.has(game.id)"
+          :backing-up-saves="backingUpGameIds.has(game.id)"
           :menu-open="openLaunchTargetMenuId === game.id"
           :updating="updatingId === game.id"
           :update-busy="updatingId !== null"
@@ -5644,9 +6267,9 @@ onUnmounted(() => {
             </button>
             <button
               @click="runContextAction('play')"
-              :style="!isWishlisted(contextMenu.game) && runningGameIds.has(contextMenu.game.id) ? 'color: var(--danger-text)' : undefined"
+              :style="isInstalled(contextMenu.game) && runningGameIds.has(contextMenu.game.id) ? 'color: var(--danger-text)' : undefined"
             >
-              {{ isWishlisted(contextMenu.game) ? "Set up" : runningGameIds.has(contextMenu.game.id) ? "Stop" : "Play" }}
+              {{ !isInstalled(contextMenu.game) ? "Set up" : runningGameIds.has(contextMenu.game.id) ? "Stop" : "Play" }}
             </button>
             <div v-if="!(runningGameIds.has(contextMenu.game.id) && contextTools.length)" role="separator" class="context-sep" />
             <template v-if="runningGameIds.has(contextMenu.game.id) && contextTools.length">
@@ -5689,7 +6312,11 @@ onUnmounted(() => {
               Check update
             </button>
             <button
-              v-if="isUpdateSkipped(contextMenu.game) || hasAvailableUpdate(contextMenu.game)"
+              v-if="contextMenu.game.update_checks_off || canCheckGame(contextMenu.game)"
+              @click="runContextAction('toggle-checks')"
+            >{{ contextMenu.game.update_checks_off ? "Resume update checks" : "Stop checking for updates" }}</button>
+            <button
+              v-if="!contextMenu.game.update_checks_off && (isUpdateSkipped(contextMenu.game) || hasAvailableUpdate(contextMenu.game))"
               @click="runContextAction('skip-version')"
             >{{ isUpdateSkipped(contextMenu.game) ? `Stop skipping ${contextMenu.game.skipped_version}` : `Skip version ${contextMenu.game.latest_version}` }}</button>
             <button
@@ -5727,6 +6354,28 @@ onUnmounted(() => {
                 </option>
               </select>
             </label>
+            <label
+              class="context-status flex items-center justify-between gap-2"
+              ><span class="whitespace-nowrap">Ownership</span>
+              <select
+                :value="gameOwnership(contextMenu.game)"
+                @change="
+                  runContextAction(
+                    'ownership',
+                    ($event.target as HTMLSelectElement).value,
+                  )
+                "
+                class="context-status-select min-w-0 max-w-36"
+              >
+                <option
+                  v-for="option in ownershipOptions"
+                  :key="option.value"
+                  :value="option.value"
+                >
+                  {{ option.label }}
+                </option>
+              </select>
+            </label>
             <button @click="contextMenuView = 'collections'">
               Collections…
             </button>
@@ -5734,7 +6383,7 @@ onUnmounted(() => {
               {{ contextMenu.game.is_favorite ? "Unfavorite" : "Favorite" }}
             </button>
             <div role="separator" class="context-sep" />
-            <template v-if="!isWishlisted(contextMenu.game)">
+            <template v-if="isInstalled(contextMenu.game)">
               <button type="button" @click="runContextAction('move')">Move…</button>
               <button type="button" class="context-item-danger" @click="runContextAction('uninstall')">Uninstall…</button>
             </template>
@@ -5909,6 +6558,7 @@ onUnmounted(() => {
         :checking="bulkChecking"
         :saves-busy="bulkSavesBusy"
         :eligible-checks="eligibleChecks.length"
+        :can-stop-count="eligibleChecks.filter(game => !game.update_checks_off).length"
         :eligible-f95-refreshes="eligibleF95Refreshes.length"
         :eligible-updates="eligibleUpdates.length"
         :eligible-downloads="eligibleDownloads.size"
@@ -5925,7 +6575,7 @@ onUnmounted(() => {
         :entries="findLinksReviewEntries"
         @apply="applyFindLinksReview"
       />
-      <UninstallDialog v-model="uninstallOpen" :games="uninstallTargets" :hidden-ids="uninstallHiddenIds" @confirm="confirmUninstall" />
+      <UninstallDialog :target-id="uninstallVersion" v-model="uninstallOpen" :games="uninstallTargets" :hidden-ids="uninstallHiddenIds" @confirm="confirmUninstall" />
       <MoveGameDialog v-model="moveOpen" :games="moveTargets" :hidden-ids="moveHiddenIds" @started="moveStarted" />
       <WebMediaDialog
         ref="webMediaDialog"
@@ -5937,13 +6587,34 @@ onUnmounted(() => {
         @use-browser="webMediaUseBrowser"
         @play-anyway="webMediaPlayAnyway"
       />
-      <ImportFolderModal v-model="showImportModal" />
+      <ImportFolderModal ref="importModal" v-model="showImportModal" />
       <AddGameModal
+        ref="addModal"
         v-model="showAddModal"
         :saving="addingGame"
         :error="addGameError"
         @save="handleAddGame"
         @open-game="openExistingFromAdd"
+      />
+      <FindLinksReviewDialog
+        v-model="matchReviewOpen"
+        :entries="matchReviewEntries"
+        review-mode
+        title="Suggested matches"
+        description="The game catalog found these games. Nothing is saved until you apply. Pick a match, leave a game at None of these to decide later, or reject a wrong match."
+        submit-label="Link selected"
+        cancel-label="Later"
+        @apply="applyMatchReview"
+        @reject="rejectMatchSuggestion"
+        @exclude="excludeFromMatchReview"
+      />
+      <OwnershipReviewDialog
+        v-model="ownershipReviewOpen"
+        :candidates="ownershipReviewCandidates"
+        :submitting="ownershipReviewSubmitting"
+        :error="ownershipReviewError"
+        @apply="applyOwnershipReview"
+        @dismiss="dismissOwnershipReview"
       />
       <RandomPickDialog
         v-model="randomPickOpen"
@@ -5958,10 +6629,12 @@ onUnmounted(() => {
         :game="selectedGame"
         :initial-tab="detailInitialTab"
         :is-running="!!selectedGame && runningGameIds.has(selectedGame.id)"
+        :backing-up-saves="!!selectedGame && backingUpGameIds.has(selectedGame.id)"
         :update-check-state="shownModalUpdateState"
+        :toggle-update-checks="toggleUpdateChecks"
         :moving="!!selectedGame && !!gameMoves.moveStateFor(selectedGame.id).state"
         @remove="scheduleRemoval([$event])"
-        @uninstall="openUninstall([$event])"
+        @uninstall="(game, id) => openUninstall([game], undefined, id)"
         @move="openMove([$event])"
         @launch="launchGameFast"
         @stop="stopGame"
@@ -6003,7 +6676,7 @@ onUnmounted(() => {
   margin-bottom: 0.5rem;
 }
 .library-scroller.is-tv-mode .library-header-row h2 {
-  font-size: 1.375rem;
+  font-size: 1.5rem;
   line-height: 1.75rem;
 }
 .library-scroller.is-tv-mode .library-header-row .ui-page-heading-icon {
@@ -6082,7 +6755,13 @@ onUnmounted(() => {
 .library-bottom-stack { position: sticky; bottom: 0; z-index: 40; display: flex; flex-direction: column; gap: 0.5rem; }
 .library-skeletons--list { grid-template-columns: 1fr; gap: 0.5rem; }
 .library-skeleton { background: var(--bg-surface); border: 1px solid var(--border); animation: skeleton-pulse 1.5s ease-in-out infinite alternate; }
-.library-skeleton--grid { height: 20rem; }
+/* The shape of a grid card: the cover, the title, the developer line and one line of facts. */
+.library-skeleton--grid { background: none; border: 0; }
+.library-toolbar-skeleton { height: 2.375rem; border-radius: 0.5rem; background: var(--bg-surface); }
+.library-skeleton-cover { aspect-ratio: 16/9; border-radius: 0.75rem; background: var(--bg-surface); box-shadow: 0 0 0 1px var(--border); }
+.library-skeleton-line { width: 70%; border-radius: 0.25rem; background: var(--bg-surface); background-clip: content-box; padding-block: 0.125rem; box-sizing: border-box; height: 1.5rem; }
+.library-skeleton-line--byline { width: 50%; height: 1.25rem; margin-bottom: 0.125rem; }
+.library-skeleton-line--facts { width: 60%; height: 1rem; }
 .library-skeleton--compact { aspect-ratio: 16/9; }
 .library-skeleton--banner { aspect-ratio: 2/1; }
 .library-skeleton--list { height: 48px; }
@@ -6091,7 +6770,9 @@ onUnmounted(() => {
 @media (prefers-reduced-motion: reduce) { .library-skeleton { animation: none; } }
 
 
+/* The text under a cover has no box, so the rows stand further apart than the columns. */
 .library-cards--grid {
+  row-gap: 1.5rem;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(220px * var(--card-scale, 1))), 1fr));
 }
 .library-cards--compact {
@@ -6103,7 +6784,7 @@ onUnmounted(() => {
 .collection-count {
   background: var(--brand);
   color: var(--on-brand);
-  border-radius: 0.3rem;
+  border-radius: 0.25rem;
   padding: 0.15rem 0.35rem;
   font-size: 0.75rem;
   font-weight: 700;
@@ -6136,11 +6817,11 @@ onUnmounted(() => {
   color: var(--text-secondary);
 }
 .collection-tab[aria-selected="true"] {
-  border-color: var(--brand-deep);
-  background: var(--brand-glow-strong);
+  border-color: var(--brand-mark);
+  background: var(--brand-glow);
   color: var(--text-primary);
 }
-.collection-tab:hover {
+.collection-tab:not([aria-selected="true"]):hover {
   background: var(--bg-overlay);
   color: var(--text-primary);
 }
@@ -6165,9 +6846,9 @@ onUnmounted(() => {
   min-height: 2.25rem;
   margin-left: -1px;
   padding: 0.35rem;
-  border: 1px solid var(--brand-deep);
+  border: 1px solid var(--brand-mark);
   border-radius: 0 0.5rem 0.5rem 0;
-  background: var(--brand-glow-strong);
+  background: var(--brand-glow);
   color: var(--text-primary);
   transition: background-color 0.15s ease, color 0.15s ease;
 }
@@ -6325,7 +7006,7 @@ onUnmounted(() => {
   width: 100%;
   color: var(--text-secondary);
   background: var(--bg-surface);
-  font-size: 0.8rem;
+  font-size: 0.8125rem;
 }
 .library-table thead tr,
 .library-table :deep(.game-row) {
@@ -6438,7 +7119,7 @@ onUnmounted(() => {
 .game-context-menu .context-status {
   min-height: 2.25rem;
   padding: 0.2rem 0.5rem;
-  font-size: 0.8rem;
+  font-size: 0.8125rem;
 }
 .game-context-menu .context-status-select {
   min-height: 2.25rem;
@@ -6572,8 +7253,8 @@ onUnmounted(() => {
 }
 .filters-group-btn--selected,
 .filters-group-btn--selected:hover {
-  border: 2px solid var(--brand);
-  background: var(--brand-soft);
+  border-color: var(--brand-mark);
+  background: var(--brand-glow);
   color: var(--text-primary);
   font-weight: 700;
 }
@@ -6611,7 +7292,7 @@ onUnmounted(() => {
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   font-weight: 600;
   line-height: 1.2;
   white-space: nowrap;
@@ -6621,8 +7302,8 @@ onUnmounted(() => {
 }
 .filter-match-option--active,
 .filter-match-option--active:hover {
-  border-color: var(--brand);
-  background: var(--brand-soft);
+  border-color: var(--brand-mark);
+  background: var(--brand-glow);
   color: var(--text-primary);
 }
 .filter-match-option:focus-visible {
@@ -6675,7 +7356,7 @@ onUnmounted(() => {
   border: 1px solid var(--brand);
   background: var(--brand);
   color: var(--on-brand);
-  font-size: 0.9375rem;
+  font-size: 1rem;
   font-weight: 600;
   box-shadow: var(--shadow-brand);
   transition: background-color var(--motion-fast) ease-out, transform var(--motion-fast) ease-out;
@@ -6694,6 +7375,15 @@ onUnmounted(() => {
   text-align: left;
 }
 .library-first-run-list li + li { border-top: 1px solid var(--border); }
+.library-first-run-list--optional { margin-top: 0.375rem; }
+.library-first-run-group {
+  width: 100%;
+  margin-top: 1rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-align: left;
+}
 .library-first-run-option {
   display: flex;
   align-items: center;
@@ -6885,12 +7575,12 @@ onUnmounted(() => {
   border-radius: 0.375rem;
   background: var(--bg-raised);
   color: var(--text-secondary);
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   font-weight: 700;
 }
 .filter-group-unit-tag--selected {
-  border-color: var(--brand);
-  background: var(--brand-soft);
+  border-color: var(--brand-mark);
+  background: var(--brand-glow);
   color: var(--text-primary);
 }
 .filter-group-unit-tag:focus-visible,
@@ -7059,7 +7749,7 @@ onUnmounted(() => {
   flex-shrink: 0;
   min-height: 2.25rem;
   padding: 0.125rem 0.25rem;
-  border-radius: 0.3rem;
+  border-radius: 0.25rem;
   color: var(--text-secondary);
   font-size: 0.75rem;
   font-weight: 500;
@@ -7085,6 +7775,11 @@ onUnmounted(() => {
 .filter-clear--all:hover {
   background: var(--danger-bg);
   color: var(--danger-text);
+}
+.filter-subgroup-label {
+  margin-bottom: 0.375rem;
+  font-size: 0.75rem;
+  color: var(--text-muted);
 }
 /* The row gap leaves room for a pill's exclude button on its top corner. */
 .filter-pill-list {
@@ -7120,7 +7815,6 @@ onUnmounted(() => {
   white-space: nowrap;
   text-overflow: ellipsis;
   color: var(--text-secondary);
-  border-left: 2px solid var(--brand);
   font-variant-numeric: tabular-nums;
 }
 .library-add-menu {
@@ -7210,8 +7904,8 @@ onUnmounted(() => {
 }
 .library-toolbar-btn[aria-pressed="true"] {
   background: var(--brand-glow);
-  border-color: var(--brand-deep);
-  color: var(--brand-text);
+  border-color: var(--brand-mark);
+  color: var(--text-primary);
 }
 .library-toolbar-badge {
   font-variant-numeric: tabular-nums;

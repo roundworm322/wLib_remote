@@ -52,14 +52,15 @@ def _options(value: object) -> Mapping[str, object]:
 
 
 class ModsMixin(ApiBase):
-    def _mod_root(self, game_id: object) -> tuple[int, str, dict[str, object]] | str:
-        """(id, folder of the default executable, row), or the reason there is none."""
-        from core.database import get_game
+    def _mod_root(
+        self, game_id: object, target_id: object = None
+    ) -> tuple[int, str, dict[str, object]] | str:
+        """(id, folder of the selected executable, row), or the reason there is none."""
 
         coerced_id = self._coerce_db_id(game_id)
         if coerced_id is None:
             return "Game was not found"
-        row = get_game(coerced_id)
+        row = self._version_game(coerced_id, target_id)
         if row is None:
             return "Game was not found"
         exe_path = os.path.expanduser(str(row.get("exe_path") or "").strip())
@@ -164,8 +165,10 @@ class ModsMixin(ApiBase):
         with self._status_lock:
             _ = self._mod_jobs.pop(game_id, None)
 
-    def _mod_state_payload(self, game_id: int, root: str) -> dict[str, object]:
-        from core.game_mods import mods_payload, restore_changed
+    def _mod_state_payload(
+        self, game_id: int, root: str, folder_version: str = ""
+    ) -> dict[str, object]:
+        from core.game_mods import mods_payload, restore_changed, restore_warnings
         from core.mod_operations import mod_operations
 
         ops = mod_operations()
@@ -173,23 +176,28 @@ class ModsMixin(ApiBase):
         return {
             "success": True,
             "game_id": game_id,
+            "folder_version": folder_version,
             "mods": mods_payload(state),
             "badge": state.badge,
             "restore_set": list(state.restore_set),
             "restore_changed": restore_changed(state),
             "on_nas": ops.on_worker(root),
+            "restore_warnings": restore_warnings(state, folder_version),
         }
 
-    def get_game_mods(self, game_id: object = None) -> dict[str, object]:
+    def get_game_mods(
+        self, game_id: object = None, target_id: object = None
+    ) -> dict[str, object]:
         """The game's mod list. Repairs an unfinished change first."""
         from core.game_mods import ModError
         from core.mod_operations import mod_operations
 
         ops = mod_operations()
-        found = self._mod_root(game_id)
+        found = self._mod_root(game_id, target_id=target_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
-        coerced_id, root, _row = found
+        coerced_id, root, row = found
+        folder_version = str(row.get("version") or "").strip()
         with self._status_lock:
             job = self._mod_jobs.get(coerced_id)
             status = dict(job) if job is not None else None
@@ -202,7 +210,7 @@ class ModsMixin(ApiBase):
             staged = [
                 staged_id
                 for staged_id, (owner, _root, _info) in self._mod_staged.items()
-                if owner == coerced_id
+                if owner == coerced_id and _root == root
             ]
             # Recipe pieces wait in a preview too (core/api_mixins/recipes.py).
             recipe_entry = self._recipe_staged.get(coerced_id)
@@ -219,19 +227,23 @@ class ModsMixin(ApiBase):
                     ops.tidy(root, keep=staged)
                 finally:
                     self._release_mod_slot(coerced_id)
-            payload = self._mod_state_payload(coerced_id, root)
+            payload = self._mod_state_payload(coerced_id, root, folder_version)
         except ModError as exc:
             return self._mod_error(exc)
-        payload["status"] = status or self.get_game_mod_status(coerced_id)
+        payload["status"] = status or self.get_game_mod_status(
+            coerced_id, target_id=target_id
+        )
         return payload
 
-    def mark_game_mods_seen(self, game_id: object = None) -> dict[str, object]:
+    def mark_game_mods_seen(
+        self, game_id: object = None, target_id: object = None
+    ) -> dict[str, object]:
         """The Mods tab was opened: drop its badge."""
         from core.game_mods import ModError
         from core.mod_operations import mod_operations
 
         ops = mod_operations()
-        found = self._mod_root(game_id)
+        found = self._mod_root(game_id, target_id=target_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
         coerced_id, root, _row = found
@@ -245,7 +257,11 @@ class ModsMixin(ApiBase):
             self._release_mod_slot(coerced_id)
         return {"success": True}
 
-    def get_game_mod_status(self, game_id: object = None) -> dict[str, object]:
+    def get_game_mod_status(
+        self, game_id: object = None, target_id: object = None
+    ) -> dict[str, object]:
+        if target_id is not None and self._tool_game(game_id, target_id) is None:
+            return {"success": False, "error": "Version not found."}
         coerced_id = self._coerce_db_id(game_id)
         with self._status_lock:
             if coerced_id is None:
@@ -253,7 +269,11 @@ class ModsMixin(ApiBase):
             job = self._mod_jobs.get(coerced_id) or self._mod_results.get(coerced_id)
             return {"success": True, **(dict(job) if job else _idle_mod_status())}
 
-    def cancel_game_mod_job(self, game_id: object = None) -> dict[str, object]:
+    def cancel_game_mod_job(
+        self, game_id: object = None, target_id: object = None
+    ) -> dict[str, object]:
+        if target_id is not None and self._tool_game(game_id, target_id) is None:
+            return {"success": False, "error": "Version not found."}
         coerced_id = self._coerce_db_id(game_id)
         with self._status_lock:
             cancel = self._mod_cancels.get(coerced_id) if coerced_id else None
@@ -263,7 +283,7 @@ class ModsMixin(ApiBase):
         return {"success": True}
 
     def inspect_mod_source(
-        self, game_id: object = None, options: object = None
+        self, game_id: object = None, options: object = None, target_id: object = None
     ) -> dict[str, object]:
         """Extract or copy a mod into staging and build its preview.
 
@@ -275,7 +295,7 @@ class ModsMixin(ApiBase):
         from core.mod_operations import mod_operations
 
         ops = mod_operations()
-        found = self._mod_root(game_id)
+        found = self._mod_root(game_id, target_id=target_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
         coerced_id, root, row = found
@@ -386,14 +406,18 @@ class ModsMixin(ApiBase):
         return staged_id, entry[1], entry[2]
 
     def get_mod_preview(
-        self, game_id: object = None, staged_id: object = None, choice: object = None
+        self,
+        game_id: object = None,
+        staged_id: object = None,
+        choice: object = None,
+        target_id: object = None,
     ) -> dict[str, object]:
         """Counts for another mod folder or target folder in the preview."""
         from core.game_mods import ModError, preview_payload
         from core.mod_operations import mod_operations
 
         ops = mod_operations()
-        found = self._mod_root(game_id)
+        found = self._mod_root(game_id, target_id=target_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
         coerced_id, root, _row = found
@@ -418,18 +442,18 @@ class ModsMixin(ApiBase):
         return {"success": True, "preview": preview_payload(preview)}
 
     def discard_mod_source(
-        self, game_id: object = None, staged_id: object = None
+        self, game_id: object = None, staged_id: object = None, target_id: object = None
     ) -> dict[str, object]:
         """The preview was cancelled: delete the extracted files."""
         from core.mod_operations import mod_operations
 
         ops = mod_operations()
-        found = self._mod_root(game_id)
+        found = self._mod_root(game_id, target_id=target_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
         coerced_id, _root, _row = found
         staged = self._staged_for(coerced_id, staged_id)
-        if staged is None:
+        if staged is None or staged[1] != _root:
             return {"success": True}
         with self._status_lock:
             _ = self._mod_staged.pop(staged[0], None)
@@ -437,7 +461,11 @@ class ModsMixin(ApiBase):
         return {"success": True}
 
     def add_game_mod(
-        self, game_id: object = None, staged_id: object = None, options: object = None
+        self,
+        game_id: object = None,
+        staged_id: object = None,
+        options: object = None,
+        target_id: object = None,
     ) -> dict[str, object]:
         """Add the previewed mod last in the list, off or (with "enable") on.
 
@@ -448,7 +476,7 @@ class ModsMixin(ApiBase):
         from core.mod_operations import mod_operations
 
         ops = mod_operations()
-        found = self._mod_root(game_id)
+        found = self._mod_root(game_id, target_id=target_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
         coerced_id, root, _row = found
@@ -560,13 +588,17 @@ class ModsMixin(ApiBase):
                     _ = self._download_queue.remove(job_id)
 
     def set_game_mod_enabled(
-        self, game_id: object = None, mod_id: object = None, enabled: object = None
+        self,
+        game_id: object = None,
+        mod_id: object = None,
+        enabled: object = None,
+        target_id: object = None,
     ) -> dict[str, object]:
         from core.game_mods import mods_payload
         from core.mod_operations import mod_operations
 
         ops = mod_operations()
-        found = self._mod_root(game_id)
+        found = self._mod_root(game_id, target_id=target_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
         coerced_id, root, _row = found
@@ -582,13 +614,13 @@ class ModsMixin(ApiBase):
         return self._start_mod_job(coerced_id, "enable" if enabled else "disable", work)
 
     def set_game_mod_order(
-        self, game_id: object = None, order: object = None
+        self, game_id: object = None, order: object = None, target_id: object = None
     ) -> dict[str, object]:
         from core.game_mods import mods_payload
         from core.mod_operations import mod_operations
 
         ops = mod_operations()
-        found = self._mod_root(game_id)
+        found = self._mod_root(game_id, target_id=target_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
         coerced_id, root, _row = found
@@ -607,14 +639,18 @@ class ModsMixin(ApiBase):
         return self._start_mod_job(coerced_id, "order", work)
 
     def update_game_mod(
-        self, game_id: object = None, mod_id: object = None, fields: object = None
+        self,
+        game_id: object = None,
+        mod_id: object = None,
+        fields: object = None,
+        target_id: object = None,
     ) -> dict[str, object]:
         """Change a mod's name or "Made for" version. No game file changes."""
         from core.game_mods import ModError
         from core.mod_operations import mod_operations
 
         ops = mod_operations()
-        found = self._mod_root(game_id)
+        found = self._mod_root(game_id, target_id=target_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
         coerced_id, root, _row = found
@@ -639,13 +675,13 @@ class ModsMixin(ApiBase):
         return {"success": True, "name": mod.name, "made_for": mod.made_for}
 
     def remove_game_mod(
-        self, game_id: object = None, mod_id: object = None
+        self, game_id: object = None, mod_id: object = None, target_id: object = None
     ) -> dict[str, object]:
         from core.game_mods import mods_payload
         from core.mod_operations import mod_operations
 
         ops = mod_operations()
-        found = self._mod_root(game_id)
+        found = self._mod_root(game_id, target_id=target_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
         coerced_id, root, _row = found
@@ -661,34 +697,40 @@ class ModsMixin(ApiBase):
         return self._start_mod_job(coerced_id, "remove", work)
 
     def restore_mods_after_update(
-        self, game_id: object = None, confirmed: object = False
+        self,
+        game_id: object = None,
+        confirmed: object = False,
+        target_id: object = None,
     ) -> dict[str, object]:
         """Turn on the mods that were on before the last update.
 
-        When one of them replaces a file the update changed, the first call
-        returns error_code "mods_changed_files" with their names; the
-        interface asks, then calls again with confirmed=True.
+        When one of them replaces a file the update changed or was made for
+        another version, the first call returns error_code "mods_changed_files"
+        with their names and reasons; the interface asks, then calls again with
+        confirmed=True.
         """
-        from core.game_mods import ModError, mods_payload, restore_changed
+        from core.game_mods import ModError, mods_payload, restore_warnings
         from core.mod_operations import mod_operations
 
         ops = mod_operations()
-        found = self._mod_root(game_id)
+        found = self._mod_root(game_id, target_id=target_id)
         if isinstance(found, str):
             return {"success": False, "error": found}
-        coerced_id, root, _row = found
+        coerced_id, root, row = found
+        folder_version = str(row.get("version") or "").strip()
         if not isinstance(confirmed, bool):
             return {"success": False, "error": "The mod change is not valid."}
         try:
-            changed = restore_changed(ops.read_state(root))
+            warnings = restore_warnings(ops.read_state(root), folder_version)
         except ModError as exc:
             return self._mod_error(exc)
-        if changed and not confirmed:
+        if warnings and not confirmed:
             return {
                 "success": False,
                 "error_code": "mods_changed_files",
-                "error": "Some mods replace files that the update changed.",
-                "mods": changed,
+                "error": "Some mods replace changed files or were made for another version.",
+                "mods": [str(item["name"]) for item in warnings],
+                "warnings": warnings,
             }
 
         def work(

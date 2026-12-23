@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import type { DownloadSite, DownloadSiteOption, GameRecord, UpdateBuild, UpdateMirror } from "../services/api";
-import { isWishlisted } from "./libraryGames.ts";
+import type { DownloadReview, DownloadSite, DownloadSiteOption, GameRecord, UpdateBuild, UpdateMirror } from "../services/api";
+import { isInstalled } from "./libraryGames.ts";
 
-export const selectableBuild = (build: UpdateBuild, wishlisted: boolean): boolean =>
-  !wishlisted || build.kind !== "patch";
+export const selectableBuild = (build: UpdateBuild, uninstalled: boolean): boolean =>
+  !uninstalled || build.kind !== "patch";
 
 export function pickerTargetVersion(game: Pick<GameRecord, "latest_version" | "version" | "exe_path">): string {
-  return game.latest_version?.trim() || (isWishlisted(game) ? game.version?.trim() || "" : "");
+  return game.latest_version?.trim() || (!isInstalled(game) ? game.version?.trim() || "" : "");
 }
 
 /** A site the picker asked for that the game no longer offers (for example LC after the thread is turned off in Sources). */
@@ -103,10 +103,13 @@ export type BulkDownloadDecision =
   | { kind: "start"; build: UpdateBuild; mirror: UpdateMirror }
   | { kind: "needs-choice"; reason: string };
 export function bulkDownloadDecision(
-  links: { success?: boolean; error?: string; builds?: UpdateBuild[] },
+  links: { success?: boolean; error?: string; builds?: UpdateBuild[]; review?: DownloadReview | null | undefined },
   host: HostPlatform,
 ): BulkDownloadDecision {
   if (!links.success) return { kind: "needs-choice", reason: `Links did not load: ${links.error || "unknown error"}` };
+  // The same ranking as the picker chose this site; a build that is not a
+  // verified match of the tracked version waits for the user's choice.
+  if (links.review) return { kind: "needs-choice", reason: `Needs review: ${links.review.message}` };
   const builds = links.builds || [];
   const choice = preselect(builds, host);
   if (choice) return { kind: "start", ...choice };
@@ -134,6 +137,8 @@ export function downloadFailureMessage(error: string, site?: DownloadSite): stri
   const lcMessage = lcDownloadFailureMessage(error, site);
   if (lcMessage) return lcMessage;
   const lower = error.toLowerCase();
+  // Local only: the user cancelled the one-time prompt, or turned a site off. No hint about mirrors.
+  if (lower.includes("local only") || lower.includes("turned off in settings")) return error;
   // Most specific first: several messages also mention the browser or extension.
   if (lower.includes("disk space")) return `${error}. Free up space and retry.`;
   if (lower.includes("could not save the download")) return `${error}. Check the wLib data folder and retry.`;
@@ -201,7 +206,7 @@ export function pickerVersionLine(
   threadVersion: string,
 ): PickerVersionLine | null {
   const target = threadVersion.trim() || pickerTargetVersion(game);
-  const installed = isWishlisted(game) ? "" : game.version?.trim() || "";
+  const installed = !isInstalled(game) ? "" : game.version?.trim() || "";
   if (!installed) return target ? { label: "Version", from: "", to: target } : null;
   if (!target || target === installed) return { label: "Installed", from: "", to: installed };
   return { label: "Installed", from: installed, to: target };
@@ -211,9 +216,9 @@ export function pickerVersionLine(
  * The picker's title. An installed game gets "Download update" only when its
  * version line shows a newer version; otherwise it is a reinstall.
  */
-export function pickerTitle(mode: PickerMode, wishlisted: boolean, line: PickerVersionLine | null): string {
+export function pickerTitle(mode: PickerMode, uninstalled: boolean, line: PickerVersionLine | null): string {
   if (mode === "mod") return "Get mod from thread";
-  if (wishlisted) return "Download game";
+  if (uninstalled) return "Download game";
   return line?.from ? "Download update" : "Download again";
 }
 

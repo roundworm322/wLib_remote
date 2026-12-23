@@ -281,14 +281,14 @@ def test_cancel_after_mods_were_turned_off_turns_them_on_again(
     game_id, old = _installed(library)
     _ = _add_mod(tmp_path, old, game_id, {"game/script.rpy": "modded"})
     cancel = threading.Event()
-    real_changed = ai.changed_mod_files
+    real_changed = gm.changed_mod_files
 
     def then_cancel(*args, **kwargs):
         result = real_changed(*args, **kwargs)
         cancel.set()
         return result
 
-    monkeypatch.setattr(ai, "changed_mod_files", then_cancel)
+    monkeypatch.setattr(gm, "changed_mod_files", then_cancel)
 
     with pytest.raises(ai.InstallCancelled):
         _update(library, _zip(tmp_path / "u.zip", NEW_FILES), game_id, cancel=cancel)
@@ -423,3 +423,237 @@ def test_mods_go_back_on_when_the_new_folder_cannot_be_read(
     assert result["removed_old"] is False
     assert _read(old, "game/script.rpy") == "modded"
     assert [(m.id, m.enabled) for m in gm.read_state(old).mods] == [(mod_id, True)]
+
+
+def test_keep_previous_version_restores_mods_in_order_and_copies_off_to_new(
+    tmp_path, library
+):
+    game_id, old = _installed(library)
+    # Two enabled mods sharing game/script.rpy: lower mod (ModB) wins in order.
+    mod_a = _add_mod(
+        tmp_path,
+        old,
+        game_id,
+        {"game/script.rpy": "from A", "game/only_a.rpy": "a"},
+        name="ModA",
+    )
+    mod_b = _add_mod(
+        tmp_path,
+        old,
+        game_id,
+        {"game/script.rpy": "from B", "game/only_b.rpy": "b"},
+        name="ModB",
+    )
+    idle_mod = _add_mod(
+        tmp_path,
+        old,
+        game_id,
+        {"game/idle.rpy": "idle"},
+        name="Idle",
+        enable=False,
+    )
+    assert _read(old, "game/script.rpy") == "from B"
+
+    result = _update(
+        library, _zip(tmp_path / "u.zip", NEW_FILES), game_id, old_version="keep"
+    )
+
+    assert result["success"] is True
+    assert result["kept_mods_restore_error"] == ""
+    assert result["mods_moved"] == 3
+    assert result["mods_turned_off"] == 2
+    assert result["kept_version_target"] is not None
+
+    # Kept folder has both mods back on in the exact original order (ModB wins).
+    old_state = gm.read_state(old)
+    assert [(m.id, m.enabled) for m in old_state.mods] == [
+        (mod_a, True),
+        (mod_b, True),
+        (idle_mod, False),
+    ]
+    assert _read(old, "game/script.rpy") == "from B"
+    assert _read(old, "game/only_a.rpy") == "a"
+    assert _read(old, "game/only_b.rpy") == "b"
+
+    # New folder starts with mods off, copied independently, with notes and restore_set.
+    new = os.path.dirname(str(get_game(game_id)["exe_path"]))
+    assert _read(new, "game/script.rpy") == "script 0.6"
+    assert not os.path.exists(os.path.join(new, "game", "only_a.rpy"))
+    new_state = gm.read_state(new)
+    assert [(m.id, m.enabled) for m in new_state.mods] == [
+        (mod_a, False),
+        (mod_b, False),
+        (idle_mod, False),
+    ]
+    assert new_state.restore_set == [mod_a, mod_b]
+    assert new_state.badge is True
+
+
+def test_keep_previous_version_reports_mod_restore_failure_without_failing_update(
+    tmp_path, library, monkeypatch
+):
+    game_id, old = _installed(library)
+    _ = _add_mod(tmp_path, old, game_id, {"game/script.rpy": "modded"}, name="ModA")
+
+    def fail_undo(*_args, **_kwargs):
+        raise gm.ModError("disk read-only")
+
+    monkeypatch.setattr(gm, "undo_update", fail_undo)
+
+    result = _update(
+        library, _zip(tmp_path / "u.zip", NEW_FILES), game_id, old_version="keep"
+    )
+
+    assert result["success"] is True
+    assert result["kept_version_target"] is not None
+    assert "disk read-only" in str(result["kept_mods_restore_error"])
+    new = os.path.dirname(str(get_game(game_id)["exe_path"]))
+    assert new == str(library / "Game" / "0.6")
+    assert gm.read_state(new).mods[0].enabled is False
+
+
+def test_update_preview_lists_mismatched_enabled_mods_without_changing_files(
+    tmp_path, library
+):
+    from core.api import Api
+    from core.api_mixins.base import (
+        SOURCE_TAGS_MERGED_ONCE_SETTING,
+        SOURCES_RESOLVED_ONCE_SETTING,
+    )
+
+    update_setting(SOURCES_RESOLVED_ONCE_SETTING, "1")
+    update_setting(SOURCE_TAGS_MERGED_ONCE_SETTING, "1")
+    api = Api()
+
+    game_id, old = _installed(library, folder="Game/0.8", version="0.8")
+    walkthrough_id = _add_mod(
+        tmp_path,
+        old,
+        game_id,
+        {"game/script.rpy": "walkthrough"},
+        name="Walkthrough",
+        enable=True,
+    )
+    gm.update_details(old, walkthrough_id, made_for="0.8")
+    disabled_id = _add_mod(
+        tmp_path,
+        old,
+        game_id,
+        {"game/gui.rpy": "off"},
+        name="Disabled mod",
+        enable=False,
+    )
+    gm.update_details(old, disabled_id, made_for="0.8")
+    blank_id = _add_mod(
+        tmp_path,
+        old,
+        game_id,
+        {"game/extra.rpy": "blank"},
+        name="No version mod",
+        enable=True,
+    )
+    gm.update_details(old, blank_id, made_for="")
+
+    state_path = os.path.join(old, gm.MODS_DIR, gm.STATE_FILE)
+    state_before = open(state_path, "rb").read()
+    script_before = _read(old, "game/script.rpy")
+    archive = _zip(tmp_path / "Game-0.9.zip", NEW_FILES)
+
+    inspected = api.inspect_archive(archive, game_id)
+    assert inspected["success"] is True
+    assert inspected["mismatched_mods"] == [
+        {"id": walkthrough_id, "name": "Walkthrough", "made_for": "0.8"}
+    ]
+    # Read-only: neither mod state nor game files changed.
+    assert open(state_path, "rb").read() == state_before
+    assert _read(old, "game/script.rpy") == script_before
+
+    # Editing the version field re-queries preview_install_destination.
+    edited_match = api.preview_install_destination(
+        {
+            "mode": "update",
+            "title": "Game",
+            "version": "v0.8 Final",
+            "creator": "",
+            "engine": "",
+            "game_id": game_id,
+            "old_folder": old,
+            "library_folder": str(library),
+        }
+    )
+    assert edited_match["mismatched_mods"] == []
+
+    edited_empty = api.preview_install_destination(
+        {
+            "mode": "update",
+            "title": "Game",
+            "version": "",
+            "creator": "",
+            "engine": "",
+            "game_id": game_id,
+            "old_folder": old,
+            "library_folder": str(library),
+        }
+    )
+    assert edited_empty["mismatched_mods"] == []
+
+    edited_new = api.preview_install_destination(
+        {
+            "mode": "update",
+            "title": "Game",
+            "version": "0.9",
+            "creator": "",
+            "engine": "",
+            "game_id": game_id,
+            "old_folder": old,
+            "library_folder": str(library),
+        }
+    )
+    assert edited_new["mismatched_mods"] == [
+        {"id": walkthrough_id, "name": "Walkthrough", "made_for": "0.8"}
+    ]
+
+    # Adding as another version does not replace the folder, so no mismatch list.
+    add_version = api.preview_install_destination(
+        {
+            "mode": "version",
+            "version_name": "v0.9",
+            "title": "Game",
+            "version": "0.9",
+            "creator": "",
+            "engine": "",
+            "game_id": game_id,
+            "library_folder": str(library),
+        }
+    )
+    assert add_version["mismatched_mods"] == []
+    assert open(state_path, "rb").read() == state_before
+
+
+def test_update_preview_returns_empty_list_when_no_mods_are_on(tmp_path, library):
+    from core.api import Api
+    from core.api_mixins.base import (
+        SOURCE_TAGS_MERGED_ONCE_SETTING,
+        SOURCES_RESOLVED_ONCE_SETTING,
+    )
+
+    update_setting(SOURCES_RESOLVED_ONCE_SETTING, "1")
+    update_setting(SOURCE_TAGS_MERGED_ONCE_SETTING, "1")
+    api = Api()
+
+    game_id, old = _installed(library, folder="Game/0.8", version="0.8")
+    mod_id = _add_mod(
+        tmp_path, old, game_id, {"game/script.rpy": "off"}, name="Off mod", enable=False
+    )
+    gm.update_details(old, mod_id, made_for="0.8")
+    archive = _zip(tmp_path / "Game-0.9.zip", NEW_FILES)
+
+    inspected = api.inspect_archive(archive, game_id)
+    assert inspected["success"] is True
+    assert inspected["mismatched_mods"] == []
+
+    # Game without any mod state also returns an empty list.
+    plain_id, _plain_root = _installed(library, folder="Plain/0.8", version="0.8")
+    plain_inspected = api.inspect_archive(archive, plain_id)
+    assert plain_inspected["success"] is True
+    assert plain_inspected["mismatched_mods"] == []

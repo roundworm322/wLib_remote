@@ -392,6 +392,35 @@ def test_resolve_requires_capable_extension_and_preserves_fragment():
     assert results[0]["url"].endswith("#key")
 
 
+def test_policy_changed_during_pacing_stops_extension_resolve():
+    from core import database
+    from core.network_policy import NetworkPolicyBlockedError
+
+    database.init_db()
+    sent = []
+    conn = _fake_conn(sent)
+    bridge._register_connection(conn)
+    bridge._handle_message(
+        conn,
+        {
+            "type": "hello",
+            "protocol": 2,
+            "can_fetch": True,
+            "can_resolve": True,
+            "f95_user_handoff": True,
+        },
+    )
+
+    def paced(send):
+        database.update_setting("local_only", "true")
+        send()
+
+    with pytest.raises(NetworkPolicyBlockedError, match="Local only"):
+        bridge.resolve("https://f95zone.to/dl/1/?fake", "mega", start=paced)
+    assert not sent
+    assert not bridge._pending_resolves
+
+
 def test_resolve_disconnect_wakes_waiter():
     sent = []
     conn = _fake_conn(sent)
@@ -721,6 +750,55 @@ def test_open_download_timeout_cleans_up_pending_window(monkeypatch):
     assert [message["type"] for message in sent] == ["open_download", "close_download"]
     assert sent[0]["id"] == sent[1]["id"]
     assert not bridge._pending_download_windows
+
+
+def test_open_download_routes_non_f95_links_only_to_can_open_downloads():
+    old_sent: list[dict[str, object]] = []
+    old_conn = _handoff_connection(lambda raw: old_sent.append(json.loads(raw)))
+    lc_url = "https://lewdcorner.com/masked/out?t=abc"
+
+    # Older extension (f95_user_handoff only, no can_open_downloads) never gets a non-F95 link
+    assert bridge.open_download(lc_url) is None
+    assert old_sent == []
+
+    # Newer extension with can_open_downloads gets the LC link
+    new_sent: list[dict[str, object]] = []
+
+    def new_send(raw: str) -> None:
+        request = json.loads(raw)
+        new_sent.append(request)
+        if request["type"] == "open_download":
+            bridge._handle_message(
+                new_conn,
+                {"type": "open_download_result", "id": request["id"], "ok": True},
+            )
+
+    new_conn = _fake_conn(new_sent)
+    new_conn._send_text_fn = new_send
+    bridge._register_connection(new_conn)
+    bridge._handle_message(
+        new_conn,
+        {
+            "type": "hello",
+            "protocol": 2,
+            "can_fetch": True,
+            "f95_user_handoff": True,
+            "can_open_downloads": True,
+        },
+    )
+
+    open_id = bridge.open_download(lc_url)
+    assert open_id is not None
+    assert new_sent == [{"type": "open_download", "id": open_id, "url": lc_url}]
+    assert old_sent == []
+
+    # close_download sends to connections with either flag
+    bridge.close_download(open_id)
+    assert {"type": "close_download", "id": open_id} in new_sent
+    assert {"type": "close_download", "id": open_id} in old_sent
+
+    bridge._remove_connection(new_conn)
+    bridge._remove_connection(old_conn)
 
 
 def test_open_download_disconnect_wakes_waiter():

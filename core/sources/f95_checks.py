@@ -14,9 +14,18 @@ from typing import Protocol, cast
 
 from core import database
 from core.database import is_archived
-from core.f95_tags import fill_empty_f95_tags, merge_f95_tags, split_tags
+from core.f95_tags import fill_empty_f95_tags, split_tags
 from core.f95zone import normalize_thread_url
-from core.source_tags import parse_source_tags
+from core.metadata_locks import is_field_locked
+from core.sources.identity import F95_NOT_TURNED_OFF_SQL, f95_off_marker
+from core.source_tags import (
+    SETTING as SOURCE_TAGS_SETTING,
+    TAG_EDITS_COLUMN,
+    TAG_POLICY_COLUMN,
+    parse_source_tags,
+    reconcile_row,
+    setting_enabled as source_tags_enabled,
+)
 from core.versions import has_update, normalize_version
 
 
@@ -76,13 +85,31 @@ def fill_empty_tags(url: str, tags: object) -> list[int]:
     with closing(database.get_connection()) as conn, conn:
         _ = conn.execute("BEGIN IMMEDIATE")
         rows = cast(
-            list[tuple[int, object, object, object, object]],
+            list[tuple[int, object, object, object, object, object, object]],
             conn.execute(
-                "SELECT id, tags, f95_tags, user_f95_tags, source_tags FROM games WHERE f95_url = ? AND trim(f95_tags) = ''",
-                (normalized_url,),
+                "SELECT id, tags, f95_tags, user_f95_tags, source_tags, "
+                + "metadata_locked, locked_fields FROM games WHERE f95_url = ? AND trim(f95_tags) = '' "
+                + f"AND {F95_NOT_TURNED_OFF_SQL}",
+                (normalized_url, f95_off_marker(normalized_url)),
             ).fetchall(),
         )
-        for game_id, current, baseline, kept, source_lists in rows:
+        for (
+            game_id,
+            current,
+            baseline,
+            kept,
+            source_lists,
+            metadata_locked,
+            locked_fields,
+        ) in rows:
+            if is_field_locked(
+                {
+                    "metadata_locked": metadata_locked,
+                    "locked_fields": locked_fields,
+                },
+                "tags",
+            ):
+                continue
             merged = fill_empty_f95_tags(
                 split_tags(current) or [],
                 split_tags(baseline),
@@ -160,10 +187,11 @@ def update_thread_edit_metadata(
         _ = cursor.execute(
             """SELECT id, f95_url, lc_url, lc_mode, thread_main_post_last_edit_at,
                       thread_main_post_checked_at, thread_completed, screenshots,
-                      thread_onhold, thread_abandoned, thread_states_at, play_status,
-                      lc_thread_completed
-               FROM games WHERE f95_url = ?""",
-            (normalized_url,),
+                      thread_onhold, thread_abandoned, thread_states_at, play_status, update_checks_off,
+                      lc_thread_completed, metadata_locked, locked_fields
+               FROM games WHERE f95_url = ? AND """
+            + F95_NOT_TURNED_OFF_SQL,
+            (normalized_url, f95_off_marker(normalized_url)),
         )
         games = cast(list[sqlite3.Row], cursor.fetchall())
 
@@ -207,7 +235,13 @@ def update_thread_edit_metadata(
             fields.update(state_fields)
             if newly_abandoned and abandoned_ids is not None:
                 abandoned_ids.append(game_id)
-            if has_screenshots:
+            if has_screenshots and not is_field_locked(
+                {
+                    "metadata_locked": cast(object, game["metadata_locked"]),
+                    "locked_fields": cast(object, game["locked_fields"]),
+                },
+                "screenshots",
+            ):
                 try:
                     stored_raw = cast(object, game["screenshots"])
                     parsed_screenshots = cast(
@@ -317,12 +351,12 @@ def version_check_fields(game: Mapping[str, object], version: str) -> dict[str, 
         "current_version": str(game.get("version") or ""),
         "latest_version": version,
         "latest_site": str(game.get("latest_site") or ""),
-        # An Archived game never has an available update, like a skipped one.
-        "has_update": not archived
-        and bool(str(game.get("exe_path") or "").strip())
+        "has_update": not database.updates_muted(game)
+        and database.is_game_installed(game)
         and has_update(game.get("version"), version, game.get("skipped_version")),
         "skipped": bool(skipped) and skipped == normalize_version(version),
         "archived": archived,
+        "checks_off": bool(game.get("update_checks_off")),
     }
 
 
@@ -383,12 +417,15 @@ class F95PageStore:
             or not 0 < raw_rating <= 5
         ):
             return {}
-        game_ids = self.record_page_values(
-            normalized_url,
-            {"rating": raw_rating, "rating_count": metadata.get("rating_count")},
-            enqueue=False,
-        )
-        return self.resolve_for_undo(game_ids)
+        from core.sources.resolve import resolution_write_lock
+
+        with resolution_write_lock:
+            game_ids = self.record_page_values(
+                normalized_url,
+                {"rating": raw_rating, "rating_count": metadata.get("rating_count")},
+                enqueue=False,
+            )
+            return self.resolve_for_undo(game_ids)
 
     def resolve_for_undo(
         self, game_ids: Sequence[int], force_fields: frozenset[str] | None = None
@@ -433,6 +470,14 @@ class F95PageStore:
         normalized_url = normalize_thread_url(url)
         if not normalized_url:
             return {}
+        from core.sources.resolve import resolution_write_lock
+
+        with resolution_write_lock:
+            return self._refresh_info_locked(normalized_url, metadata)
+
+    def _refresh_info_locked(
+        self, normalized_url: str, metadata: Mapping[str, object]
+    ) -> dict[int, dict[str, object]]:
         recorded_ids = self.record_page_values(normalized_url, metadata, enqueue=False)
         f95_tags = split_tags(normalize_tags_csv(metadata.get("tags"))) or []
 
@@ -441,44 +486,41 @@ class F95PageStore:
         from core.database import get_connection
 
         changes: dict[int, dict[str, object]] = {}
+        others_enabled = source_tags_enabled(database.get_setting(SOURCE_TAGS_SETTING))
         with closing(get_connection()) as conn:
             conn.row_factory = sqlite3.Row
+            _ = conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
             _ = cursor.execute(
-                "SELECT id, tags, f95_tags, user_f95_tags, tags_user_edited, source_tags FROM games WHERE f95_url = ?",
-                (normalized_url,),
+                "SELECT id, tags, f95_tags, user_f95_tags, tags_user_edited, source_tags, "
+                + f"{TAG_POLICY_COLUMN}, {TAG_EDITS_COLUMN}, "
+                + "metadata_locked, locked_fields FROM games WHERE f95_url = ? "
+                + f"AND {F95_NOT_TURNED_OFF_SQL}",
+                (normalized_url, f95_off_marker(normalized_url)),
             )
             for game in cast(list[sqlite3.Row], cursor.fetchall()):
                 game_id = cast(object, game["id"])
                 if not isinstance(game_id, int):
                     continue
-                fields: dict[str, object] = {}
-                previous: dict[str, object] = {}
-                stored_tags = str(cast(object, game["tags"]) or "")
-                raw_baseline = cast(object, game["f95_tags"])
-                stored_baseline = None if raw_baseline is None else str(raw_baseline)
-                stored_kept = str(cast(object, game["user_f95_tags"]) or "")
-                tags, baseline, kept = merge_f95_tags(
-                    split_tags(stored_tags) or [],
-                    split_tags(stored_baseline),
-                    f95_tags,
-                    bool(cast(object, game["tags_user_edited"])),
-                    split_tags(stored_kept) or [],
-                    parse_source_tags(cast(object, game["source_tags"])),
+                if is_field_locked(
+                    {
+                        "metadata_locked": cast(object, game["metadata_locked"]),
+                        "locked_fields": cast(object, game["locked_fields"]),
+                    },
+                    "tags",
+                ):
+                    continue
+                row = {str(key): cast(object, game[key]) for key in game.keys()}
+                fields = reconcile_row(
+                    row, {"f95": f95_tags}, others_enabled=others_enabled
                 )
-                new_tags = ", ".join(tags)
-                if new_tags != ", ".join(split_tags(stored_tags) or []):
-                    fields["tags"] = new_tags
-                    previous["tags"] = stored_tags
-                new_baseline = None if baseline is None else ", ".join(baseline)
-                if new_baseline != stored_baseline:
-                    fields["f95_tags"] = new_baseline
-                    previous["f95_tags"] = stored_baseline
-                new_kept = ", ".join(kept)
-                if new_kept != ", ".join(split_tags(stored_kept) or []):
-                    fields["user_f95_tags"] = new_kept
-                    previous["user_f95_tags"] = stored_kept
-
+                # Undo restores the edit record too, so it is not read as an edit.
+                previous = {
+                    key: str(row.get(key) or "")
+                    if key in ("tags", "user_f95_tags", TAG_EDITS_COLUMN)
+                    else row.get(key)
+                    for key in fields
+                }
                 if fields:
                     set_clause = ", ".join(f"{key} = ?" for key in fields)
                     _ = cursor.execute(
@@ -498,3 +540,13 @@ class F95PageStore:
             for key, value in old_values.items():
                 _ = game_changes.setdefault(key, value)
         return changes
+
+
+def status_check_fields(
+    game: Mapping[str, object], finished: bool, abandoned: bool
+) -> dict[str, bool]:
+    enabled = not game.get("update_checks_off")
+    return {
+        "newly_finished": enabled and finished,
+        "newly_abandoned": enabled and abandoned,
+    }

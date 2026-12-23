@@ -148,9 +148,9 @@ const start = async () => {
             <select id="move-destination" v-model="choice" class="files-input w-full text-sm" @change="onChoice">
               <option value="">Choose a folder</option>
               <option v-for="folder in folders" :key="folder.path" :value="folder.path">{{ folder.path }}{{ folder.free_bytes !== null ? ` (${formatBytes(folder.free_bytes)} free)` : "" }}</option>
-              <option :value="OTHER">{{ otherFolder ? `Other folder: ${otherFolder}` : "Other folder..." }}</option>
+              <option :value="OTHER">{{ otherFolder ? `Other folder: ${otherFolder}` : "Other folder…" }}</option>
             </select>
-            <button v-if="choice === OTHER" type="button" class="ui-action-btn files-btn mt-2 px-3 py-1.5 rounded-lg text-sm font-medium ui-hover-surface" @click="pickOther">Browse...</button>
+            <button v-if="choice === OTHER" type="button" class="ui-action-btn files-btn mt-2 px-3 py-1.5 rounded-lg text-sm font-medium ui-hover-surface" @click="pickOther">Browse…</button>
           </div>
 
           <p v-if="loading" class="text-sm" style="color: var(--text-muted)">Checking the game folders…</p>
@@ -165,16 +165,20 @@ const start = async () => {
                     <span v-if="entry.size_bytes !== null && entry.size_bytes !== undefined" class="text-xs shrink-0" style="color: var(--text-muted)">{{ formatBytes(entry.size_bytes) }}</span>
                   </div>
                   <div v-if="entry.root" class="files-path font-mono text-xs"><PathText :path="entry.root" /></div>
+                  <div v-for="version in entry.versions" :key="version.target_id ?? version.root" class="files-path mt-1 text-xs">
+                    {{ version.label }} · <PathText :path="version.root" />
+                    <span v-if="version.saves_inside_root">Saves are inside this folder.</span>
+                  </div>
                   <div v-if="entry.in_use_warning" class="mt-1 text-xs" style="color: var(--warning-text)" role="note">{{ entry.in_use_warning }}</div>
                   <div v-if="entry.target && !planProblem(entry)" class="mt-1 text-xs" style="color: var(--text-muted)">To <PathText :path="entry.target" />{{ entry.same_device ? " (same drive)" : " (copied to another drive)" }}</div>
                   <div v-if="planProblem(entry)" class="files-reason mt-1 text-xs" role="note">{{ planProblem(entry) }}</div>
                 </div>
-                <button v-if="entry.root && !entry.blocked_reason" type="button" class="ui-action-btn files-btn px-3 py-1.5 rounded-lg text-sm font-medium ui-hover-surface shrink-0" :aria-label="`Change the folder of ${entry.title}`" @click="changeRoot(entry)">Change...</button>
+                <button v-if="entry.root && !entry.blocked_reason" type="button" class="ui-action-btn files-btn px-3 py-1.5 rounded-lg text-sm font-medium ui-hover-surface shrink-0" :aria-label="`Change the folder of ${entry.title}`" @click="changeRoot(entry)">Change…</button>
               </div>
             </li>
           </ul>
         </div>
-        <div class="px-6 py-4 flex flex-wrap items-center justify-end gap-3" style="border-top: 1px solid var(--border); background: var(--bg-inset)">
+        <div data-toast-floor class="px-6 py-4 flex flex-wrap items-center justify-end gap-3" style="border-top: 1px solid var(--border); background: var(--bg-inset)">
           <span v-if="footerNote && !loading" class="mr-auto text-xs" style="color: var(--text-muted)">{{ footerNote }}</span>
           <span v-else-if="!single && goingCount < entries.length" class="mr-auto text-xs" style="color: var(--text-muted)">{{ entries.length - goingCount }} skipped</span>
           <button v-if="canCheckAgain(entries)" type="button" class="ui-action-btn files-btn px-3 py-1.5 rounded-lg text-sm font-medium ui-hover-surface" :disabled="loading || starting" @click="plan()">Check again</button>
@@ -196,7 +200,7 @@ const start = async () => {
 .files-title { color: var(--text-primary); }
 .files-row--skipped { background: transparent; border-style: dashed; }
 .files-row--skipped .files-title, .files-row--skipped .files-path { color: var(--text-muted); }
-.files-skip-badge, .files-hidden-badge { padding: 0.05rem 0.4rem; border-radius: 0.25rem; font-size: 0.6875rem; font-weight: 600; color: var(--text-secondary); background: var(--bg-overlay); }
+.files-skip-badge, .files-hidden-badge { padding: 0.05rem 0.4rem; border-radius: 0.25rem; font-size: 0.75rem; font-weight: 600; color: var(--text-secondary); background: var(--bg-overlay); }
 .files-reason { color: var(--danger-text); }
 .files-btn { color: var(--text-primary); border: 1px solid var(--border); }
 .files-cancel { color: var(--text-secondary); }

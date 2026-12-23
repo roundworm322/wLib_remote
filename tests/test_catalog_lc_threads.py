@@ -337,6 +337,12 @@ def _screens(catalog, thread_id=172):
     return json.loads(found[0][0])
 
 
+def _cover(catalog, thread_id=172):
+    return rows(
+        catalog, f"SELECT cover_url FROM lc_threads WHERE thread_id = {thread_id}"
+    )[0][0]
+
+
 def _screens_version(catalog, thread_id=172):
     return rows(
         catalog,
@@ -385,11 +391,20 @@ def test_a_free_page_keeps_the_feed_screenshots(tmp_path):
     ctx.catalog.upsert(
         "lc_threads",
         "thread_id",
-        [{**_thread(172, 100), "tier": "Free", "screens": OLD_SHOTS}],
+        [
+            {
+                **_thread(172, 100),
+                "tier": "Free",
+                "cover_url": COVER_172,
+                "screens": OLD_SHOTS,
+            }
+        ],
         NOW,
     )
     _read_queue(LcThreadsSource(), ctx)
+    assert _cover(ctx.catalog) == COVER_172
     assert _screens(ctx.catalog) == OLD_SHOTS
+    # Not a thread without a cover: read once for Plus if it moves there.
     assert _screens_version(ctx.catalog) == 0
 
 
@@ -464,13 +479,13 @@ def test_plus_rereads_join_the_changed_queue_after_real_changes(tmp_path):
         "lc_threads",
         "thread_id",
         [
-            _premium(1, 100, views=10),
-            _premium(2, 100, views=500),
-            _premium(3, 100, views=50),
-            _premium(4, 300, views=1, tier="Free"),  # Free, changed
-            _premium(5, 100, views=9999, tier="Free"),  # Free, read, unchanged
-            _premium(6, 200, views=1),  # Plus, changed
-            _premium(7, 100, views=9999),  # Plus, read with screenshots
+            _premium(1, 100, views=10, cover_url="c"),
+            _premium(2, 100, views=500, cover_url="c"),
+            _premium(3, 100, views=50, cover_url="c"),
+            _premium(4, 300, views=1, tier="Free", cover_url="c"),  # changed
+            _premium(5, 100, views=9999, tier="Free", cover_url="c"),  # unchanged
+            _premium(6, 200, views=1, cover_url="c"),  # Plus, changed
+            _premium(7, 100, views=9999, cover_url="c"),  # Plus, read with screenshots
         ],
         NOW,
     )
@@ -527,10 +542,10 @@ def test_never_read_and_old_id_threads_keep_their_order(tmp_path):
         "lc_threads",
         "thread_id",
         [
-            _premium(1, 100, views=5, tier="Free"),
-            _premium(2, 100, views=50, tier="Free"),
-            _premium(3, 100, views=9999, tier="Free"),
-            _premium(4, 100, views=1),
+            _premium(1, 100, views=5, tier="Free", cover_url="c"),
+            _premium(2, 100, views=50, tier="Free", cover_url="c"),
+            _premium(3, 100, views=9999, tier="Free", cover_url="c"),
+            _premium(4, 100, views=1, cover_url="c"),
         ],
         NOW,
     )
@@ -551,10 +566,11 @@ def test_never_read_plus_threads_join_the_reread_unless_they_are_new(tmp_path):
         "lc_threads",
         "thread_id",
         [
-            _premium(1, 100, views=5),  # Plus, no details
-            _premium(2, 100, views=50),  # Plus, Atlas details only
-            _premium(3, 2000, views=1),  # Plus, new since `since_ts`
-            _premium(4, 100, views=9999, tier="Free"),  # Free, no details
+            _premium(1, 100, views=5, cover_url="c"),  # Plus, no details
+            _premium(2, 100, views=50, cover_url="c"),  # Plus, Atlas details only
+            _premium(3, 2000, views=1, cover_url="c"),  # Plus, new since `since_ts`
+            # Free, no details
+            _premium(4, 100, views=9999, tier="Free", cover_url="c"),
         ],
         NOW,
     )
@@ -572,3 +588,194 @@ def test_never_read_plus_threads_join_the_reread_unless_they_are_new(tmp_path):
             [],
         )
     assert _queue_ids(catalog, QUEUE_CHANGED, since=1000) == []
+
+
+# --- Images of Free threads --------------------------------------------------
+
+IMAGES = [f"https://lewdcorner.com/attachments/s{n}-png.{1000 + n}/" for n in range(7)]
+
+
+def _free_page(tmp_path, response, **row):
+    """Thread 172 as a Free thread, read once; the context."""
+    transport = FakeTransport()
+    transport.route("/threads/172/", response)
+    ctx, _ = make_context(tmp_path, transport)
+    ctx.catalog.upsert(
+        "lc_threads", "thread_id", [{**_thread(172, 100), "tier": "Free", **row}], NOW
+    )
+    _read_queue(LcThreadsSource(), ctx)
+    # One read, whatever the page gave.
+    assert len(transport.requests) == 1
+    assert ctx.catalog.lc_details_queue(0, 10) == []
+    return ctx
+
+
+def _page_with(urls):
+    page = '<html data-template="thread_view" data-logged-in="false"><body>'
+    body = page + _post("".join(_image(url) for url in urls)) + "</body></html>"
+    return Response(200, body.encode())
+
+
+def test_a_new_free_thread_gets_its_cover_and_screenshots(tmp_path):
+    ctx = _free_page(tmp_path, _page_with(IMAGES))
+    assert _cover(ctx.catalog) == IMAGES[0]
+    assert _screens(ctx.catalog) == IMAGES[1:]
+    assert _screens_version(ctx.catalog) == 1
+
+
+def test_a_free_thread_gets_at_most_20_screenshots_beside_its_cover(tmp_path):
+    urls = [f"https://lewdcorner.com/attachments/s-png.{n}/" for n in range(30)]
+    ctx = _free_page(tmp_path, _page_with(urls))
+    assert _cover(ctx.catalog) == urls[0]
+    assert _screens(ctx.catalog) == urls[1:21]
+
+
+def test_a_stored_cover_is_kept_and_only_the_screenshots_are_filled(tmp_path):
+    ctx = _free_page(tmp_path, _page_with(IMAGES), cover_url=IMAGES[2])
+    assert _cover(ctx.catalog) == IMAGES[2]
+    assert _screens(ctx.catalog) == [url for url in IMAGES if url != IMAGES[2]]
+
+
+def test_stored_screenshots_are_kept_when_only_the_cover_is_missing(tmp_path):
+    ctx = _free_page(tmp_path, _page_with(IMAGES), screens=OLD_SHOTS)
+    assert _cover(ctx.catalog) == IMAGES[0]
+    assert _screens(ctx.catalog) == OLD_SHOTS
+
+
+@pytest.mark.parametrize(
+    ("response", "status"),
+    [
+        (_page_with(["https://i.example.invalid/a.png"]), "ok"),
+        (Response(404, NGINX_404), "missing"),
+        (Response(200, b'<html data-logged-in="false"></html>'), "unreadable"),
+    ],
+    ids=["no-images", "missing", "unreadable"],
+)
+def test_a_page_without_images_is_not_read_again_until_it_changes(
+    tmp_path, response, status
+):
+    ctx = _free_page(tmp_path, response)
+    assert _details(ctx.catalog)[172][0] == status
+    assert _cover(ctx.catalog) is None and _screens(ctx.catalog) == []
+    assert _screens_version(ctx.catalog) == 1
+    ctx.catalog.upsert("lc_threads", "thread_id", [_thread(172, 200)], NOW)
+    assert ctx.catalog.lc_details_queue(0, 10) == [(172, 200)]
+
+
+# --- Optional fields (enrich-community-provider-metadata) --------------------
+
+
+def _labels(catalog, thread_id):
+    return rows(
+        catalog,
+        "SELECT status, platforms, version_date, warning_label, warning_text, "
+        + f"translation_hint FROM lc_thread_details WHERE thread_id = {thread_id}",
+    )
+
+
+def test_optional_fields_from_free_and_plus_pages():
+    free = parse_first_post(first_post_html(fixture_bytes("lc_thread_6.html").decode()))
+    assert free["platforms"] == ["windows", "linux", "mac", "android"]
+    assert free["version_date_text"] == "Oct 21, 2020"
+    assert free["version_date"] == "2020-10-21"
+    # Released and updated stay apart.
+    assert free["released_at"] == "2019-04-27"
+    assert (free["warning_label"], free["warning_text"]) == (
+        "Allow others to update?",
+        "no",
+    )
+    assert free["translation_hint"] is None
+    plus = parse_first_post(
+        first_post_html(fixture_bytes("lc_thread_24724.html").decode())
+    )
+    assert plus["platforms"] == ["windows"]
+    assert plus["version_date"] == "2026-10-13"
+    assert plus["translation_hint"] == "fan"
+
+
+def test_a_partial_page_leaves_missing_fields_unknown():
+    page = fixture_bytes("lc_thread_172.html").decode()
+    details = parse_first_post(first_post_html(page))
+    assert details["platforms"] == []
+    for key in (
+        "version_date_text",
+        "version_date",
+        "warning_label",
+        "warning_text",
+        "translation_hint",
+    ):
+        assert details[key] is None, key
+
+
+def test_free_and_plus_reads_store_the_optional_fields(tmp_path):
+    transport = FakeTransport()
+    transport.route("/threads/6/", Response(200, fixture_bytes("lc_thread_6.html")))
+    transport.route(
+        "/threads/24724/", Response(200, fixture_bytes("lc_thread_24724.html"))
+    )
+    ctx, _ = make_context(tmp_path, transport)
+    ctx.catalog.upsert(
+        "lc_threads", "thread_id", [_thread(6, 100), _premium(24724, 90)], NOW
+    )
+    _read_queue(LcThreadsSource(), ctx)
+    assert len(transport.requests) == 2
+    assert _labels(ctx.catalog, 6) == [
+        (
+            "ok",
+            '["windows", "linux", "mac", "android"]',
+            "2020-10-21",
+            "Allow others to update?",
+            "no",
+            None,
+        )
+    ]
+    assert _labels(ctx.catalog, 24724)[0][1:3] == ('["windows"]', "2026-10-13")
+
+
+def test_a_denied_plus_page_keeps_the_stored_fields(tmp_path):
+    transport = FakeTransport()
+    transport.route(
+        "/threads/24724/", Response(200, fixture_bytes("lc_thread_24724.html"))
+    )
+    ctx, _ = make_context(tmp_path, transport)
+    ctx.catalog.upsert("lc_threads", "thread_id", [_premium(24724, 90)], NOW)
+    source = LcThreadsSource()
+    _read_queue(source, ctx)
+    denied = fixture_bytes("lc_no_permission.html").replace(
+        b'data-logged-in="true"', b'data-logged-in="false"'
+    )
+    transport.routes.clear()
+    transport.route("/threads/24724/", Response(403, denied))
+    ctx.catalog.upsert("lc_threads", "thread_id", [_premium(24724, 200)], NOW)
+    _read_queue(source, ctx)
+    assert _labels(ctx.catalog, 24724)[0][:3] == ("ok", '["windows"]', "2026-10-13")
+    assert rows(
+        ctx.catalog,
+        "SELECT kept_after_failure FROM lc_thread_details WHERE thread_id = 24724",
+    ) == [(1,)]
+
+
+def test_a_denied_page_never_read_has_unknown_fields(tmp_path):
+    denied = fixture_bytes("lc_no_permission.html").replace(
+        b'data-logged-in="true"', b'data-logged-in="false"'
+    )
+    transport = FakeTransport()
+    transport.route("/threads/7/", Response(403, denied))
+    ctx, _ = make_context(tmp_path, transport)
+    ctx.catalog.upsert("lc_threads", "thread_id", [_premium(7, 100)], NOW)
+    _read_queue(LcThreadsSource(), ctx)
+    # No warning value means unknown, never "no warning".
+    assert _labels(ctx.catalog, 7) == [("missing", "[]", None, None, None, None)]
+
+
+def test_imported_details_have_unknown_optional_fields(tmp_path):
+    catalog = CatalogStore(str(tmp_path / "catalog.sqlite"))
+    try:
+        catalog.upsert("lc_threads", "thread_id", [_thread(9, 100)], NOW)
+        added, _refreshed = catalog.import_lc_details(
+            {9: {"developer": "Dev", "os": ["Windows"], "language": "English"}}, NOW
+        )
+        assert added == 1
+        assert _labels(catalog, 9) == [("ok", "[]", None, None, None, None)]
+    finally:
+        catalog.close()

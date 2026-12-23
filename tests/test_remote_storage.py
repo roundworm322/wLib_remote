@@ -7,6 +7,7 @@ import threading
 import time
 
 import pytest
+from api_patching import use_remote_hooks
 
 import core.database as database
 import core.storage_usage as storage_usage
@@ -15,6 +16,7 @@ from core.remote import settings as remote_settings
 from core.remote import storage as remote_storage
 from core.remote.protocol import WorkerError
 from core.storage_usage import Measure, MeasureBudget
+
 from worker import storage as worker_storage
 from worker.common import WorkerConfig
 from worker.jobs import JobManager
@@ -83,6 +85,11 @@ def test_worker_refuses_folders_it_does_not_serve(tmp_path, lib, worker):
     assert caught.value.code == "path_refused"
 
 
+def _measure_unit(path, budget):
+    unit = storage_usage.ScanUnit("games", path, path, "Game")
+    return storage_usage._measure_unit(unit, budget)
+
+
 def test_scan_units_in_served_folders_go_to_the_worker(
     tmp_path, lib, worker, monkeypatch
 ):
@@ -97,11 +104,9 @@ def test_scan_units_in_served_folders_go_to_the_worker(
     monkeypatch.setattr(remote_connection.WorkerClient, "measure", spy)
     progress: list[tuple[int, int]] = []
     budget = MeasureBudget(on_progress=lambda f, b: progress.append((f, b)))
-    monkeypatch.setattr(
-        storage_usage, "remote_measure", remote_storage.measure_on_worker
-    )
+    use_remote_hooks(monkeypatch)
 
-    result = storage_usage._measure_unit(str(lib / "Game"), budget)
+    result = _measure_unit(str(lib / "Game"), budget)
     assert asked == [str(lib / "Game")]
     assert result == storage_usage.measure(str(lib / "Game"))
     assert progress == [(result.files, result.bytes)]
@@ -109,7 +114,7 @@ def test_scan_units_in_served_folders_go_to_the_worker(
     elsewhere = tmp_path / "saves"
     elsewhere.mkdir()
     (elsewhere / "s").write_bytes(b"s" * 100)
-    _ = storage_usage._measure_unit(str(elsewhere), MeasureBudget())
+    _ = _measure_unit(str(elsewhere), MeasureBudget())
     assert asked == [str(lib / "Game")]
 
 
@@ -123,33 +128,27 @@ def test_unreachable_worker_measures_here_and_is_left_alone(lib, monkeypatch):
         return real(client)
 
     monkeypatch.setattr(remote_settings, "hello", counting)
-    monkeypatch.setattr(
-        storage_usage, "remote_measure", remote_storage.measure_on_worker
-    )
+    use_remote_hooks(monkeypatch)
     for _ in range(3):
-        result = storage_usage._measure_unit(str(lib / "Game"), MeasureBudget())
+        result = _measure_unit(str(lib / "Game"), MeasureBudget())
         assert result == storage_usage.measure(str(lib / "Game"))
     assert len(hellos) == 1
 
 
 def test_no_worker_set_up_measures_here(lib, monkeypatch):
-    monkeypatch.setattr(
-        storage_usage, "remote_measure", remote_storage.measure_on_worker
-    )
+    use_remote_hooks(monkeypatch)
     assert remote_storage.measure_on_worker(str(lib / "Game"), MeasureBudget()) is None
-    assert storage_usage._measure_unit(
-        str(lib / "Game"), MeasureBudget()
-    ) == storage_usage.measure(str(lib / "Game"))
+    assert _measure_unit(str(lib / "Game"), MeasureBudget()) == storage_usage.measure(
+        str(lib / "Game")
+    )
 
 
 def test_cancelled_scan_stops_after_a_worker_measure(monkeypatch):
-    monkeypatch.setattr(
-        storage_usage, "remote_measure", lambda _p, _b: Measure(1, 1, 0)
-    )
+    use_remote_hooks(monkeypatch, measure=lambda _p, _b: Measure(1, 1, 0))
     cancel = threading.Event()
     cancel.set()
     with pytest.raises(storage_usage.ScanCancelled):
-        storage_usage._measure_unit("/x", MeasureBudget(cancel=cancel))
+        _measure_unit("/x", MeasureBudget(cancel=cancel))
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the worker runs on Linux only")
@@ -158,16 +157,14 @@ def test_hard_links_count_once_per_scan_on_the_worker(lib, worker, monkeypatch):
     other.mkdir()
     os.link(lib / "Game" / "a.bin", other / "a.bin")
     _configure(_url(worker), [str(lib)])
-    monkeypatch.setattr(
-        storage_usage, "remote_measure", remote_storage.measure_on_worker
-    )
+    use_remote_hooks(monkeypatch)
     budget = MeasureBudget()
-    first = storage_usage._measure_unit(str(lib / "Game"), budget)
-    second = storage_usage._measure_unit(str(other), budget)
+    first = _measure_unit(str(lib / "Game"), budget)
+    second = _measure_unit(str(other), budget)
     assert first.files == 2
     assert second.files == 0  # the linked file was counted with Game
     # Another scan counts it again.
-    assert storage_usage._measure_unit(str(other), MeasureBudget()).files == 1
+    assert _measure_unit(str(other), MeasureBudget()).files == 1
 
 
 def test_cancel_stops_a_measure_on_the_worker(lib, worker, monkeypatch):

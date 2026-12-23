@@ -10,17 +10,16 @@ import os
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, cast
 
-from core import database, lewdcorner, lewdcorner_updates, ui_events
+from core import database, lewdcorner, lewdcorner_updates, source_choices, ui_events
 from core.controllers import ControllerWatcher
 from core.database import (
     init_db,
-    is_archived,
-    normalize_launch_mode,
+    updates_muted,
 )
 from core.f95_tags import fill_empty_f95_tags, merge_f95_tags, split_tags
 from core.source_tags import (
@@ -38,12 +37,13 @@ from core.host_platform import (
     host_which,
     is_linux,
     is_windows,
+    launch_browser_on_host,
+    launch_browser_on_windows,
     open_on_host,
     open_windows_system_target,
 )
 from core.game_tools import game_tool_folder
 from core.bridge_exposure import hide_from_js, python_only
-from core.recipe_apply import StagedPiece
 from core.launcher import (
     Launcher,
     launch_env_overrides,
@@ -53,8 +53,11 @@ from core.launcher import (
 from core.scraper import Scraper
 from core.versions import actionable_remote_version, has_update, normalize_version
 from core.app_version import APP_VERSION
+from core.catalog import CATALOG_OPTIONAL_SETTING
 from core.api_mixins.types import (
     ProgressStatus,
+    new_progress_status,
+    proton_download_status,
     ExtensionSyncStatus,
     OpenPathResult,
     PickerCommandResult,
@@ -70,12 +73,16 @@ if TYPE_CHECKING:
     from core.remote.pending import PendingInstall
     from webview import Window
 
-    from core.game_files import GameHooks, MoveJob, MoveOutcome
+    from core.match_review import ScanItem
+    from core.recipe_apply import StagedPiece
+
+    from core.game_files import GameHooks, MoveJob, MoveOutcome, MoveQueue
     from core.dlsite_purchases import PurchaseRead
     from core.sources.base import CheckError, CheckProgress, DevStatus, SourceValues
     from core.sources.f95_checks import F95PageStore
     from core.sources.service import SourceResolveService
-    from core.storage_cleanup import CleanupContext
+    from core.storage_cleanup import CleanupContext, StorageCleanupService
+    from core.storage_usage import StorageScanService
     from core.unity_decensor_scan import ScanResult
     from core.web_video import Converter
     from core.downloads.manager import DownloadManager
@@ -126,18 +133,44 @@ class _UpdateCheckProgress:
             self._api._update_current = next_title  # pyright: ignore[reportPrivateUsage]
 
 
+def update_check_outcome(result: Mapping[str, object]) -> database.UpdateCheckOutcome:
+    """How one game's check ended: a note names a source that could not be read."""
+    if result.get("error"):
+        return "failed"
+    return "partial" if result.get("note") else "checked"
+
+
 class UpdateCheckSink:
     """`CheckSink` of `check_all_updates()`: progress, state and results."""
 
-    def __init__(self, api: ApiBase, progress: CheckProgress | None = None) -> None:
+    def __init__(
+        self,
+        api: ApiBase,
+        progress: CheckProgress | None = None,
+        *,
+        sync_bulk: bool = False,
+    ) -> None:
+        from core.sources.health import CheckHealth
+
         self._api: ApiBase = api
         self._progress: CheckProgress = (
             progress if progress is not None else _UpdateCheckProgress(api)
         )
+        self._sync_bulk: bool = sync_bulk
+        self.health: CheckHealth = CheckHealth()
 
     @property
     def progress(self) -> CheckProgress:
         return self._progress
+
+    def _publish_source_failures(self) -> None:
+        if not self._sync_bulk:
+            return
+        failures: list[dict[str, object]] = [
+            dict(item) for item in self.health.source_failures()
+        ]
+        with self._api._update_lock:  # pyright: ignore[reportPrivateUsage]
+            self._api._update_source_failures = failures  # pyright: ignore[reportPrivateUsage]
 
     def record_version(
         self,
@@ -164,10 +197,16 @@ class UpdateCheckSink:
     def record_values(
         self, game_id: int, site: str, external_id: str, values: SourceValues
     ) -> None:
+        from core.sources.fields import AcquisitionPath
         from core.sources.resolve import store_page_values_for_game
 
         if store_page_values_for_game(
-            game_id, site, external_id, dict(values), read_at=database.utc_now_iso()
+            game_id,
+            site,
+            external_id,
+            dict(values),
+            read_at=database.utc_now_iso(),
+            path=AcquisitionPath.LIVE,
         ):
             self._api.source_resolver.enqueue([game_id])
 
@@ -196,18 +235,83 @@ class UpdateCheckSink:
     def report_error(
         self, game: Mapping[str, object], site: str, error: CheckError
     ) -> None:
-        _ = site
-        self.progress.append_result(
-            {
-                "id": game.get("id"),
-                "title": str(game.get("title") or ""),
-                "current_version": str(game.get("version") or ""),
-                "latest_version": "",
-                "has_update": False,
-                "error": error.message,
-                "error_code": error.code,
-            }
+        from datetime import UTC, datetime, timedelta
+
+        from core import scraper
+        from core.sources.health import classify_failure
+
+        state = classify_failure(
+            site,
+            error.code,
+            http_status=error.http_status,
+            browser_fallback=error.browser_fallback,
         )
+        entry: dict[str, object] = {
+            "id": game.get("id"),
+            "title": str(game.get("title") or ""),
+            "current_version": str(game.get("version") or ""),
+            "latest_version": "",
+            "has_update": False,
+            "error": error.message,
+            "error_code": error.code,
+            "site": site,
+        }
+        if state is not None:
+            entry["source_state"] = state
+            game_id = game.get("id")
+            ids = (
+                [game_id]
+                if isinstance(game_id, int) and not isinstance(game_id, bool)
+                else []
+            )
+            retry_at = ""
+            if site == "f95" and state == "cooldown":
+                remaining = scraper.f95_cooldown_remaining()
+                if remaining > 0:
+                    retry_at = (
+                        datetime.now(UTC) + timedelta(seconds=remaining)
+                    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.report_source_failure(
+                site,
+                "versions",
+                state,
+                ids,
+                code=error.code,
+                retry_at=retry_at,
+            )
+        self.progress.append_result(entry)
+
+    def report_source_failure(
+        self,
+        site: str,
+        operation: str,
+        state: str,
+        game_ids: Sequence[int] = (),
+        *,
+        code: str = "",
+        retry_at: str = "",
+    ) -> None:
+        from core.sources.health import HealthOperation, HealthState
+
+        self.health.record_failure(
+            site,
+            cast(HealthOperation, operation),
+            cast(HealthState, state),
+            game_ids,
+            code=code,
+            retry_at=retry_at,
+        )
+        self._publish_source_failures()
+
+    def report_source_success(
+        self,
+        site: str,
+        operation: str,
+    ) -> None:
+        from core.sources.health import HealthOperation
+
+        self.health.record_success(site, cast(HealthOperation, operation))
+        self._publish_source_failures()
 
 
 def _links_of_game(game_id: int) -> dict[str, str]:
@@ -242,6 +346,20 @@ def _game_by_links(game: Mapping[str, object]) -> int | None:
     return None
 
 
+def _remote_hooks() -> dict[str, object]:
+    """core/remote's functions for wLib's own modules (core/remote/hooks.py)."""
+    from core.remote import installs, mods, moves, storage
+
+    return {
+        "delete_trash": installs.delete_trash_on_worker,
+        "measure": storage.measure_on_worker,
+        "serves_move": moves.serves_move,
+        "move": moves.move_on_worker,
+        "discard_move": moves.discard_on_worker,
+        "mod_operations": mods.OPERATIONS,
+    }
+
+
 class ApiBase:
     def __init__(self) -> None:
         self.window: Window | None = None
@@ -258,6 +376,37 @@ class ApiBase:
         }
         # Make sure our database is initialized
         init_db()
+        from core.catalog import CatalogClient
+        from core.host_platform import get_data_dir
+
+        # Read-only game catalog next to the library database; the startup
+        # check runs on its own thread and never blocks or raises.
+        self._catalog_start_ready: threading.Event = threading.Event()
+        self.catalog: CatalogClient = hide_from_js(
+            CatalogClient(
+                get_data_dir(),
+                app_version=APP_VERSION,
+                enabled=self._catalog_enabled,
+                on_installed=self._on_catalog_installed,
+                startup_ready=self._catalog_start_ready,
+                optional_enabled=self._catalog_optional_enabled,
+                on_gallery_changed=lambda: self._post_ui_event(
+                    "wlib-catalog-gallery-changed"
+                ),
+            )
+        )
+        self._onboarding_lock: threading.Lock = threading.Lock()
+        # One decision per start, shared by the startup hold and the setup UI.
+        self._onboarding_profile: str = self._classify_onboarding_profile()
+        # Named for the catalog, but it holds every automatic game request
+        # (source_choices.set_setup_hold) until setup releases it.
+        self._catalog_held: bool = self._setup_hold_wanted()
+        source_choices.set_setup_hold(self._catalog_held)
+        # Load provider and network policy before starting any background service
+        # (torrents, download queue, catalog, cover cache, source resolver).
+        from core.source_choices import load_policy as _load_network_policy
+
+        _ = _load_network_policy()
         try:
             from core.database import get_all_game_ids as _list_game_ids_for_prune
             from core.game_attachments import (
@@ -339,23 +488,24 @@ class ApiBase:
             print(f"[wLib] Torrent startup failed: {type(exc).__name__}")
         self.scraper: Scraper = hide_from_js(Scraper())
         self.launcher: Launcher = hide_from_js(Launcher())
-        # The remote worker's hooks in archive_install, game_files and
-        # storage_usage; each does nothing until a worker is set up.
         from core.remote import hooks as remote_hooks
 
-        remote_hooks.install()
+        remote_hooks.load = _remote_hooks
         self._nas_downloads: NasWorker = self._build_nas_downloads(download_manager)
         self._download_queue: DownloadQueue = self._build_download_queue(
             download_manager
         )
         self._update_running: bool = False
         self._update_cancelled: bool = False
+        self._update_automatic: bool = False
+        self._update_allow_once: bool = False
         self._update_outcome: str = "idle"
         self._update_error: str = ""
         self._update_total: int = 0
         self._update_checked: int = 0
         self._update_current: str = ""
         self._update_results: list[dict[str, object]] = []
+        self._update_source_failures: list[dict[str, object]] = []
         self._update_delay_seconds: int = self._get_bulk_check_delay_seconds()
         self._update_refresh_info: bool = False
         self._update_lock: threading.Lock = threading.Lock()
@@ -394,12 +544,8 @@ class ApiBase:
         # _status_lock. The automatic restart after an update waits for them.
         self._library_imports_running: set[int] = set()
         # Polled by Settings while download_proton_ge runs; done/total are bytes.
-        self._proton_download_status: dict[str, object] = {
-            "running": False,
-            "stage": "",
-            "done": 0,
-            "total": 0,
-        }
+        self._proton_download_status: dict[str, object] = proton_download_status()
+        self._proton_download_cancel: threading.Event = threading.Event()
         # Games whose F95 metadata is still being fetched after add_game returned.
         self._metadata_pending: set[int] = set()
         self._metadata_lock: threading.Lock = threading.Lock()
@@ -411,7 +557,7 @@ class ApiBase:
         ] = {}
         # Unity decensor pre-scan results, per game, until the app closes or
         # the user scans again (core.unity_decensor_scan.ScanResult).
-        self._decensor_scans: dict[int, ScanResult] = {}
+        self._decensor_scans: dict[int | tuple[int, int], ScanResult] = {}
         # Games with a save backup/import/restore in flight (one at a time per game).
         self._saves_busy: set[int] = set()
         # Subset of _saves_busy that writes into the saves folder (import/restore).
@@ -428,20 +574,10 @@ class ApiBase:
         # The running install's game title, for the background list.
         self._archive_install_title: str = ""
         self._saves_busy_lock: threading.Lock = threading.Lock()
-        self._deps_install_status: ProgressStatus = {
-            "running": False,
-            "done": 0,
-            "total": 0,
-            "current": "",
-            "error": "",
-        }
-        self._rtp_install_status: ProgressStatus = {
-            "running": False,
-            "done": 0,
-            "total": 0,
-            "current": "",
-            "error": "",
-        }
+        self._deps_install_status: ProgressStatus = new_progress_status()
+        self._deps_install_cancel: threading.Event = threading.Event()
+        self._rtp_install_status: ProgressStatus = new_progress_status()
+        self._rtp_install_cancel: threading.Event = threading.Event()
         self._sandbox_install_status: dict[str, object] = {
             "running": False,
             "done": 0,
@@ -490,13 +626,16 @@ class ApiBase:
         self._uninstalling: set[int] = set()
         # Games that "Remove from library" deletes now; guarded by _status_lock.
         self._removing: set[int] = set()
-        from core.game_files import MoveQueue
-
-        # Background game moves, one at a time; polled by get_move_status().
-        self._game_moves: MoveQueue = MoveQueue(self._run_move_job)
+        # The bridge may receive concurrent first requests for these services.
+        # Keep the properties private so PyWebView discovery won't invoke them.
+        self._move_queue_lock: threading.Lock = threading.Lock()
+        self._move_queue: MoveQueue | None = None
+        self._storage_lock: threading.Lock = threading.Lock()
+        self._storage_pair: tuple[StorageScanService, StorageCleanupService] | None = (
+            None
+        )
         import atexit
 
-        _ = atexit.register(self._game_moves.shutdown)
         _ = atexit.register(self.source_resolver.shutdown)
         # Video conversion for the built-in player, one game at a time.
         # _web_media_jobs holds the running job; guarded by _status_lock.
@@ -506,27 +645,31 @@ class ApiBase:
         self._web_media_cancel: threading.Event = threading.Event()
         self._web_media_converter: Converter | None = None
         _ = atexit.register(self._web_media_shutdown)
-        from core.catalog import CatalogClient
-        from core.host_platform import get_data_dir
+        from core.catalog_discover import DiscoverIndex
+        from core.metadata_preferences import read_field_orders
+        from core.game_match import ExactNameCache
+        from core.match_review import MatchReviewWorker
 
-        # Read-only game catalog next to the library database; the startup
-        # check runs on its own thread and never blocks or raises.
-        self.catalog: CatalogClient = hide_from_js(
-            CatalogClient(
-                get_data_dir(),
-                app_version=APP_VERSION,
-                enabled=self._catalog_enabled,
-                on_installed=self._on_catalog_installed,
+        self._game_match_cache: ExactNameCache = ExactNameCache()
+        # Read-only suggestions for unlinked games, one pass per index
+        # generation (core/match_review.py). Held in memory only.
+        self.match_review: MatchReviewWorker = hide_from_js(
+            MatchReviewWorker(
+                self._scan_match_review, on_change=self._post_match_review_count
             )
         )
-        from core.catalog_discover import DiscoverIndex
-        from core.game_match import ExactNameCache
-
+        _ = atexit.register(self.match_review.shutdown)
         # Device-local Discover index, built on the catalog thread.
         self.discover_index: DiscoverIndex = hide_from_js(
-            DiscoverIndex(get_data_dir(), enabled=self._catalog_enabled)
+            DiscoverIndex(
+                get_data_dir(),
+                enabled=self._catalog_enabled,
+                sites_off=source_choices.sites_off,
+                field_orders=read_field_orders,
+                on_ready=self._on_discover_index_ready,
+                on_stale=self.match_review.invalidate,
+            )
         )
-        self._game_match_cache: ExactNameCache = ExactNameCache()
         if not self._catalog_enabled() or not self.catalog.installed_sha256():
             self.discover_index.remove()
         # Games Discover created in this session; only these may be discarded.
@@ -535,41 +678,105 @@ class ApiBase:
         from collections import OrderedDict
         from core.api_mixins.types import MigrateUndoSnapshot
 
+        # Undo of global field order changes: token -> {field: (written,
+        # previous)}. In memory only; an Undo restores a field only while it
+        # still holds the order the change wrote.
+        self._field_order_undo_lock: threading.Lock = threading.Lock()
+        self._field_order_undo: OrderedDict[
+            str, dict[str, tuple[list[str], list[str]]]
+        ] = OrderedDict()
+        self._game_field_undo: OrderedDict[
+            str, tuple[database.FieldSnapshot, database.FieldSnapshot]
+        ] = OrderedDict()
+        # Store artwork served through 127.0.0.1:8183/artwork/ (core/artwork.py):
+        # the keys handed out and a small in-memory copy of served images.
+        from core.artwork import ArtworkCache, ArtworkKeys
+
+        self.artwork_keys: ArtworkKeys = hide_from_js(ArtworkKeys())
+        self.artwork_cache: ArtworkCache = hide_from_js(ArtworkCache())
+        # Undo of a game's gallery choice: token -> (game id, before, after).
+        self._gallery_choice_undo: OrderedDict[str, tuple[int, str, str]] = (
+            OrderedDict()
+        )
+        # Undo of a game's tag policy changes (core/api_mixins/tag_policy.py):
+        # token -> (game id, tag columns before, tag columns after).
+        self._tag_policy_undo: OrderedDict[
+            str, tuple[int, dict[str, object], dict[str, object]]
+        ] = OrderedDict()
         self._migrate_undo_lock: threading.Lock = threading.Lock()
         self._migrate_undo_store: OrderedDict[str, MigrateUndoSnapshot] = OrderedDict()
-        from core.storage_cleanup import (
-            StorageCleanupService,
-            measure_all_actions,
-        )
-        from core.storage_usage import StorageScanService
-
-        self.storage: StorageScanService = hide_from_js(
-            StorageScanService(running_games=self.get_running_games)
-        )
-        self.storage_cleanup: StorageCleanupService = hide_from_js(
-            StorageCleanupService(self.storage, self._storage_cleanup_context)
-        )
-        self.storage.set_action_measurer(
-            lambda budget: measure_all_actions(self._storage_cleanup_context(), budget)
-        )
-        self._onboarding_lock: threading.Lock = threading.Lock()
-        self._catalog_held: bool = (
-            self._catalog_enabled()
-            and not self._onboarding_finished()
-            and not self.catalog.installed_sha256()
-        )
+        # Keep each review batch independent of the smaller migration history.
+        self._match_review_undo_store: OrderedDict[
+            str, tuple[MigrateUndoSnapshot, ...]
+        ] = OrderedDict()
+        if not self._catalog_held:
+            self._start_startup_catalog_work()
         self._find_games_on_nas()
-        if self._catalog_enabled():
-            _ = self._start_catalog()
-            if not self._sources_resolved_once():
-                from pathlib import Path
 
-                from core.catalog import CATALOG_FILE
+    @property
+    def _game_moves(self) -> MoveQueue:
+        with self._move_queue_lock:
+            if self._move_queue is None:
+                import atexit
+                from core.game_files import MoveQueue
 
-                if (Path(database.DB_PATH).parent / CATALOG_FILE).is_file():
-                    self.source_resolver.enqueue(
-                        None, on_done=self._mark_sources_resolved_once
-                    )
+                self._move_queue = MoveQueue(self._run_move_job)
+                _ = atexit.register(self._move_queue.shutdown)
+            return self._move_queue
+
+    def _storage_services(self) -> tuple[StorageScanService, StorageCleanupService]:
+        """Share one saved report and task lock across scans, cleanup and game changes."""
+        with self._storage_lock:
+            if self._storage_pair is None:
+                from core.storage_cleanup import (
+                    StorageCleanupService,
+                    measure_all_actions,
+                )
+                from core.storage_usage import StorageScanService
+
+                scan = StorageScanService(
+                    running_games=self.get_running_games,
+                    measure_actions=lambda budget: measure_all_actions(
+                        self._storage_cleanup_context(), budget
+                    ),
+                )
+                self._storage_pair = (
+                    scan,
+                    StorageCleanupService(scan, self._storage_cleanup_context),
+                )
+            return self._storage_pair
+
+    @property
+    def _storage(self) -> StorageScanService:
+        return self._storage_services()[0]
+
+    @property
+    def _storage_cleanup(self) -> StorageCleanupService:
+        return self._storage_services()[1]
+
+    def _field_orders_changed(self) -> None:
+        """Apply saved orders: Discover cards and every unprotected game field."""
+        self._invalidate_discover_index()
+        # In batches on the resolver thread; each batch reads the orders again
+        # inside its write transaction and keeps locks and edits made meanwhile.
+        self.source_resolver.enqueue(None)
+        self._post_ui_event("wlib-field-orders-changed")
+
+    def _remember_game_field_undo(
+        self, before: database.FieldSnapshot
+    ) -> dict[str, object]:
+        import secrets
+
+        game = database.get_game(before.game_id)
+        if game is None:
+            return {}
+        after = database.field_snapshot(game, before.fields)
+        token = secrets.token_urlsafe(18)
+        with self._field_order_undo_lock:
+            self._game_field_undo[token] = (before, after)
+            while len(self._game_field_undo) > 20:
+                _ = self._game_field_undo.popitem(last=False)
+        return {"field_undo_token": token}
 
     def _load_webview_module(self) -> WebviewModule | None:
         import importlib
@@ -1269,11 +1476,22 @@ class ApiBase:
         _ = self._download_queue.installed(archive_path)
         self._prune_unused_download_roots()
         installed_id = result.get("game_id")
-        if incoming_links and not f95_url and isinstance(installed_id, int):
+        # An added version leaves the game's own links and details alone.
+        adding_version = after.get("adding_version") is True
+        if (
+            not adding_version
+            and incoming_links
+            and not f95_url
+            and isinstance(installed_id, int)
+        ):
             from core.database import replace_game_links
 
             replace_game_links(installed_id, "page", incoming_links)
             self.source_resolver.enqueue([installed_id])
+
+        bookmarks = after.get("personal_bookmarks")
+        if game_id is None and bookmarks and isinstance(installed_id, int):
+            _ = database.update_game(installed_id, {"personal_bookmarks": bookmarks})
 
         if game_id is None and lc_url and isinstance(installed_id, int):
             from core.database import update_game as update_game_row
@@ -1302,7 +1520,7 @@ class ApiBase:
             self.source_resolver.enqueue([installed_id])
 
         # New installs with a thread URL get the same metadata fetch as add_game.
-        if f95_url and isinstance(installed_id, int):
+        if not adding_version and f95_url and isinstance(installed_id, int):
             from core.database import update_game
 
             try:
@@ -1343,6 +1561,18 @@ class ApiBase:
                 )
         return installed_id if isinstance(installed_id, int) else None
 
+    def _save_dropped_cover(self, game_id: int, after: Mapping[str, object]) -> str:
+        """Give a new game the cover dropped on its draft; why not, or ""."""
+        stage = after.get("dropped_cover_stage")
+        if after.get("game_id") is not None or not stage:
+            return ""
+        from core.native_drop import save_draft_cover
+
+        warning = save_draft_cover(stage, game_id)
+        if not warning:
+            self.cover_cards.wake()
+        return warning
+
     def _resume_nas_installs(self) -> None:
         """Finish the NAS installs the install dialog stopped waiting for
         (the app was closed, or the NAS did not answer for a while)."""
@@ -1360,7 +1590,9 @@ class ApiBase:
     ) -> None:
         from core.desktop_notify import send_notification
 
-        _ = self._after_archive_install(result, entry.after)
+        installed_id = self._after_archive_install(result, entry.after)
+        if installed_id is not None:
+            _ = self._save_dropped_cover(installed_id, entry.after)
         title = entry.title or "A game"
         message = install_message("The install on the NAS is done.", result)
         send_notification(f"{title} is installed", message)
@@ -1379,9 +1611,97 @@ class ApiBase:
         )
 
     def _on_sync_pull(self) -> None:
+        from core.source_choices import current_policy
+
+        self._game_match_cache.clear()
+        self._post_ui_event("wlib-field-orders-changed")
+        self._invalidate_discover_index()
+        self._download_queue.apply_policy()
+        policy = current_policy()
+        self._post_ui_event(
+            "wlib-network-policy-changed",
+            {
+                "local_only": policy.local_only,
+                "effective_sources_off": policy.effective_sources_off_list,
+                "sources_off": [
+                    site
+                    for site in source_choices.BUILTIN_PROVIDER_ORDER
+                    if site in policy.shared_sources_off
+                ],
+            },
+        )
         self.source_resolver.enqueue(None)
         self._find_games_on_nas()
         self._refresh_synced_library()
+
+    def _match_review_generation(self) -> str:
+        """The key of the usable index and the choices a review pass read ("" for none)."""
+        if not self._catalog_enabled() or not self.discover_index.ready():
+            return ""
+        sha256 = self.catalog.installed_sha256()
+        if not sha256 or not self.discover_index.is_current(sha256):
+            return ""
+        try:
+            built = self.discover_index.path.stat().st_mtime_ns
+        except OSError:
+            return ""
+        off = ",".join(sorted(source_choices.sites_off()))
+        lc_enabled = lewdcorner.setting_enabled(database.get_setting("lc_enabled"))
+        lc_plus = database.lc_plus_effective()
+        return f"{sha256}|{built}|{off}|{int(lc_enabled)}|{int(lc_plus)}"
+
+    def _on_discover_index_ready(self) -> None:
+        """Runs on the index thread: start a review pass for a new generation."""
+        _ = self.match_review.request(self._match_review_generation())
+
+    def _scan_match_review(
+        self, _generation: str, cancel: threading.Event, checked: Mapping[int, str]
+    ) -> Iterator[ScanItem]:
+        from core.match_review import scan_library
+
+        return scan_library(
+            self.discover_index.path, self._game_match_cache, cancel, checked
+        )
+
+    def _post_match_review_count(self, count: int) -> None:
+        self._post_ui_event("wlib-match-review", {"count": count})
+
+    def _invalidate_discover_index(self) -> None:
+        """Rebuild the offline Discover index when effective provider choices change."""
+        if not self._catalog_enabled():
+            self.discover_index.remove()
+            return
+        sha256 = self.catalog.installed_sha256()
+        if not sha256:
+            self.discover_index.remove()
+            return
+        if self.discover_index.is_current(sha256):
+            return
+        self.discover_index.remove()
+        threading.Thread(
+            target=self.discover_index.ensure,
+            args=(self.catalog.catalog_path, sha256),
+            name="wlib-discover-index",
+            daemon=True,
+        ).start()
+
+    def _apply_local_only_change(self, enabled: bool) -> None:
+        """Apply a Local only policy toggle to running services and queued work."""
+        if enabled:
+            with self._update_lock:
+                if self._update_running and self._update_automatic:
+                    self._update_cancelled = True
+        self._refresh_network_services(enabled)
+        if not enabled and self._catalog_enabled():
+            _ = self._start_catalog()
+
+    def _refresh_network_services(self, blocked: bool) -> None:
+        self._download_queue.apply_policy(local_only_changed=True)
+        from core.downloads.torrents import supervisor as torrent_supervisor
+
+        torrent_supervisor.apply_policy()
+        if not blocked:
+            self.cover_cache.wake()
 
     @staticmethod
     def _sources_resolved_once() -> bool:
@@ -1416,25 +1736,29 @@ class ApiBase:
     def _fetch_added_game_metadata(
         self, game_id: int, normalized_url: str, needs_metadata_backfill: bool
     ) -> None:
-        try:
-            metadata_result = (
-                self._coerce_string_key_dict(
-                    self.scraper.get_thread_metadata(normalized_url)
-                )
-                or {}
-            )
+        from core.source_choices import automatic_site_allowed
 
-            if metadata_result.get("success"):
-                _ = self._record_f95_page_values(
-                    normalized_url, metadata_result, enqueue=False
+        try:
+            if automatic_site_allowed("f95"):
+                metadata_result = (
+                    self._coerce_string_key_dict(
+                        self.scraper.get_thread_metadata(normalized_url)
+                    )
+                    or {}
                 )
-                _ = self._update_thread_edit_metadata_for_url(
-                    normalized_url, metadata_result
-                )
-                if needs_metadata_backfill:
-                    _ = self._backfill_missing_metadata_for_url(
+                # Recheck policy before persisting so a late/stale response
+                # after disabling F95 or enabling Local only is discarded.
+                if metadata_result.get("success") and automatic_site_allowed("f95"):
+                    _ = self._record_f95_page_values(
+                        normalized_url, metadata_result, enqueue=False
+                    )
+                    _ = self._update_thread_edit_metadata_for_url(
                         normalized_url, metadata_result
                     )
+                    if needs_metadata_backfill:
+                        _ = self._backfill_missing_metadata_for_url(
+                            normalized_url, metadata_result
+                        )
         except Exception as e:
             print(f"Failed to fetch metadata for game {game_id}: {e}")
         finally:
@@ -1515,6 +1839,7 @@ class ApiBase:
         import sqlite3
 
         from core.database import get_connection
+        from core.sources.identity import F95_NOT_TURNED_OFF_SQL, f95_off_marker
 
         updated_ids: set[int] = set()
         with closing(get_connection()) as conn:
@@ -1522,8 +1847,10 @@ class ApiBase:
             _ = conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
             _ = cursor.execute(
-                "SELECT id, engine, tags, tags_user_edited, user_f95_tags, source_tags FROM games WHERE f95_url = ?",
-                (normalized_url,),
+                "SELECT id, engine, tags, tags_user_edited, user_f95_tags, source_tags, "
+                + "metadata_locked, locked_fields FROM games WHERE f95_url = ? "
+                + f"AND {F95_NOT_TURNED_OFF_SQL}",
+                (normalized_url, f95_off_marker(normalized_url)),
             )
             games = cast(list[sqlite3.Row], cursor.fetchall())
 
@@ -1534,12 +1861,17 @@ class ApiBase:
                 game_id = cast(object, game["id"])
                 if not isinstance(game_id, int):
                     continue
+                game_lock_row: dict[str, object] = {
+                    "metadata_locked": cast(object, game["metadata_locked"]),
+                    "locked_fields": cast(object, game["locked_fields"]),
+                }
 
                 # Older scrapes stored a non-engine prefix such as "VN" or a
                 # placeholder; replace it. An empty engine follows the sources.
                 if (
                     engine_value
                     and engine_current
+                    and not database.is_field_locked(game_lock_row, "engine")
                     and (
                         self._is_missing_text(engine_current)
                         or normalize_prefix_label(engine_current) in NON_ENGINE_PREFIXES
@@ -1551,6 +1883,7 @@ class ApiBase:
                 if (
                     tags_value
                     and not tags_user_edited
+                    and not database.is_field_locked(game_lock_row, "tags")
                     and only_other_source_tags(tags_current, others)
                 ):
                     # The game has no tags of its own: the thread's tags come
@@ -1605,7 +1938,7 @@ class ApiBase:
         _ = self.discover_index.ensure(
             self.catalog.catalog_path, self.catalog.installed_sha256()
         )
-        _ = self._fill_lc_threads_from_catalog()
+        # Catalog LC partners stay derived (game sources): never written here.
         if (
             self._catalog_enabled()
             and database.get_setting(CATALOG_F95_FILL_DONE_SETTING) != "1"
@@ -1645,6 +1978,7 @@ class ApiBase:
 
         from core.database import get_connection
         from core.game_lookup import f95_thread_entries, f95_thread_ratings
+        from core.sources.identity import f95_turned_off
 
         if not self._catalog_enabled():
             return []
@@ -1673,7 +2007,8 @@ class ApiBase:
             rows = cast(
                 list[sqlite3.Row],
                 conn.execute(
-                    "SELECT id, f95_url, tags, f95_tags, tags_user_edited, source_tags "
+                    "SELECT id, f95_url, ignored_sources, tags, f95_tags, "
+                    + "tags_user_edited, source_tags, metadata_locked, locked_fields "
                     + f"FROM games WHERE {where}",
                     params,
                 ).fetchall(),
@@ -1686,6 +2021,12 @@ class ApiBase:
                     not isinstance(game_id, bool)
                     and isinstance(game_id, int)
                     and thread_id
+                    and not f95_turned_off(
+                        {
+                            "f95_url": cast(object, row["f95_url"]),
+                            "ignored_sources": cast(object, row["ignored_sources"]),
+                        }
+                    )
                 ):
                     targets.append((row, game_id, thread_id))
             if not targets:
@@ -1702,10 +2043,15 @@ class ApiBase:
                 tags_user_edited = bool(cast(object, row["tags_user_edited"]))
                 current_tags = str(cast(object, row["tags"]) or "")
                 others = parse_source_tags(cast(object, row["source_tags"]))
+                row_locks: dict[str, object] = {
+                    "metadata_locked": cast(object, row["metadata_locked"]),
+                    "locked_fields": cast(object, row["locked_fields"]),
+                }
                 if (
                     tags_val
                     and baseline is None
                     and not tags_user_edited
+                    and not database.is_field_locked(row_locks, "tags")
                     and only_other_source_tags(current_tags, others)
                 ):
                     tags, _, _ = merge_f95_tags(
@@ -1732,11 +2078,20 @@ class ApiBase:
         return changed_ids
 
     def _start_lc_plus_detection(
-        self, trigger: Literal["settings", "connect", "check_now"]
+        self,
+        trigger: Literal["settings", "connect", "check_now"],
+        *,
+        allow_network_once: bool = False,
     ) -> None:
         from core import lewdcorner_plus
+        from core.source_choices import automatic_site_allowed, site_enabled
 
-        lewdcorner_plus.start(trigger)
+        if trigger != "check_now":
+            if not automatic_site_allowed("lc"):
+                return
+        elif not site_enabled("lc"):
+            return
+        lewdcorner_plus.start(trigger, allow_network_once=allow_network_once)
 
     def _lc_plus_turned_on(self) -> None:
         """A detection found Plus: fill Premium LC threads in the background."""
@@ -1747,9 +2102,8 @@ class ApiBase:
         ).start()
 
     def _apply_lc_setting_change(self, *, turned_on: bool) -> None:
-        """Fill newly discoverable LC threads and re-resolve source fields."""
+        """Re-resolve source fields; LC partners become derived offers, never writes."""
         if turned_on:
-            _ = self._fill_lc_threads_from_catalog()
             _ = self._fill_thread_details_from_catalog()
         self.source_resolver.enqueue(None)
 
@@ -1794,21 +2148,6 @@ class ApiBase:
             self._refresh_synced_library()
         return len(changed)
 
-    def _fill_lc_threads_from_catalog(self) -> int:
-        from core import lewdcorner
-        from core.game_lookup import lc_partners
-
-        if not self._catalog_enabled() or not lewdcorner.setting_enabled(
-            database.get_setting("lc_enabled")
-        ):
-            return 0
-        partners = {f95: (lc, tier) for f95, lc, tier in lc_partners()}
-        count = database.fill_lc_threads(partners)
-        print(f"[wLib] Filled {count} LewdCorner threads from the catalog")
-        if count:
-            self._refresh_synced_library()
-        return count
-
     def _fill_thread_details_from_catalog(self, game_ids: Sequence[int] = ()) -> int:
         """Apply catalog details while preserving values the user changed."""
         import sqlite3
@@ -1822,8 +2161,7 @@ class ApiBase:
             f95_thread_entries,
             lc_thread_entries,
         )
-        from core.sources.identity import uses_source
-        from core.store_links import coerce_store_links, parse_store_link
+        from core.sources.identity import f95_turned_off, uses_source
         from core.thread_details import (
             BASELINE_COLUMN,
             LC_FILL_FIELDS,
@@ -1849,14 +2187,18 @@ class ApiBase:
                 "id",
                 "title",
                 "play_status",
+                "update_checks_off",
                 "f95_url",
                 "lc_url",
                 "lc_mode",
+                "ignored_sources",
                 "tags",
                 "tags_user_edited",
                 "f95_tags",
                 "user_f95_tags",
                 "source_tags",
+                database.METADATA_LOCKED_COLUMN,
+                database.LOCKED_FIELDS_COLUMN,
                 BASELINE_COLUMN,
                 *THREAD_DETAIL_FIELDS,
                 *LC_FILL_FIELDS,
@@ -1889,7 +2231,11 @@ class ApiBase:
             games = [
                 {str(key): cast(object, row[key]) for key in row.keys()} for row in rows
             ]
-            f95_ids = [extract_thread_id(game.get("f95_url")) for game in games]
+            # A game that turned its F95 thread off gets no F95 details.
+            f95_ids = [
+                "" if f95_turned_off(game) else extract_thread_id(game.get("f95_url"))
+                for game in games
+            ]
             lc_ids = [
                 lewdcorner.extract_thread_id(game.get("lc_url"))
                 if uses_source(game, "lc")
@@ -1902,6 +2248,11 @@ class ApiBase:
             lc_entries = lc_thread_entries(lc_ids)
             # Every F95 game: its catalog prefixes give the thread states.
             f95_entries = f95_thread_entries([f95 for f95 in f95_ids if f95])
+            # All rows share one policy while this transaction holds the
+            # write lock. Avoid opening the settings database per LC pair.
+            from core.metadata_preferences import read_field_orders
+
+            field_orders = read_field_orders() if lc_entries else {}
             for game, f95_id, lc_id in zip(games, f95_ids, lc_ids, strict=True):
                 f95 = details.get(int(f95_id)) if f95_id.isdigit() else None
                 f95_entry = f95_entries.get(f95_id, {})
@@ -1910,11 +2261,12 @@ class ApiBase:
                     if f95
                     else {}
                 )
-                game_changed = False
                 lc_entry = lc_entries.get(lc_id)
                 game_id = int(str(game["id"]))
                 if lc_entry:
-                    entry = combined_thread_entry(f95_entry, lc_entry)
+                    entry = combined_thread_entry(
+                        f95_entry, lc_entry, field_orders=field_orders
+                    )
                     for key in non_resolver_detail_fields:
                         if not combined.get(key) and entry.get(key):
                             combined[key] = entry[key]
@@ -1928,37 +2280,12 @@ class ApiBase:
                                 if field == "thread_completed"
                                 else value
                             )
-                    links = coerce_store_links(entry.get("links"))
-                    if links:
-                        existing = cast(
-                            list[tuple[str, str, str, str]],
-                            conn.execute(
-                                "SELECT source, external_id, url, origin FROM game_links WHERE game_id = ?",
-                                (game_id,),
-                            ).fetchall(),
-                        )
-                        known = {
-                            (source, identity)
-                            for source, identity, _url, _origin in existing
-                        }
-                        if any(
-                            (link["source"], link["id"]) not in known for link in links
-                        ):
-                            page_links = [
-                                link
-                                for _source, _identity, url, origin in existing
-                                if origin == "page" and (link := parse_store_link(url))
-                            ]
-                            database.replace_game_links(
-                                game_id, "page", [*page_links, *links], connection=conn
-                            )
-                            game_changed = True
-
                 updates = merge_thread_details(game, combined) if combined else {}
                 baseline = game.get("f95_tags")
                 if (
                     f95_entry
                     and "tags" not in updates
+                    and not database.is_field_locked(game, "tags")
                     and isinstance(baseline, str)
                     and not baseline.strip()
                 ):
@@ -1999,7 +2326,7 @@ class ApiBase:
                     )
                     if database.LEGACY_STATE_COLUMNS & updates.keys():
                         state_ids.append(game_id)
-                if game_changed or (updates and set(updates) != {BASELINE_COLUMN}):
+                if updates and set(updates) != {BASELINE_COLUMN}:
                     changed += 1
             if state_ids:
                 # The F95 and LC state rows follow the thread flags written here.
@@ -2035,21 +2362,125 @@ class ApiBase:
 
         return update_thread_edit_metadata(url, metadata, abandoned_ids)
 
-    def open_in_browser(self, url: str) -> OpenPathResult:
-        """Opens a URL in the user's default browser."""
-        from urllib.parse import urlparse
+    def open_in_browser(self, url: object, kind: object = "page") -> OpenPathResult:
+        """Open a URL in the configured browser or system opener (design D6).
 
-        normalized_url = str(url or "").strip()
-        if not normalized_url:
+        ``kind`` is ``"page"`` (default), ``"download"`` or ``"account"``; any
+        other value counts as ``"page"``. Only page links use the private
+        window switch.
+        """
+        import logging
+
+        from core import browsers
+        from core.database import get_setting
+        from core.personal_bookmarks import PersonalBookmarkError, validate_web_url
+
+        if not isinstance(url, str) or not url.strip():
             return {"success": False, "error": "URL is required"}
 
-        # Stored URLs can come from imports; never hand a local path or other
-        # scheme to os.startfile/xdg-open, which would run or open it.
-        parsed_url = urlparse(normalized_url)
-        if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.netloc:
-            return {"success": False, "error": "Only http(s) URLs can be opened"}
+        # Stored URLs can come from imports or personal bookmarks; revalidate
+        # scheme, host, credentials and control characters before opening.
+        try:
+            validated_url, host = validate_web_url(url, error_code="invalid_url")
+        except PersonalBookmarkError as exc:
+            return {"success": False, "error": str(exc)}
 
-        return self._open_with_system_handler(normalized_url, "No browser opener found")
+        link_kind = (
+            kind
+            if isinstance(kind, str) and kind in ("page", "download", "account")
+            else "page"
+        )
+        link_browser = str(get_setting("link_browser") or "").strip()
+        link_browser_name = str(get_setting("link_browser_name") or "").strip()
+        private = link_kind == "page" and get_setting("link_private_window") == "true"
+
+        if not link_browser and not private:
+            return self._open_with_system_handler(
+                validated_url, "No browser opener found"
+            )
+
+        logger = logging.getLogger("wlib.browser")
+        installed = browsers.list_browsers()
+        if not link_browser:
+            default_id = browsers.default_browser_id()
+            browser = (
+                browsers.find_browser(default_id, installed) if default_id else None
+            )
+            if browser is None:
+                logger.warning(
+                    "Browser open refused (%s, private=True): system default unknown",
+                    link_kind,
+                )
+                return {
+                    "success": False,
+                    "error": (
+                        "Could not identify the system default browser. "
+                        "Choose a browser in Settings."
+                    ),
+                    "error_code": "default_browser_unknown",
+                }
+        else:
+            browser = browsers.find_browser(link_browser, installed)
+            if browser is None:
+                display_name = link_browser_name or link_browser
+                logger.warning(
+                    "Browser open refused (%s, private=%s): %s (%s) is not installed",
+                    link_kind,
+                    private,
+                    display_name,
+                    link_browser,
+                )
+                return {
+                    "success": False,
+                    "error": (
+                        f"{display_name} is not installed. "
+                        "Choose another browser in Settings."
+                    ),
+                    "error_code": "browser_not_installed",
+                }
+
+        if private and browser.private_command is None:
+            logger.warning(
+                "Browser open refused (%s, private=True): %s has no private window option",
+                link_kind,
+                browser.name,
+            )
+            return {
+                "success": False,
+                "error": f"{browser.name} has no private window option.",
+                "error_code": "private_window_unsupported",
+            }
+
+        argv = browsers.browser_argv(browser, validated_url, private=private)
+        if is_windows():
+            opened, error = launch_browser_on_windows(argv)
+        else:
+            opened, error = launch_browser_on_host(argv, label=browser.name)
+
+        if opened:
+            logger.info(
+                "Opened %s link (%s) in %s (private=%s)",
+                link_kind,
+                host,
+                browser.name,
+                private,
+            )
+            return {"success": True}
+
+        logger.warning(
+            "Failed to start %s (%s, private=%s): %s",
+            browser.name,
+            link_kind,
+            private,
+            error,
+        )
+        return {
+            "success": False,
+            "error": (
+                f"Could not start {browser.name}. Choose another browser in Settings."
+            ),
+            "error_code": "browser_launch_failed",
+        }
 
     def _version_check_fields(
         self, game: Mapping[str, object], version: str
@@ -2058,18 +2489,28 @@ class ApiBase:
 
         return version_check_fields(game, version)
 
+    def _record_update_checks(
+        self, outcomes: Mapping[int, database.UpdateCheckOutcome]
+    ) -> None:
+        """Store the per-game check times; a problem never fails the check."""
+        try:
+            database.record_update_checks(outcomes)
+        except Exception as exc:
+            print(f"[wLib] Failed to save update check times: {exc}")
+
     def check_all_updates(
         self,
         game_ids: Sequence[int] | None = None,
         refresh_info: bool = False,
+        allow_network_once: object = False,
         *,
         automatic: bool = False,
-        skip_archived: bool = False,
+        skip_muted: bool = False,
     ) -> dict[str, object]:
         """Start a background thread to check all games for updates.
 
         A library-wide check (no ``game_ids``), an ``automatic`` check and a
-        check with ``skip_archived`` (sync) leave out Archived games. A check
+        check with ``skip_muted`` (sync) leave out muted games. A check
         for games the user chose checks them too.
 
         With ``refresh_info`` the pass also reads each F95 thread and
@@ -2080,9 +2521,29 @@ class ApiBase:
         a pass.
         """
         from core.database import get_all_games, get_setting
+        from core.network_policy import (
+            explicit_network_scope,
+            require_explicit_network_action,
+        )
+        from core.source_choices import local_only
         from core.sources import registry
         from core.sources.base import CheckOptions, CheckServices
-        from core.sources.game_sources import sources_for_games
+        from core.sources.game_sources import sources_for_checks
+
+        if automatic and local_only():
+            return {
+                "success": False,
+                "error": "Local only is enabled on this device.",
+                "error_code": "local_only",
+            }
+        if not automatic:
+            if blocked := require_explicit_network_action(
+                action="F95 info refresh" if refresh_info else "update check",
+                site="f95" if refresh_info else "",
+                allow_network_once=allow_network_once,
+            ):
+                return blocked
+        allow_once = allow_network_once is True and not automatic
 
         wanted_ids: set[int] | None = None
         if game_ids is not None:
@@ -2101,10 +2562,10 @@ class ApiBase:
                 if isinstance(game.get("id"), int)
                 and int(str(game.get("id"))) in wanted_ids
             ]
-        archived_games: list[dict[str, object]] = []
-        if game_ids is None or automatic or skip_archived:
-            archived_games = [game for game in all_games_raw if is_archived(game)]
-            all_games_raw = [game for game in all_games_raw if not is_archived(game)]
+        muted_games: list[dict[str, object]] = []
+        if game_ids is None or automatic or skip_muted:
+            muted_games = [game for game in all_games_raw if updates_muted(game)]
+            all_games_raw = [game for game in all_games_raw if not updates_muted(game)]
 
         lc_enabled = lewdcorner.setting_enabled(get_setting("lc_enabled"))
         catalog_enabled = self._catalog_enabled()
@@ -2122,7 +2583,7 @@ class ApiBase:
                 CheckServices(
                     scraper=self.scraper,
                     pages=self._f95_pages(),
-                    sources=sources_for_games,
+                    sources=sources_for_checks,
                 )
             )
         ]
@@ -2151,6 +2612,8 @@ class ApiBase:
                 return {"success": False, "error": "Update check already in progress"}
             self._update_running = True
             self._update_cancelled = False
+            self._update_automatic = bool(automatic)
+            self._update_allow_once = allow_once
             self._update_outcome = "running"
             self._update_error = ""
             self._update_total = len(distinct_selected_ids)
@@ -2160,46 +2623,67 @@ class ApiBase:
                 "Reading LewdCorner" if selected_by_site.get("lc") else first_f95_title
             )
             self._update_results = []
+            self._update_source_failures = []
             self._update_refresh_info = bool(refresh_info)
             self._update_delay_seconds = self._get_bulk_check_delay_seconds()
 
-        previous_latest_versions = {
-            int(str(game["id"])): str(game.get("latest_version") or "")
-            for game in all_games_raw
-            if isinstance(game.get("id"), int)
-        }
+        # The effective version and status before the check: a release or a
+        # status change is news only against these (a tracking change alone
+        # never is, configure-independent-game-tracking).
+        from core.sources.tracking import check_baseline, finalize_check_results
 
         def run_checks() -> None:
             outcome = "failed"
             error = "Update check interrupted before completion"
+            sink = UpdateCheckSink(self, sync_bulk=True)
+            # Games a live-values checker (VNDB, Steam) read.
+            live_read_ids: set[int] = set()
             try:
-                sink = UpdateCheckSink(self)
+                baseline = check_baseline(all_games_raw)
                 options = CheckOptions(
                     game_ids=game_ids,
                     lc_enabled=lc_enabled,
                     catalog_enabled=catalog_enabled,
                     refresh_info=bool(refresh_info),
                     automatic=bool(automatic),
-                    archived_games=archived_games,
+                    muted_games=muted_games,
                 )
                 feed_cursor = ""
                 batch_error_payload: Mapping[str, object] = {}
                 earlier: dict[str, Mapping[int, object]] = {}
-                for checker, selected in selected_by_checker:
-                    if self._update_cancelled_now():
-                        return
-                    run = checker.run(
-                        selected,
-                        sink,
-                        replace(options, earlier_results=dict(earlier)),
-                    )
-                    earlier[checker.site] = run.game_results
-                    feed_cursor = run.feed_cursor or feed_cursor
-                    if run.batch_error:
-                        batch_error_payload = run.batch_error_payload
+
+                def _run_checkers() -> None:
+                    nonlocal feed_cursor, batch_error_payload
+                    for checker, selected in selected_by_checker:
+                        if self._update_cancelled_now():
+                            return
+                        if not allow_once and local_only():
+                            return
+                        run = checker.run(
+                            selected,
+                            sink,
+                            replace(options, earlier_results=dict(earlier)),
+                        )
+                        earlier[checker.site] = run.game_results
+                        if not getattr(checker, "adds_results", True):
+                            live_read_ids.update(run.game_results)
+                        feed_cursor = run.feed_cursor or feed_cursor
+                        if run.batch_error:
+                            batch_error_payload = run.batch_error_payload
+
+                if allow_once:
+                    with explicit_network_scope():
+                        _run_checkers()
+                else:
+                    _run_checkers()
 
                 if self._update_cancelled_now():
                     return
+                with self._update_lock:
+                    # Results show the tracked version of explicit policies.
+                    tracking_events = finalize_check_results(
+                        self._update_results, baseline
+                    )
                 batch_error = bool(batch_error_payload)
 
                 # A cancelled check keeps the old cursor, so the next check
@@ -2252,21 +2736,23 @@ class ApiBase:
                         for result in self._update_results
                         if result.get("has_update")
                         and not result.get("error")
+                        and (game_id := int(str(result["id"])))
+                        not in tracking_events.silent_versions
                         and normalize_version(result.get("latest_version"))
                         != normalize_version(
-                            previous_latest_versions.get(int(str(result["id"])), "")
+                            baseline[game_id].version if game_id in baseline else ""
                         )
                     ]
                     completed_titles = [
                         str(result["title"])
                         for result in self._update_results
                         if result.get("newly_finished") and not result.get("error")
-                    ]
+                    ] + tracking_events.finished
                     abandoned_titles = [
                         str(result["title"])
                         for result in self._update_results
                         if result.get("newly_abandoned") and not result.get("error")
-                    ]
+                    ] + tracking_events.abandoned
                     summary = build_update_summary(
                         updated_titles, completed_titles, abandoned_titles
                     )
@@ -2283,7 +2769,27 @@ class ApiBase:
             except Exception as e:
                 error = f"Update check failed: {e}"
             finally:
+                # An info refresh reads only F95, so it is no full check. Saved
+                # before the check ends, so the page's last refresh shows it.
+                if not refresh_info:
+                    with self._update_lock:
+                        checked: dict[int, database.UpdateCheckOutcome] = {
+                            int(str(result["id"])): update_check_outcome(result)
+                            for result in self._update_results
+                        }
+                    for game_id in live_read_ids - distinct_selected_ids:
+                        checked[game_id] = "checked"
+                    self._record_update_checks(checked)
+                outcomes = sink.health.outcomes()
+                failures = [dict(item) for item in sink.health.source_failures()]
+                if outcomes:
+                    try:
+                        pending = database.write_source_health(outcomes, bulk=True)
+                        self._post_ui_event("wlib-source-health", {"pending": pending})
+                    except Exception as exc:
+                        print(f"[wLib] Failed to save source health: {exc}")
                 with self._update_lock:
+                    self._update_source_failures = failures
                     self._update_outcome = (
                         "cancelled" if self._update_cancelled else outcome
                     )
@@ -2461,14 +2967,36 @@ class ApiBase:
             games.update(running_games())
         return sorted(games)
 
-    def _tool_game(self, game_id: object) -> tuple[int, str, str] | None:
-        """(id, executable folder) from the stored row, or None for an unknown id."""
-        from core.database import get_game
+    def _version_game(
+        self, game_id: int, target_id: object
+    ) -> dict[str, object] | None:
+        """Resolve only stored versions of this game, leaving its default unchanged."""
+        from core.database import (
+            get_game,
+            get_game_launch_target,
+            is_version_launch_target,
+        )
 
+        game = get_game(game_id)
+        if game is None or target_id is None:
+            return game
+        tid = self._coerce_db_id(target_id)
+        target = get_game_launch_target(tid) if tid else None
+        if (
+            not target
+            or target["game_id"] != game_id
+            or not is_version_launch_target(target)
+        ):
+            return None
+        return {**game, "exe_path": target["exe_path"], "version": target["version"]}
+
+    def _tool_game(
+        self, game_id: object, target_id: object = None
+    ) -> tuple[int, str, str] | None:
         coerced_id = self._coerce_db_id(game_id)
         if coerced_id is None:
             return None
-        row = get_game(coerced_id)
+        row = self._version_game(coerced_id, target_id)
         if row is None:
             return None
         try:
@@ -2562,11 +3090,11 @@ class ApiBase:
         the restored saves when it quits. _status_lock serializes this with
         the launcher's reservation, which refuses launching meanwhile.
         """
-        from core.game_saves import GameSavesError
+        from core.game_saves import GameSavesError, SaveOperationBusyError
 
         with self._status_lock, self._saves_busy_lock:
             if game_id in self._saves_busy:
-                raise GameSavesError(
+                raise SaveOperationBusyError(
                     "A save operation is already running for this game"
                 )
             if writes and game_id in self.get_running_games():
@@ -2586,11 +3114,11 @@ class ApiBase:
                 self._saves_writing.discard(game_id)
 
     def _saves_game_state(
-        self, game_id: object
+        self, game_id: object, version_exe: str = ""
     ) -> tuple[int, dict[str, object], str, list[dict[str, object]]] | None:
         """(id, row, effective folder, detected) from the stored row, or None."""
         from core.database import get_game
-        from core.game_saves import detect_save_locations, resolve_effective_folder
+        from core.game_saves import resolve_game_saves_folder
 
         coerced_id = self._coerce_db_id(game_id)
         if coerced_id is None:
@@ -2598,36 +3126,10 @@ class ApiBase:
         row = get_game(coerced_id)
         if row is None:
             return None
-        override = str(row.get("save_path_override") or "").strip()
-        detected: list[dict[str, object]] = []
-        if not override:
-            native = normalize_launch_mode(row.get("launch_mode")) == "native"
-            from core.database import html_builtin_player_enabled
-            from core.web_launch import resolve_web_player
-
-            uses_player = (
-                resolve_web_player(
-                    row.get("exe_path"),
-                    row.get("launch_mode"),
-                    row.get("html_player"),
-                    html_builtin_player_enabled(),
-                )
-                == "builtin"
-            )
-            locations = detect_save_locations(
-                str(row.get("exe_path") or ""),
-                str(row.get("title") or ""),
-                "" if native else str(row.get("custom_prefix") or ""),
-                "" if native else str(row.get("proton_version") or ""),
-                windows=is_windows(),
-                game_id=coerced_id,
-                sandbox_enabled=bool(row.get("sandbox_enabled")),
-                web_player=uses_player,
-            )
-            detected = [dict(location) for location in locations]
-            effective = resolve_effective_folder("", locations)
-        else:
-            effective = override
+        if version_exe:
+            row["exe_path"] = version_exe
+        effective, locations = resolve_game_saves_folder(row, coerced_id)
+        detected: list[dict[str, object]] = [dict(location) for location in locations]
         return coerced_id, row, effective, detected
 
     def _game_files_busy_reason(
@@ -2674,6 +3176,12 @@ class ApiBase:
 
     def _recover_mod_changes(self) -> None:
         """At start: undo each mod change that a crash or power loss stopped."""
+        from core.host_platform import MOD_CHANGES_FILE, get_data_dir
+
+        # Every mod change is registered before the first rename. A device
+        # with no registry has nothing to recover and needs no mod engine.
+        if not os.path.isfile(os.path.join(get_data_dir(), MOD_CHANGES_FILE)):
+            return
         from core.database import get_game
         from core.game_mods import RecoveredChange
         from core.mod_operations import mod_operations
@@ -2760,7 +3268,12 @@ class ApiBase:
             with self._status_lock:
                 return self._game_busy_reason(game_id, ignore_move=ignore_move)
 
+        def version_saves(gid: int, exe: str) -> str:
+            state = self._saves_game_state(gid, exe)
+            return state[2] if state else ""
+
         return GameHooks(
+            version_saves=version_saves,
             running=lambda game_id: game_id in self.get_running_games(),
             busy=busy,
             saves_folder=self._effective_saves_folder,
@@ -2809,18 +3322,115 @@ class ApiBase:
         except sqlite3.Error:
             return True
 
-    def _onboarding_finished(self) -> bool:
+    def _catalog_optional_enabled(self) -> bool:
+        """Device-local switch for optional catalog packages; off by default."""
         import sqlite3
 
-        from core.database import ONBOARDING_FINISHED_STATES, get_setting
+        from core.database import get_setting
 
         try:
-            value = str(get_setting("onboarding") or "").strip().lower()
-            return value in ONBOARDING_FINISHED_STATES
+            return get_setting(CATALOG_OPTIONAL_SETTING) == "true"
         except sqlite3.Error:
             return False
 
-    def _start_catalog(self, *, force: bool = False) -> bool:
+    def _remove_catalog_optional(self) -> dict[str, object]:
+        """Turn optional catalog data off and delete it; the core stays."""
+        from core.database import update_setting
+
+        update_setting(CATALOG_OPTIONAL_SETTING, "false")
+        self.catalog.remove_packages()
+        return {"success": True}
+
+    def _classify_onboarding_profile(self) -> str:
+        """'fresh', 'pending', 'existing' or 'finished' for this start.
+
+        Reads only state that start-up does not write (setup status and step,
+        the intro marker, games, an installed catalog copy), so an existing
+        install never looks fresh. A first "existing" answer is stored as the
+        device-local intro marker, so it stays existing when the library is
+        emptied later.
+        """
+        import sqlite3
+
+        from core.database import (
+            LEGACY_ONBOARDING_STEPS,
+            ONBOARDING_FINISHED_STATES,
+            ONBOARDING_INTRO_SETTING,
+            get_game_count,
+            get_setting,
+            update_setting,
+            update_settings,
+        )
+
+        try:
+            status = str(get_setting("onboarding") or "").strip().lower()
+            step = str(get_setting("onboarding_step") or "").strip().lower()
+            intro = str(get_setting(ONBOARDING_INTRO_SETTING) or "").strip().lower()
+            if status in ONBOARDING_FINISHED_STATES:
+                if step:
+                    # Sync or an import finished setup while it ran here: the
+                    # user saw setup on this device, so no introduction.
+                    update_settings(
+                        {"onboarding_step": "", ONBOARDING_INTRO_SETTING: "seen"}
+                    )
+                return "finished"
+            if step in LEGACY_ONBOARDING_STEPS:
+                return "pending"
+            if (
+                intro != "fresh"
+                or get_game_count() > 0
+                or self.catalog.installed_sha256()
+            ):
+                if intro not in ("pending", "seen"):
+                    update_setting(ONBOARDING_INTRO_SETTING, "pending")
+                return "existing"
+            return "fresh"
+        except sqlite3.Error:
+            # Without readable state, hold traffic like a new install does.
+            return "fresh"
+
+    def _onboarding_resume_step(self) -> str:
+        import sqlite3
+
+        from core.database import LEGACY_ONBOARDING_STEPS, get_setting
+
+        try:
+            step = str(get_setting("onboarding_step") or "").strip().lower()
+        except sqlite3.Error:
+            step = ""
+        return LEGACY_ONBOARDING_STEPS.get(step, "welcome")
+
+    def _setup_hold_wanted(self) -> bool:
+        # Hold on a new install and on setup resumed before the user left
+        # Information sources. A resumed Build your library step follows the
+        # saved policy; existing installs never wait for the introduction.
+        if self._onboarding_profile == "fresh":
+            return True
+        if self._onboarding_profile == "pending":
+            return self._onboarding_resume_step() != "import"
+        return False
+
+    def _start_startup_catalog_work(self) -> None:
+        if not self._catalog_enabled():
+            return
+        _ = self._start_catalog()
+        self._enqueue_first_source_resolve()
+
+    def _enqueue_first_source_resolve(self) -> None:
+        if self._sources_resolved_once():
+            return
+        from pathlib import Path
+
+        from core.catalog import CATALOG_FILE
+
+        if (Path(database.DB_PATH).parent / CATALOG_FILE).is_file():
+            self.source_resolver.enqueue(None, on_done=self._mark_sources_resolved_once)
+
+    def _start_catalog(
+        self, *, force: bool = False, allow_network_once: bool = False
+    ) -> bool:
+        from core.source_choices import automatic_network_allowed
+
         # Gate every catalog download trigger (startup, save_settings off->on,
         # check_catalog_now) so a new install never contacts the catalog server
         # until the onboarding catalog step or skip/finish releases the hold.
@@ -2829,15 +3439,48 @@ class ApiBase:
                 return False
         if not self._catalog_enabled():
             return False
+        if not automatic_network_allowed() and not allow_network_once:
+            # Keep an installed catalog snapshot usable offline without sending
+            # any manifest request.
+            sha256 = self.catalog.installed_sha256()
+            if sha256 and not self.discover_index.is_current(sha256):
+
+                def index_offline() -> None:
+                    if not force:
+                        self.catalog.wait_for_startup()
+                    if (
+                        self._catalog_enabled()
+                        and self.catalog.installed_sha256() == sha256
+                    ):
+                        _ = self.discover_index.ensure(
+                            self.catalog.catalog_path, sha256
+                        )
+
+                threading.Thread(
+                    target=index_offline,
+                    name="wlib-discover-index",
+                    daemon=True,
+                ).start()
+            return False
+        if allow_network_once:
+            return self.catalog.start_background(force=force, allow_network_once=True)
         return self.catalog.start_background(force=force)
 
     def _release_catalog_hold(self) -> tuple[bool, bool]:
         with self._onboarding_lock:
-            was_held = self._catalog_held
+            if not self._catalog_held:
+                return False, False
+            # Reload saved choices before any worker can observe the release.
+            policy = source_choices.load_policy()
+            source_choices.set_setup_hold(False)
             self._catalog_held = False
-        if not was_held:
-            return False, False
-        return True, self._start_catalog(force=True)
+        if not policy.local_only:
+            self._refresh_network_services(blocked=False)
+        if not self._catalog_enabled():
+            return True, False
+        started = self._start_catalog(force=True)
+        self._enqueue_first_source_resolve()
+        return True, started
 
     def _storage_cleanup_context(self) -> CleanupContext:
         from core.database import (
@@ -2924,6 +3567,7 @@ class ApiBase:
             default_proton_path=default_proton_path,
             game_proton_versions=game_proton_versions,
             purge_cover_cache=purge_covers,
+            remove_catalog_optional=self._remove_catalog_optional,
             game_title=game_title,
         )
 

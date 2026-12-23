@@ -51,6 +51,7 @@ from core.database import (
     reorder_collections,
     set_game_collections,
     set_sandbox_for_all_games,
+    set_sandbox_for_games,
     _coerce_sort_order,
     _read_collections,
     link_match_allowed,
@@ -436,6 +437,26 @@ def test_session_ticks_sum_normalized_versions_and_finalize():
     assert get_all_games()[0]["playtime_seconds"] == 900
 
 
+def test_version_target_session_does_not_change_last_played_version():
+    """Playing an older version target for 10 minutes adds playtime without changing last_played_version."""
+    game_id = add_game("Journal", "/games/0.9/game.sh", version="0.9")
+    assert game_id is not None
+    # First reach 5 minutes on installed version 0.9 so last_played_version becomes 0.9.
+    current_session = start_play_session(game_id, "0.9")
+    assert record_play_tick(game_id, current_session, 300, True) == "0.9"
+    # Playing an older version target (0.8) for 10 minutes must not overwrite last_played_version.
+    older_session = start_play_session(game_id, "0.8")
+    assert (
+        record_play_tick(game_id, older_session, 600, True, update_last_played=False)
+        == "0.9"
+    )
+    game = get_all_games()[0]
+    assert game["last_played_version"] == "0.9"
+    assert game["playtime_seconds"] == 900
+    sessions = get_play_sessions(game_id)
+    assert {s["version"] for s in sessions} == {"0.9", "0.8"}
+
+
 def test_tick_for_replaced_session_still_counts_playtime():
     game_id = add_game("Journal", "/game", version="0.8")
     session = start_play_session(game_id, "0.8")
@@ -583,17 +604,34 @@ def test_new_games_follow_sandbox_default_with_explicit_override(default):
     assert get_all_games() == list(games.values())
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_bulk_sandbox_undo_restores_each_games_choice(enabled):
+    before = {
+        add_game(f"Game {index}", "/game", sandbox_enabled=index % 3 == 0): index % 3
+        == 0
+        for index in range(9)
+    }
+    changed = set_sandbox_for_all_games(enabled)
+    assert sorted(changed) == sorted(
+        game_id for game_id, was in before.items() if was != enabled
+    )
+    assert set_sandbox_for_games(changed, not enabled) == len(changed)
+    after = {game["id"]: bool(game["sandbox_enabled"]) for game in get_all_games()}
+    assert after == before
+    assert set_sandbox_for_games([], enabled) == 0
+
+
 def test_bulk_sandbox_updates_only_changed_games():
-    assert set_sandbox_for_all_games(True) == 0
+    assert set_sandbox_for_all_games(True) == []
     for index in range(40):
         add_game(f"Game {index}", "/game", sandbox_enabled=index < 5)
     update_setting("sync_local_modified_at", "2000-01-01T00:00:00Z")
-    assert set_sandbox_for_all_games(True) == 35
+    assert len(set_sandbox_for_all_games(True)) == 35
     assert all(game["sandbox_enabled"] == 1 for game in get_all_games())
-    assert set_sandbox_for_all_games(True) == 0
-    assert set_sandbox_for_all_games(False) == 40
+    assert set_sandbox_for_all_games(True) == []
+    assert len(set_sandbox_for_all_games(False)) == 40
     assert all(game["sandbox_enabled"] == 0 for game in get_all_games())
-    assert set_sandbox_for_all_games(False) == 0
+    assert set_sandbox_for_all_games(False) == []
     # Launch configuration stays local and does not mark shared metadata changed.
     assert get_setting("sync_local_modified_at") == "2000-01-01T00:00:00Z"
 
@@ -624,6 +662,9 @@ def test_database_initialization():
     assert "label" in target_columns
     assert "exe_path" in target_columns
     assert "sort_order" in target_columns
+    assert "version" in target_columns
+    assert "install_root" in target_columns
+    assert "version_kind" in target_columns
 
     cursor.execute("PRAGMA foreign_keys")
     assert cursor.fetchone()[0] == 1
@@ -1724,7 +1765,8 @@ def test_library_filter_presets_validate_or_groups_and_match_choices():
     assert up_next["filterTagMatch"] == "any"
     assert up_next["filterSourceMatch"] == "all"
     assert len(up_next["orGroups"]) == 1
-    assert up_next["orGroups"][0]["filterInstallState"] == "wishlist"
+    assert up_next["orGroups"][0]["filterOwnership"] == "wishlist"
+    assert up_next["orGroups"][0]["filterInstallState"] == ""
     assert up_next["orGroups"][0]["filterStatuses"] == ["Not started"]
     assert up_next["orGroups"][0]["filterTagMatch"] == "any"
     assert up_next["orGroups"][0]["filterSourceMatch"] == "all"
@@ -3114,6 +3156,13 @@ def test_filter_presets_keep_known_thread_states():
     assert issues_preset["filterSourceIssues"] == ["better_source", "source_off"]
     assert old["filterSourceIssues"] == []
 
+    # The "Additional source available" alias reads as its stored token.
+    alias_preset = normalize_filter_preset(
+        {"name": "Alias", "filterSourceIssues": ["additional_source", "source_gone"]}
+    )
+    assert alias_preset is not None
+    assert alias_preset["filterSourceIssues"] == ["better_source", "source_gone"]
+
 
 def test_caller_thread_states_trust_page_reads_only_for_lc_only_games():
     from core.database import caller_thread_states
@@ -3281,3 +3330,608 @@ def test_source_state_and_columns_migrate_old_database_preserving_rows(
             ).fetchone()[0]
             == 0
         )
+
+
+def test_ownership_migration_and_read_write_helpers(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    import core.database as database
+    from core.database import (
+        add_game,
+        game_ownership,
+        get_all_games,
+        get_connection,
+        get_game,
+        get_game_ownership,
+        get_setting,
+        init_db,
+        is_game_installed,
+        is_game_owned,
+        is_game_ownership_unknown,
+        is_game_wishlisted,
+        parse_ownership,
+        resolve_ownership,
+        set_game_ownership,
+        update_game,
+        update_setting,
+    )
+
+    db_path = tmp_path / "legacy_ownership.db"
+    monkeypatch.setattr(database, "DB_PATH", str(db_path))
+
+    # Build a legacy database that predates the ownership column.
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE games (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                exe_path TEXT NOT NULL,
+                f95_url TEXT,
+                version TEXT,
+                cover_image_path TEXT,
+                progress TEXT,
+                developer TEXT
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO games (title, exe_path) VALUES (?, ?)",
+            ("Installed Legacy", "/games/installed/game.exe"),
+        )
+        conn.execute(
+            "INSERT INTO games (title, exe_path) VALUES (?, ?)",
+            ("Empty Path Legacy", ""),
+        )
+        conn.execute(
+            "INSERT INTO games (title, exe_path) VALUES (?, ?)",
+            ("Whitespace Path Legacy", "   \t  "),
+        )
+        conn.commit()
+
+    init_db()
+    # Second migration must be idempotent.
+    with closing(get_connection()) as conn:
+        conn.execute("PRAGMA user_version = 0")
+        conn.commit()
+    init_db()
+
+    with closing(get_connection()) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(games)")}
+        assert "ownership" in cols
+
+    by_title = {str(g["title"]): g for g in get_all_games()}
+    installed = by_title["Installed Legacy"]
+    empty_path = by_title["Empty Path Legacy"]
+    ws_path = by_title["Whitespace Path Legacy"]
+
+    # Raw DB column keeps legacy unset sentinel '', while decoded records resolve it.
+    assert get_game(int(str(installed["id"])))["ownership"] == ""
+    assert get_game(int(str(empty_path["id"])))["ownership"] == ""
+    assert get_game(int(str(ws_path["id"])))["ownership"] == ""
+
+    assert installed["ownership"] == "owned"
+    assert empty_path["ownership"] == "wishlist"
+    assert ws_path["ownership"] == "wishlist"
+
+    assert is_game_installed(installed) is True
+    assert is_game_installed(empty_path) is False
+    assert is_game_installed(ws_path) is False
+    assert is_game_owned(installed) is True
+    assert is_game_wishlisted(empty_path) is True
+    assert is_game_wishlisted(ws_path) is True
+
+    # Predicate helpers agree on raw rows and whitespace paths.
+    assert resolve_ownership("", "   ") == "wishlist"
+    assert resolve_ownership("", " /game.exe ") == "owned"
+    assert resolve_ownership("unknown", "/game.exe") == "unknown"
+    assert resolve_ownership("unknown", "") == "unknown"
+    assert parse_ownership(" UNKNOWN ") == "unknown"
+    assert parse_ownership("bogus") == ""
+    assert parse_ownership(None) == ""
+
+    # Explicit Unknown persists and survives both installed and pathless states.
+    installed_id = int(str(installed["id"]))
+    assert set_game_ownership(installed_id, "unknown") == "unknown"
+    assert get_game_ownership(installed_id) == "unknown"
+    raw_installed = get_game(installed_id)
+    assert raw_installed is not None
+    assert raw_installed["ownership"] == "unknown"
+    assert game_ownership(raw_installed) == "unknown"
+    assert is_game_ownership_unknown(raw_installed) is True
+    assert is_game_installed(raw_installed) is True
+    assert is_game_wishlisted(raw_installed) is False
+
+    # Invalid ownership values do not overwrite an explicit choice.
+    assert set_game_ownership(installed_id, "not-valid") is None
+    assert update_game(installed_id, {"ownership": "not-valid"}) == {}
+    assert get_game_ownership(installed_id) == "unknown"
+
+    # Clearing path on an explicit Unknown game preserves Unknown.
+    update_game(installed_id, {"exe_path": ""})
+    assert get_game(installed_id)["ownership"] == "unknown"
+    assert get_game_ownership(installed_id) == "unknown"
+
+    # Clearing path on a legacy installed game materializes Owned.
+    legacy_id = add_game("Another Legacy", "/games/another/game.exe")
+    with closing(get_connection()) as conn:
+        conn.execute("UPDATE games SET ownership = '' WHERE id = ?", (legacy_id,))
+        conn.commit()
+    update_game(legacy_id, {"exe_path": ""})
+    assert get_game(legacy_id)["ownership"] == "owned"
+    assert get_game_ownership(legacy_id) == "owned"
+
+    # add_game accepts explicit ownership and defaults sensibly.
+    pathless_owned_id = add_game("Pathless Owned", "", ownership="owned")
+    installed_wish_id = add_game(
+        "Installed Wish", "/games/wish/game.exe", ownership="wishlist"
+    )
+    pathless_unknown_id = add_game("Pathless Unknown", "", ownership="unknown")
+    assert get_game(pathless_owned_id)["ownership"] == "owned"
+    assert get_game(installed_wish_id)["ownership"] == "wishlist"
+    assert get_game(pathless_unknown_id)["ownership"] == "unknown"
+
+    # Updating ownership bumps sync_local_modified_at.
+    update_setting("sync_local_modified_at", "2000-01-01T00:00:00Z")
+    update_game(pathless_unknown_id, {"ownership": "owned"})
+    assert get_setting("sync_local_modified_at") != "2000-01-01T00:00:00Z"
+
+
+def test_ownership_predicates_match_shared_fixture():
+    from pathlib import Path
+    from core.ownership import (
+        game_ownership,
+        is_game_installed,
+        is_game_owned,
+        is_game_ownership_unknown,
+        is_game_wishlisted,
+        resolve_ownership,
+    )
+
+    fixture_path = Path(__file__).parent / "fixtures" / "ownership_predicates.json"
+    cases = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert len(cases) >= 10
+    for case in cases:
+        game = case["game"]
+        name = case["name"]
+        assert is_game_installed(game) is case["installed"], name
+        assert game_ownership(game) == case["ownership"], name
+        assert (
+            resolve_ownership(game.get("ownership"), game.get("exe_path"))
+            == case["ownership"]
+        ), name
+        assert is_game_wishlisted(game) is case["wishlisted"], name
+        assert is_game_owned(game) is case["owned"], name
+        assert is_game_ownership_unknown(game) is case["unknown"], name
+
+
+def test_filter_presets_convert_legacy_wishlist_and_round_trip_ownership():
+    from core.database import normalize_filter_preset
+
+    # Legacy Wishlist install state converts to filterOwnership="wishlist" while keeping other rules and sort.
+    legacy = normalize_filter_preset(
+        {
+            "name": "Wanted RPGs",
+            "filterInstallState": "wishlist",
+            "filterEngines": ["RPGM"],
+            "filterExcludedTags": ["netorare"],
+            "sortBy": "rating",
+            "sortDir": "desc",
+            "orGroups": [
+                {
+                    "filterInstallState": "wishlist",
+                    "filterStatuses": ["Not Started"],
+                }
+            ],
+        }
+    )
+    assert legacy is not None
+    assert legacy["filterOwnership"] == "wishlist"
+    assert legacy["filterInstallState"] == ""
+    assert legacy["filterEngines"] == ["RPGM"]
+    assert legacy["filterExcludedTags"] == ["netorare"]
+    assert legacy["sortBy"] == "rating"
+    assert legacy["sortDir"] == "desc"
+    assert legacy["orGroups"][0]["filterOwnership"] == "wishlist"
+    assert legacy["orGroups"][0]["filterInstallState"] == ""
+    assert legacy["orGroups"][0]["filterStatuses"] == ["Not Started"]
+
+    # Independent Owned + Not installed round-trips cleanly.
+    modern = normalize_filter_preset(
+        {
+            "name": "Owned Uninstalled",
+            "filterOwnership": "owned",
+            "filterInstallState": "not_installed",
+            "filterSources": ["dlsite"],
+        }
+    )
+    assert modern is not None
+    assert modern["filterOwnership"] == "owned"
+    assert modern["filterInstallState"] == "not_installed"
+    assert modern["filterSources"] == ["dlsite"]
+
+
+def test_source_health_table_migration_write_success_and_mark_seen():
+    from core.database import (
+        add_game,
+        delete_game,
+        get_setting,
+        get_source_health,
+        init_db,
+        mark_source_health_seen,
+        update_setting,
+        write_source_health,
+    )
+
+    # Migration is safe to run again.
+    init_db()
+    init_db()
+    assert get_source_health() == []
+
+    g1 = add_game("Health Game 1", "")
+    g2 = add_game("Health Game 2", "")
+    update_setting("sync_local_modified_at", "2000-01-01T00:00:00Z")
+
+    pending = write_source_health(
+        [
+            {
+                "site": "f95",
+                "operation": "versions",
+                "state": "cooldown",
+                "code": "rate_limited",
+                "retry_at": "2026-12-20T21:00:00Z",
+                "game_ids": [g1, g2, g1],
+                "at": "2026-12-20T20:55:00Z",
+            },
+            {
+                "site": "vndb",
+                "operation": "values",
+                "state": "unreachable",
+                "code": "network_error",
+                "retry_at": "",
+                "game_ids": [g1],
+                "at": "2026-12-20T20:55:00Z",
+            },
+        ],
+        bulk=True,
+    )
+    assert pending is True
+    # Device-local table must never bump sync_local_modified_at.
+    assert get_setting("sync_local_modified_at") == "2000-01-01T00:00:00Z"
+
+    rows = get_source_health()
+    assert len(rows) == 2
+    by_key = {(row["site"], row["operation"]): row for row in rows}
+    f95 = by_key[("f95", "versions")]
+    assert f95["state"] == "cooldown"
+    assert f95["code"] == "rate_limited"
+    assert f95["first_failed_at"] == "2026-12-20T20:55:00Z"
+    assert f95["last_failed_at"] == "2026-12-20T20:55:00Z"
+    assert f95["last_success_at"] == ""
+    assert f95["retry_at"] == "2026-12-20T21:00:00Z"
+    assert f95["game_ids"] == [g1, g2]
+    assert f95["pending"] is True
+
+    # Deleted games are dropped by readers.
+    delete_game(g2)
+    by_key = {(row["site"], row["operation"]): row for row in get_source_health()}
+    assert by_key[("f95", "versions")]["game_ids"] == [g1]
+
+    # Mark seen clears pending on all rows.
+    updated = mark_source_health_seen()
+    assert updated == 2
+    assert all(not row["pending"] for row in get_source_health())
+
+    # Repeating the same failure keeps first_failed_at and does not re-mark pending.
+    pending_again = write_source_health(
+        [
+            {
+                "site": "f95",
+                "operation": "versions",
+                "state": "cooldown",
+                "code": "rate_limited",
+                "retry_at": "2026-12-20T21:10:00Z",
+                "game_ids": [g1],
+                "at": "2026-12-20T21:05:00Z",
+            }
+        ],
+        bulk=True,
+    )
+    assert pending_again is False
+    by_key = {(row["site"], row["operation"]): row for row in get_source_health()}
+    assert by_key[("f95", "versions")]["first_failed_at"] == "2026-12-20T20:55:00Z"
+    assert by_key[("f95", "versions")]["last_failed_at"] == "2026-12-20T21:05:00Z"
+    assert by_key[("f95", "versions")]["pending"] is False
+
+    # A success clears all failure fields and records last_success_at.
+    write_source_health(
+        [
+            {
+                "site": "f95",
+                "operation": "versions",
+                "state": "",
+                "code": "",
+                "retry_at": "",
+                "game_ids": [],
+                "at": "2026-12-20T21:20:00Z",
+            }
+        ],
+        bulk=True,
+    )
+    by_key = {(row["site"], row["operation"]): row for row in get_source_health()}
+    f95 = by_key[("f95", "versions")]
+    assert f95["state"] == ""
+    assert f95["code"] == ""
+    assert f95["first_failed_at"] == ""
+    assert f95["last_failed_at"] == ""
+    assert f95["last_success_at"] == "2026-12-20T21:20:00Z"
+    assert f95["retry_at"] == ""
+    assert f95["game_ids"] == []
+    assert f95["pending"] is False
+
+
+def test_launch_target_version_columns_migrate_from_old_db_and_rerun(
+    tmp_path, monkeypatch
+):
+    """Old databases without version columns migrate cleanly and rerun idempotently."""
+    import sqlite3
+    import core.database as database
+
+    db_path = tmp_path / "old_targets.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE games (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            f95_url TEXT,
+            exe_path TEXT NOT NULL,
+            version TEXT,
+            progress TEXT DEFAULT '',
+            developer TEXT DEFAULT '',
+            last_played TIMESTAMP,
+            cover_image_path TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE game_launch_targets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            game_id INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            exe_path TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at TIMESTAMP,
+            updated_at TIMESTAMP
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO games (id, title, exe_path) VALUES (1, 'Legacy Game', '/games/main.exe')"
+    )
+    conn.execute(
+        "INSERT INTO game_launch_targets (id, game_id, label, exe_path, sort_order) VALUES (1, 1, 'Config', '/games/config.exe', 0)"
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(database, "DB_PATH", str(db_path))
+    database.init_db()
+    database.init_db()
+
+    targets = database.list_game_launch_targets(1)
+    assert len(targets) == 1
+    assert targets[0]["label"] == "Config"
+    assert targets[0]["version"] == ""
+    assert targets[0]["install_root"] == ""
+    assert targets[0]["version_kind"] == ""
+    assert database.is_version_launch_target(targets[0]) is False
+
+
+def test_launch_target_version_helpers_and_unknown_kind_read():
+    """Add/update store version fields, validate kinds on write, and normalize unknown kinds on read."""
+    import core.database as database
+
+    game_id = add_game(title="Multi Version", exe_path="/games/dev/mv/0.9/Game.sh")
+    assert game_id is not None
+
+    kept = add_game_launch_target(
+        game_id,
+        "v0.8.2",
+        "/games/dev/mv/0.8.2/Game.sh",
+        version="0.8.2",
+        install_root="/games/dev/mv/0.8.2",
+        version_kind="kept",
+    )
+    assert kept["version"] == "0.8.2"
+    assert kept["install_root"] == "/games/dev/mv/0.8.2"
+    assert kept["version_kind"] == "kept"
+    assert database.is_version_launch_target(kept) is True
+
+    empty_ver_kept = add_game_launch_target(
+        game_id,
+        "Previous version",
+        "/games/dev/mv/old/Game.sh",
+        version="",
+        install_root="/games/dev/mv/old",
+        version_kind="kept",
+    )
+    assert empty_ver_kept["version"] == ""
+    assert empty_ver_kept["version_kind"] == "kept"
+    assert database.is_version_launch_target(empty_ver_kept) is True
+
+    updated = update_game_launch_target(
+        kept["id"],
+        {
+            "version": "0.8.3",
+            "install_root": "/games/dev/mv/0.8.3",
+            "version_kind": "installed",
+        },
+    )
+    assert updated is not None
+    assert updated["version"] == "0.8.3"
+    assert updated["install_root"] == "/games/dev/mv/0.8.3"
+    assert updated["version_kind"] == "installed"
+
+    assert_raises_value_error(
+        "version kind",
+        lambda: add_game_launch_target(
+            game_id, "Bad", "/games/bad.sh", version_kind="future_kind"
+        ),
+    )
+    assert_raises_value_error(
+        "version kind",
+        lambda: update_game_launch_target(kept["id"], {"version_kind": "bad"}),
+    )
+
+    # Unknown kind written by a newer wLib reads as 'installed' so it stays a version target.
+    conn = get_connection()
+    conn.execute(
+        "UPDATE game_launch_targets SET version_kind = 'branch' WHERE id = ?",
+        (kept["id"],),
+    )
+    conn.commit()
+    conn.close()
+
+    reloaded = database.get_game_launch_target(kept["id"])
+    assert reloaded is not None
+    assert reloaded["version_kind"] == "installed"
+    assert database.is_version_launch_target(reloaded) is True
+
+
+def test_version_events_migration_idempotent_cascade_and_helpers():
+    from core import database
+
+    game_id = add_game("Version History", "/games/vh/game.sh", version="0.8")
+    assert game_id is not None
+
+    # Dropping the table and re-running init_db creates it and its index cleanly,
+    # and a second migration run is safe and preserves existing events.
+    with closing(get_connection()) as conn:
+        conn.execute("DROP TABLE game_version_events")
+        conn.commit()
+    init_db()
+
+    with closing(get_connection()) as conn:
+        indexes = {
+            row[1]
+            for row in conn.execute("PRAGMA index_list(game_version_events)").fetchall()
+        }
+    assert "idx_game_version_events_game_at" in indexes
+
+    first_id = database.add_version_event(
+        game_id, " 0.8 ", "installed", at="2026-01-01T10:00:00+00:00"
+    )
+    second_id = database.record_version_event(
+        game_id, "0.9", "installed", at="2026-01-02T10:00:00+00:00"
+    )
+    assert first_id > 0
+    assert second_id is not None and second_id > first_id
+
+    # Re-running init_db keeps the table and rows intact.
+    init_db()
+    events = database.get_version_events(game_id)
+    assert [(e["version"], e["kind"], e["at"]) for e in events] == [
+        ("0.9", "installed", "2026-01-02T10:00:00+00:00"),
+        ("0.8", "installed", "2026-01-01T10:00:00+00:00"),
+    ]
+
+    # Same-connection write commits cleanly; invalid kind raises in add_version_event
+    # and is swallowed in record_version_event.
+    with closing(get_connection()) as conn:
+        third_id = database.record_version_event(
+            game_id,
+            "0.8",
+            "made_default",
+            at="2026-01-03T10:00:00+00:00",
+            conn=conn,
+        )
+        assert third_id is not None
+        assert (
+            database.record_version_event(game_id, "0.8", "not_a_kind", conn=conn)
+            is None
+        )
+    with pytest.raises(ValueError, match="Unsupported version event kind"):
+        database.add_version_event(game_id, "0.8", "not_a_kind")
+
+    # Unknown kind written by a newer wLib still reads cleanly.
+    with closing(get_connection()) as conn:
+        conn.execute(
+            "INSERT INTO game_version_events (game_id, version, kind, at) VALUES (?, ?, ?, ?)",
+            (game_id, "1.0", "future_kind", "2026-01-04T10:00:00+00:00"),
+        )
+        conn.commit()
+    assert database.get_version_events(game_id)[0]["kind"] == "future_kind"
+
+    # Deleting the game cascades and removes all of its version events.
+    delete_game(game_id)
+    assert database.get_version_events(game_id) == []
+
+
+def test_update_checks_off_migration():
+    game_id = add_game("Older game", "/game")
+    with closing(get_connection()) as conn:
+        conn.execute("DROP TRIGGER sync_games_update")
+        conn.execute("ALTER TABLE games DROP COLUMN update_checks_off")
+        conn.commit()
+    init_db()
+    assert get_all_games()[0]["update_checks_off"] is False
+    update_game(game_id, {"update_checks_off": True})
+    with closing(get_connection()) as conn:
+        conn.execute("PRAGMA user_version = 0")  # Force another migration.
+        conn.commit()
+    init_db()
+    for fields in (
+        {"play_status": "Archived"},
+        {"play_status": "Playing"},
+        {"version": "2"},
+        {"f95_url": "https://f95zone.to/threads/123/"},
+    ):
+        update_game(game_id, fields)
+        assert get_all_games()[0]["update_checks_off"] is True
+
+
+@pytest.mark.parametrize("archived", [False, True])
+@pytest.mark.parametrize("off", [False, True])
+def test_updates_muted(archived, off):
+    from core.database import updates_muted
+
+    assert updates_muted(
+        {"play_status": "Archived" if archived else "Playing", "update_checks_off": off}
+    ) is (archived or off)
+
+
+def test_new_games_join_the_chosen_collection():
+    from core.database import create_collection, insert_wishlist_game
+
+    def members(game_id):
+        return next(g for g in get_all_games() if g["id"] == game_id)["collections"]
+
+    def wishlist(title):
+        with closing(get_connection()) as conn, conn:
+            return insert_wishlist_game(conn.cursor(), title=title, f95_url="")
+
+    create_collection("Inbox")
+    create_collection("Best of")
+    old = add_game("Before", "")
+    assert members(old) == []
+    assert members(wishlist("Before too")) == []
+
+    update_setting("new_game_collection", "inbox")
+    assert members(add_game("Default", "")) == ["Inbox"]
+    assert members(add_game("Installed", "/game")) == ["Inbox"]
+    assert members(wishlist("Wishlist")) == ["Inbox"]
+    assert members(add_game("List", "", collections=["best of", "Best of"])) == [
+        "Best of"
+    ]
+    assert members(add_game("Empty list", "", collections=[])) == []
+    assert members(add_game("Lost name", "", collections=["Gone", "Best of"])) == [
+        "Best of"
+    ]
+    assert members(old) == []
+
+    # A later change leaves the games where they are.
+    update_setting("new_game_collection", "")
+    assert members(add_game("None", "")) == []
+    assert sum(g["collections"] == ["Inbox"] for g in get_all_games()) == 3

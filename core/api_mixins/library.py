@@ -9,8 +9,7 @@ import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
-from typing import TYPE_CHECKING, cast
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING, Literal, cast
 
 from core import database, display_server, game_lookup, lewdcorner
 from core.f95zone import extract_thread_id, is_thread_url, thread_urls_match
@@ -22,26 +21,204 @@ from core.host_platform import (
     is_linux,
 )
 from core.api_mixins.base import ApiBase, normalize_thread_url
+from core.api_mixins.tag_policy import user_tag_edit_fields
+from core.artwork import (
+    CONTENT_UNCLASSIFIED,
+    STORE_SCREENSHOT_ROLES,
+    ContentFilter,
+    GalleryImage,
+    asset_key,
+    build_gallery,
+    chosen_sources,
+    classify_urls,
+    content_filter,
+    full_url,
+    merge_images,
+    reference_content,
+    vndb_cover_classes,
+    temporary_artwork_url,
+    store_host_provider,
+    thumb_url,
+)
+from core.gallery_choice import (
+    DEFAULT_GALLERY_CHOICE,
+    GALLERY_CHOICE_COLUMN,
+    GALLERY_SOURCES,
+    STORE_GALLERY_SOURCES,
+    gallery_choice_payload,
+    normalize_gallery_choice,
+)
+from core.catalog_format import GALLERY_ROLE_SCREENSHOT, gallery_url_allowed
 from core.api_mixins.types import (
     ExecutableModifiedTimeResponse,
 )
 
+from core.source_tags import TAG_POLICY_COLUMN
+from core.sources.game_sources import sources_for_game
 from core.sources.identity import (
     game_identities,
     has_identity,
+    source_in_use,
     sources_in_use,
     thread_identity,
 )
 
 from core.launch_commands import LaunchCommandError
+from core.manual_details import (
+    ManualDetailError,
+    decode_user_screenshots,
+    screenshot_provider_for_url,
+)
+from core.metadata_locks import (
+    LOCKED_FIELDS_COLUMN,
+    METADATA_LOCKED_COLUMN,
+    MetadataLockError,
+    effective_locked_fields,
+    is_field_locked,
+)
+from core.personal_bookmarks import (
+    PersonalBookmark,
+    PersonalBookmarkError,
+    classify_manual_link_url,
+    decode_personal_bookmarks,
+    validate_personal_bookmarks,
+)
 from core.series import SeriesError
-from core.store_links import StoreLink, coerce_store_links, parse_store_link
+from core.store_links import StoreLink, coerce_store_links
 
 
 class _SiteLinkError(ValueError):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        bookmark_candidate: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.code: str = code
+        self.bookmark_candidate: dict[str, str] | None = bookmark_candidate
+
+
+def _store_gallery_ids(game: Mapping[str, object]) -> list[tuple[str, str]]:
+    # Resolve the user's selected listing once, including catalog-only choices.
+    active = {ref.site: ref.external_id for ref in sources_for_game(game)}
+    return [(site, active[site]) for site in STORE_GALLERY_SOURCES if site in active]
+
+
+# Images each source row of "Where screenshots come from" previews.
+GALLERY_PREVIEW_LIMIT = 4
+
+_GALLERY_NAMES = {
+    "f95": "F95Zone",
+    "lc": "LewdCorner",
+    "stored": "Saved with the game",
+    "itch": "itch.io",
+    "steam": "Steam",
+    "dlsite": "DLsite",
+    "vndb": "VNDB",
+}
+
+
+def _store_images(site: str, external_id: str) -> list[dict[str, object]]:
+    """One store listing's screenshots from the optional package, with class."""
+    if site == "itch":
+        urls = game_lookup.itch_gallery(external_id) or []
+        return [
+            {
+                "url": url,
+                "provider": "itch",
+                "listing_id": external_id,
+                "role": GALLERY_ROLE_SCREENSHOT,
+                "content": CONTENT_UNCLASSIFIED,
+            }
+            for url in urls
+            if gallery_url_allowed(site, url)
+        ]
+    refs = game_lookup.store_gallery(site, [external_id], STORE_SCREENSHOT_ROLES)
+    images: list[dict[str, object]] = []
+    for items in refs.values():
+        for ref in items:
+            image: dict[str, object] = dict(cast(Mapping[str, object], ref))
+            if not gallery_url_allowed(site, str(image.get("url") or "")):
+                continue
+            image["content"] = reference_content(site, image)
+            images.append(image)
+    return images
+
+
+def _gallery_sources(
+    game: Mapping[str, object],
+    *,
+    stores: list[tuple[str, str]] | None = None,
+    stored: list[str] | None = None,
+) -> tuple[dict[str, list[dict[str, object]]], bool]:
+    """Every gallery the game can show, by source, and whether the core
+    catalog has an entry for one of its threads. Local data only."""
+    threads = [
+        (ref.site, ref.external_id)
+        for ref in sources_in_use(game)
+        if ref.site in ("f95", "lc")
+    ]
+    blocked = game_lookup.unavailable_metadata_sources(threads)
+    ids = {site: ext for site, ext in threads if (site, ext) not in blocked}
+    f95 = game_lookup.f95_thread_screenshots(ids["f95"]) if "f95" in ids else None
+    lc = game_lookup.lc_thread_screenshots(ids["lc"]) if "lc" in ids else None
+    available: dict[str, list[dict[str, object]]] = {
+        "f95": [{"url": url, "provider": "f95"} for url in f95 or []],
+        "lc": [{"url": url, "provider": "lc"} for url in lc or []],
+        "stored": [{"url": url, "provider": ""} for url in stored or []],
+    }
+    for site, external_id in _store_gallery_ids(game) if stores is None else stores:
+        available[site] = _store_images(site, external_id)
+    return available, f95 is not None or lc is not None
+
+
+def _stored_screenshots(game: Mapping[str, object]) -> list[str]:
+    raw = game.get("screenshots")
+    if isinstance(raw, list):
+        decoded = cast(object, raw)
+    else:
+        try:
+            decoded = cast(object, json.loads(str(raw or "[]")))
+        except ValueError:
+            decoded = []
+    if not isinstance(decoded, list):
+        return []
+    return [item for item in cast(list[object], decoded) if isinstance(item, str)]
+
+
+def _catalog_gallery(
+    game: Mapping[str, object], *, stores: list[tuple[str, str]] | None = None
+) -> list[str] | None:
+    """The gallery a lock saves: the game's gallery choice applied to its
+    sources (core catalog, stored list, optional store galleries), before
+    this device's content switches. None when no source has images."""
+    available, _in_catalog = _gallery_sources(
+        game, stores=stores, stored=_stored_screenshots(game)
+    )
+    choice = normalize_gallery_choice(game.get(GALLERY_CHOICE_COLUMN))
+    images = build_gallery(choice, available)
+    return [
+        image["url"] for image in images if not temporary_artwork_url(image["url"])
+    ] or None
+
+
+def _optional_gallery_state(stores: list[tuple[str, str]]) -> str:
+    if not stores:
+        return "none"
+    return "available" if game_lookup.optional_gallery_available() else "unavailable"
+
+
+def resolve_ryuugames_permalink(url: str) -> StoreLink | None:
+    return next(
+        (
+            entry
+            for entry in game_lookup.resolve_page(url)["ids"]
+            if entry["source"] == "ryuugames"
+        ),
+        None,
+    )
 
 
 def _manual_site_links(
@@ -61,55 +238,66 @@ def _manual_site_links(
             url = entry.get("url")
         if not isinstance(url, str) or not url.strip():
             continue
-        url = url.strip()
-        for site, existing in (("f95", f95_url), ("lc", lc_url)):
-            ref = thread_identity(site, url)
-            if ref is None:
-                continue
+        if not manual:
+            url = url.strip()
+            # Existing typed links can still carry a thread URL (e.g. an F95 or
+            # LC URL in a saved list), so check thread conflicts first.
+            for site, existing in (("f95", f95_url), ("lc", lc_url)):
+                ref = thread_identity(site, url)
+                if ref is None:
+                    continue
+                column = f"{site}_url"
+                current = threads.get(column, existing)
+                current_ref = thread_identity(site, current)
+                if current and (
+                    current_ref is None or current_ref.external_id != ref.external_id
+                ):
+                    label = "F95Zone" if site == "f95" else "LewdCorner"
+                    raise _SiteLinkError(
+                        "thread_conflict",
+                        f"This game already has a different {label} thread.",
+                    )
+                if not current:
+                    threads[column] = ref.url
+                break
+            continue
+
+        result = classify_manual_link_url(
+            url,
+            f95_url=threads.get("f95_url", f95_url),
+            lc_url=threads.get("lc_url", lc_url),
+            resolve_ryuu=resolve_ryuugames_permalink,
+        )
+        kind = result.get("kind")
+        if kind == "thread":
+            site = result.get("site", "")
+            resolved_url = result.get("url", "")
             column = f"{site}_url"
-            current = threads.get(column, existing)
-            current_ref = thread_identity(site, current)
-            if current and (
-                current_ref is None or current_ref.external_id != ref.external_id
-            ):
-                label = "F95Zone" if site == "f95" else "LewdCorner"
-                raise _SiteLinkError(
-                    "thread_conflict",
-                    f"This game already has a different {label} thread.",
-                )
-            if not current:
-                threads[column] = ref.url
-            break
-        else:
-            if not manual:
-                continue
-            link = parse_store_link(url)
-            if link is None:
-                try:
-                    page = urlsplit(url)
-                    ryuu_permalink = (
-                        page.scheme in ("http", "https")
-                        and page.hostname in ("ryuugames.com", "www.ryuugames.com")
-                        and page.username is None
-                        and page.password is None
-                        and page.port is None
-                    )
-                except ValueError:
-                    ryuu_permalink = False
-                if ryuu_permalink:
-                    link = next(
-                        (
-                            entry
-                            for entry in game_lookup.resolve_page(url)["ids"]
-                            if entry["source"] == "ryuugames"
-                        ),
-                        None,
-                    )
-            if link is None or link["source"] == "other":
-                raise _SiteLinkError(
-                    "unknown_site", "wLib does not know this site or page."
-                )
-            links.append(link)
+            current = threads.get(column, f95_url if site == "f95" else lc_url)
+            if not current and resolved_url:
+                threads[column] = resolved_url
+            continue
+        if kind == "store_link":
+            store_link = result.get("link")
+            if store_link is not None:
+                links.append(store_link)
+            continue
+        if kind == "unknown_host":
+            raise _SiteLinkError(
+                result.get("error_code", "unknown_site"),
+                result.get(
+                    "error",
+                    "wLib does not know this site. Save it as a personal bookmark instead.",
+                ),
+                bookmark_candidate={
+                    "url": result.get("url", ""),
+                    "host": result.get("host", ""),
+                },
+            )
+        raise _SiteLinkError(
+            result.get("error_code", "invalid_site_url"),
+            result.get("error", "Enter a valid http:// or https:// web address."),
+        )
     return threads, links
 
 
@@ -119,6 +307,206 @@ def _existing_site_links(raw: object) -> list[StoreLink]:
         for link in coerce_store_links(raw)
         if thread_identity("f95", link["url"]) is None
     ]
+
+
+# The Add game dialog's field names for `cleared_fields`, and the library
+# column a cleared value stays out of (None: kept empty at add only).
+_CLEARABLE_FIELDS: dict[str, str | None] = {
+    "title": None,
+    "version": None,
+    "rating": None,
+    "developer": "developer",
+    "engine": "engine",
+    "coverImage": "cover_image_path",
+    "tags": "tags",
+}
+_MAX_ENTERED_IDENTITIES = 100
+_REQUEST_ID_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+)
+
+
+def _cleared_add_fields(raw: object) -> dict[str, str] | None:
+    """`{field: hidden value}` from the bridge, or None when it is not valid."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        return None
+    cleared: dict[str, str] = {}
+    for key, value in cast(Mapping[object, object], raw).items():
+        if key not in _CLEARABLE_FIELDS or not isinstance(value, str):
+            return None
+        cleared[cast(str, key)] = value[:4000]
+    return cleared
+
+
+def _checked_collections(
+    raw: object,
+) -> tuple[list[str] | None, dict[str, object] | None]:
+    """Collection names sent with a new game, or the refusal to return.
+
+    None means the request names no choice (the default for new games applies)."""
+    if raw is None:
+        return None, None
+    items = cast(list[object], raw) if isinstance(raw, list) else None
+    if items is None or not all(isinstance(item, str) for item in items):
+        return None, {
+            "success": False,
+            "error": "The collections are not valid.",
+            "error_code": "invalid_collections",
+        }
+    known = database.get_collections()
+    names: list[str] = []
+    for item in cast(list[str], items):
+        name = database.registered_collection(item, known)
+        if not name:
+            return None, {
+                "success": False,
+                "error": f"The collection '{item}' does not exist.",
+                "error_code": "unknown_collection",
+                "collection": item,
+            }
+        names.append(name)
+    return names, None
+
+
+def _entered_identity_keys(raw: object) -> list[str] | None:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        return None
+    items = cast(list[object], raw)
+    if len(items) > _MAX_ENTERED_IDENTITIES:
+        return None
+    keys: list[str] = []
+    for item in items:
+        if not isinstance(item, str) or ":" not in item or len(item) > 300:
+            return None
+        keys.append(item)
+    return keys
+
+
+def _check_entered_identities(
+    entered: Sequence[str], submitted: set[str]
+) -> dict[str, object] | None:
+    """Each chosen identity must still be sent and its site still allowed."""
+    from core.source_choices import sites_off
+    from core.store_links import KNOWN_SITE_LABELS
+
+    off = sites_off()
+    wanted = {key.casefold() for key in submitted}
+    by_site: dict[str, str] = {}
+    for key in entered:
+        site, _, identity = key.casefold().partition(":")
+        if by_site.setdefault(site, identity) != identity:
+            return {
+                "success": False,
+                "error_code": "identity_conflict",
+                "error": f"Choose one {KNOWN_SITE_LABELS.get(site, site)} link for this game.",
+            }
+        if site in off:
+            label = KNOWN_SITE_LABELS.get(site, site)
+            return {
+                "success": False,
+                "error": f"{label} is turned off in Settings. Remove its link to add the game.",
+                "error_code": "site_off",
+                "site": site,
+            }
+        if key.casefold() not in wanted:
+            return {
+                "success": False,
+                "error": "A chosen link changed. Choose it again.",
+                "error_code": "stale_selection",
+            }
+    return None
+
+
+def _keep_cleared_fields(game_id: int, cleared: Mapping[str, str]) -> None:
+    """Keep the fields the user emptied on purpose empty after the add.
+
+    For a source field the hidden value becomes its baseline: the stored
+    empty value then differs from the source value, which the source rules
+    read as the user's choice (as when a filled field is cleared in Info).
+    Cleared tags count as edited tags. Rating follows its source and title
+    and version are not filled later, so they need nothing here.
+    """
+    from core.database import get_game, update_game
+    from core.thread_details import BASELINE_COLUMN
+
+    game = get_game(game_id)
+    if not game:
+        return
+    updates: dict[str, object] = {}
+    raw = game.get(BASELINE_COLUMN)
+    baseline: dict[str, object] = {}
+    if isinstance(raw, str) and raw.strip():
+        try:
+            decoded = cast(object, json.loads(raw))
+        except ValueError:
+            decoded = None
+        if isinstance(decoded, dict):
+            baseline = dict(cast(dict[str, object], decoded))
+    for field, hidden in cleared.items():
+        column = _CLEARABLE_FIELDS.get(field)
+        if column is None or str(game.get(column) or "").strip():
+            continue
+        if column == "tags":
+            updates["tags_user_edited"] = True
+        elif hidden.strip():
+            baseline[column] = hidden.strip()
+    if baseline:
+        updates[BASELINE_COLUMN] = json.dumps(baseline, ensure_ascii=False)
+    if updates:
+        _ = update_game(game_id, updates)
+
+
+def _add_request_key(raw: object) -> str | None:
+    """ "" for no ID, None for an ID that is not valid."""
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str) or len(raw) > 100 or not set(raw) <= _REQUEST_ID_CHARS:
+        return None
+    return raw
+
+
+class _AddRequests:
+    """Results of recent adds by request ID, so a repeated submit adds nothing.
+
+    Only successes are kept; a failed request can be sent again. The list is
+    in memory and holds the last 500 IDs.
+    """
+
+    _LIMIT: int = 500
+
+    def __init__(self) -> None:
+        self._lock: threading.Lock = threading.Lock()
+        self._done: dict[str, dict[str, object]] = {}
+        self._running: set[str] = set()
+
+    def begin(self, key: str) -> dict[str, object] | Literal["running"] | None:
+        from core.database import get_game
+
+        with self._lock:
+            if key in self._running:
+                return "running"
+            done = self._done.get(key)
+            game_id = done.get("id") if done else None
+            if done is not None and isinstance(game_id, int) and get_game(game_id):
+                return dict(done)
+            _ = self._done.pop(key, None)
+            self._running.add(key)
+            return None
+
+    def finish(self, key: str, result: Mapping[str, object]) -> None:
+        with self._lock:
+            self._running.discard(key)
+            if result.get("success") is True and isinstance(result.get("id"), int):
+                self._done[key] = dict(result)
+                while len(self._done) > self._LIMIT:
+                    del self._done[next(iter(self._done))]
+
+
+_ADD_REQUESTS = _AddRequests()
 
 
 if TYPE_CHECKING:
@@ -152,7 +540,14 @@ class LibraryMixin(ApiBase):
     def get_games(self) -> list[dict[str, object]]:
         from core.database import get_all_games
 
-        return self._build_game_records(get_all_games(), all_games=True)
+        try:
+            games = get_all_games()
+            with database.settings_snapshot(), game_lookup.catalog_read_batch():
+                return self._build_game_records(games, all_games=True)
+        finally:
+            # Without a window there is no renderer to report the first paint.
+            if self.window is None:
+                self._catalog_start_ready.set()
 
     def get_games_by_ids(self, game_ids: object = None) -> dict[str, object]:
         """The library records of some games, for a partial refresh (design D8).
@@ -176,7 +571,9 @@ class LibraryMixin(ApiBase):
                 "success": False,
                 "error": f"At most {GAMES_BY_IDS_MAX} games at once",
             }
-        games = self._build_game_records(get_games_by_ids(unique))
+        records = get_games_by_ids(unique)
+        with database.settings_snapshot(), game_lookup.catalog_read_batch():
+            games = self._build_game_records(records)
         found = {int(str(game["id"])) for game in games}
         return {
             "success": True,
@@ -187,6 +584,7 @@ class LibraryMixin(ApiBase):
     def report_first_library_load(self) -> dict[str, object]:
         """Record that the UI finished its first game list load."""
         self._first_library_loaded.set()
+        self._catalog_start_ready.set()
         return {"success": True}
 
     def _build_game_records(
@@ -197,17 +595,30 @@ class LibraryMixin(ApiBase):
         get_games and get_games_by_ids share it, so a partial refresh returns
         the same record as a full one.
         """
-        from core.database import get_game_source_states
+        from core.database import get_field_origins
         from core.cover_cards import resolve_cover_folders
         from core.dlsite_import import owned_game_ids
         from core.source_choices import sites_off
-        from core.sources.issues import source_issues_for_games
+        from core.sources.issues import source_issue_report
         from core.sources.resolve import stored_rating_site
 
-        source_states = get_game_source_states(
-            [int(str(game["id"])) for game in games if game.get("rating")]
+        from core.sources.field_state import blocked_cover, unavailable_origins
+        from core.sources.tracking import apply_to_record, tracking_for_games
+
+        field_origins = get_field_origins(
+            [
+                int(str(game["id"]))
+                for game in games
+                if game.get("rating") or game.get("cover_image_path")
+            ]
         )
-        lc_ids = [lewdcorner.extract_thread_id(game.get("lc_url")) for game in games]
+        blocked = unavailable_origins(field_origins)
+        lc_ids = [
+            ref.external_id
+            if (ref := thread_identity("lc", game.get("lc_url")))
+            else ""
+            for game in games
+        ]
         lc_tiers = game_lookup.lc_thread_tiers(
             [thread_id for thread_id in lc_ids if thread_id]
         )
@@ -217,22 +628,42 @@ class LibraryMixin(ApiBase):
         # The build picker offers DLsite for these games (design D4).
         dlsite_owned = owned_game_ids(games)
         off = sites_off()
-        library_thread_keys: set[tuple[str, str]] | None = None
-        if all_games:
-            keys: set[tuple[str, str]] = set()
-            for game in games:
-                if f95_ref := thread_identity("f95", game.get("f95_url")):
-                    keys.add(("f95", f95_ref.external_id))
-                if lc_ref := thread_identity("lc", game.get("lc_url")):
-                    keys.add(("lc", lc_ref.external_id))
-            library_thread_keys = keys
-        issues_by_game = source_issues_for_games(
-            games, off=off, library_thread_keys=library_thread_keys
+        report = source_issue_report(
+            games,
+            off=off,
+            all_games=all_games,
+            dlsite_owned_ids=dlsite_owned,
         )
+        issues_by_game = report.issues
+        filters = content_filter()
+        restricted: set[int] = (
+            set()
+            if filters.show_mature and filters.show_unclassified
+            else {
+                gid
+                for gid, content in vndb_cover_classes(games, field_origins).items()
+                if not filters.allows(content)
+            }
+        )
+        # Explicit version and status policies change what current wLib shows
+        # and acts on; the stored legacy columns keep the automatic values.
+        tracked = tracking_for_games(games, explicit_only=True)
         for game, lc_id in zip(games, lc_ids, strict=True):
             game_id = int(str(game["id"]))
-            game["rating_site"] = stored_rating_site(
-                game, source_states.get(game_id, {}), off
+            if (tracking := tracked.get(game_id)) is not None:
+                apply_to_record(game, tracking)
+            origins = field_origins.get(game_id, {})
+            if blocked_cover(game, origins, blocked):
+                game["cover_image_path"] = ""
+            elif game_id in restricted:
+                # A class this device hides: no remote or cached copy shows.
+                game["cover_image_path"] = ""
+                game["cover_restricted"] = True
+            rating = origins.get("rating")
+            game["rating_site"] = (
+                ""
+                if rating and (rating.site, rating.external_id) in blocked
+                else stored_rating_site(game, origins, off)
             )
             if tier := lc_tiers.get(lc_id):
                 game["lc_catalog_tier"] = tier
@@ -240,55 +671,214 @@ class LibraryMixin(ApiBase):
                 game["dlsite_owned"] = True
             if issues := issues_by_game.get(game_id):
                 game["source_issues"] = issues
+            if suggestions := report.suggestions.get(game_id):
+                game["source_suggestions"] = [item.as_payload() for item in suggestions]
             self._add_local_cover_url(game, folders)
             if game_id in pending:
                 game["metadata_pending"] = True
         return games
 
     def get_game_screenshots(self, game_id: int) -> dict[str, object]:
-        from core.database import get_game
-        from core.game_covers import LC_IMAGE_ADDRESS
-        from core.game_lookup import (
-            f95_thread_screenshots,
-            lc_thread_screenshots,
-            screenshot_urls,
-        )
+        """The gallery the game details show, with credits and content classes.
 
-        game = get_game(game_id)
-        if game is None:
-            return {"success": False, "error": "Game was not found"}
-        source_ids = {ref.site: ref.external_id for ref in sources_in_use(game)}
-        f95_id = source_ids.get("f95")
-        catalog = f95_thread_screenshots(f95_id) if f95_id else None
-        if not catalog and (lc_id := source_ids.get("lc")):
-            lc_catalog = lc_thread_screenshots(lc_id)
-            if lc_catalog or catalog is None:
-                catalog = lc_catalog
-        try:
-            stored = cast(object, json.loads(str(game.get("screenshots") or "[]")))
-        except ValueError:
-            stored = []
-        library = (
-            [item for item in cast(list[object], stored) if isinstance(item, str)]
-            if isinstance(stored, list)
-            else []
+        Personal links come first. The game's gallery choice picks and joins
+        the source galleries (a locked gallery shows its saved list). Site
+        permissions and this device's content switches apply before any
+        address is handed out: a hidden image is never requested. Store
+        images get a 127.0.0.1:8183/artwork/ address that checks every
+        request and redirect. Local data only.
+        """
+        with (
+            database.game_with_settings(game_id) as game,
+            game_lookup.catalog_read_batch(),
+        ):
+            if game is None:
+                return {"success": False, "error": "Game was not found"}
+            return self._get_game_screenshots_snapshot(game)
+
+    def _screenshot_addresses(
+        self, url: str, content: str, *, personal: bool
+    ) -> dict[str, str] | None:
+        """The thumb and full addresses the window loads for one gallery
+        image, or None when it cannot be shown (a LewdCorner URL the
+        extension does not fetch)."""
+        from core.game_covers import LC_IMAGE_ADDRESS
+        from core.game_lookup import screenshot_urls
+
+        if lewdcorner.hosts_url(url):
+            if not lewdcorner.fetchable_image_url(url):
+                return None
+            # The wLib window never loads LC URLs; the local address fetches
+            # the image through the browser extension (core/extension_server.py).
+            local = f"{LC_IMAGE_ADDRESS}{self.lc_image_keys.add(url)}"
+            return {"thumb": local, "full": local}
+        store = store_host_provider(url)
+        if store and not personal:
+            return {
+                "thumb": self.artwork_keys.address(thumb_url(url), store, content),
+                "full": self.artwork_keys.address(full_url(url), store, content),
+            }
+        return screenshot_urls(url)
+
+    def _gallery_preview(
+        self,
+        site: str,
+        images: Sequence[Mapping[str, object]],
+        known: Mapping[str, str],
+        filters: ContentFilter,
+        off: set[str],
+    ) -> list[dict[str, str]]:
+        """The first few images of one gallery source, for its row in
+        "Where screenshots come from". The same rules as the shown gallery
+        apply: turned-off sites and this device's content switches leave an
+        image out before any address is handed out. LewdCorner images are
+        never previewed: each one is a fetch through the browser extension."""
+        if site == "lc" or site in off:
+            return []
+        preview: list[dict[str, str]] = []
+        for image in images:
+            if len(preview) >= GALLERY_PREVIEW_LIMIT:
+                break
+            url = str(image.get("url") or "")
+            if not url or lewdcorner.hosts_url(url):
+                continue
+            provider = screenshot_provider_for_url(url) or store_host_provider(url)
+            if provider and provider in off:
+                continue
+            content = str(image.get("content") or "")
+            if not content and store_host_provider(url):
+                # As classify_urls: a store image the package does not know
+                # (a saved URL) is unclassified, never all-ages.
+                content = known.get(asset_key(url), CONTENT_UNCLASSIFIED)
+            if not filters.allows(content):
+                continue
+            addresses = self._screenshot_addresses(url, content, personal=False)
+            if addresses is not None:
+                preview.append({**addresses, "content": content})
+        return preview
+
+    def _get_game_screenshots_snapshot(
+        self, game: Mapping[str, object]
+    ) -> dict[str, object]:
+        from core.source_choices import sites_off
+
+        off = set(sites_off())
+        # Stored or locked provider URLs can survive a source switch.
+        # Honor the choice without removing the saved gallery.
+        stores = _store_gallery_ids(game)
+        refs = game_identities(game)
+        blocked = game_lookup.unavailable_metadata_sources(
+            [(ref.site, ref.external_id) for ref in refs]
         )
-        screenshots: list[dict[str, str]] = []
-        for url in catalog or library:
-            if lewdcorner.hosts_url(url):
-                if not lewdcorner.fetchable_image_url(url):
-                    continue  # The extension fetches only full LC attachments.
-                # The wLib window never loads LC URLs; the local address fetches
-                # the image through the browser extension (core/extension_server.py).
-                local = f"{LC_IMAGE_ADDRESS}{self.lc_image_keys.add(url)}"
-                screenshots.append({"thumb": local, "full": local})
-            else:
-                screenshots.append(screenshot_urls(url))
+        for ref in refs:
+            if (ref.site, ref.external_id) in blocked or not source_in_use(
+                game, ref, off=off
+            ):
+                if ref.site not in dict(stores):
+                    off.add(ref.site)
+        screenshots_locked = is_field_locked(game, "screenshots")
+        library = _stored_screenshots(game)
+        choice = normalize_gallery_choice(game.get(GALLERY_CHOICE_COLUMN))
+        available, in_catalog = _gallery_sources(game, stores=stores, stored=library)
+        known = {
+            asset_key(image["url"]): image["content"]
+            for image in merge_images(
+                (site, available.get(site, [])) for site in STORE_GALLERY_SOURCES
+            )
+        }
+        if screenshots_locked:
+            # The saved gallery, classed by what the package knows of it.
+            gallery = classify_urls(
+                build_gallery(DEFAULT_GALLERY_CHOICE, {"stored": available["stored"]}),
+                known,
+            )
+            picked = ["stored"] if gallery else []
+        else:
+            picked = chosen_sources(choice, available)
+            gallery = merge_images((site, available.get(site, [])) for site in picked)
+            gallery = classify_urls(gallery, known)
+        filters = content_filter()
+        user_urls = decode_user_screenshots(game.get("user_screenshots"))
+        images: list[GalleryImage] = [
+            {
+                "url": url,
+                "credits": [],
+                "provider": "",
+                "listing_id": "",
+                "role": "",
+                "content": "",
+                "personal": True,
+            }
+            for url in user_urls
+        ]
+        seen_urls = set(user_urls)
+        hidden = 0
+        for image in gallery:
+            if image["url"] in seen_urls:
+                continue
+            seen_urls.add(image["url"])
+            if not filters.allows(image["content"]):
+                hidden += 1
+                continue
+            images.append(image)
+        screenshots: list[dict[str, object]] = []
+        for image in images:
+            url = image["url"]
+            provider = screenshot_provider_for_url(url) or store_host_provider(url)
+            if provider and provider in off:
+                continue
+            entry: dict[str, object] = {
+                "source": image["credits"][0] if image["credits"] else "personal",
+                "credits": list(image["credits"]),
+                "content": image["content"],
+                "personal": image["personal"],
+            }
+            width, height = image.get("width"), image.get("height")
+            if width is not None and height is not None:
+                entry["width"], entry["height"] = width, height
+            addresses = self._screenshot_addresses(
+                url, image["content"], personal=image["personal"]
+            )
+            if addresses is None:
+                continue  # The extension fetches only full LC attachments.
+            entry.update(addresses)
+            screenshots.append(entry)
+        shown_sources = {
+            str(item["source"]) for item in screenshots if not item["personal"]
+        }
         return {
             "success": True,
             "screenshots": screenshots,
-            "source": "catalog" if catalog else "library",
-            "in_catalog": catalog is not None,
+            "source": "library"
+            if screenshots_locked or picked == ["stored"] or not picked
+            else "catalog",
+            "in_catalog": in_catalog
+            or any(available.get(site) for site in STORE_GALLERY_SOURCES),
+            "optional_gallery": _optional_gallery_state(stores),
+            "locked": screenshots_locked,
+            "gallery_choice": gallery_choice_payload(choice),
+            "gallery_choice_default": choice.is_default,
+            "gallery_sources": [
+                {
+                    "id": site,
+                    "display_name": _GALLERY_NAMES[site],
+                    "count": len(available.get(site, [])),
+                    "shown": site in shown_sources,
+                    "preview": self._gallery_preview(
+                        site, available.get(site, []), known, filters, off
+                    ),
+                }
+                for site in GALLERY_SOURCES
+                if site == "stored"
+                or (site == "f95" and str(game.get("f95_url") or "").strip())
+                or (site == "lc" and str(game.get("lc_url") or "").strip())
+                or site in dict(stores)
+            ],
+            # Store images this device's content switches keep out.
+            "hidden_count": hidden,
+            # Only hidden images: the strip shows a placeholder instead.
+            "restricted": hidden > 0
+            and not any(not item["personal"] for item in screenshots),
         }
 
     def _add_local_cover_url(
@@ -352,10 +942,6 @@ class LibraryMixin(ApiBase):
     def set_game_cover_file(
         self, game_id: object = None, path: object = ""
     ) -> dict[str, object]:
-        import sqlite3
-
-        from core.game_covers import set_cover
-
         coerced_id = self._coerce_db_id(game_id)
         if coerced_id is None or database.get_game(coerced_id) is None:
             return {
@@ -365,8 +951,17 @@ class LibraryMixin(ApiBase):
             }
         if not isinstance(path, str) or not path.strip():
             return {"success": False, "error": "Choose an image file."}
+        return self._save_game_cover(coerced_id, os.path.expanduser(path))
+
+    def _save_game_cover(
+        self, coerced_id: int, source: str | bytes
+    ) -> dict[str, object]:
+        import sqlite3
+
+        from core.game_covers import set_cover
+
         try:
-            _ = set_cover(coerced_id, os.path.expanduser(path))
+            _ = set_cover(coerced_id, source)
             self.cover_cards.sweep()
             self.cover_cards.wake()
             self._schedule_steam_sync()
@@ -377,6 +972,20 @@ class LibraryMixin(ApiBase):
         except (OSError, ValueError, sqlite3.Error) as exc:
             return {"success": False, "error": str(exc)}
 
+    def _pick_cover_path(self) -> str:
+        picker = (
+            self._browse_linux_dialog
+            if sys.platform.startswith("linux")
+            else self._browse_qt_dialog
+        )
+        return picker(
+            "file",
+            file_types=(
+                "Images (*.jpg;*.jpeg;*.png;*.webp;*.gif;*.avif)",
+                "All files (*.*)",
+            ),
+        )
+
     def choose_game_cover(self, game_id: object = None) -> dict[str, object]:
         coerced_id = self._coerce_db_id(game_id)
         if coerced_id is None or database.get_game(coerced_id) is None:
@@ -386,18 +995,7 @@ class LibraryMixin(ApiBase):
                 "error_code": "game_not_found",
             }
         try:
-            picker = (
-                self._browse_linux_dialog
-                if sys.platform.startswith("linux")
-                else self._browse_qt_dialog
-            )
-            selected = picker(
-                "file",
-                file_types=(
-                    "Images (*.jpg;*.jpeg;*.png;*.webp;*.gif;*.avif)",
-                    "All files (*.*)",
-                ),
-            )
+            selected = self._pick_cover_path()
             if not selected:
                 return {"success": True, "cancelled": True, "changed_game_ids": []}
             return self.set_game_cover_file(coerced_id, selected)
@@ -645,6 +1243,21 @@ class LibraryMixin(ApiBase):
             return {"success": False, "error": str(e) or "Could not scan folder"}
         return {"success": True, "games": games}
 
+    def classify_manual_link(
+        self, url: object = "", f95_url: object = "", lc_url: object = ""
+    ) -> dict[str, object]:
+        """Classify a hand-entered URL without saving or making network requests."""
+        result = classify_manual_link_url(
+            url,
+            f95_url=f95_url if isinstance(f95_url, str) else "",
+            lc_url=lc_url if isinstance(lc_url, str) else "",
+            resolve_ryuu=resolve_ryuugames_permalink,
+        )
+        kind = result.get("kind")
+        if kind in ("thread", "store_link", "unknown_host"):
+            return {"success": True, **result}
+        return {"success": False, **result}
+
     def lookup_lc_partner(self, url: object = "") -> dict[str, object]:
         """Look up an F95 or LewdCorner thread URL in the installed catalog.
 
@@ -660,8 +1273,13 @@ class LibraryMixin(ApiBase):
             lookup_lc_partner,
         )
 
-        partner = lookup_lc_partner(url)
+        from core.source_choices import sites_off
+
         own_lc = thread_identity("lc", url)
+        off = sites_off()
+        if ("lc" if own_lc else "f95") in off:
+            return {}
+        partner = {} if ("f95" if own_lc else "lc") in off else lookup_lc_partner(url)
         identities = {ref.site: ref.external_id for ref in game_identities(partner)}
         result: dict[str, object] = dict(partner)
         if own_lc:
@@ -715,8 +1333,152 @@ class LibraryMixin(ApiBase):
         thread_abandoned: bool | None = None,
         thread_states_seen_at: str = "",
         original_title: str = "",
+        ownership: object = "",
+        personal_bookmarks: object = None,
+        catalog_match: object = None,
+        cleared_fields: object = None,
+        request_id: object = None,
+        entered_identities: object = None,
+        dropped_cover_stage: object = None,
+        collections: object = None,
         *,
         fetch_metadata: bool = True,
+        match_links: Sequence[Mapping[str, str]] = (),
+    ) -> dict[str, object]:
+        """Add one game, or attach its thread to the library game it belongs to.
+
+        The Add game dialog also sends (docs/backend.md "Add game submit"):
+
+        - ``cleared_fields``: fields the user emptied on purpose, with the
+          value they hid. No catalog value fills them at add, and later source
+          reads keep them empty where the source rules allow it.
+        - ``request_id``: one ID per draft or pasted row. A repeated submit
+          with an ID that already added a game returns that result again and
+          adds nothing; one that is still running is refused.
+        - ``entered_identities``: ``site:id`` keys the user chose. Each must
+          be in the submission and its site must not be turned off now.
+        - ``collections``: the ticked collections, sent only when they differ
+          from the default. None keeps the default for a new game and changes
+          nothing on a game the add attaches to.
+        """
+        request_key = _add_request_key(request_id)
+        if request_key is None:
+            return {
+                "success": False,
+                "error": "The add request ID is not valid.",
+                "error_code": "invalid_request_id",
+            }
+        if request_key:
+            seen = _ADD_REQUESTS.begin(request_key)
+            if seen == "running":
+                return {
+                    "success": False,
+                    "error": "This game is already being added.",
+                    "error_code": "add_in_progress",
+                }
+            if seen is not None:
+                return {**seen, "repeated": True}
+        result: dict[str, object] = {}
+        try:
+            result = self._add_game_once(
+                title=title,
+                exe_path=exe_path,
+                f95_url=f95_url,
+                version=version,
+                cover_image=cover_image,
+                tags=tags,
+                rating=rating,
+                developer=developer,
+                engine=engine,
+                run_japanese_locale=run_japanese_locale,
+                run_wayland=run_wayland,
+                auto_inject_ce=auto_inject_ce,
+                custom_prefix=custom_prefix,
+                proton_version=proton_version,
+                launch_mode=launch_mode,
+                command_line_args=command_line_args,
+                links=links,
+                lc_url=lc_url,
+                lc_mode=lc_mode,
+                lc_dismissed=lc_dismissed,
+                thread_completed=thread_completed,
+                screenshots=screenshots,
+                thread_onhold=thread_onhold,
+                thread_abandoned=thread_abandoned,
+                thread_states_seen_at=thread_states_seen_at,
+                original_title=original_title,
+                ownership=ownership,
+                personal_bookmarks=personal_bookmarks,
+                catalog_match=catalog_match,
+                cleared_fields=cleared_fields,
+                entered_identities=entered_identities,
+                collections=collections,
+                fetch_metadata=fetch_metadata,
+                match_links=match_links,
+            )
+            created_id = result.get("id")
+            if (
+                dropped_cover_stage
+                and result.get("success")
+                and isinstance(created_id, int)
+            ):
+                from core import native_drop
+
+                if result.get("attached"):
+                    native_drop.staged_covers.discard(dropped_cover_stage)
+                    result["cover_error"] = (
+                        "The game already exists. Its cover was kept."
+                    )
+                else:
+                    warning = native_drop.save_draft_cover(
+                        dropped_cover_stage, created_id
+                    )
+                    if warning:
+                        result["cover_error"] = warning
+                    else:
+                        self.cover_cards.wake()
+            return result
+        finally:
+            if request_key:
+                _ADD_REQUESTS.finish(request_key, result)
+
+    def _add_game_once(
+        self,
+        title: object = "",
+        exe_path: object = None,
+        f95_url: str = "",
+        version: str = "",
+        cover_image: str = "",
+        tags: str = "",
+        rating: str = "",
+        developer: str = "",
+        engine: str = "",
+        run_japanese_locale: bool = False,
+        run_wayland: bool = False,
+        auto_inject_ce: bool = False,
+        custom_prefix: str = "",
+        proton_version: str = "",
+        launch_mode: str = "auto",
+        command_line_args: str = "",
+        links: object = None,
+        lc_url: str = "",
+        lc_mode: str = "",
+        lc_dismissed: str = "",
+        thread_completed: bool | None = None,
+        screenshots: object = None,
+        thread_onhold: bool | None = None,
+        thread_abandoned: bool | None = None,
+        thread_states_seen_at: str = "",
+        original_title: str = "",
+        ownership: object = "",
+        personal_bookmarks: object = None,
+        catalog_match: object = None,
+        *,
+        cleared_fields: object = None,
+        entered_identities: object = None,
+        collections: object = None,
+        fetch_metadata: bool = True,
+        match_links: Sequence[Mapping[str, str]] = (),
     ) -> dict[str, object]:
         import sqlite3
 
@@ -741,14 +1503,60 @@ class LibraryMixin(ApiBase):
 
         try:
             normalized_lc = lewdcorner.validated_thread_url(lc_url)
+        except ValueError as exc:
+            return {
+                "success": False,
+                "error": str(exc),
+                "error_code": "invalid_lc_url",
+            }
+        try:
             lc_mode = lewdcorner.normalize_mode(lc_mode)
+        except ValueError as exc:
+            return {
+                "success": False,
+                "error": str(exc),
+                "error_code": "invalid_lc_mode",
+            }
+        validated_bookmarks: list[PersonalBookmark] | None = None
+        if personal_bookmarks is not None:
+            try:
+                validated_bookmarks = validate_personal_bookmarks(personal_bookmarks)
+            except PersonalBookmarkError as exc:
+                return {"success": False, "error": str(exc), "error_code": exc.code}
+
+        cleared = _cleared_add_fields(cleared_fields)
+        if cleared is None:
+            return {
+                "success": False,
+                "error": "The cleared fields are not valid.",
+                "error_code": "invalid_cleared_fields",
+            }
+        entered = _entered_identity_keys(entered_identities)
+        if entered is None:
+            return {
+                "success": False,
+                "error": "The chosen links are not valid.",
+                "error_code": "invalid_entered_identities",
+            }
+        chosen_collections, problem = _checked_collections(collections)
+        if problem:
+            return problem
+
+        try:
             entered_threads, manual_links = _manual_site_links(
                 links, f95_url, normalized_lc
             )
             normalized_lc = entered_threads.get("lc_url", normalized_lc)
             f95_url = entered_threads.get("f95_url", f95_url)
         except _SiteLinkError as exc:
-            return {"success": False, "error": str(exc), "error_code": exc.code}
+            err_resp: dict[str, object] = {
+                "success": False,
+                "error": str(exc),
+                "error_code": exc.code,
+            }
+            if exc.bookmark_candidate is not None:
+                err_resp["bookmark_candidate"] = exc.bookmark_candidate
+            return err_resp
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
         # Text that is not an F95 thread would be stored as the game's thread URL.
@@ -758,13 +1566,34 @@ class LibraryMixin(ApiBase):
                 "error": "The URL is not an F95Zone thread",
                 "error_code": "invalid_f95_url",
             }
+        submitted = {
+            f"{link['source']}:{link['id']}"
+            for link in [*_existing_site_links(links), *manual_links]
+        }
+        for site, url in (("f95", f95_url), ("lc", normalized_lc)):
+            if ref := thread_identity(site, url):
+                submitted.add(ref.key)
+        if entered and (problem := _check_entered_identities(entered, submitted)):
+            return problem
+        if catalog_match is not None:
+            # Directly entered links remain valid without an index. Only a
+            # selection from a match preview needs to survive a fresh lookup.
+            from core.match_selection import validate_add_match
+
+            if problem := validate_add_match(
+                self.discover_index, self._catalog_enabled(), catalog_match, submitted
+            ):
+                return problem
         lc_id = lewdcorner.extract_thread_id(normalized_lc)
-        if normalized_lc and find_game_by_lc_url(normalized_lc):
-            return self._integrity_error_response(
+        if normalized_lc and (existing_lc := find_game_by_lc_url(normalized_lc)):
+            resp = self._integrity_error_response(
                 sqlite3.IntegrityError(
                     f"LewdCorner thread already in the library: {normalized_lc}"
                 )
             )
+            resp["existing_game_id"] = existing_lc["id"]
+            resp["existing_title"] = str(existing_lc.get("title") or "")
+            return resp
         partner_id = f95_for_lc(lc_id) if lc_id else None
         partner_url = f"https://f95zone.to/threads/{partner_id}/" if partner_id else ""
         partner_game = find_game_by_f95_url(partner_url) if partner_url else None
@@ -778,11 +1607,14 @@ class LibraryMixin(ApiBase):
             if candidate and not has_identity(candidate, "lc"):
                 attach_lc_id = candidate_id
             elif candidate:
-                return self._integrity_error_response(
+                resp = self._integrity_error_response(
                     sqlite3.IntegrityError(
                         f"LewdCorner partner is already in the library: {normalized_lc}"
                     )
                 )
+                resp["existing_game_id"] = candidate["id"]
+                resp["existing_title"] = str(candidate.get("title") or "")
+                return resp
 
         lc_entry = (
             lc_thread_entries([lc_id]).get(lc_id, {}) if attach_lc_id is None else {}
@@ -805,14 +1637,25 @@ class LibraryMixin(ApiBase):
         )
         thread_onhold, thread_abandoned, states_at = caller_states or (None, None, None)
         if entry:
-            if isinstance(title, str) and not title.strip():
+            # A field the user cleared on purpose stays empty.
+            if "title" not in cleared and isinstance(title, str) and not title.strip():
                 title = str(entry.get("title") or "")
-            version = version or str(entry.get("version") or "")
-            cover_image = cover_image or str(entry.get("coverImage") or "")
-            tags = tags or str(entry.get("tags") or "")
-            rating = rating or str(entry.get("rating") or "")
-            developer = developer or str(entry.get("developer") or "")
-            engine = engine or str(entry.get("engine") or "")
+            # A remote release is a wishlist reference, never evidence of
+            # the version installed at an executable path.
+            if "version" not in cleared and not (
+                isinstance(exe_path, str) and exe_path.strip()
+            ):
+                version = version or str(entry.get("version") or "")
+            if "coverImage" not in cleared:
+                cover_image = cover_image or str(entry.get("coverImage") or "")
+            if "tags" not in cleared:
+                tags = tags or str(entry.get("tags") or "")
+            if "rating" not in cleared:
+                rating = rating or str(entry.get("rating") or "")
+            if "developer" not in cleared:
+                developer = developer or str(entry.get("developer") or "")
+            if "engine" not in cleared:
+                engine = engine or str(entry.get("engine") or "")
             if thread_completed is None and entry.get("thread_completed") is not None:
                 thread_completed = bool(entry["thread_completed"])
             if (
@@ -839,6 +1682,18 @@ class LibraryMixin(ApiBase):
                 "error_code": "invalid_exe_path",
             }
 
+        parsed_ownership = ""
+        if ownership is not None and (
+            not isinstance(ownership, str) or ownership.strip() != ""
+        ):
+            parsed_ownership = database.parse_ownership(ownership)
+            if not parsed_ownership:
+                return {
+                    "success": False,
+                    "error": "Ownership must be owned, wishlist, or unknown",
+                    "error_code": "invalid_ownership",
+                }
+
         add_game_fn = cast(
             Callable[..., int | None],
             add_game,
@@ -846,8 +1701,6 @@ class LibraryMixin(ApiBase):
 
         normalized_launch_mode = normalize_launch_mode(launch_mode)
         incoming_links = _existing_site_links(links)
-        if not incoming_links and entry:
-            incoming_links = coerce_store_links(entry.get("links"))
         manual_keys = {(link["source"], link["id"]) for link in manual_links}
         incoming_links = [
             link
@@ -855,8 +1708,10 @@ class LibraryMixin(ApiBase):
             if (link["source"], link["id"]) not in manual_keys
         ]
         # An LC add is its catalog F95 partner's game, as resolve_page() reads it.
+        # `match_links` (Python callers only): catalog partners of the add,
+        # used to find the same game in the library but never saved.
         linked_ids = find_games_by_links(
-            [*incoming_links, *manual_links],
+            [*incoming_links, *manual_links, *coerce_store_links(list(match_links))],
             f95_url=normalized_url or partner_url,
             lc_url=normalized_lc,
         )
@@ -872,19 +1727,27 @@ class LibraryMixin(ApiBase):
                     attach_id = linked_ids[0]
                     # Adding with an executable installs a wishlisted match
                     # instead of dropping the path the user just chose.
-                    if (
-                        exe_path.strip()
-                        and not str(linked_game.get("exe_path") or "").strip()
-                    ):
+                    if exe_path.strip() and not database.is_game_installed(linked_game):
                         attach_fields["exe_path"] = exe_path
                         if version.strip():
                             attach_fields["version"] = version
+                        if parsed_ownership:
+                            attach_fields["ownership"] = parsed_ownership
+                        elif database.is_game_wishlisted(linked_game):
+                            attach_fields["ownership"] = database.OWNERSHIP_OWNED
             if attach_id is None:
-                return {
+                dup_game = existing_thread or (
+                    get_game(linked_ids[0]) if linked_ids else None
+                )
+                dup_resp: dict[str, object] = {
                     "success": False,
                     "error": "A game with this URL is already in your library",
                     "error_code": "duplicate_url",
                 }
+                if dup_game is not None:
+                    dup_resp["existing_game_id"] = dup_game["id"]
+                    dup_resp["existing_title"] = str(dup_game.get("title") or "")
+                return dup_resp
 
         try:
             if attach_lc_id is not None:
@@ -896,6 +1759,8 @@ class LibraryMixin(ApiBase):
                     partner_url,
                     exe_path=exe_path,
                     version=version,
+                    ownership=parsed_ownership,
+                    personal_bookmarks=validated_bookmarks or (),
                 ):
                     return self._integrity_error_response(
                         sqlite3.IntegrityError(
@@ -908,6 +1773,8 @@ class LibraryMixin(ApiBase):
                         "user",
                         [*database.get_game_links(attach_lc_id), *manual_links],
                     )
+                if chosen_collections:
+                    database.add_chosen_collections(attach_lc_id, chosen_collections)
                 self.source_resolver.enqueue([attach_lc_id])
                 self._refresh_synced_library()
                 return {
@@ -935,6 +1802,14 @@ class LibraryMixin(ApiBase):
                                 )
                             )
                         attach_fields["lc_url"] = normalized_lc
+                    if validated_bookmarks:
+                        existing_bm = decode_personal_bookmarks(
+                            linked.get("personal_bookmarks")
+                        )
+                        attach_fields["personal_bookmarks"] = [
+                            *existing_bm,
+                            *validated_bookmarks,
+                        ]
                     if manual_links:
                         _ = update_game(
                             attach_id,
@@ -946,6 +1821,8 @@ class LibraryMixin(ApiBase):
                         )
                     else:
                         _ = update_game(attach_id, attach_fields)
+                if chosen_collections:
+                    database.add_chosen_collections(attach_id, chosen_collections)
                 game_id = attach_id
             else:
                 game_id = add_game_fn(
@@ -975,6 +1852,13 @@ class LibraryMixin(ApiBase):
                     if normalized_lc
                     else [],
                     original_title=str(original_title or "").strip(),
+                    ownership=parsed_ownership,
+                    collections=chosen_collections,
+                    **(
+                        {"personal_bookmarks": validated_bookmarks}
+                        if validated_bookmarks is not None
+                        else {}
+                    ),
                     **({"user_links": manual_links} if manual_links else {}),
                 )
             if game_id is not None and attach_id is None and normalized_lc:
@@ -992,6 +1876,8 @@ class LibraryMixin(ApiBase):
                     details[database.THREAD_STATES_AT_COLUMN] = states_at
                 if details:
                     _ = update_game(game_id, details)
+            if game_id is not None and attach_id is None and cleared:
+                _keep_cleared_fields(game_id, cleared)
             if game_id is not None and incoming_links:
                 replace_game_links(
                     game_id,
@@ -1000,14 +1886,22 @@ class LibraryMixin(ApiBase):
                 )
         except sqlite3.IntegrityError as exc:
             return self._integrity_error_response(exc)
+        except PersonalBookmarkError as exc:
+            return {"success": False, "error": str(exc), "error_code": exc.code}
         except (sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
             return {"success": False, "error": str(exc) or "Could not add game"}
+
+        from core.source_choices import automatic_site_allowed
 
         self.cover_cache.wake()
         self._schedule_steam_sync()
         # Discover adds from catalog data only and sends no F95 request.
+        # Under Local only or when F95 is off, skip background F95 backfill.
         metadata_pending = (
-            fetch_metadata and bool(normalized_url) and game_id is not None
+            fetch_metadata
+            and bool(normalized_url)
+            and game_id is not None
+            and automatic_site_allowed("f95")
         )
         if metadata_pending:
             assert game_id is not None
@@ -1211,7 +2105,10 @@ class LibraryMixin(ApiBase):
         return ids
 
     def plan_game_uninstall(
-        self, game_ids: object = None, root_overrides: object = None
+        self,
+        game_ids: object = None,
+        root_overrides: object = None,
+        target_id: object = None,
     ) -> dict[str, object]:
         """Each game's root, guard result, saves folder and blocked reason."""
         from core.game_files import coerce_overrides, plan_uninstall
@@ -1219,9 +2116,15 @@ class LibraryMixin(ApiBase):
         ids = self._coerce_id_list(game_ids)
         if ids is None:
             return {"success": False, "error": "Choose the games to uninstall."}
+        target = self._coerce_db_id(target_id)
+        if target_id is not None and (not target or len(ids) != 1):
+            return {"success": False, "error": "Choose one game version."}
         try:
             games = plan_uninstall(
-                ids, coerce_overrides(root_overrides), self._game_file_hooks()
+                ids,
+                coerce_overrides(root_overrides),
+                self._game_file_hooks(),
+                target_id=target,
             )
         except Exception as exc:
             return {
@@ -1247,8 +2150,13 @@ class LibraryMixin(ApiBase):
             self._uninstalling.discard(game_id)
 
     def _backup_saves_before_uninstall(self, game_id: int) -> str | None:
-        from core.database import get_save_backup_keep
-        from core.game_saves import GameSavesError, NothingToBackUpError, backup_saves
+        from core.database import get_game, get_save_backup_keep
+        from core.game_saves import (
+            BackupReason,
+            GameSavesError,
+            NothingToBackUpError,
+            backup_saves,
+        )
 
         effective = self._effective_saves_folder(game_id)
         if not effective:
@@ -1260,6 +2168,10 @@ class LibraryMixin(ApiBase):
                     self._save_backups_root(),
                     game_id,
                     get_save_backup_keep(),
+                    reason=BackupReason(
+                        "uninstall",
+                        str((get_game(game_id) or {}).get("version") or "").strip(),
+                    ),
                 )
         except NothingToBackUpError:
             return None
@@ -1268,10 +2180,15 @@ class LibraryMixin(ApiBase):
         return None
 
     def _backup_save_files_before_uninstall(
-        self, game_id: int, folder: str, files: Sequence[str]
+        self, game_id: int, folder: str, files: Sequence[str] | None = None
     ) -> str | None:
         from core.database import get_save_backup_keep
-        from core.game_saves import GameSavesError, NothingToBackUpError, backup_saves
+        from core.game_saves import (
+            BackupReason,
+            GameSavesError,
+            NothingToBackUpError,
+            backup_saves,
+        )
 
         try:
             with self._save_operation(game_id):
@@ -1281,6 +2198,8 @@ class LibraryMixin(ApiBase):
                     game_id,
                     get_save_backup_keep(),
                     files=files,
+                    # The folder can be the default or a kept version: no version.
+                    reason=BackupReason("uninstall"),
                 )
         except NothingToBackUpError:
             return None
@@ -1308,8 +2227,15 @@ class LibraryMixin(ApiBase):
         opts: Mapping[str, object] = (
             cast(Mapping[str, object], options) if isinstance(options, Mapping) else {}
         )
+        target = self._coerce_db_id(opts.get("target_id"))
+        if opts.get("target_id") is not None and (
+            not target or len(ids) != 1 or opts.get("remove_from_library")
+        ):
+            return {"success": False, "error": "Choose one game version."}
         base = self._game_file_hooks()
         hooks = UninstallHooks(
+            version_saves=base.version_saves,
+            backup_version=self._backup_save_files_before_uninstall,
             running=base.running,
             busy=base.busy,
             saves_folder=base.saves_folder,
@@ -1322,6 +2248,7 @@ class LibraryMixin(ApiBase):
         results = run_uninstall(
             ids,
             coerce_overrides(opts.get("root_overrides")),
+            target_id=target,
             backup=bool(opts.get("backup_saves")),
             remove_from_library=bool(opts.get("remove_from_library")),
             hooks=hooks,
@@ -1338,7 +2265,11 @@ class LibraryMixin(ApiBase):
                         notify_storage_game_changed(
                             self,
                             res_gid,
-                            "remove" if removed_from_lib else "uninstall",
+                            "update"
+                            if target
+                            else "remove"
+                            if removed_from_lib
+                            else "uninstall",
                         )
                     except Exception as exc:
                         print(
@@ -1445,6 +2376,49 @@ class LibraryMixin(ApiBase):
         updated_fields: dict[str, object] = dict(
             cast(Mapping[str, object], fields or {})
         )
+        if {
+            database.FIELD_CHOICES_COLUMN,
+            database.PERSONAL_FIELDS_COLUMN,
+            TAG_POLICY_COLUMN,
+        } & updated_fields.keys():
+            return {
+                "success": False,
+                "error_code": "invalid_fields",
+                "error": "Use Follow, Copy or Reset to change field preferences.",
+            }
+        if "field_undo_token" in updated_fields:
+            token = updated_fields["field_undo_token"]
+            with self._field_order_undo_lock:
+                undo = (
+                    self._game_field_undo.get(token) if isinstance(token, str) else None
+                )
+                if (
+                    undo is None
+                    or undo[0].game_id != coerced_id
+                    or len(updated_fields) != 1
+                ):
+                    return {
+                        "success": False,
+                        "error_code": "undo_expired",
+                        "error": "This field change cannot be undone.",
+                    }
+                _ = self._game_field_undo.pop(str(token))
+            try:
+                if not database.undo_field_change(*undo):
+                    return {
+                        "success": False,
+                        "error_code": "changed_since",
+                        "error": "The field changed again. Your newer value was kept.",
+                    }
+            except sqlite3.Error as exc:
+                return {
+                    "success": False,
+                    "error": str(exc) or "Could not restore the field",
+                }
+            self.cover_cache.wake()
+            self._schedule_steam_sync()
+            return {"success": True, "changed_game_ids": [coerced_id]}
+
         # Only the installer records install activity.
         _ = updated_fields.pop("last_installed_at", None)
         # Only Allow (`allow_launch_commands`) and a saved command end a review.
@@ -1464,12 +2438,6 @@ class LibraryMixin(ApiBase):
                 }
             updated_fields["title"] = title.strip()
 
-        def update_game_fn(
-            game_id: int, fields: dict[str, object]
-        ) -> dict[str, object]:
-            # This bridge call is the Game Detail form: the one writer of commands.
-            return update_game(game_id, fields, allow_launch_commands=True)
-
         try:
             stored = get_game(coerced_id)
         except (sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
@@ -1481,6 +2449,8 @@ class LibraryMixin(ApiBase):
                 "error_code": "game_not_found",
             }
 
+        # A user's tag edit is recorded apart from the source lists.
+        updated_fields.update(user_tag_edit_fields(stored, updated_fields))
         if "f95_url" in updated_fields:
             updated_fields["f95_url"] = normalize_thread_url(
                 str(updated_fields["f95_url"] or "")
@@ -1489,6 +2459,19 @@ class LibraryMixin(ApiBase):
             updated_fields["launch_mode"] = normalize_launch_mode(
                 updated_fields["launch_mode"]
             )
+        if "ownership" in updated_fields:
+            raw_ownership = updated_fields["ownership"]
+            if raw_ownership is None:
+                _ = updated_fields.pop("ownership", None)
+            else:
+                parsed_update_ownership = database.parse_ownership(raw_ownership)
+                if not parsed_update_ownership:
+                    return {
+                        "success": False,
+                        "error": "Ownership must be owned, wishlist, or unknown",
+                        "error_code": "invalid_ownership",
+                    }
+                updated_fields["ownership"] = parsed_update_ownership
         if "display_server" in updated_fields:
             updated_fields["display_server"] = display_server.normalize_game_value(
                 updated_fields["display_server"]
@@ -1515,13 +2498,30 @@ class LibraryMixin(ApiBase):
             "lc_mode",
             "primary_source",
             "ignored_sources",
+            database.SOURCE_LISTINGS_COLUMN,
         }
         from core.thread_details import BASELINE_COLUMN
 
+        before_locked = effective_locked_fields(stored)
         triggers_source_resolve = BASELINE_COLUMN not in updated_fields and (
             has_links_update
             or any(key in updated_fields for key in source_trigger_keys)
         )
+
+        snapshot_screens = None
+        if (
+            "screenshots" not in before_locked
+            and (
+                METADATA_LOCKED_COLUMN in updated_fields
+                or LOCKED_FIELDS_COLUMN in updated_fields
+            )
+            and is_field_locked({**stored, **updated_fields}, "screenshots")
+            and self._catalog_enabled()
+        ):
+            # Catalog images take precedence over the last thread-page copy.
+            snapshot_screens = _catalog_gallery(
+                {**stored, "links": database.get_game_links(coerced_id)}
+            )
 
         try:
             if has_links_update:
@@ -1535,17 +2535,32 @@ class LibraryMixin(ApiBase):
                     *_existing_site_links(cast(list[object], raw_links)),
                     *manual_links,
                 ]
-                applied_fields = update_game(
-                    coerced_id,
-                    updated_fields,
-                    user_links=links_to_save,
-                    allow_launch_commands=True,
-                )
             else:
-                applied_fields = (
-                    update_game_fn(coerced_id, updated_fields) if updated_fields else {}
-                )
+                links_to_save = None
+            # Source Undo carries the resolver baseline. Keep subsequent locks
+            # intact, but allow ordinary edits to protected fields.
+            applied_fields = update_game(
+                coerced_id,
+                updated_fields,
+                user_links=links_to_save,
+                allow_launch_commands=True,
+                respect_locks=BASELINE_COLUMN in updated_fields,
+                snapshot_screenshots=snapshot_screens,
+            )
         except _SiteLinkError as exc:
+            err_resp: dict[str, object] = {
+                "success": False,
+                "error": str(exc),
+                "error_code": exc.code,
+            }
+            if exc.bookmark_candidate is not None:
+                err_resp["bookmark_candidate"] = exc.bookmark_candidate
+            return err_resp
+        except PersonalBookmarkError as exc:
+            return {"success": False, "error": str(exc), "error_code": exc.code}
+        except ManualDetailError as exc:
+            return {"success": False, "error": str(exc), "error_code": exc.code}
+        except MetadataLockError as exc:
             return {"success": False, "error": str(exc), "error_code": exc.code}
         except SeriesError as exc:
             return {"success": False, "error": str(exc), "error_code": "invalid_series"}
@@ -1559,6 +2574,14 @@ class LibraryMixin(ApiBase):
             return self._integrity_error_response(exc)
         except (sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
             return {"success": False, "error": str(exc) or "Could not update game"}
+
+        if BASELINE_COLUMN not in updated_fields and (
+            METADATA_LOCKED_COLUMN in applied_fields
+            or LOCKED_FIELDS_COLUMN in applied_fields
+        ):
+            after_locked = effective_locked_fields({**stored, **applied_fields})
+            if before_locked - after_locked:
+                triggers_source_resolve = True
 
         if triggers_source_resolve:
             self.source_resolver.enqueue([coerced_id])
@@ -1689,9 +2712,16 @@ class LibraryMixin(ApiBase):
 
         return {"success": True, "modified_at": modified_at}
 
-    def lookup_thread_details(self, url: str) -> dict[str, object]:
+    def lookup_thread_details(
+        self, url: str, allow_network_once: object = False
+    ) -> dict[str, object]:
         """Read thread metadata for a new archive install through the paced scraper."""
         from core.f95zone import extract_thread_id, split_thread_title
+        from core.network_policy import (
+            explicit_network_scope,
+            require_explicit_network_action,
+            request_allowed,
+        )
 
         normalized = normalize_thread_url(url)
         if not extract_thread_id(normalized):
@@ -1699,8 +2729,23 @@ class LibraryMixin(ApiBase):
                 "success": False,
                 "error": "A valid F95Zone thread URL is required.",
             }
+        if blocked := require_explicit_network_action(
+            action="F95Zone thread lookup",
+            site="f95",
+            allow_network_once=allow_network_once,
+        ):
+            return blocked
         try:
-            metadata = self.scraper.get_thread_metadata(normalized)
+            if allow_network_once is True:
+                with explicit_network_scope(sites=("f95",)):
+                    metadata = self.scraper.get_thread_metadata(normalized)
+            else:
+                metadata = self.scraper.get_thread_metadata(normalized)
+            allowed, code, message = request_allowed(
+                site="f95", allow_once=allow_network_once is True
+            )
+            if not allowed:
+                return {"success": False, "error": message, "error_code": code}
             if not metadata.get("success"):
                 return {
                     "success": False,
@@ -1733,4 +2778,51 @@ class LibraryMixin(ApiBase):
             return {
                 "success": False,
                 "error": str(exc) or "Could not load thread details.",
+            }
+
+    def get_ownership_review(self) -> dict[str, object]:
+        """Return remaining pre-upgrade pathless candidates for the one-time review."""
+        try:
+            result = database.get_ownership_review_candidates()
+            return {"success": True, **result}
+        except Exception as exc:
+            return {
+                "success": False,
+                "dismissed": True,
+                "candidates": [],
+                "error": str(exc) or "Could not load ownership review.",
+            }
+
+    def apply_ownership_review(self, game_ids: object = None) -> dict[str, object]:
+        """Mark only checked legacy review candidates as Owned and close the review."""
+        ids = [] if game_ids is None else self._coerce_id_list(game_ids)
+        if ids is None:
+            return {
+                "success": False,
+                "error": "Game IDs must be a list of numbers.",
+                "error_code": "invalid_game_ids",
+            }
+        try:
+            result = database.apply_ownership_review(ids)
+            updated_ids = result["updated_ids"]
+            return {
+                "success": True,
+                "updated": result["updated"],
+                "changed_game_ids": updated_ids,
+            }
+        except Exception as exc:
+            return {
+                "success": False,
+                "error": str(exc) or "Could not apply ownership review.",
+            }
+
+    def dismiss_ownership_review(self) -> dict[str, object]:
+        """Close the one-time legacy ownership review on this device without changing games."""
+        try:
+            database.dismiss_ownership_review()
+            return {"success": True}
+        except Exception as exc:
+            return {
+                "success": False,
+                "error": str(exc) or "Could not dismiss ownership review.",
             }

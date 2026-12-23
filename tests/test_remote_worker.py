@@ -11,6 +11,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from api_patching import use_remote_hooks
 
 import core.archive_install as ai
 import core.database as database
@@ -199,6 +200,68 @@ def test_remote_update_replaces_the_folder_and_removes_the_old_one(
     assert (database.get_game(first["game_id"]) or {})["version"] == "2.0"
     # Polling reports the stages it sees; short ones can pass unseen.
     assert stages and stages[-1] == "cleaning up"
+
+
+def test_a_kept_or_added_version_matches_a_local_install(tmp_path, lib, inbox, worker):
+    """The old-version choice and "another version", and the limit on kept ones."""
+    local_lib = tmp_path / "local-lib"
+    local_lib.mkdir()
+    database.update_setting("previous_versions_keep", "1")
+
+    def run(install, archives, library):
+        def step(version, **options):
+            return install(
+                _zip(archives / f"g-{version}.zip", {"Game/Game.exe": version}),
+                library_folder=str(library),
+                pattern="{title}/{version}",
+                title="Game",
+                version=version,
+                **options,
+            )
+
+        game_id = step("1.0")["game_id"]
+        results = [
+            step("2.0", game_id=game_id, old_version="keep"),
+            step("2.5", game_id=game_id, mode="version", version_name="Beta"),
+            step("3.0", game_id=game_id, old_version="keep"),
+        ]
+        root = str(library)
+        targets = [
+            {
+                key: str(target[key]).replace(root, "LIB")
+                for key in ("label", "version", "version_kind", "exe_path")
+            }
+            for target in database.list_game_launch_targets(game_id)
+        ]
+        events = [
+            (e["version"], e["kind"]) for e in database.get_version_events(game_id)
+        ]
+        answers = [
+            (
+                result["exe_path"].replace(root, "LIB"),
+                result["removed_old"],
+                len(result["pruned_versions"]),
+                bool(result["kept_version_target"]),
+                bool(result["installed_target"]),
+            )
+            for result in results
+        ]
+        return answers, targets, events, str(_row(game_id)["exe_path"])[len(root) :]
+
+    archives = tmp_path / "archives"
+    archives.mkdir()
+
+    def remote(archive, **options):
+        return install_archive_remote(
+            _client(worker), archive, sleep=_no_sleep, **options
+        )
+
+    here = run(ai.install_archive, archives, local_lib)
+    there = run(remote, inbox, lib)
+    assert there == here
+    kinds = [(t["version"], t["version_kind"]) for t in there[1]]
+    assert sorted(kinds) == [("2.0", "kept"), ("2.5", "installed")]
+    assert not (lib / "Game" / "1.0").exists()  # beyond the limit of one
 
 
 def test_cancel_during_extraction_leaves_nothing(
@@ -855,7 +918,7 @@ def test_old_versions_are_deleted_on_the_worker(lib, worker_process, monkeypatch
         offered.append((trash, taken))
         return taken
 
-    monkeypatch.setattr(ai, "remote_trash_delete", offer)
+    use_remote_hooks(monkeypatch, delete_trash=offer)
 
     old = lib / "Game-1.0"
     (old / "data").mkdir(parents=True)
@@ -904,9 +967,7 @@ def test_trash_is_deleted_here_when_the_worker_is_away(lib, monkeypatch):
             remote_settings.SETTING_TOKEN: TOKEN,
         }
     )
-    monkeypatch.setattr(
-        ai, "remote_trash_delete", remote_installs.delete_trash_on_worker
-    )
+    use_remote_hooks(monkeypatch)
     old = lib / "Game-1.0"
     old.mkdir()
     assert ai.defer_remove_tree(str(old), str(lib))

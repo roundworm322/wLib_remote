@@ -2,12 +2,22 @@
 <script setup lang="ts">
 import { useSettingsRowVisibility } from "../utils/settingsVisibility";
 import { confirmAction } from "../utils/confirm";
-import { computed, onMounted, onUnmounted, ref } from 'vue';
-import { api, onWebviewReady } from '../services/api';
+import { computed, onUnmounted, ref } from 'vue';
+import { api } from '../services/api';
 import type { CatalogStatusResponse } from '../services/api';
-import { catalogSourceLines, catalogSummary, formatCatalogTime } from '../utils/catalog';
+import {
+  catalogOptionalBytes,
+  catalogOptionalSummary,
+  catalogSourceLines,
+  catalogSummary,
+  formatCatalogTime,
+} from '../utils/catalog';
+import { formatSize } from '../utils/torrentDownloads';
+import { catalogGroupSummary } from '../utils/settingsSummary';
 import { notifyError } from '../utils/toast';
 import { useSaveStatus } from '../composables/useSaveStatus';
+import { useSettingsGroupLoad } from '../composables/useSettingsGroupLoad';
+import { repeatChange } from '../utils/saveError';
 import SettingRow from './settings/SettingRow.vue';
 import SettingsGroup from './settings/SettingsGroup.vue';
 
@@ -18,7 +28,15 @@ const saving = ref(false);
 const saveStatus = useSaveStatus();
 const enabled = computed(() => status.value?.enabled !== false);
 const summary = computed(() => catalogSummary(status.value));
+const groupSummary = computed(() => catalogGroupSummary(status.value));
 const sources = computed(() => catalogSourceLines(status.value));
+const optionalSaving = ref(false);
+const optionalSave = useSaveStatus();
+const optionalOn = computed(() => status.value?.optional?.enabled === true);
+const optionalSummary = computed(() => catalogOptionalSummary(status.value));
+const optionalBytes = computed(() => catalogOptionalBytes(status.value));
+const optionalError = computed(() => (optionalOn.value ? status.value?.optional?.last_error ?? "" : ""));
+const removingOptional = ref(false);
 let timer: ReturnType<typeof setTimeout> | undefined;
 let disposed = false;
 
@@ -35,10 +53,10 @@ const refresh = async () => {
   }
 };
 
-const toggle = async (event: Event) => {
+const toggle = async (event: Event, confirmed = false) => {
   const input = event.target as HTMLInputElement;
   const next = input.checked;
-  if (!next && !(await confirmAction({ title: 'Turn off catalog', message: 'Turn off the game catalog? wLib stops downloading it and deletes the local copy.', confirmLabel: 'Turn off', danger: true }))) {
+  if (!next && !confirmed && !(await confirmAction({ title: 'Turn off catalog', message: 'Turn off the game catalog? wLib stops downloading it and deletes the local catalog and its optional data.', confirmLabel: 'Turn off', danger: true }))) {
     input.checked = true;
     return;
   }
@@ -46,9 +64,42 @@ const toggle = async (event: Event) => {
   const saved = await saveStatus.run(async () => {
     const result = await api.saveSettings({ catalog_enabled: next });
     if (!result.success) throw new Error(result.error || 'Could not save the catalog setting.');
-  });
+  }, repeatChange(event, (e) => toggle(e, true)));
   if (!saved) input.checked = !next;
   saving.value = false;
+  await refresh();
+};
+
+const toggleOptional = async (event: Event) => {
+  const input = event.target as HTMLInputElement;
+  const next = input.checked;
+  optionalSaving.value = true;
+  const saved = await optionalSave.run(async () => {
+    const result = await api.saveSettings({ catalog_optional_data: next });
+    if (!result.success) throw new Error(result.error || 'Could not save the optional data setting.');
+  }, repeatChange(event, toggleOptional));
+  if (!saved) input.checked = !next;
+  optionalSaving.value = false;
+  await refresh();
+};
+
+const removeOptional = async () => {
+  const size = formatSize(optionalBytes.value);
+  if (!(await confirmAction({
+    title: 'Remove optional catalog data',
+    message: `Remove ${size} of optional catalog data? wLib turns the download off. The game catalog, your covers and your screenshots stay.`,
+    confirmLabel: 'Remove',
+    danger: true,
+  }))) return;
+  removingOptional.value = true;
+  try {
+    const result = await api.removeCatalogOptionalData();
+    if (!result.success) throw new Error(result.error || 'Could not remove the optional catalog data.');
+    status.value = result;
+  } catch (e) {
+    notifyError(e instanceof Error ? e.message : String(e));
+  }
+  removingOptional.value = false;
   await refresh();
 };
 
@@ -63,17 +114,19 @@ const checkNow = async () => {
   await refresh();
 };
 
-onMounted(() => onWebviewReady(() => { void refresh(); }));
+useSettingsGroupLoad('Game catalog', async () => {
+  await refresh();
+  if (!disposed && !status.value?.success) throw new Error(status.value?.error || 'Catalog status was empty');
+});
 onUnmounted(() => { disposed = true; if (timer) clearTimeout(timer); });
 </script>
 
 <template>
-  <SettingsGroup id="catalog" title="Game catalog">
-
+  <SettingsGroup id="catalog" title="Game catalog" :summary="groupSummary.text" :attention="groupSummary.attention">
     <SettingRow data-settings-row="catalog-static-0" data-settings-bound v-show="settingsRowVisible('catalog-static-0')"
       label="Download the game catalog" control-id="catalog-enabled"
-      help="A shared list of games from F95Zone, DLsite, Ryuugames and VNDB, checked at most every 6 hours. wLib only downloads it; nothing from your library is sent."
-      :save-state="saveStatus.state.value" :save-error="saveStatus.error.value">
+      help="Search games across all eight sources. wLib checks for catalog updates every six hours without sending your library data."
+      :save-state="saveStatus.state.value" :save-error="saveStatus.error.value" :save-retry="saveStatus.retry.value">
       <label class="relative inline-flex items-center cursor-pointer shrink-0">
         <input
           id="catalog-enabled"
@@ -83,7 +136,7 @@ onUnmounted(() => { disposed = true; if (timer) clearTimeout(timer); });
           :disabled="saving || !status"
           class="sr-only peer"
           aria-label="Download the game catalog"
-          @change="toggle"
+          @change="toggle($event)"
         />
         <div class="ui-toggle"></div>
       </label>
@@ -96,13 +149,48 @@ onUnmounted(() => { disposed = true; if (timer) clearTimeout(timer); });
           Last checked: {{ formatCatalogTime(status?.last_check) }}<span v-if="status?.checking"> · checking now…</span>
         </p>
       </div>
-      <button class="ui-card-btn" :disabled="!enabled || status?.checking || !status" @click="checkNow">
-        {{ status?.checking ? 'Checking…' : 'Check now' }}
+      <button class="ui-card-btn" :aria-label="`${status?.checking ? 'Checking…' : 'Check again'}: Game catalog`" :disabled="!enabled || status?.checking || !status" @click="checkNow">
+        {{ status?.checking ? 'Checking…' : 'Check again' }}
       </button>
     </div>
 
     <p data-settings-row="catalog-static-2" data-settings-bound v-show="settingsRowVisible('catalog-static-2')" v-if="enabled && status?.last_error" class="settings-row-attached text-xs" role="alert" style="color: var(--danger-text)">
       Last check failed: {{ status.last_error }}
+    </p>
+
+    <SettingRow data-settings-row="catalog-optional" data-settings-bound v-show="settingsRowVisible('catalog-optional')"
+      data-keywords="optional extra gallery screenshots itch.io steam dlsite vndb releases engines translations artwork package download remove disk space"
+      label="Download optional catalog data" control-id="catalog-optional"
+      help="Download links to itch.io screenshots, Steam artwork and screenshots, DLsite samples and VNDB screenshots, and VNDB release facts (languages, engines, publishers). Turning this off removes them and keeps the game catalog."
+      :save-state="optionalSave.state.value" :save-error="optionalSave.error.value" :save-retry="optionalSave.retry.value">
+      <label class="relative inline-flex items-center cursor-pointer shrink-0">
+        <input
+          id="catalog-optional"
+          type="checkbox"
+          role="switch"
+          :checked="optionalOn"
+          :disabled="optionalSaving || removingOptional || !status || !enabled"
+          class="sr-only peer"
+          aria-label="Download optional catalog data"
+          @change="toggleOptional"
+        />
+        <div class="ui-toggle"></div>
+      </label>
+    </SettingRow>
+
+    <div data-settings-row="catalog-optional-status" data-settings-bound v-show="settingsRowVisible('catalog-optional-status')"
+      v-if="enabled && status?.success !== false && (optionalOn || optionalBytes > 0)"
+      data-keywords="optional catalog data remove gallery"
+      class="settings-row-attached flex flex-wrap items-center justify-between gap-3">
+      <p class="text-xs" role="status" style="color: var(--text-muted)">{{ optionalSummary }}</p>
+      <button v-if="optionalBytes > 0" class="ui-card-btn" :aria-label="`${removingOptional ? 'Removing…' : 'Remove'} optional catalog data`" :disabled="removingOptional" @click="removeOptional">
+        {{ removingOptional ? 'Removing…' : 'Remove' }}
+      </button>
+    </div>
+
+    <p data-settings-row="catalog-optional-error" data-settings-bound v-show="settingsRowVisible('catalog-optional-error')"
+      v-if="enabled && optionalError" class="settings-row-attached text-xs" role="alert" style="color: var(--danger-text)">
+      Last optional data download failed: {{ optionalError }}
     </p>
 
     <table data-settings-row="catalog-static-3" data-settings-bound v-show="settingsRowVisible('catalog-static-3')" v-if="enabled && sources.length" class="catalog-table w-full text-xs">

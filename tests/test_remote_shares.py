@@ -8,6 +8,7 @@ from mods_worker import serving
 from test_api_game_mods import _add, _install
 from test_api_game_mods import env as _local_env
 
+from core import archive_install
 from core.remote import shares
 from core.remote.protocol import MARKER_PREFIX, WorkerError
 from worker.common import JobError, WorkerConfig
@@ -71,7 +72,9 @@ def test_a_share_that_cannot_be_written_is_recognised_by_its_filesystem(
     monkeypatch.setattr(shares, "MARKER_PREFIX", "missing-folder/")
     finder = _Finder({str(here): here})
     for network in (True, False):
-        monkeypatch.setattr(shares, "is_network_filesystem", lambda _p, n=network: n)
+        monkeypatch.setattr(
+            archive_install, "is_network_filesystem", lambda _p, n=network: n
+        )
         view = shares.look(finder, served=[str(here)], away=[], library=[])
         assert (view.served == [str(here)]) is network
     assert finder.asked == 0
@@ -99,7 +102,7 @@ def test_a_share_that_is_not_mounted_now_stays_known(tmp_path):
 def test_a_library_deep_inside_a_share_is_found_by_the_share(tmp_path, monkeypatch):
     share = tmp_path / "nas"
     deep = _games(share / "a" / "b" / "Games")
-    monkeypatch.setattr(shares, "is_network_filesystem", lambda _p: True)
+    monkeypatch.setattr(archive_install, "is_network_filesystem", lambda _p: True)
     monkeypatch.setattr(os.path, "ismount", lambda p: str(p) == str(share))
 
     class TopOnly(_Finder):
@@ -252,11 +255,18 @@ def test_a_path_through_a_link_is_named_as_the_worker_does(tmp_path):
 
 def test_a_request_without_paths_resolves_nothing(monkeypatch):
     """A cancel must not touch a share whose server is away."""
-    monkeypatch.setattr(
-        shares.os.path, "realpath", lambda _p: pytest.fail("resolved a path")
-    )
+    resolved = []
+    real = os.path.realpath
+
+    def realpath(path, **kwargs):
+        resolved.append(path)
+        return real(path, **kwargs)
+
     pairs = (("/mnt/games", "/library"),)
-    assert shares.to_worker({}, pairs) == {}
-    sent = shares.to_worker({"path": "/mnt/games/A", "title": "A"}, pairs)
+    with monkeypatch.context() as patch:
+        patch.setattr(os.path, "realpath", realpath)
+        assert shares.to_worker({}, pairs) == {}
+        sent = shares.to_worker({"path": "/mnt/games/A", "title": "A"}, pairs)
     if os.sep == "/":
         assert sent == {"path": "/library/A", "title": "A"}
+        assert resolved == []

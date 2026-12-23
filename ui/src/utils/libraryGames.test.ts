@@ -8,8 +8,13 @@ import {
   formatLibrarySummary,
   formatPlaytime,
   defaultTargetLabel,
+  forgetTargetText,
+  formatVersionTargetLabel,
+  launchTargetVersionBadge,
   getEffectiveLaunchTargets,
+  getOrdinaryLaunchTargets,
   hasAdditionalLaunchTargets,
+  isVersionLaunchTarget,
   compareLibraryGames,
   recentActivityTime,
   naturalCompare,
@@ -517,6 +522,79 @@ test("getEffectiveLaunchTargets names the default entry", () => {
   assert.equal(targets[0]?.isDefault, true);
 });
 
+test("version targets format default labels and order versions newest first before ordinary targets", () => {
+  assert.equal(formatVersionTargetLabel("0.8.2"), "v0.8.2");
+  assert.equal(formatVersionTargetLabel("v0.8.2"), "v0.8.2");
+  assert.equal(formatVersionTargetLabel(""), "Previous version");
+
+  const targets = getEffectiveLaunchTargets({
+    id: 10,
+    exe_path: "/g/0.9/Game.sh",
+    version: "0.9",
+    default_target_label: "",
+    launch_targets: [
+      { id: 1, game_id: 10, label: "Config", exe_path: "/g/0.9/Config.sh", sort_order: 0 },
+      { id: 2, game_id: 10, label: "v0.7", exe_path: "/g/0.7/Game.sh", sort_order: 1, version: "0.7", version_kind: "kept", created_at: "2026-01-01T00:00:00Z" },
+      { id: 3, game_id: 10, label: "v0.8", exe_path: "/g/0.8/Game.sh", sort_order: 2, version: "0.8", version_kind: "installed", created_at: "2026-01-02T00:00:00Z" },
+    ],
+  });
+  assert.deepEqual(
+    targets.map((t) => ({ label: t.label, isVersion: t.isVersion, sep: t.separatorBefore })),
+    [
+      { label: "v0.9 (default)", isVersion: undefined, sep: undefined },
+      { label: "v0.8", isVersion: true, sep: undefined },
+      { label: "v0.7", isVersion: true, sep: undefined },
+      { label: "Config", isVersion: false, sep: true },
+    ],
+  );
+  assert.deepEqual(
+    getOrdinaryLaunchTargets([
+      { id: 1, game_id: 10, label: "Config", exe_path: "/g/Config.sh", sort_order: 0 },
+      { id: 2, game_id: 10, label: "v0.8", exe_path: "/g/0.8/Game.sh", sort_order: 1, version: "0.8", version_kind: "kept" },
+    ]).map((t) => t.label),
+    ["Config"],
+  );
+});
+
+test("version targets fall back to newest created first when version order is unknown", () => {
+  const targets = getEffectiveLaunchTargets({
+    id: 11,
+    exe_path: "/g/cur/Game.sh",
+    version: "",
+    default_target_label: "",
+    launch_targets: [
+      { id: 1, game_id: 11, label: "Alpha", exe_path: "/g/a/Game.sh", sort_order: 0, version: "Alpha", version_kind: "installed", created_at: "2026-01-01T10:00:00Z" },
+      { id: 2, game_id: 11, label: "Japanese", exe_path: "/g/jp/Game.sh", sort_order: 1, version: "0.8", version_kind: "installed", created_at: "2026-01-03T10:00:00Z" },
+      { id: 3, game_id: 11, label: "Previous version", exe_path: "/g/old/Game.sh", sort_order: 2, version: "", version_kind: "kept", created_at: "2026-01-02T10:00:00Z" },
+    ],
+  });
+  assert.deepEqual(
+    targets.map((t) => t.label),
+    ["Default", "Japanese", "Previous version", "Alpha"],
+  );
+  assert.equal(targets.some((t) => t.separatorBefore), false);
+});
+
+test("games without version targets keep Default label and exact sort_order without separators", () => {
+  const targets = getEffectiveLaunchTargets({
+    id: 12,
+    exe_path: "/g/Game.sh",
+    version: "0.9",
+    default_target_label: "",
+    launch_targets: [
+      { id: 2, game_id: 12, label: "Ep2", exe_path: "/g/Ep2.sh", sort_order: 1 },
+      { id: 1, game_id: 12, label: "Config", exe_path: "/g/Config.sh", sort_order: 0 },
+    ],
+  });
+  assert.deepEqual(
+    targets.map((t) => t.label),
+    ["Default", "Config", "Ep2"],
+  );
+  assert.equal(targets.some((t) => t.separatorBefore), false);
+  assert.equal(isVersionLaunchTarget({ version_kind: "" }), false);
+  assert.equal(isVersionLaunchTarget({ version_kind: "kept" }), true);
+});
+
 test("automatic developer and language tags filter and search without being stored", () => {
   const game: GameRecord = {
     id: 1,
@@ -695,6 +773,7 @@ test("LC source is independent of mode and supports inclusion and exclusion", ()
 
 test("an Archived game hides its update until it is un-archived", () => {
   const game = { exe_path: "/g", version: "0.5", latest_version: "0.6", skipped_version: "", play_status: "Archived" };
+  assert.equal(hasAvailableUpdate({ ...game, play_status: "Playing", update_checks_off: true }), false);
   assert.equal(hasAvailableUpdate(game), false);
   assert.equal(hasAvailableUpdate({ ...game, play_status: "Abandoned" }), false);
   assert.equal(hasAvailableUpdate({ ...game, play_status: "Playing" }), true);
@@ -720,6 +799,36 @@ test("the Thread state section matches any checked recorded state", async () => 
   // Several checked values match any of them; none checked matches every game.
   assert.deepEqual(pick("finished", "abandoned"), [finished, abandoned]);
   assert.deepEqual(pick(), all);
+});
+
+test("a version target shows its version once", () => {
+  const badge = (label: string, version = "0.7.5", version_kind: "kept" | "" = "kept") =>
+    launchTargetVersionBadge({ label, version, version_kind });
+  for (const label of ["v0.7.5", "0.7.5", "V0.7.5", ""]) assert.equal(badge(label), "", label);
+  assert.equal(badge("Japanese build"), "v0.7.5");
+  assert.equal(badge("Old build", ""), "Version");
+  assert.equal(badge("", ""), "");
+  assert.equal(badge("Part 2", "0.7.5", ""), "", "an ordinary target has no version badge");
+});
+
+test("Remove from list says that the files stay, and where", () => {
+  const kept = { label: "v0.8", exe_path: "/g/0.8/bin/Game.sh", version: "0.8", version_kind: "kept", install_root: "/g/0.8" } as const;
+  const text = forgetTargetText(kept, { fileFound: true, canUninstall: true });
+  assert.equal(text.title, 'Remove "v0.8" from the list?');
+  assert.match(text.message, /forgets this version\. It deletes no files: they stay in \/g\/0\.8\n/);
+  assert.match(text.message, /Uninstall this version…/);
+  // A nested version cannot be uninstalled alone: no hint to a button that is not there.
+  assert.doesNotMatch(forgetTargetText(kept, { fileFound: true, canUninstall: false }).message, /Uninstall/);
+  const part = { label: "Part 2", exe_path: "/g/0.9/Part2.exe" };
+  assert.equal(
+    forgetTargetText(part, { fileFound: true, canUninstall: false }).message,
+    "wLib forgets this launch target. It deletes no files: they stay in /g/0.9/",
+  );
+  // The file is already gone: nothing "stays" there.
+  assert.equal(
+    forgetTargetText(part, { fileFound: false, canUninstall: false }).message,
+    "wLib forgets this launch target. It deletes no files.",
+  );
 });
 
 test("weightedRating calculates Bayesian average and returns null for missing or invalid inputs", async () => {
@@ -815,6 +924,7 @@ test("no-results state names its cause", async () => {
     title: "No games match the rules of Binge",
     detail: "Edit its rules to widen the match, or view all games.",
   });
+  assert.match(describeLibraryNoResults({ ...base, quickFilter: "Update checks off" }).detail, /Stop checking for updates/);
   const favorites = describeLibraryNoResults({ ...base, quickFilter: "Favorites" });
   assert.equal(favorites.kind, "quick-filter-empty");
   assert.equal(favorites.title, "No favorites yet");

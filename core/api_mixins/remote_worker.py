@@ -12,7 +12,6 @@ from typing import cast
 
 from core.api_mixins.base import ApiBase
 from core.remote import connection as remote_connection
-from core.remote import installs as remote_installs
 from core.remote import settings as remote_settings
 from core.remote import shares
 from core.remote import storage as remote_storage
@@ -37,7 +36,9 @@ def _clean_url(value: str) -> str:
 class RemoteWorkerMixin(ApiBase):
     def list_nas_archives(self) -> dict[str, object]:
         """Archives waiting in the remote worker's inbox folders."""
-        return remote_installs.nas_archives()
+        from core.remote import installs
+
+        return installs.nas_archives()
 
     def get_nas_downloads(self, game_id: object = None) -> dict[str, object]:
         """Whether the download picker can offer the NAS, and the default.

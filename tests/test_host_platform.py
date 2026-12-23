@@ -156,6 +156,40 @@ def test_is_flatpak_true_inside_sandbox(monkeypatch):
     assert is_flatpak() is True
 
 
+@pytest.mark.parametrize(
+    ("helper_name", "var", "fallback_parts"),
+    [
+        ("host_data_home", "XDG_DATA_HOME", (".local", "share")),
+        ("host_config_home", "XDG_CONFIG_HOME", (".config",)),
+    ],
+)
+def test_host_xdg_home_helpers(monkeypatch, tmp_path, helper_name, var, fallback_parts):
+    import core.host_platform as host_platform
+
+    helper = getattr(host_platform, helper_name)
+    home = str(tmp_path / "home")
+    fallback = os.path.join(home, *fallback_parts)
+    host_dir = os.path.join(str(tmp_path), "host-xdg")
+    sandbox_dir = os.path.join(str(tmp_path), "sandbox-xdg")
+    host_var = f"HOST_{var}"
+
+    # Flatpak: reads HOST_XDG_*, ignores sandbox XDG_*, falls back to home.
+    monkeypatch.setattr(host_platform, "is_flatpak", lambda: True)
+    assert helper({host_var: host_dir, var: sandbox_dir}, home) == host_dir
+    assert helper({var: sandbox_dir}, home) == fallback
+    assert helper({}, home) == fallback
+    assert helper({host_var: os.path.join("relative", "xdg")}, home) == fallback
+    assert helper({host_var: "   "}, home) == fallback
+
+    # Non-Flatpak: reads XDG_*, ignores HOST_XDG_*, falls back to home.
+    monkeypatch.setattr(host_platform, "is_flatpak", lambda: False)
+    assert helper({var: host_dir, host_var: sandbox_dir}, home) == host_dir
+    assert helper({host_var: sandbox_dir}, home) == fallback
+    assert helper({}, home) == fallback
+    assert helper({var: os.path.join("relative", "xdg")}, home) == fallback
+    assert helper({var: "   "}, home) == fallback
+
+
 def test_host_command_identity_outside_flatpak(monkeypatch):
     from core.host_platform import host_command
 
@@ -571,3 +605,65 @@ def test_host_open_env_drops_wlib_software_rendering(monkeypatch, platform):
     # A value the user set stays.
     user = host_open_env({"HOME": "/h", "QT_QUICK_BACKEND": "software"})
     assert user == {"HOME": "/h", "QT_QUICK_BACKEND": "software"}
+
+
+def test_launch_browser_on_host_uses_clean_environment(
+    host_openers, monkeypatch, tmp_path
+):
+    bundle = _frozen_bundle(monkeypatch, tmp_path)
+    monkeypatch.setenv("QT_PLUGIN_PATH", str(bundle / "PyQt6" / "Qt6" / "plugins"))
+    monkeypatch.setenv("WLIB_OWNED_ENV", "QT_QPA_PLATFORM")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "xcb")
+    monkeypatch.setattr(host_openers, "is_flatpak", lambda: False)
+
+    with patch("subprocess.Popen", return_value=_opener_process(0)) as popen:
+        opened, error = host_openers.launch_browser_on_host(
+            ["/usr/lib/librewolf/librewolf", "--private-window", "https://example.com"],
+            label="LibreWolf",
+        )
+    assert (opened, error) == (True, "")
+    assert popen.call_args.args[0] == [
+        "/usr/lib/librewolf/librewolf",
+        "--private-window",
+        "https://example.com",
+    ]
+    env = popen.call_args.kwargs["env"]
+    assert "QT_PLUGIN_PATH" not in env
+    assert "QT_QPA_PLATFORM" not in env
+    assert "WLIB_OWNED_ENV" not in env
+
+
+def test_launch_browser_on_host_wraps_with_host_command_in_flatpak(
+    host_openers, monkeypatch
+):
+    monkeypatch.setattr(host_openers, "is_flatpak", lambda: True)
+    with patch("subprocess.Popen", return_value=_opener_process(0)) as popen:
+        opened, error = host_openers.launch_browser_on_host(
+            ["/usr/bin/vivaldi-stable", "https://example.com"], label="Vivaldi"
+        )
+    assert (opened, error) == (True, "")
+    cmd = popen.call_args.args[0]
+    assert "flatpak-spawn" in cmd
+    assert "--host" in cmd
+    # --watch-bus would close the browser when wLib quits.
+    assert "--watch-bus" not in cmd
+    assert cmd[-2:] == ["/usr/bin/vivaldi-stable", "https://example.com"]
+
+
+def test_launch_browser_on_windows_passes_no_console_window(monkeypatch):
+    import core.host_platform as host_platform
+
+    monkeypatch.setattr(host_platform, "is_windows", lambda platform=None: True)
+    with patch("subprocess.Popen") as popen:
+        opened, error = host_platform.launch_browser_on_windows(
+            [r"C:\Edge\msedge.exe", "--inprivate", "https://example.com"]
+        )
+    assert (opened, error) == (True, "")
+    popen.assert_called_once()
+    assert popen.call_args.args[0] == [
+        r"C:\Edge\msedge.exe",
+        "--inprivate",
+        "https://example.com",
+    ]
+    assert popen.call_args.kwargs["creationflags"] == host_platform.no_console_window()
+    assert popen.call_args.kwargs["creationflags"] != 0

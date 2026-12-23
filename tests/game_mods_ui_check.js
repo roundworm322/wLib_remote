@@ -21,7 +21,7 @@ async (page) => {
     }, { games, mods, preview, theme, extra });
     await page.reload();
     await page.evaluate(async () => {
-      const { api } = await import("/src/services/api.ts");
+      const { api } = await import(performance.getEntriesByType("resource").find(e => e.name.includes("/src/services/api.ts"))?.name ?? "/src/services/api.ts");
       api.browseArchiveFile = async () => "/downloads/Big-Uncensor-v2.zip";
       api.browseDirectory = async () => "/downloads/Translation folder";
     });
@@ -98,7 +98,7 @@ async (page) => {
     const name = rows().first().getByLabel("Mod name");
     await name.fill("Uncensor v2");
     await name.press("Enter");
-    await page.getByText("Saved").first().waitFor();
+    await page.locator(".mods-tab").getByText("Saved").first().waitFor();
     await rows().first().getByRole("button", { name: "Remove Uncensor v2" }).click();
     await page.getByRole("dialog", { name: "Remove mod?" }).getByRole("button", { name: "Remove" }).click();
     await page.locator("[data-mods-empty]").waitFor();
@@ -124,7 +124,9 @@ async (page) => {
     await page.getByRole("button", { name: "Turn the same mods on" }).click();
     const question = page.getByRole("dialog", { name: "Turn the same mods on?" });
     await question.waitFor();
-    check((await question.textContent()).includes("Uncensor patch replaces game files that the update changed"), "Question does not name the mod");
+    const questionText = await question.textContent();
+    check(questionText.includes("Walkthrough mod: made for 0.5"), `Question does not name version mismatch: ${questionText}`);
+    check(questionText.includes("Uncensor patch: replaces files the update changed, made for 0.5"), `Question does not name both reasons: ${questionText}`);
     await question.getByRole("button", { name: "Turn on" }).click();
     await waitIdle();
     await page.locator("[data-mods-restore]").waitFor({ state: "detached" });
@@ -167,6 +169,41 @@ async (page) => {
     await page.getByRole("tab", { name: /^Mods/, selected: true }).waitFor();
     await closeDetail();
     await page.evaluate(() => localStorage.removeItem("wlib-mock-install-mods"));
+
+    // Update dialog lists enabled mods made for another version and updates when Version is edited.
+    step = 'Update dialog lists mismatched mods and follows version edits';
+    await start({ mods: "demo", extra: { "wlib-mock-settings": JSON.stringify({ library_folders: ["/games"], library_folder: "/games" }) } });
+    await page.locator(".game-card, [role=row]", { hasText: "Mod Test" }).first().waitFor();
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("wlib-install-archive", { detail: { gameId: 1, archivePath: "/downloads/Mod-Test-0.7.zip" } })));
+    const mismatchBox = page.getByTestId("update-mod-mismatches");
+    await mismatchBox.waitFor();
+    const mismatchText = await mismatchBox.textContent();
+    check(mismatchText.includes("Uncensor patch") && mismatchText.includes("made for 0.6"), `Missing Uncensor patch mismatch: ${mismatchText}`);
+    check(mismatchText.includes("Walkthrough mod") && mismatchText.includes("made for 0.5"), `Missing Walkthrough mod mismatch: ${mismatchText}`);
+    check(!mismatchText.includes("English translation"), "Disabled mod listed in update mismatch");
+    check(await page.getByRole("button", { name: "Install update", exact: true }).isEnabled(), "Mod mismatch stopped the update");
+    const installDialog = page.getByRole("dialog", { name: /Install update for Mod Test/ });
+    const versionInput = installDialog.getByLabel("Version", { exact: true });
+    await versionInput.fill("0.6");
+    await page.waitForFunction(() => {
+      const box = document.querySelector("[data-testid='update-mod-mismatches']");
+      return box && !box.textContent.includes("Uncensor patch") && box.textContent.includes("Walkthrough mod");
+    });
+    await versionInput.fill("");
+    await mismatchBox.waitFor({ state: "detached" });
+    await page.keyboard.press("Escape");
+    await installDialog.waitFor({ state: "detached" });
+
+    // With no mods on, the update dialog shows no mod list.
+    step = 'Update dialog shows no mod list when no mods are on';
+    await start({ mods: "", extra: { "wlib-mock-settings": JSON.stringify({ library_folders: ["/games"], library_folder: "/games" }) } });
+    await page.locator(".game-card, [role=row]", { hasText: "Mod Test" }).first().waitFor();
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("wlib-install-archive", { detail: { gameId: 1, archivePath: "/downloads/Mod-Test-0.7.zip" } })));
+    await page.getByRole("button", { name: "Install update", exact: true }).waitFor();
+    await page.waitForTimeout(350);
+    check(await page.getByTestId("update-mod-mismatches").count() === 0, "Mod list shown when no mods are on");
+    await page.keyboard.press("Escape");
+    await installDialog.waitFor({ state: "detached" });
 
     // "Get mod from thread" with no extras in the thread.
     step = 'Get mod from thread with no extras';
@@ -215,11 +252,57 @@ async (page) => {
     await seeded.waitFor({ state: "detached" });
     await closeDetail();
 
+    step = "Choose a version with the keyboard and return with a controller";
+    await start({ extra: { "wlib-mock-launch-targets": JSON.stringify([
+      { id: 9, game_id: 1, label: "v0.5", version: "0.5", version_kind: "kept", exe_path: "/games/old/Game.exe" },
+    ]) } });
+    await openMods();
+    const versionPicker = page.getByRole("combobox", { name: "Mod version" });
+    await versionPicker.waitFor();
+    check(await versionPicker.locator("option:checked").innerText() === "v0.6 (default)", "Wrong default version");
+    await versionPicker.focus();
+    await page.keyboard.press("ArrowDown");
+    check(await versionPicker.inputValue() === "9", "Keyboard did not select the older version");
+    await page.keyboard.press("Tab");
+    await page.evaluate(async () => {
+      const { dispatchController } = await import("/src/utils/controllerActions.ts");
+      dispatchController({ type: "move", direction: "left" }, () => {});
+    });
+    check(await versionPicker.evaluate(el => el === document.activeElement), "Controller did not focus the version picker");
+    await page.getByRole("button", { name: "Add mod from file" }).click();
+    await dialog.waitFor();
+    check(await dialog.getByLabel("Made for game version").inputValue() === "0.5", "Preview used the default version");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await dialog.waitFor({ state: "detached" });
+    await closeDetail();
+
+    step = "Version mismatch note follows the default and chosen version";
+    await start({ mods: "demo", extra: { "wlib-mock-launch-targets": JSON.stringify([
+      { id: 9, game_id: 1, label: "v0.5", version: "0.5", version_kind: "kept", exe_path: "/games/old/Game.exe" },
+    ]) } });
+    await openMods();
+    await page.getByText("Made for 0.5, game is 0.6").waitFor();
+    const uncensorRow = rows().nth(0);
+    const walkthroughRow = rows().nth(1);
+    check(await uncensorRow.locator(".mod-note--version").count() === 0, "Default version showed a note for a matching mod");
+    check((await walkthroughRow.textContent()).includes("Made for 0.5, game is 0.6"), "Default version note missing");
+    await versionPicker.selectOption("9");
+    await page.getByText("Made for 0.4, game is 0.5").waitFor();
+    check(await uncensorRow.locator(".mod-note--version").count() === 0, "Chosen version showed a note for a matching mod");
+    check((await walkthroughRow.textContent()).includes("Made for 0.4, game is 0.5"), "Chosen version note missing");
+    const madeForInput = walkthroughRow.getByLabel("Made for");
+    await madeForInput.fill("v0.5 Final");
+    await madeForInput.press("Enter");
+    await page.waitForFunction(() => document.querySelectorAll("[data-mod-id='0f1e2d3c4b5a'] .mod-note--version").length === 0);
+    check(await walkthroughRow.locator(".mod-note--version").count() === 0, "Version-equal spelling still showed a note");
+    await closeDetail();
+
     // Light and dark themes.
     step = 'Light and dark themes.';
     for (const theme of ["light", "dark"]) {
       await start({ mods: "demo", theme });
       await openMods();
+      check(await versionPicker.count() === 0, "Version picker shown without versions");
       const background = await page.evaluate(() => getComputedStyle(document.querySelector("[data-mod-id]")).backgroundColor);
       check(background && background !== "rgba(0, 0, 0, 0)", `Rows have no background in ${theme} theme`);
       await page.screenshot({ path: `/tmp/claude-1000/s/729222137328/scratchpad/mods-${theme}.png` });

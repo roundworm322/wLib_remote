@@ -6,9 +6,19 @@ from __future__ import annotations
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import cast, final, override
 
-from core import database, extension_bridge, game_lookup, lewdcorner, lewdcorner_updates
+from core import (
+    database,
+    extension_bridge,
+    game_lookup,
+    lewdcorner,
+    lewdcorner_updates,
+    scraper as f95_scraper,
+)
+from core.network_policy import request_allowed
+from core.source_choices import site_enabled
 from core.api_mixins.types import GameRecord
 from core.f95zone import extract_thread_id
 from core.sources.base import (
@@ -28,10 +38,34 @@ from core.sources.f95_checks import (
     build_scraper_error,
     fill_empty_tags,
     update_thread_edit_metadata,
+    status_check_fields,
     version_check_fields,
 )
+from core.sources.health import classify_failure
 from core.sources.identity import uses_thread
+from core.tracking_policy import RolePolicy
 from core.versions import actionable_remote_version, normalize_version
+
+
+_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
+
+
+def _extract_http_status(payload: Mapping[str, object]) -> int | None:
+    raw = payload.get("http_status")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    error_text = str(payload.get("error") or "")
+    match = _HTTP_STATUS_RE.search(error_text)
+    return int(match.group(1)) if match else None
+
+
+def _f95_cooldown_retry_at() -> str:
+    remaining = f95_scraper.f95_cooldown_remaining()
+    if remaining <= 0:
+        return ""
+    return (datetime.now(UTC) + timedelta(seconds=remaining)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
 
 
 def _string_key_dict(value: object) -> dict[str, object] | None:
@@ -75,7 +109,9 @@ class LcVersionChecker:
         from core.sources.identity import uses_source
 
         lc_results: dict[int, LcCheckResultLike] = {}
-        if not selected:
+        if not selected or not site_enabled(self.site):
+            return CheckRunResult()
+        if not request_allowed(site=self.site)[0]:
             return CheckRunResult()
         progress = sink.progress
         lc_games: dict[int, Mapping[str, object]] = {
@@ -88,11 +124,11 @@ class LcVersionChecker:
             if not uses_source(game, "f95")
         }
         # A library-wide check saves the feed cursor, so it also stores the
-        # feed items of the Archived LC games it leaves out (no request, no
-        # result); else the cursor would hide them once they are unarchived.
-        archived_lc_games = {
+        # feed items of the muted LC games it leaves out (no request, no
+        # result); else the cursor would hide them when checks resume.
+        muted_lc_games = {
             int(str(game["id"])): game
-            for game in options.archived_games
+            for game in options.muted_games
             if options.game_ids is None
             and not options.refresh_info
             and isinstance(game.get("id"), int)
@@ -108,14 +144,20 @@ class LcVersionChecker:
         )
         feed_read = lewdcorner_updates.FeedRead({})
         feed_error: lewdcorner.LcUpdateError | None = None
+        feed_attempted = False
         if not options.single and extension_bridge.is_available(site="lc"):
+            feed_attempted = True
             try:
                 feed_read = lewdcorner_updates.read_feed(progress.is_cancelled)
             except lewdcorner.LcUpdateError as exc:
                 feed_error = exc
         feed = feed_read.items
+        if feed_attempted and feed_error is None:
+            sink.report_source_success(self.site, "versions")
         for game_id, game in lc_games.items():
-            if progress.is_cancelled():
+            if progress.is_cancelled() or not site_enabled(self.site):
+                return CheckRunResult(game_results=lc_results)
+            if not request_allowed(site=self.site)[0]:
                 return CheckRunResult(game_results=lc_results)
             url = lc_urls[game_id]
             thread_id = lewdcorner.extract_thread_id(url)
@@ -128,9 +170,49 @@ class LcVersionChecker:
                 feed_error=feed_error,
                 single=options.single,
             )
+            if not site_enabled(self.site) or not request_allowed(site=self.site)[0]:
+                return CheckRunResult(game_results=lc_results)
             lc_results[game_id] = result
+            err_code = result.error.code if result.error else ""
+            note_code = result.note.code if result.note else ""
+            lc_state = classify_failure(self.site, err_code) if err_code else None
+            note_state = classify_failure(self.site, note_code) if note_code else None
+            feed_state = (
+                classify_failure(self.site, feed_error.code)
+                if feed_error is not None
+                else None
+            )
+            if options.automatic:
+                # An automatic check hides a missing extension (often no
+                # browser is open at startup), so it is no failure either.
+                if err_code == "lc_extension_unavailable":
+                    lc_state = None
+                if note_code == "lc_extension_unavailable":
+                    note_state = None
+                if (
+                    feed_error is not None
+                    and feed_error.code == "lc_extension_unavailable"
+                ):
+                    feed_state = None
+            if lc_state is not None:
+                sink.report_source_failure(
+                    self.site, "versions", lc_state, [game_id], code=err_code
+                )
+            elif note_state is not None:
+                sink.report_source_failure(
+                    self.site, "versions", note_state, [game_id], code=note_code
+                )
+            elif feed_state is not None and feed_error is not None:
+                sink.report_source_failure(
+                    self.site, "versions", feed_state, [game_id], code=feed_error.code
+                )
+            elif result.version_checked and (
+                feed_attempted or options.single or result.note is None
+            ):
+                if extension_bridge.is_available(site="lc"):
+                    sink.report_source_success(self.site, "versions")
             if game_id in lc_only:
-                error_code = result.error.code if result.error else ""
+                error_code = err_code
                 current = result.game or game
                 version = (
                     str(current.get("latest_version") or "") if not result.error else ""
@@ -139,11 +221,16 @@ class LcVersionChecker:
                     "id": game_id,
                     "title": str(game.get("title") or ""),
                     **version_check_fields(current, version),
-                    "newly_finished": result.newly_finished,
-                    "newly_abandoned": result.newly_abandoned,
+                    **status_check_fields(
+                        current, result.newly_finished, result.newly_abandoned
+                    ),
                     "error": str(result.error) if result.error else "",
                     "error_code": error_code,
                 }
+                if result.error:
+                    entry["site"] = self.site
+                    if lc_state is not None:
+                        entry["source_state"] = lc_state
                 if result.note:
                     entry["note"] = str(result.note)
                 if (
@@ -153,7 +240,7 @@ class LcVersionChecker:
                 ):
                     progress.append_result(entry)
                 progress.increment_checked()
-        for game_id, game in archived_lc_games.items():
+        for game_id, game in muted_lc_games.items():
             if progress.is_cancelled():
                 return CheckRunResult(game_results=lc_results)
             url = lewdcorner.normalize_thread_url(game.get("lc_url"))
@@ -204,7 +291,7 @@ class F95VersionChecker:
                 not isinstance(game_id, int)
                 or not isinstance(url, str)
                 or not url.strip()
-                # F95 turned off in Settings (design D11).
+                # F95 turned off in Settings or for this game (design D11).
                 or not uses_source(game, "f95")
             ):
                 continue
@@ -218,6 +305,8 @@ class F95VersionChecker:
         options: CheckOptions,
     ) -> CheckRunResult:
         progress = sink.progress
+        if not site_enabled(self.site) or not request_allowed(site=self.site)[0]:
+            return CheckRunResult()
         lc_results = cast(
             Mapping[int, LcCheckResultLike], options.earlier_results.get("lc", {})
         )
@@ -253,6 +342,7 @@ class F95VersionChecker:
                     "skipped_version": str(game.get("skipped_version") or ""),
                     "thread_completed": bool(game.get("thread_completed")),
                     "play_status": str(game.get("play_status") or ""),
+                    "update_checks_off": bool(game.get("update_checks_off")),
                 }
             )
 
@@ -275,8 +365,12 @@ class F95VersionChecker:
             if not game:
                 return True
 
-            if progress.is_cancelled():
-                return False  # Stop checking
+            if (
+                progress.is_cancelled()
+                or not site_enabled(self.site)
+                or not request_allowed(site=self.site)[0]
+            ):
+                return False  # Stop checking and discard stale results
 
             result_dict = _string_key_dict(result)
             if result_dict is None:
@@ -299,9 +393,10 @@ class F95VersionChecker:
             catalog_entry = f95_catalog.get(extract_thread_id(url), {})
             # Previous rating of each game whose rating a page read changed.
             rating_previous: dict[int, dict[str, object]] = {}
-            wishlisted = not str(game.get("exe_path") or "").strip()
+            wishlisted = database.is_game_wishlisted(game)
             callback_error = str(result_dict.get("error") or "")
             callback_error_code = str(result_dict.get("code") or "")
+            callback_http_status = _extract_http_status(result_dict)
             callback_fallback = result_dict.get("browser_fallback")
             callback_browser_fallback = (
                 str(callback_fallback)
@@ -314,6 +409,32 @@ class F95VersionChecker:
                 callback_error = str(
                     build_scraper_error(result_dict, "Update check failed")["error"]
                 )
+            f95_version_state = (
+                classify_failure(
+                    self.site,
+                    callback_error_code,
+                    http_status=callback_http_status,
+                    browser_fallback=callback_browser_fallback or None,
+                )
+                if not result_dict.get("success")
+                else None
+            )
+            if f95_version_state is not None:
+                sink.report_source_failure(
+                    self.site,
+                    "versions",
+                    f95_version_state,
+                    [game["id"]],
+                    code=callback_error_code
+                    or (f"http_{callback_http_status}" if callback_http_status else ""),
+                    retry_at=(
+                        _f95_cooldown_retry_at()
+                        if f95_version_state == "cooldown"
+                        else ""
+                    ),
+                )
+            else:
+                sink.report_source_success(self.site, "versions")
 
             if result_dict.get("success") and actionable_remote_version(
                 result_dict.get("version")
@@ -336,7 +457,7 @@ class F95VersionChecker:
                         newly_abandoned = newly_abandoned or stored_abandoned
                         current = saved
                         winner = str(saved.get("latest_version") or "")
-                        wishlisted = not str(saved.get("exe_path") or "").strip()
+                        wishlisted = database.is_game_wishlisted(saved)
                 except Exception as exc:
                     callback_error = f"Failed to save update data: {exc}"
                     callback_error_code = "db_write_failed"
@@ -364,7 +485,8 @@ class F95VersionChecker:
                         metadata = self._thread_metadata(url)
                         thread_metadata = metadata
                         if metadata and metadata.get("success"):
-                            _ = self.pages.record_page_values(url, metadata)
+                            if not options.refresh_info:
+                                _ = self.pages.record_page_values(url, metadata)
                             finished_ids = update_thread_edit_metadata(
                                 url, metadata, abandoned_ids
                             )
@@ -383,7 +505,13 @@ class F95VersionChecker:
             # A page fallback may have read the thread even when its
             # version could not be used: keep the Completed flag,
             # screenshots, links and edit metadata it found.
-            if any(
+            # A refresh records the reused page while collecting Undo. Publishing
+            # it here would let the rating or background pass apply its cover.
+            reuse_page = (
+                "cover_image" in result_dict
+                and "thread_main_post_checked_at" in result_dict
+            )
+            if not (options.refresh_info and reuse_page) and any(
                 key in result_dict
                 for key in (
                     "thread_main_post_checked_at",
@@ -417,15 +545,14 @@ class F95VersionChecker:
             if options.refresh_info and not progress.is_cancelled():
                 try:
                     if thread_metadata is None:
-                        if "cover_image" in result_dict and (
-                            "thread_main_post_checked_at" in result_dict
-                        ):
+                        if reuse_page:
                             # The page fallback already read the thread.
                             thread_metadata = dict(result_dict)
                             thread_metadata["success"] = True
                         else:
                             thread_metadata = self._thread_metadata(url)
                     if thread_metadata and thread_metadata.get("success"):
+                        sink.report_source_success(self.site, "values")
                         for game_id, old in self.pages.store_rating(
                             url, thread_metadata
                         ).items():
@@ -435,6 +562,34 @@ class F95VersionChecker:
                                 game["id"], {}
                             )
                         )
+                    elif thread_metadata is not None:
+                        meta_code = str(thread_metadata.get("code") or "")
+                        meta_fb = thread_metadata.get("browser_fallback")
+                        meta_state = classify_failure(
+                            self.site,
+                            meta_code,
+                            http_status=_extract_http_status(thread_metadata),
+                            browser_fallback=(
+                                str(meta_fb)
+                                if meta_fb in ("unavailable", "failed", "logged_out")
+                                else None
+                            ),
+                        )
+                        if meta_state is not None:
+                            sink.report_source_failure(
+                                self.site,
+                                "values",
+                                meta_state,
+                                [game["id"]],
+                                code=meta_code,
+                                retry_at=(
+                                    _f95_cooldown_retry_at()
+                                    if meta_state == "cooldown"
+                                    else ""
+                                ),
+                            )
+                        else:
+                            sink.report_source_success(self.site, "values")
                 except Exception:
                     pass  # A failed thread read keeps the current info.
                 info_previous.update(rating_previous.get(game["id"], {}))
@@ -473,11 +628,24 @@ class F95VersionChecker:
                 "id": game["id"],
                 "title": game["title"],
                 **version_check_fields(current, winner),
-                "newly_finished": newly_finished,
-                "newly_abandoned": newly_abandoned or game["id"] in abandoned_ids,
+                **status_check_fields(
+                    current,
+                    newly_finished,
+                    newly_abandoned or game["id"] in abandoned_ids,
+                ),
                 "error": callback_error,
                 "error_code": callback_error_code,
             }
+            if callback_error:
+                result_entry["site"] = self.site
+                entry_state = classify_failure(
+                    self.site,
+                    callback_error_code,
+                    http_status=callback_http_status,
+                    browser_fallback=callback_browser_fallback or None,
+                )
+                if entry_state is not None:
+                    result_entry["source_state"] = entry_state
             if note:
                 result_entry["note"] = note
             if callback_browser_fallback:
@@ -513,8 +681,24 @@ class F95VersionChecker:
         if batch_error_payload and f95_checked == 0 and bool(games_with_url):
             message = str(batch_error_payload.get("error", "Batch update check failed"))
             code = str(batch_error_payload.get("code", "batch_failed"))
+            raw_fb = batch_error_payload.get("browser_fallback")
+            fallback = (
+                str(raw_fb)
+                if raw_fb in ("unavailable", "failed", "logged_out")
+                else None
+            )
+            http_status = _extract_http_status(batch_error_payload)
             for game in games_with_url:
-                sink.report_error(game, self.site, CheckError(message, code))
+                sink.report_error(
+                    game,
+                    self.site,
+                    CheckError(
+                        message,
+                        code,
+                        http_status=http_status,
+                        browser_fallback=fallback,
+                    ),
+                )
         return CheckRunResult(batch_error_payload=batch_error_payload)
 
     def _thread_metadata(self, url: str) -> dict[str, object] | None:
@@ -539,10 +723,15 @@ class RyuugamesVersionChecker:
         catalog_enabled: bool = True,
         refresh_info: bool = False,
     ) -> list[dict[str, object]]:
+        from core.sources.tracking import read_global_policy
+
         _ = (lc_enabled, catalog_enabled)
         if refresh_info:
             return []
-        return [dict(game) for game in games if _ryuugames_ref(game) is not None]
+        policy = read_global_policy()
+        return [
+            dict(game) for game in games if _ryuugames_ref(game, policy) is not None
+        ]
 
     def run(
         self,
@@ -551,18 +740,55 @@ class RyuugamesVersionChecker:
         options: CheckOptions,
     ) -> CheckRunResult:
         from core import ryuugames
+        from core.sources.tracking import read_global_policy
 
         progress = sink.progress
-        refs = [(game, _ryuugames_ref(game)) for game in selected]
+        policy = read_global_policy()
+        refs = [(game, _ryuugames_ref(game, policy)) for game in selected]
         wanted = [(game, ref) for game, ref in refs if ref is not None]
-        if not wanted or progress.is_cancelled():
+        if (
+            not wanted
+            or progress.is_cancelled()
+            or not site_enabled(self.site)
+            or not request_allowed(site=self.site)[0]
+        ):
             return CheckRunResult()
         try:
             read = ryuugames.post_versions([ref.external_id for _, ref in wanted])
         except Exception:
-            read = ryuugames.PostVersions(failed={ref.external_id for _, ref in wanted})
+            read = ryuugames.PostVersions(
+                failed={ref.external_id for _, ref in wanted},
+                error_code="ryuugames_unreachable",
+            )
+        failed_game_ids = [
+            int(str(game["id"]))
+            for game, ref in wanted
+            if ref.external_id in read.failed
+        ]
+        succeeded_any = any(ref.external_id not in read.failed for _, ref in wanted)
+        if failed_game_ids:
+            ryuu_code = read.error_code or "ryuugames_unreachable"
+            ryuu_state = classify_failure(
+                self.site, ryuu_code, http_status=read.http_status
+            )
+            if ryuu_state is not None:
+                sink.report_source_failure(
+                    self.site,
+                    "versions",
+                    ryuu_state,
+                    failed_game_ids,
+                    code=ryuu_code,
+                )
+            if succeeded_any:
+                sink.report_source_success(self.site, "versions")
+        else:
+            sink.report_source_success(self.site, "versions")
         for game, ref in wanted:
-            if progress.is_cancelled():
+            if (
+                progress.is_cancelled()
+                or not site_enabled(self.site)
+                or not request_allowed(site=self.site)[0]
+            ):
                 break
             progress.set_current(str(game.get("title") or ""))
             try:
@@ -579,11 +805,21 @@ class RyuugamesVersionChecker:
                     continue
                 game_id = int(str(game["id"]))
                 current = database.get_game(game_id)
-                if current is None or uses_thread({**current, "links": []}):
+                if current is None:
                     continue
+                current["links"] = database.get_game_links(game_id)
+                active = _ryuugames_ref(current, read_global_policy())
+                if active is None or active.external_id != ref.external_id:
+                    continue
+                with_thread = uses_thread(current)
                 version = str(version).strip()
                 # The row and the legacy columns change together.
                 sink.record_version(game_id, self.site, ref.external_id, version, at=at)
+                if with_thread:
+                    # An explicit version policy tracks this post beside the
+                    # thread: the thread's checker reports and counts the game,
+                    # with the tracked version, once every checker has run.
+                    continue
                 progress.append_result(
                     {
                         "id": game_id,
@@ -599,17 +835,37 @@ class RyuugamesVersionChecker:
             except Exception:
                 pass  # Ryuugames problems never fail a library update pass.
             finally:
-                progress.increment_checked()
+                if not uses_thread(game):
+                    progress.increment_checked()
                 progress.set_current("")
         return CheckRunResult()
 
 
-def _ryuugames_ref(game: Mapping[str, object]) -> SourceRef | None:
-    """The own Ryuugames link in use of a game that uses no F95 or LC thread."""
+def _tracks_ryuugames(
+    game: Mapping[str, object], policy: Mapping[str, RolePolicy]
+) -> bool:
+    """Whether an explicit version policy of the game lists Ryuugames."""
+    from core.sources.tracking import role_policies
+
+    version, _origin = role_policies(game, policy)["version"]
+    return not version.automatic and "ryuugames" in version.sources
+
+
+def _ryuugames_ref(
+    game: Mapping[str, object], policy: Mapping[str, RolePolicy] | None = None
+) -> SourceRef | None:
+    """The own Ryuugames link in use of a game Ryuugames is checked for.
+
+    Automatic tracking: a game that uses no F95 or LC thread. An explicit
+    version policy that lists Ryuugames also checks it beside a thread. Only
+    an own link counts: a catalog partner never gains a live check.
+    """
     from core.sources.identity import sources_in_use
 
     refs = sources_in_use(game)
-    if any(ref.site in ("f95", "lc") for ref in refs):
+    if any(ref.site in ("f95", "lc") for ref in refs) and not (
+        policy is not None and _tracks_ryuugames(game, policy)
+    ):
         return None
     return next(
         (ref for ref in refs if ref.site == "ryuugames" and ref.origin == "own"), None
@@ -715,7 +971,12 @@ class LiveValuesChecker(ABC):
         options: CheckOptions,
     ) -> CheckRunResult:
         progress = sink.progress
-        if not selected or progress.is_cancelled():
+        if (
+            not selected
+            or progress.is_cancelled()
+            or not site_enabled(self.site)
+            or not request_allowed(site=self.site)[0]
+        ):
             return CheckRunResult()
         if options.single and not self.single_reads:
             return CheckRunResult()
@@ -724,9 +985,20 @@ class LiveValuesChecker(ABC):
             if not wanted:
                 return CheckRunResult()
             read = self.read([ref.external_id for _, ref in wanted], progress)
+            if not site_enabled(self.site) or not request_allowed(site=self.site)[0]:
+                return CheckRunResult()
+            self.report_health(wanted, read, sink)
+            if progress.is_cancelled():
+                return CheckRunResult()
             read_at = database.utc_now_iso()
             game_results: dict[int, object] = {}
             for game_id, ref in wanted:
+                if (
+                    progress.is_cancelled()
+                    or not site_enabled(self.site)
+                    or not request_allowed(site=self.site)[0]
+                ):
+                    break
                 try:
                     if self.store(game_id, ref, read, sink, options, read_at):
                         game_results[game_id] = ref.external_id
@@ -767,6 +1039,15 @@ class LiveValuesChecker(ABC):
     @abstractmethod
     def read(self, external_ids: list[str], progress: CheckProgress) -> object:
         """Read every ID from the site; never raises for a site problem."""
+
+    def report_health(
+        self,
+        wanted: Sequence[tuple[int, SourceRef]],
+        read: object,
+        sink: CheckSink,
+    ) -> None:
+        """Report provider-level outcomes of `read` to `sink`."""
+        _ = (wanted, read, sink)
 
     @abstractmethod
     def store(
@@ -818,7 +1099,43 @@ class VndbChecker(LiveValuesChecker):
         try:
             return vndb.read_vns(external_ids, cancelled=progress.is_cancelled)
         except Exception:
-            return vndb.VnReads(failed=set(external_ids))
+            return vndb.VnReads(failed=set(external_ids), error_code="vndb_unreachable")
+
+    @override
+    def report_health(
+        self,
+        wanted: Sequence[tuple[int, SourceRef]],
+        read: object,
+        sink: CheckSink,
+    ) -> None:
+        from core import vndb
+
+        if not isinstance(read, vndb.VnReads) or not wanted:
+            return
+        failed_ids = [
+            game_id for game_id, ref in wanted if ref.external_id.lower() in read.failed
+        ]
+        succeeded_any = any(
+            ref.external_id.lower() not in read.failed for _, ref in wanted
+        )
+        if read.rate_limited:
+            state = classify_failure(self.site, "rate_limited", http_status=429)
+            if state is not None:
+                sink.report_source_failure(
+                    self.site, "values", state, failed_ids, code="rate_limited"
+                )
+            return
+        if failed_ids and not (read.cancelled and not read.error_code):
+            code = read.error_code or "vndb_unreachable"
+            state = classify_failure(self.site, code, http_status=read.http_status)
+            if state is not None:
+                sink.report_source_failure(
+                    self.site, "values", state, failed_ids, code=code
+                )
+            if succeeded_any:
+                sink.report_source_success(self.site, "values")
+        elif succeeded_any:
+            sink.report_source_success(self.site, "values")
 
     @override
     def store(
@@ -884,7 +1201,48 @@ class SteamChecker(LiveValuesChecker):
         try:
             return steam_store.read_apps(external_ids, cancelled=progress.is_cancelled)
         except Exception:
-            return steam_store.AppReads(failed=set(external_ids))
+            return steam_store.AppReads(
+                failed=set(external_ids), error_code="steam_error"
+            )
+
+    @override
+    def report_health(
+        self,
+        wanted: Sequence[tuple[int, SourceRef]],
+        read: object,
+        sink: CheckSink,
+    ) -> None:
+        from core import steam_store
+
+        if not isinstance(read, steam_store.AppReads) or not wanted:
+            return
+        failed_ids = [
+            game_id for game_id, ref in wanted if ref.external_id in read.failed
+        ]
+        succeeded_any = any(ref.external_id not in read.failed for _, ref in wanted)
+        if read.refused:
+            status = read.http_status if read.http_status in (403, 429) else 429
+            state = classify_failure(self.site, "refused", http_status=status)
+            if state is not None:
+                sink.report_source_failure(
+                    self.site,
+                    "values",
+                    state,
+                    failed_ids,
+                    code="rate_limited" if status == 429 else "blocked",
+                )
+            return
+        if failed_ids and not (read.cancelled and not read.error_code):
+            code = read.error_code or "steam_error"
+            state = classify_failure(self.site, code, http_status=read.http_status)
+            if state is not None:
+                sink.report_source_failure(
+                    self.site, "values", state, failed_ids, code=code
+                )
+            if succeeded_any:
+                sink.report_source_success(self.site, "values")
+        elif succeeded_any:
+            sink.report_source_success(self.site, "values")
 
     @override
     def store(

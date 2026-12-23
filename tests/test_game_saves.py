@@ -11,6 +11,8 @@ import pytest
 
 from core import game_saves
 from core.game_saves import (
+    INFO_NOTE_SUFFIX,
+    BackupReason,
     GameSavesError,
     NothingToBackUpError,
     SaveLocation,
@@ -21,6 +23,7 @@ from core.game_saves import (
     list_backups,
     new_backup_name,
     prune_backups,
+    read_backup_reason,
     resolve_backup,
     resolve_effective_folder,
     validate_save_override,
@@ -205,6 +208,74 @@ def test_backup_copies_files_and_mtimes(tmp_path):
     assert int((backup / "1-1-LT1.save").stat().st_mtime) == 1_000_000_000
     assert (info.files, info.bytes, info.skipped_links) == (2, 2, 0)
     assert list_backups(game_backup_dir(str(root), 7)) == [info.name]
+
+
+def test_backup_reason_is_kept_and_leaves_with_its_backup(tmp_path):
+    saves = tmp_path / "saves"
+    _ = _write(saves / "1.save")
+    root = str(tmp_path / "backups")
+    folder = game_backup_dir(root, 7)
+
+    old = backup_saves(str(saves), root, 7, None, now=NOW).name
+    # A backup from before reasons were recorded says nothing.
+    assert read_backup_reason(folder, old) == {}
+    manual = backup_saves(
+        str(saves), root, 7, None, now=NOW, reason=BackupReason("manual", "0.9")
+    ).name
+    assert read_backup_reason(folder, manual) == {"kind": "manual", "version": "0.9"}
+    switch = backup_saves(
+        str(saves),
+        root,
+        7,
+        1,
+        now=NOW,
+        reason=BackupReason("version_switch", "0.9", "0.8"),
+    ).name
+    assert read_backup_reason(folder, switch) == {
+        "kind": "version_switch",
+        "version": "0.9",
+        "next_version": "0.8",
+    }
+    # Retention kept one backup: only its note stays, and it is not listed.
+    assert list_backups(folder) == [switch]
+    notes = [name for name in os.listdir(folder) if name.endswith(INFO_NOTE_SUFFIX)]
+    assert notes == [f".{switch}{INFO_NOTE_SUFFIX}"]
+
+
+def test_backup_reason_never_moves_to_another_backup(tmp_path):
+    saves = tmp_path / "saves"
+    _ = _write(saves / "1.save")
+    root = str(tmp_path / "backups")
+    folder = game_backup_dir(root, 7)
+    name = backup_saves(
+        str(saves), root, 7, None, now=NOW, reason=BackupReason("manual", "0.9")
+    ).name
+
+    # The same name, another folder: the note is not about this backup.
+    os.rename(os.path.join(folder, name), tmp_path / "elsewhere")
+    os.makedirs(os.path.join(folder, name))
+    assert read_backup_reason(folder, name) == {}
+
+    note = os.path.join(folder, f".{name}{INFO_NOTE_SUFFIX}")
+    for broken in ("not json", "[]", "{}"):
+        with open(note, "w", encoding="utf-8") as handle:
+            _ = handle.write(broken)
+        assert read_backup_reason(folder, name) == {}
+
+
+def test_backup_survives_a_reason_that_cannot_be_written(tmp_path, monkeypatch):
+    saves = tmp_path / "saves"
+    _ = _write(saves / "1.save")
+    root = str(tmp_path / "backups")
+
+    def no_note(*_args: object) -> None:
+        raise OSError("read-only")
+
+    monkeypatch.setattr(game_saves, "write_backup_note", no_note)
+    info = backup_saves(
+        str(saves), root, 7, None, now=NOW, reason=BackupReason("manual")
+    )
+    assert list_backups(game_backup_dir(root, 7)) == [info.name]
 
 
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="needs symlinks")
@@ -874,3 +945,69 @@ def test_renpy_exe_name_matches_versioned_and_split_folder_names(tmp_path):
 )
 def test_one_title_word_allows_a_developer_prefix_only(entry, expected):
     assert game_saves._name_matches_game(entry, "Eternum", "game") is expected
+
+
+@pytest.mark.parametrize(
+    ("launched", "previous", "expected"),
+    [
+        ("v0.8", "0.9", True),
+        ("0.9", "v0.8", True),
+        ("0.9", "v0.9", False),
+        ("v0.9", "0.9", False),
+        ("0.9-final", "0.9", False),
+        ("", "0.9", False),
+        ("0.9", "", False),
+        ("   ", "0.9", False),
+        (None, "0.9", False),
+    ],
+)
+def test_is_version_switch_rules(launched, previous, expected):
+    assert game_saves.is_version_switch(launched, previous) is expected
+
+
+def test_resolve_game_saves_folder_prefers_override_without_detection(
+    tmp_path, monkeypatch
+):
+    override = tmp_path / "custom-saves"
+    override.mkdir()
+    called = False
+
+    def fail_detect(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError(
+            "detect_save_locations should not run when override is set"
+        )
+
+    monkeypatch.setattr(game_saves, "detect_save_locations", fail_detect)
+    effective, detected = game_saves.resolve_game_saves_folder(
+        {"exe_path": str(tmp_path / "game.exe"), "save_path_override": str(override)},
+        1,
+    )
+    assert effective == str(override)
+    assert detected == []
+    assert called is False
+
+    # Without an override, a single eligible detected folder is returned; multiple returns "".
+    monkeypatch.setattr(
+        game_saves,
+        "detect_save_locations",
+        lambda *args, **kwargs: [_loc(str(tmp_path / "one"))],
+    )
+    effective_single, detected_single = game_saves.resolve_game_saves_folder(
+        {"exe_path": str(tmp_path / "game.exe"), "save_path_override": ""},
+        1,
+    )
+    assert effective_single == str(tmp_path / "one")
+    assert len(detected_single) == 1
+
+    monkeypatch.setattr(
+        game_saves,
+        "detect_save_locations",
+        lambda *args, **kwargs: [_loc(str(tmp_path / "a")), _loc(str(tmp_path / "b"))],
+    )
+    effective_multi, _ = game_saves.resolve_game_saves_folder(
+        {"exe_path": str(tmp_path / "game.exe"), "save_path_override": ""},
+        1,
+    )
+    assert effective_multi == ""

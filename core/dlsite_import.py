@@ -17,9 +17,12 @@ from dataclasses import dataclass, field
 from typing import cast
 
 from core import database, game_lookup
-from core.sources.base import SourceValues
+from core.source_choices import sites_off
+from core.sources.base import SourceRef, SourceValues
+from core.sources.evidence import observations_from_values
+from core.sources.fields import AcquisitionPath
 from core.sources.game_sources import sources_for_games_detailed
-from core.sources.identity import game_identities
+from core.sources.identity import own_listings, source_in_use
 from core.sources.resolve import merge_source_values
 from core.store_links import StoreLink, link_from_id, parse_store_link
 
@@ -62,16 +65,51 @@ def match_purchases(
         if not isinstance(raw_id, int) or isinstance(raw_id, bool):
             continue
         # Own links, turned off or not: the game is the same game.
-        for ref in game_identities(game):
+        for ref in own_listings(game):
             if ref.site == "dlsite" and ref.external_id.upper() in wanted:
                 match = matches[ref.external_id.upper()]
                 match.game_ids.add(raw_id)
                 match.own.add(raw_id)
+    # A catalog listing the game only follows by choice is not a match.
     for game_id, detail in sources_for_games_detailed(games).items():
-        for ref in detail.sources:
+        for ref in detail.fallback:
             if ref.site == "dlsite" and ref.external_id.upper() in wanted:
                 matches[ref.external_id.upper()].game_ids.add(game_id)
     return matches
+
+
+def _purchase_candidates(
+    games: Sequence[Mapping[str, object]],
+) -> dict[int, tuple[list[SourceRef], set[str]]]:
+    """The DLsite listings that may be a game's purchase, and its active keys.
+
+    Own DLsite links in use (the default first, then link order), then the
+    canonical group partner. Never a catalog listing the game only follows by
+    choice: a chosen listing changes the values shown, not the purchase.
+    """
+    off = sites_off()
+    by_id = {
+        int(str(game["id"])): game
+        for game in games
+        if isinstance(game.get("id"), int) and not isinstance(game.get("id"), bool)
+    }
+    result: dict[int, tuple[list[SourceRef], set[str]]] = {}
+    for game_id, detail in sources_for_games_detailed(list(by_id.values())).items():
+        game = by_id.get(game_id)
+        if game is None:
+            continue
+        refs: list[SourceRef] = []
+        default = [ref for ref in detail.fallback if ref.site == "dlsite"]
+        own = [
+            ref
+            for ref in own_listings(game)
+            if ref.site == "dlsite" and source_in_use(game, ref, off=off)
+        ]
+        for ref in [*default, *own]:
+            if ref.key not in {item.key for item in refs}:
+                refs.append(ref)
+        result[game_id] = (refs, {ref.key for ref in detail.sources})
+    return result
 
 
 def build_preview(
@@ -132,7 +170,7 @@ def purchase_link(row: Mapping[str, object]) -> StoreLink | None:
 def import_purchases(
     purchases: Mapping[str, Mapping[str, object]], worknos: Sequence[str]
 ) -> dict[str, object]:
-    """Add each selected new purchase as a wishlisted game; link matched games.
+    """Add each selected new purchase as an owned pathless game; link matched games.
 
     Matches are read again here, so a game added or linked since the preview
     is not added twice. Raises `sqlite3.Error`; the transaction rolls back.
@@ -160,6 +198,7 @@ def import_purchases(
                         f95_url="",
                         developer=str(row.get("maker_name") or ""),
                         cover_image=str(row.get("image_url") or ""),
+                        ownership=database.OWNERSHIP_OWNED,
                     )
                     database.add_game_link(game_id, link, connection=conn)
                     added_ids.append(game_id)
@@ -237,18 +276,17 @@ def record_purchase_values(
     if not purchases:
         return []
     library = database.get_all_games() if games is None else games
-    detail = sources_for_games_detailed(library)
-    owned: dict[int, tuple[str, str]] = {}
-    for game_id, sources in detail.items():
-        for ref in sources.sources:
-            if ref.site == "dlsite" and ref.external_id.upper() in purchases:
-                owned[game_id] = (ref.external_id, ref.origin)
+    owned: dict[int, tuple[str, str, bool]] = {}
+    for game_id, (refs, active) in _purchase_candidates(library).items():
+        ref = next((ref for ref in refs if ref.external_id.upper() in purchases), None)
+        if ref is not None:
+            owned[game_id] = (ref.external_id, ref.origin, ref.key in active)
     if not owned:
         return []
     states = database.get_game_source_states(list(owned))
     changed: list[int] = []
     with closing(database.get_connection()) as conn, conn:
-        for game_id, (external_id, origin) in owned.items():
+        for game_id, (external_id, origin, active) in owned.items():
             existing = states.get(game_id, {}).get("dlsite")
             same = (
                 existing is not None
@@ -268,7 +306,24 @@ def record_purchase_values(
             merged, merged_at = merge_source_values(
                 stored, stored_at, incoming, read_at
             )
-            if same and merged == stored and merged_at == stored_at:
+            # The purchase read is direct evidence, per field, with its time.
+            evidence_written = database.record_field_evidence(
+                game_id,
+                observations_from_values(
+                    "dlsite",
+                    external_id,
+                    cast(Mapping[str, object], incoming),
+                    AcquisitionPath.PURCHASE,
+                    observed_at=read_at,
+                ),
+                connection=conn,
+            )
+            if not active or (same and merged == stored and merged_at == stored_at):
+                # A purchase of a listing the game does not show (another
+                # listing is the default) keeps its own evidence only: the
+                # shown listing's state row is never overwritten with it.
+                if evidence_written:
+                    changed.append(game_id)
                 continue
             database.upsert_game_source_state(
                 game_id,
@@ -307,9 +362,6 @@ def owned_game_ids(games: Sequence[Mapping[str, object]]) -> set[int]:
         return set()
     return {
         game_id
-        for game_id, detail in sources_for_games_detailed(games).items()
-        if any(
-            ref.site == "dlsite" and ref.external_id.upper() in owned
-            for ref in detail.sources
-        )
+        for game_id, (refs, _active) in _purchase_candidates(games).items()
+        if any(ref.external_id.upper() in owned for ref in refs)
     }

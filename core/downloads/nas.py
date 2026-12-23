@@ -13,6 +13,7 @@ queue's lock, so a worker that does not answer cannot freeze the app.
 from __future__ import annotations
 
 import base64
+import contextvars
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -262,7 +263,9 @@ class NasWorker:
 
         with self._lock:
             self._sending[job.id] = ""
-        threading.Thread(target=run, daemon=True).start()
+        # The copy keeps a one-time network approval (explicit_network_scope).
+        context = contextvars.copy_context()
+        threading.Thread(target=context.run, args=(run,), daemon=True).start()
 
     def _host_body(self, job: QueueJob) -> dict[str, object]:
         link = self._manager.handoff(job.id)

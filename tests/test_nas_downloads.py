@@ -17,6 +17,7 @@ from typing import cast
 import pytest
 
 import core.database as database
+from core import source_choices
 from core.downloads import roots, torrents
 from core.downloads.manager import DownloadManager
 from core.downloads import credentials
@@ -29,6 +30,7 @@ from core.downloads.queue import (
     READY,
     RUNNING,
     DownloadQueue,
+    QueueError,
 )
 from core.downloads.transfer import DownloadError, FileInfo
 from core.remote import settings as remote_settings
@@ -168,7 +170,7 @@ class Device:
         self.queue = DownloadQueue([self.nas], run_thread=False)
         self.queue.load()
 
-    def add(self, replaces=None, **source):
+    def add(self, replaces=None, allow_network_once=False, **source):
         return self.queue.add(
             NAS_KIND,
             1,
@@ -177,6 +179,7 @@ class Device:
             {"engine": "host", "host": "pixeldrain", **source},
             HostContext(resolve=lambda *_: {"ok": True, "url": URL}),
             replaces=replaces,
+            allow_network_once=allow_network_once,
         )
 
     def sync(self):
@@ -1040,3 +1043,41 @@ def test_a_torrent_paused_for_a_reason_shows_it(nas):
     assert (shown["state"], shown["error"]) == ("failed", status["error"])
     status["error"] = ""
     assert downloads._status(job)["state"] == "paused"
+
+
+def test_local_only_asks_before_the_nas_downloads(nas):
+    device = Device(nas)
+    database.update_setting(source_choices.LOCAL_ONLY_SETTING, "true")
+    with pytest.raises(QueueError):
+        _ = device.add()
+    assert nas.all() == [] and device.rows() == []
+
+    # One approval covers the hand-over, which another thread sends.
+    nas.host.hold_at = 100_000
+    job = device.add(allow_network_once=True)
+    device.until(lambda: job.state == RUNNING and job.bytes_done >= 100_000)
+
+    # What the NAS already has goes on: it uses no network of this device.
+    device.queue.apply_policy(local_only_changed=True)
+    device.sync()
+    assert job.state == RUNNING
+    nas.host.release.set()
+    device.until(lambda: job.state == READY)
+
+
+def test_local_only_asks_before_a_nas_download_goes_on(nas):
+    nas.host.hold_at = 100_000
+    device = Device(nas)
+    job = device.add()
+    device.until(lambda: job.state == RUNNING and job.bytes_done >= 100_000)
+    _ = device.queue.pause(job.id)
+    device.until(lambda: job.state == PAUSED)
+    nas.host.hold_at = None
+    nas.host.release.set()
+
+    database.update_setting(source_choices.LOCAL_ONLY_SETTING, "true")
+    assert not device.queue.resume(job.id)
+    device.sync()
+    assert [row["state"] for row in nas.all()] == [PAUSED]
+    assert device.queue.resume(job.id, allow_network_once=True)
+    device.until(lambda: job.state == READY)

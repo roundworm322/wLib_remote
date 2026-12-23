@@ -9,7 +9,7 @@ async page => {
   const keys = ['wlib-mock-games', 'wlib-interface-scale'];
   const old = await page.evaluate(keys => keys.map(key => localStorage.getItem(key)), keys);
   const viewport = page.viewportSize();
-  await page.addInitScript(() => {
+  const stubs = await page.addInitScript(() => {
     window.__copied = []; window.__opened = [];
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { window.__copied.push(text); } } });
   });
@@ -44,7 +44,7 @@ async page => {
     await openDiscover();
 
     // F95 and LC game: right-click opens at the pointer with every item.
-    const both = await cardKey(`/F95Zone/.test(label) && /LewdCorner/.test(label) && !/Wishlist|Installed|On your wishlist/.test(label)`);
+    const both = await cardKey(`/F95Zone/.test(label) && /LewdCorner/.test(label) && !/Wishlist|In library|On your wishlist/.test(label)`);
     check(both, 'No F95+LC card on screen');
     const bothBox = await card(both).boundingBox();
     await page.mouse.click(bothBox.x + 30, bothBox.y + 30, { button: 'right' });
@@ -83,7 +83,7 @@ async page => {
     await menu.waitFor({ state: 'detached' });
 
     // Game with no thread.
-    const bare = await cardKey(`!/F95Zone|LewdCorner/.test(label) && !/Wishlist|Installed|On your wishlist/.test(label)`);
+    const bare = await cardKey(`!/F95Zone|LewdCorner/.test(label) && !/Wishlist|In library|On your wishlist/.test(label)`);
     check(bare, 'No card without a thread on screen');
     await rightClick(bare);
     check(JSON.stringify(await itemsOf()) === JSON.stringify(['Preview', 'Add to wishlist']), `No-thread items: ${await itemsOf()}`);
@@ -141,8 +141,11 @@ async page => {
     }
     return 'PASS: Discover card menu';
   } finally {
+    // An init script runs on every later load of this page: remove it for the next check.
+    await stubs.dispose();
     await page.evaluate(([keys, old]) => keys.forEach((key, i) => old[i] === null ? localStorage.removeItem(key) : localStorage.setItem(key, old[i])), [keys, old]);
     if (viewport) await page.setViewportSize(viewport);
     await page.goto(url);
+    await page.reload();
   }
 }

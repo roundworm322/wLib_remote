@@ -21,12 +21,12 @@ Without a worker set up nothing changes: every hook below answers "not mine" and
 | `core/remote/connection.py` | `WorkerClient`: JSON over http(s) with the token, certificate pinning, no redirects, path translation |
 | `core/remote/settings.py` | The device's worker settings (`configured_client()`, `set_up()`), what the worker said when last reached (`hello()`, `known_folders()`, `outside_worker()`), and where a new download runs |
 | `core/remote/installs.py` | `installer()` and `install_archive_remote()`: an install whose file work runs on the worker; the inbox helpers |
-| `core/remote/hooks.py` | Fills in the hooks in wLib's own modules; lists every one |
+| `core/remote/hooks.py` | The hooks wLib's own modules look up (`find()`), and what each one does |
 | `core/remote/shares.py` | Which folders are the worker's and what it calls them |
 | `core/remote/upload.py` | Copies an archive that is on this device to the library share, for the worker to install |
 | `core/remote/pending.py`, `core/remote/resume.py` | Installs that outlive the install dialog: the list of them, and the background thread that finishes them |
 | `core/remote/mods.py` | `WorkerModOperations`: the mod operations of `core/mod_operations.py`, run on the worker for its games |
-| `core/remote/moves.py`, `core/remote/storage.py` | The `remote_move` and `remote_measure` hooks |
+| `core/remote/moves.py`, `core/remote/storage.py` | The `move`, `serves_move`, `discard_move` and `measure` hooks |
 | `core/remote/installed.py` | Finds games other devices installed on the NAS |
 | `core/remote/share_cache.py` | Makes an NFS or SMB mount show what the worker changed: refreshes folders (`statx` with `AT_STATX_FORCE_SYNC`), waits until new paths are seen, and finds SMB mounts that need `closetimeo=0` |
 | `core/downloads/nas.py` | `NasWorker`: the download queue's worker kind for downloads the worker owns |
@@ -45,7 +45,7 @@ Without a worker set up nothing changes: every hook below answers "not mine" and
 
 wLib's modules that do the work (`core/archive_install.py`, `core/game_files.py`, `core/game_mods.py`, `core/recipe_apply.py`, `core/storage_usage.py`, `core/downloads/queue.py`) do not import `core/remote`. The bridge mixins in `core/api_mixins/` and the download picker in `core/update_downloads.py` call it where a choice is made, each behind a cheap check on a device without a worker (`set_up()`, which reads the settings, or the absence of `nas-installs.json`). The worker joins in three ways.
 
-**Hooks.** A few modules have a module-level hook that is `None` until `core/remote/hooks.py` `install()` fills it in from `ApiBase.__init__`. `hooks.py` lists them: `remote_trash_delete` in `core/archive_install.py`, `remote_measure` in `core/storage_usage.py`, `remote_move` and `remote_move_discard` in `core/game_files.py`, `remote_operations` in `core/mod_operations.py` (an object: the mod operations), and `fixed_roots` in `core/downloads/roots.py` (set only by the worker process, which has no settings database).
+**Hooks.** `core/remote/hooks.py` is a registry that imports nothing: `find(name)` answers `None` until `ApiBase.__init__` sets `load` to `_remote_hooks()` (`core/api_mixins/base.py`), which names the worker's functions and imports them on first use, so starting the app loads none of them. wLib's modules ask for `delete_trash` (`core/archive_install.py`), `serves_move`, `move` and `discard_move` (`core/game_files.py`), `measure` (`core/storage_usage.py`) and `mod_operations` (`core/mod_operations.py`, an object: the mod operations). `fixed_roots` in `core/downloads/roots.py` is the one other hook: only the worker process sets it, since it has no settings database.
 
 **Calls where they are needed.**
 
@@ -57,6 +57,7 @@ wLib's modules that do the work (`core/archive_install.py`, `core/game_files.py`
 **Changes to wLib's own modules that the worker needs.**
 
 - `core/archive_install.py`: `install_archive()` is split into steps that can run on two machines: `gather_install_context()` reads the database, `place_files()` does the file work up to the new version being in place, `record_install()` writes the database, and `finish_install()` (or `undo_placement()`) does the file work after it. `InstallContext`, `PlacedInstall` and `RecordedInstall` carry what passes between them and round-trip through JSON. `install_archive()` still runs the four steps in order on the device; `install_result()` builds its result for both kinds of install.
+- `core/archive_install.py`: `InstallContext` carries the install mode, and `prune_versions()` drops kept versions over the limit after the install, on the device: it works from the library's version targets, and the folders go through `delete_trash` like any other.
 - `core/archive_install.py`: a staging folder is marked live with `<staging>.alive`, touched every minute by `StagingHeartbeat`. `cleanup_stale_staging()` leaves a folder touched in the last 15 minutes by the share's own clock (`_share_now()`), since another device or the worker may be extracting into it.
 - `core/game_files.py`: `RenameRecord.copy` and `_settle_copy()` for a move whose copy was made on the worker; `MoveOutcome` status `"here"` and `first_warning` for a move that ran here because the worker was away.
 - `core/downloads/torrents.py`: `SeedPolicy`, the seeding rules of each torrent on the worker (the device that added it chose them). `DownloadManager.handoff()` gives a resolved link to hand over. `mega.probe()` takes a session.
@@ -64,6 +65,8 @@ wLib's modules that do the work (`core/archive_install.py`, `core/game_files.py`
 - `core/game_mods.py`: `recover_pending_changes(skip=...)` leaves the worker's games to it; `core/game_scan.py` skips `.wlib-worker` folders.
 
 Three changes in the fork do not need a worker and work on any device: *Continue in background* in the install dialog (`background_archive_install()`, `get_background_installs()`), the memory budget for 7-Zip (`core/unpack_memory.py`, used by `extract_with_tool()`: it limits 7-Zip to the memory that is free and refuses an archive that needs more), and the RAR codec check (`seven_zip_reads_rar()`, `archive_support_gaps()`, `_short_tool_detail()`).
+
+**Local only.** The worker's address is on your own network, so installs, mods, moves and Storage use it whatever the network policy says. A download on the NAS is an internet transfer you start: under **Local only** starting, resuming or retrying one asks for the same one-time approval as a download on the device, and `NasWorker` carries that approval into the thread that hands the download over. A download the worker already has goes on there. The worker process has no settings, so `worker/main.py` registers an open policy for the code it shares with the app.
 
 ## Where work runs
 
@@ -85,7 +88,7 @@ If the dialog stops waiting (the app closes, or the worker does not answer for 6
 
 ## Protocol
 
-JSON over HTTPS (the app also accepts an `http://` address, for older workers) with `Authorization: Bearer <token>` on every request. A device gets the address, the token and the certificate fingerprint to pin from one connection code: `wlib-worker:` and base64url JSON `{"v": 1, "url", "token", "cert"}` (`connection_code()` and `read_connection_code()` in `protocol.py`). Request bodies are at most 20 MiB: a new download can carry a `.torrent`. Errors are `{"error", "error_code"}`; the install errors keep the codes the install dialog already handles (`install_cancelled`, `no_launcher_chosen`, `archive_password_required`, `archive_password_wrong`). `PROTOCOL_VERSION` in `core/remote/protocol.py` goes up with every change that an older worker or app would misread.
+JSON over HTTPS (the app also accepts an `http://` address, for older workers) with `Authorization: Bearer <token>` on every request. A device gets the address, the token and the certificate fingerprint to pin from one connection code: `wlib-worker:` and base64url JSON `{"v": 1, "url", "token", "cert"}` (`connection_code()` and `read_connection_code()` in `protocol.py`). Request bodies are at most 20 MiB: a new download can carry a `.torrent`. Errors are `{"error", "error_code"}`; the install errors keep the codes the install dialog already handles (`install_cancelled`, `no_launcher_chosen`, `archive_password_required`, `archive_password_wrong`). `PROTOCOL_VERSION` in `core/remote/protocol.py` goes up with every change that an older worker or app would misread. It is 2 since wLib 2.0 (installs that add a version or keep the old one); a worker and an app of different protocols refuse each other, so update both.
 
 The route table is `ROUTES` in `worker/server.py`:
 

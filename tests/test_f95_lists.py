@@ -10,6 +10,7 @@ import pytest
 from core import f95_lists
 from core.database import (
     add_game,
+    create_collection,
     get_all_games,
     get_connection,
     get_setting,
@@ -475,12 +476,14 @@ def test_apply_adds_wishlisted_games_and_tags_existing_ones_only():
         "title",
         "version",
         "exe_path",
+        "ownership",
         "play_status",
         "f95_url",
         "developer",
         "engine",
     ):
         assert after[key] == before[key]
+    assert after["ownership"] == "owned"
     added = {game["f95_url"]: game for game in get_all_games() if game["id"] != playing}
     catalog_game = added["https://f95zone.to/threads/200/"]
     assert (
@@ -490,6 +493,7 @@ def test_apply_adds_wishlisted_games_and_tags_existing_ones_only():
         catalog_game["engine"],
     ) == ("Catalog Title", "2.0", "Cat Dev", "Unity")
     assert catalog_game["exe_path"] == ""
+    assert catalog_game["ownership"] == "wishlist"
     assert catalog_game["tags"] == "rpg, sandbox, Watched on F95, Bookmarked on F95"
     assert catalog_game["f95_tags"] == "rpg, sandbox"
     row_game = added["https://f95zone.to/threads/300/"]
@@ -591,3 +595,19 @@ def test_seed_marker_survives_json_export_and_import(tmp_path: Path):
     update_setting("tag_colors", "{}")
     _ = f95_lists.apply_import([_entry(2, ["bookmarks"])], catalog_lookup=_no_catalog)
     assert get_tag_colors() == {}
+
+
+def test_only_new_games_of_an_import_join_the_collection_for_new_games():
+    init_db()
+    old = add_game("Old", "", "https://f95zone.to/threads/1/")
+    assert old is not None
+    _ = create_collection("Backlog", old)
+    _ = create_collection("Inbox")
+    update_setting("new_game_collection", "Inbox")
+    result = f95_lists.apply_import(
+        [_entry(1, ["watched"]), _entry(2, ["watched"]), _entry(3, ["bookmarks"])],
+        catalog_lookup=_no_catalog,
+    )
+    assert (result["added"], result["tagged"]) == (2, 1)
+    games = {game["title"]: game["collections"] for game in get_all_games()}
+    assert games == {"Old": ["Backlog"], "Game 2": ["Inbox"], "Game 3": ["Inbox"]}

@@ -108,8 +108,9 @@ from core.diagnostics import record_renderer_stage  # noqa: E402
 from core import exit_watchdog  # noqa: E402
 from core.page_server import install_page_server_adapter  # noqa: E402
 from core import render_mode  # noqa: E402
-from core.webview_threads import install_daemon_bridge_threads  # noqa: E402
+from core.webview_threads import guard_bridge_replies, install_daemon_bridge_threads  # noqa: E402
 from core.webview_permissions import install_qt_feature_permission_handler  # noqa: E402
+from core.renderer_network_guard import install_renderer_network_guard  # noqa: E402
 from core import extension_server as extension_server_module  # noqa: E402
 from core.extension_server import (  # noqa: E402
     DEV_MODE,
@@ -1236,6 +1237,9 @@ def start_webview(
     # pywebview's own handler raises on PyQt6, so clipboard writes hang.
     if not install_qt_feature_permission_handler():
         print("[wLib] Could not replace the WebView permission handler.")
+    # Local only and turned-off sites also apply to the window's own requests.
+    if not install_renderer_network_guard():
+        print("[wLib] Could not install the WebView network guard.")
     # An open connection to the page server, or a bridge call that ends after
     # the window closed, must not keep wLib alive.
     _ = install_page_server_adapter(sys.modules.get("webview.http"))
@@ -1979,6 +1983,7 @@ def start_desktop(ssl_summary: str | None) -> Callable[[], None] | None:
             min_size=MIN_WINDOW_SIZE,
             background_color="#101014",
         )
+        guard_bridge_replies(window)
         window_ref = window
         extension_server_module.window_ref = window
         _ = install_shutdown_signals(
@@ -1991,6 +1996,10 @@ def start_desktop(ssl_summary: str | None) -> Callable[[], None] | None:
         from core import ui_events
 
         ui_events.install(window)
+        # Desktop drops on this window only; the page gets single-use tokens.
+        from core import native_drop
+
+        _ = native_drop.install(window)
         if not render_decision.software:
             _ = watch_gpu_guard_stable(window, render_mode.guard_path(APP_DATA_DIR))
         api.set_window(window)

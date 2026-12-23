@@ -8,9 +8,11 @@ import { api, type GameMod } from "../services/api";
 import { useFieldAutosave } from "../composables/useFieldAutosave";
 import { modNotes, modSizeText, shareSummaries, targetText } from "../utils/gameMods";
 import FieldSaveFeedback from "./FieldSaveFeedback.vue";
+import VersionText from "./VersionText.vue";
 
 const props = defineProps<{
   gameId: number;
+  targetId?: number | undefined;
   gameVersion: string;
   mod: GameMod;
   index: number;
@@ -35,7 +37,7 @@ const name = ref(props.mod.name);
 const madeFor = ref(props.mod.made_for);
 
 const saveField = async (fields: { name?: string; made_for?: string }) => {
-  const result = await api.updateGameMod(props.gameId, props.mod.id, fields);
+  const result = await api.updateGameMod(props.gameId, props.mod.id, fields, props.targetId);
   if (result.success === false) throw new Error(result.error || "Could not save the mod.");
   emit("edited", { name: result.name ?? name.value, made_for: result.made_for ?? madeFor.value });
   return result;
@@ -149,6 +151,7 @@ const onDrop = (event: DragEvent) => {
             <button
               type="button"
               class="mod-icon-btn mod-icon-btn--danger"
+              data-remove="mods"
               :disabled="locked"
               :aria-label="`Remove ${mod.name}`"
               title="Remove"
@@ -158,14 +161,14 @@ const onDrop = (event: DragEvent) => {
             </button>
           </div>
         </div>
-        <FieldSaveFeedback v-if="nameSave.state.value !== 'idle'" :state="nameSave.state.value" :error="nameSave.error.value" />
+        <FieldSaveFeedback v-if="nameSave.state.value !== 'idle'" :state="nameSave.state.value" :error="nameSave.error.value" :retry="nameSave.retry.value" />
         <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs" style="color: var(--text-muted)">
           <span class="inline-flex items-center gap-2">
             <label :for="madeForId">Made for</label>
             <input
               :id="madeForId"
               v-model="madeFor"
-              class="settings-input mod-target !w-24 !py-1 !text-xs"
+              class="settings-input mod-target font-mono !w-24 !py-1 !text-xs"
               placeholder="Version"
               maxlength="60"
               @blur="madeForSave.commit"
@@ -176,7 +179,7 @@ const onDrop = (event: DragEvent) => {
           <span>{{ targetText(mod.target) }}</span>
           <span v-if="mod.recipe" data-testid="mod-recipe-name">From recipe: {{ mod.recipe.name }}</span>
         </div>
-        <FieldSaveFeedback v-if="madeForSave.state.value !== 'idle'" :state="madeForSave.state.value" :error="madeForSave.error.value" />
+        <FieldSaveFeedback v-if="madeForSave.state.value !== 'idle'" :state="madeForSave.state.value" :error="madeForSave.error.value" :retry="madeForSave.retry.value" />
         <!-- Notes and shared files in one tight block: the 36px summaries already space the lines. -->
         <div v-if="notes.length || mod.shares.length" class="mod-extra">
           <ul v-if="notes.length">
@@ -188,16 +191,16 @@ const onDrop = (event: DragEvent) => {
             >
               <details v-if="note.kind === 'changed' && mod.note?.changed.length">
                 <summary class="mod-summary"><IconChevronDown class="mod-summary-chevron" aria-hidden="true" />{{ note.text }}</summary>
-                <ul class="mt-1 ml-4 font-mono text-[0.6875rem] break-all">
+                <ul class="mt-1 ml-4 font-mono text-xs break-all">
                   <li v-for="path in mod.note.changed" :key="path">{{ path }}</li>
                 </ul>
               </details>
-              <span v-else>{{ note.text }}</span>
+              <VersionText v-else :text="note.text" :versions="[mod.made_for, gameVersion, mod.note?.to_version]" />
             </li>
           </ul>
           <details v-for="(share, shareIndex) in mod.shares" :key="share.id" class="mod-share text-xs">
             <summary class="mod-summary"><IconChevronDown class="mod-summary-chevron" aria-hidden="true" />{{ shares[shareIndex] }}</summary>
-            <ul class="mt-1 ml-4 font-mono text-[0.6875rem] break-all" style="color: var(--text-muted)">
+            <ul class="mt-1 ml-4 font-mono text-xs break-all" style="color: var(--text-muted)">
               <li v-for="path in share.paths" :key="path">{{ path }}</li>
               <li v-if="share.count > share.paths.length">…and {{ share.count - share.paths.length }} more</li>
             </ul>

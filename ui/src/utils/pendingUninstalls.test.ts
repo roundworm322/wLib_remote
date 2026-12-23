@@ -11,15 +11,18 @@ const flush = async () => {
   for (let i = 0; i < 4; i++) await new Promise<void>((resolve) => queueMicrotask(resolve));
 };
 
-test("the game changes at once and Undo leaves it as it was", async () => {
+test("the game changes at once to Owned and Not installed, and Undo leaves it as it was", async () => {
   let calls = 0;
-  scheduleUninstall([game(1)], keep, async () => { calls++; return { success: true }; });
+  const target: GameRecord = { ...game(1), ownership: "unknown" };
+  scheduleUninstall([target], keep, async () => { calls++; return { success: true }; });
   assert.equal(isPendingUninstall(1), true);
-  assert.equal(withPendingUninstall(game(1)).exe_path, "");
+  assert.equal(withPendingUninstall(target).exe_path, "");
+  assert.equal(withPendingUninstall(target).ownership, "owned");
   assert.equal(isPendingUninstallRemoval(1), false);
   await runNewestUndo();
   assert.equal(isPendingUninstall(1), false);
-  assert.equal(withPendingUninstall(game(1)).exe_path, "/lib/Game/Game.exe");
+  assert.equal(withPendingUninstall(target).exe_path, "/lib/Game/Game.exe");
+  assert.equal(withPendingUninstall(target).ownership, "unknown");
   assert.equal(calls, 0);
 });
 
@@ -82,4 +85,15 @@ test("a cleanup warning on an uninstalled game shows a toast that names the kept
   assert.ok(toasts.some((toast) => toast.type === "error" && toast.message === warning));
   settleUninstalls([game(6, "")]);
   for (const toast of [...toasts]) dismissToast(toast.id);
+});
+
+test("undoing a version uninstall keeps the default installed and restores the target", async () => {
+  const original = { ...game(91), launch_targets: [{ id: 12, label: "v1" }] };
+  let calls = 0;
+  scheduleUninstall([original], { ...keep, target_id: 12 }, async () => { calls++; return { success: true }; });
+  assert.equal(withPendingUninstall(original).exe_path, original.exe_path);
+  assert.deepEqual(withPendingUninstall(original).launch_targets, []);
+  await runNewestUndo();
+  assert.deepEqual(withPendingUninstall(original), original);
+  assert.equal(calls, 0);
 });

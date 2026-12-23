@@ -433,7 +433,7 @@ def test_lc_prefill(lc_catalog):
     assert lookup_lc_partner(premium_f95) == {}
 
 
-def test_lc_automatic_fill_and_dismissal(lc_catalog, monkeypatch):
+def test_lc_partners_are_offered_and_saved_only_on_request(lc_catalog, monkeypatch):
     from core.api import Api
 
     api = Api()
@@ -449,19 +449,45 @@ def test_lc_automatic_fill_and_dismissal(lc_catalog, monkeypatch):
     claimed = database.add_game(
         "Claimed", "", lc_url="https://lewdcorner.com/threads/21/"
     )
-    assert api._fill_lc_threads_from_catalog() == 0
+
+    def lc_row(game_id):
+        sources = api.get_game_sources(game_id)["sources"]
+        return next((row for row in sources if row["site"] == "lc"), None)
+
+    assert lc_row(free) is None  # "Use LewdCorner" is off
     database.update_setting("lc_enabled", "1")
-    assert api._fill_lc_threads_from_catalog() == 0
-    database.delete_game(claimed)
-    assert api._fill_lc_threads_from_catalog() == 1
-    assert database.get_game(free)["lc_url"].endswith("/21/")
-    assert database.get_game(existing)["lc_url"].endswith("/99/")
-    assert database.get_game(plus)["lc_url"] == ""
-    database.update_game(free, {"lc_url": ""})
-    database.update_setting("lc_plus_mode", "yes")
-    assert api._fill_lc_threads_from_catalog() == 1
-    assert database.get_game(plus)["lc_url"].endswith("/22/")
+    # A preference change or catalog install writes no thread.
+    api._apply_lc_setting_change(turned_on=True)
     assert database.get_game(free)["lc_url"] == ""
+
+    # Claimed by another game: shown, but no attachment is offered.
+    row = lc_row(free)
+    assert row is not None and row["origin"] == "group" and row["external_id"] == "21"
+    assert row["attachable"] is False
+    assert api.attach_game_source(free, "lc", "21")["error_code"] == "conflict"
+    database.delete_game(claimed)
+    assert lc_row(free)["attachable"] is True
+
+    # Premium without LC Plus: no suggestion. An existing pair stays.
+    assert lc_row(plus) is None
+    assert lc_row(existing)["origin"] == "own"
+    assert database.get_game(existing)["lc_url"].endswith("/99/")
+
+    # Saved only on request; another site's partner cannot be saved.
+    assert api.attach_game_source(free, "lc", "22")["error_code"] == "not_eligible"
+    assert api.attach_game_source(free, "lc", "21")["success"] is True
+    assert database.get_game(free)["lc_url"].endswith("/21/")
+    assert lc_row(free)["origin"] == "own"
+
+    # A cleared thread is not suggested again; Plus offers the Premium one.
+    database.update_game(free, {"lc_url": ""})
+    assert database.get_game(free)["lc_dismissed"] == "21"
+    assert lc_row(free) is None
+    database.update_setting("lc_plus_mode", "yes")
+    premium = lc_row(plus)
+    assert premium is not None and premium["external_id"] == "22"
+    assert premium["attachable"] is True
+    assert database.get_game(plus)["lc_url"] == ""
 
 
 def test_lc_catalog_fill_keeps_f95_and_edits(lc_catalog, monkeypatch):
@@ -498,7 +524,7 @@ def test_lc_catalog_fill_keeps_f95_and_edits(lc_catalog, monkeypatch):
     assert database.get_game(lc_only)["overview"] == "Atlas overview"
     assert database.get_game(lc_only)["thread_completed"] == 1
     assert database.get_game(lc_only)["engine"] == "Ren'Py"
-    assert database.get_game_links(lc_only)[0]["id"] == "987"
+    assert database.get_game_links(lc_only) == []
     assert database.get_game(off)["tags"] == ""
     database.update_game(lc_only, {"overview": "My own text"})
     lc_catalog.execute(
@@ -576,14 +602,16 @@ def test_lc_settings_trigger_catalog_fill(lc_catalog, monkeypatch):
     assert api.save_settings({"lc_enabled": True})["success"]
     assert api.source_resolver.wait_idle()
     assert api.get_settings()["lc_enabled"] is True
-    assert database.get_game(free)["lc_url"].endswith("/21/")
-    assert database.get_game(free)["lc_mode"] == "on"
+    # The catalog partner is offered, never written by the setting change.
+    assert database.get_game(free)["lc_url"] == ""
+    assert _lc_offer(api, free) == "21"
     # The same change fills LC data now, not at the next catalog install.
     assert database.get_game(both)["overview"] == "Atlas overview"
     assert database.get_game(premium)["lc_url"] == ""
     assert api.save_settings({"lc_plus": True})["success"]
     assert api.get_settings()["lc_plus"] is True
-    assert database.get_game(premium)["lc_url"].endswith("/22/")
+    assert database.get_game(premium)["lc_url"] == ""
+    assert _lc_offer(api, premium) == "22"
     # Turning discovery off does not recompute the newest version.
     refreshes.clear()
     assert api.save_settings({"lc_enabled": False})["success"]
@@ -763,7 +791,8 @@ def test_lc_plus_mode_setting_saves_and_fills(lc_catalog, monkeypatch):
         "1",
     )
     assert api.get_settings()["lc_plus"] is True
-    assert database.get_game(premium)["lc_url"].endswith("/22/")
+    assert database.get_game(premium)["lc_url"] == ""
+    assert _lc_offer(api, premium) == "22"
 
     assert api.save_settings({"lc_plus_mode": "no"})["success"]
     assert (database.get_setting("lc_plus_mode"), database.get_setting("lc_plus")) == (
@@ -910,7 +939,7 @@ def test_catalog_fills_keep_the_state_rows_in_step(lc_catalog, monkeypatch):
     assert database.get_game(lc_only)["thread_completed"] == 1
     assert rows(lc_only)["lc"]["dev_status"] == "completed"
 
-    assert api._fill_lc_threads_from_catalog() == 1
+    assert api.attach_game_source(free, "lc", "21")["success"] is True
     assert rows(free)["lc"]["external_id"] == "21"
     with closing(database.get_connection()) as conn:
         for game_id in (lc_only, free):
@@ -1156,3 +1185,380 @@ def test_removed_catalog_sources_handles_current_removed_unknown_and_missing_tab
         ("f95", "101"),
         ("ryuugames", "43"),
     }
+
+
+def _lc_offer(api, game_id):
+    """The LC partner the game shows as a catalog source, or None."""
+    rows = api.get_game_sources(game_id)["sources"]
+    return next(
+        (
+            row["external_id"]
+            for row in rows
+            if row["site"] == "lc" and row["origin"] == "group"
+        ),
+        None,
+    )
+
+
+def test_explicit_lc_add_does_not_save_catalog_store_links(lc_catalog, monkeypatch):
+    from core.api import Api
+
+    database.update_setting("lc_enabled", "1")
+    api = Api()
+    monkeypatch.setattr(api.catalog, "installed_sha256", lambda: "installed")
+    result = api.add_game(
+        "Atlas",
+        "",
+        lc_url="https://lewdcorner.com/threads/23/",
+        links=[],
+        fetch_metadata=False,
+    )
+    assert result["success"]
+    game_id = result["id"]
+    assert database.get_game_links(game_id) == []
+    api._fill_thread_details_from_catalog()
+    assert database.get_game_links(game_id) == []
+    sources = api.get_game_sources(game_id)["sources"]
+    assert any(
+        row["site"] == "steam"
+        and row["external_id"] == "987"
+        and row["origin"] == "group"
+        for row in sources
+    )
+
+
+def test_strict_f95_partner_of_explicit_lc_is_derived_without_game_groups(lc_catalog):
+    from core.api import Api
+
+    api = Api()
+    game_id = database.add_game(
+        "LC only", "", lc_url="https://lewdcorner.com/threads/21/"
+    )
+    sources = api.get_game_sources(game_id)["sources"]
+    assert any(
+        row["site"] == "f95"
+        and row["external_id"] == "101"
+        and row["origin"] == "group"
+        for row in sources
+    )
+    assert not database.get_game(game_id)["f95_url"]
+
+
+# --- Listing observations (enrich-community-provider-metadata) --------------
+
+from core import catalog_format, source_choices  # noqa: E402
+from core.game_lookup import (  # noqa: E402
+    OBSERVATION_KEYS,
+    catalog_listing_observations,
+    source_catalog_values,
+)
+
+_SEEN = "2026-12-01T00:00:00Z"
+_PREVIEW = "https://imgs.anime-sharing.com/_preview/b/plain/https%3A%2F%2Fimages.anime-sharing.com%2Fc.jpg"
+_THUMB = "https://imgs.anime-sharing.com/_thumbnail/a/plain/https%3A%2F%2Fimages.anime-sharing.com%2Fc.jpg"
+
+
+def _thread_row(thread_id, **extra):
+    return {
+        "thread_id": thread_id,
+        "title": f"Thread {thread_id}",
+        "ts": 10,
+        "url": f"https://example.invalid/threads/{thread_id}/",
+        **extra,
+    }
+
+
+@pytest.fixture
+def community_catalog(tmp_path, monkeypatch):
+    """A catalog built by the current builder store, with community evidence."""
+    from catalog_server.store import CatalogStore
+
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "wlib.db"))
+    database.init_db()
+    store = CatalogStore(str(tmp_path / "catalog.db"))
+    store.upsert("f95_threads", "thread_id", [_thread_row(1), _thread_row(2)], _SEEN)
+    store.upsert_f95_details(
+        1,
+        10,
+        "2026-12-02T00:00:00Z",
+        {
+            "status": "ok",
+            "os_text": "Windows, Linux",
+            "platforms": ["windows", "linux"],
+            "released_at": "2025-08-07",
+            "thread_updated_at": "2026-11-17",
+            "edited_at": "2026-12-01T12:15:00Z",
+            "censored": "yes",
+            "translator": "someone",
+            "translation_hint": "machine",
+        },
+    )
+    # Thread 2 was read before the labels existed: nothing is known.
+    store.upsert_f95_details(2, 10, "2026-12-02T00:00:00Z", {"status": "ok"})
+    store.upsert(
+        "lc_threads",
+        "thread_id",
+        [_thread_row(6, tier="Free"), _thread_row(7, tier="Premium")],
+        _SEEN,
+    )
+    for thread_id in (6, 7):
+        store.upsert_lc_details(
+            thread_id,
+            10,
+            "2026-12-03T00:00:00Z",
+            {
+                "status": "ok",
+                "os": ["Windows", "MacOS"],
+                "platforms": ["windows", "mac"],
+                "released_at": "2019-04-27",
+                "version_date": "2020-10-21",
+                "warning_label": "Allow others to update?",
+                "warning_text": "no",
+                "translation_hint": "fan",
+            },
+        )
+    store.upsert(
+        "ryuu_posts",
+        "post_id",
+        [
+            {
+                "post_id": 42,
+                "title": "Post",
+                "raw_title": "Post",
+                "url": "https://www.ryuugames.com/post/",
+                "cover_url": None,
+                "aliases": ["Other Name"],
+                "released_at": "2023-07-16",
+                "original_language": "Japanese",
+                "official_languages": [],
+                "translation": None,
+            },
+            {
+                "post_id": 43,
+                "title": "Bodied",
+                "raw_title": "Bodied",
+                "url": "https://www.ryuugames.com/b/",
+                "cover_url": "https://www.ryuugames.com/wp-content/uploads/body.jpg",
+                "aliases": [],
+                "released_at": None,
+                "original_language": None,
+                "official_languages": [],
+                "translation": None,
+            },
+        ],
+        _SEEN,
+    )
+    store.conn.executemany(
+        "UPDATE ryuu_posts SET featured_cover_url = ? WHERE post_id = ?",
+        [
+            ("https://www.ryuugames.com/wp-content/uploads/featured.jpg", 42),
+            ("https://www.ryuugames.com/wp-content/uploads/other.jpg", 43),
+        ],
+    )
+    store.upsert(
+        "animesharing_threads",
+        "thread_id",
+        [
+            {
+                "thread_id": 2133123,
+                "raw_title": "raw",
+                "title": "AI幻想郷",
+                "maker": "カネトバ",
+                "language": "English",
+                "title_languages": ["Japanese", "Chinese"],
+                "version_text": "v1.4 JP/CN",
+                "version": "1.4",
+                "url": "https://www.anime-sharing.com/threads/2133123/",
+            }
+        ],
+        _SEEN,
+    )
+    store.replace_listing_previews(
+        "animesharing",
+        ["2133123"],
+        [
+            {"id": "2133123", "variant": "thumbnail", "url": _THUMB},
+            {"id": "2133123", "variant": "preview", "url": _PREVIEW},
+        ],
+        _SEEN,
+    )
+    store.conn.commit()
+    store.close()
+    database.update_setting("lc_enabled", "1")
+    source_choices.forget_policy()
+    yield tmp_path / "catalog.db"
+    source_choices.forget_policy()
+
+
+def _observe(*identities, **kwargs):
+    return catalog_listing_observations(list(identities), **kwargs)
+
+
+def test_forum_observations_are_scoped_to_their_listing(community_catalog):
+    found = _observe(("f95", "1"), ("f95", "2"), ("lc", "6"), lc_plus=False)
+    assert found[("f95", "1")] == {
+        "platforms": ["windows", "linux"],
+        "platform_text": "Windows, Linux",
+        "release_date": "2025-08-07",
+        "thread_updated": "2026-11-17",
+        "edited_at": "2026-12-01T12:15:00Z",
+        "censored": "yes",
+        "translator": "someone",
+        "translation": "machine",
+        "observed_at": "2026-12-02T00:00:00Z",
+    }
+    # Missing evidence gives no entry, never a negative value.
+    assert ("f95", "2") not in found
+    lc = found[("lc", "6")]
+    assert lc["version_date"] == "2020-10-21" and lc["release_date"] == "2019-04-27"
+    assert lc["platform_text"] == "Windows, MacOS"
+    # The LC `warning` field ("Allow others to update?") is not a content warning.
+    assert not any("warning" in key for key in lc)
+    assert set(lc) <= set(OBSERVATION_KEYS)
+
+
+def test_lc_plus_threads_need_lc_plus(community_catalog):
+    assert ("lc", "7") not in _observe(("lc", "7"), lc_plus=False)
+    assert ("lc", "7") in _observe(("lc", "7"), lc_plus=True)
+
+
+def test_disabled_providers_and_catalog_give_nothing(community_catalog):
+    database.update_setting("sources_off", '["f95"]')
+    source_choices.forget_policy()
+    found = _observe(("f95", "1"), ("lc", "6"), lc_plus=False)
+    assert ("f95", "1") not in found and ("lc", "6") in found
+    database.update_setting("lc_enabled", "0")
+    assert _observe(("lc", "6"), lc_plus=True) == {}
+    database.update_setting("catalog_enabled", "0")
+    assert _observe(("ryuugames", "42")) == {}
+
+
+def test_ryuugames_observations_and_featured_cover(community_catalog):
+    found = _observe(("ryuugames", "42"), ("ryuugames", "43"))
+    assert found[("ryuugames", "42")] == {
+        "aliases": ["Other Name"],
+        "release_date": "2023-07-16",
+        "original_language": "Japanese",
+        "observed_at": _SEEN,
+    }
+    assert ("ryuugames", "43") not in found
+    values = source_catalog_values("ryuugames", ["42", "43"])
+    # The featured image fills a post without a body cover; the body cover wins.
+    assert values["42"]["cover_image_path"].endswith("/featured.jpg")
+    assert values["43"]["cover_image_path"].endswith("/body.jpg")
+    # The original language never becomes an official translation value.
+    assert "translation" not in found[("ryuugames", "42")]
+
+
+def test_a_featured_cover_off_the_upload_path_is_refused(community_catalog):
+    conn = sqlite3.connect(community_catalog)
+    conn.execute(
+        "UPDATE ryuu_posts SET featured_cover_url = 'https://evil.example/x.jpg' WHERE post_id = 42"
+    )
+    conn.commit()
+    conn.close()
+    assert "cover_image_path" not in source_catalog_values("ryuugames", ["42"])["42"]
+
+
+def test_animesharing_evidence_and_previews_fail_closed(community_catalog, monkeypatch):
+    found = _observe(("animesharing", "2133123"))[("animesharing", "2133123")]
+    assert found == {
+        "upload_language": "English",
+        "title_languages": ["Japanese", "Chinese"],
+        "version": "1.4",
+        "observed_at": _SEEN,
+    }
+    # With an approved host the preview (not the thumbnail) is the one candidate.
+    monkeypatch.setitem(
+        catalog_format.PREVIEW_HOSTS, "animesharing", ("anime-sharing.com",)
+    )
+    found = _observe(("animesharing", "2133123"))[("animesharing", "2133123")]
+    assert found["preview_url"] == _PREVIEW
+    # Local only: no reference, so the window never contacts the image host.
+    database.update_setting("local_only", "true")
+    source_choices.forget_policy()
+    assert (
+        "preview_url"
+        not in _observe(("animesharing", "2133123"))[("animesharing", "2133123")]
+    )
+
+
+def test_a_preview_that_leaves_the_approved_hosts_is_dropped(
+    community_catalog, monkeypatch
+):
+    monkeypatch.setitem(
+        catalog_format.PREVIEW_HOSTS, "animesharing", ("anime-sharing.com",)
+    )
+    conn = sqlite3.connect(community_catalog)
+    conn.execute(
+        "UPDATE listing_previews SET url = ?",
+        (
+            "https://imgs.anime-sharing.com/_preview/b/plain/https%3A%2F%2Fevil.example%2Fx.jpg",
+        ),
+    )
+    conn.commit()
+    conn.close()
+    assert (
+        "preview_url"
+        not in _observe(("animesharing", "2133123"))[("animesharing", "2133123")]
+    )
+
+
+def test_an_old_snapshot_gives_no_observations_and_keeps_its_values(catalog):
+    catalog.execute(
+        "INSERT INTO f95_threads (thread_id,title,creator,url,first_seen,last_seen) "
+        + "VALUES (5,'Old','Dev','https://f95zone.to/threads/5/','','')"
+    )
+    catalog.execute(
+        "INSERT INTO animesharing_threads (thread_id,raw_title,title,maker,url,first_seen,last_seen) "
+        + "VALUES (9,'r','AS Title','Maker','https://www.anime-sharing.com/threads/9/','','')"
+    )
+    catalog.execute("DROP TABLE listing_previews")
+    for column in ("platforms", "censored", "released_at", "translation_hint"):
+        catalog.execute(f"ALTER TABLE f95_thread_details DROP COLUMN {column}")
+    catalog.execute(
+        "INSERT INTO f95_thread_details (thread_id, thread_ts, fetched_at, status, overview) "
+        + "VALUES (5, 1, 'x', 'ok', 'Old overview')"
+    )
+    catalog.commit()
+    assert _observe(("f95", "5"), ("animesharing", "9"), ("ryuugames", "42")) == {}
+    values = source_catalog_values("f95", ["5"])["5"]
+    assert values["title"] == "Old" and values["overview"] == "Old overview"
+
+
+def test_catalog_read_batch_reuses_and_closes_reader_even_on_error(
+    catalog, monkeypatch
+):
+    from core import game_lookup
+
+    opened = []
+    connect = sqlite3.connect
+
+    def tracked(path, *args, **kwargs):
+        conn = connect(path, *args, **kwargs)
+        if str(path).endswith("catalog.db?mode=ro"):
+            opened.append(conn)
+        return conn
+
+    # The tag dictionary has its own cache keyed by catalog file metadata.
+    game_lookup.catalog_tag_names()
+    monkeypatch.setattr(sqlite3, "connect", tracked)
+    with pytest.raises(RuntimeError, match="stop"):
+        with game_lookup.catalog_read_batch():
+            assert (
+                game_lookup.source_catalog_values("vndb", ["v1"])["v1"]["title"]
+                == "Novel"
+            )
+            assert not game_lookup.removed_catalog_sources([("vndb", "v1")])
+            assert len(opened) == 1
+            assert opened[0].row_factory is None
+            raise RuntimeError("stop")
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")
+    catalog.execute("UPDATE vndb_vns SET title = 'Changed' WHERE vn_id = 'v1'")
+    catalog.commit()
+    with game_lookup.catalog_read_batch():
+        assert (
+            game_lookup.source_catalog_values("vndb", ["v1"])["v1"]["title"]
+            == "Changed"
+        )

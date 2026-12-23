@@ -39,7 +39,7 @@ const switches = [
     // Also of use without a worker.
     alone: true,
     label: "Continue in background for installs on this device", keywords: "continue in background install this device local background installs",
-    help: "The install dialog always offers Continue in background for an install on the NAS, which goes on also if wLib is closed. With this on, it offers it for installs on this device too; keep wLib open until such an install is done. This device only.",
+    help: "The install dialog always offers Continue in background for an install on the NAS, which goes on also if wLib is closed. With this on, it offers it for installs on this device too; keep wLib open until such an install is done.",
   },
 ];
 const urlSave = useSaveStatus();
@@ -141,7 +141,7 @@ onMounted(() => onWebviewReady(() => { void load(); }));
 
     <SettingRow data-settings-row="remote-worker-enabled" data-keywords="remote worker nas server remote extract network share" data-settings-bound v-show="settingsRowVisible('remote-worker-enabled')"
       label="Use the remote worker" control-id="remote-worker-enabled"
-      help="Installs, updates and clean-up of games in a library folder the worker serves run on the NAS, so the game files never cross this device's network. Mods of those games are changed there as well, and the switch below sends downloads there too. Off: everything runs on this device, as in wLib without a worker. Turns on when a pasted connection code connects. This device only."
+      help="Installs, updates and clean-up of games in a library folder the worker serves run on the NAS, so the game files never cross this device's network. Mods of those games are changed there as well, and the switch below sends downloads there too. Off: everything runs on this device, as in wLib without a worker. Turns on when a pasted connection code connects."
       :save-state="enabledState" :save-error="enabledError">
       <label class="relative inline-flex items-center cursor-pointer shrink-0">
         <input id="remote-worker-enabled" type="checkbox" role="switch" :checked="enabled" :disabled="!loaded" class="sr-only peer" aria-label="Use the remote worker" @change="saveEnabled" />
@@ -158,7 +158,7 @@ onMounted(() => onWebviewReady(() => { void load(); }));
     </SettingRow>
 
     <SettingRow data-settings-row="remote-worker-code" data-keywords="remote worker connection code pair token certificate fingerprint" data-settings-bound v-show="settingsRowVisible('remote-worker-code')"
-      layout="stacked" label="Connection code" control-id="remote-worker-code" help="The worker logs it on first start (docker compose logs), and 'python -m worker code' on the worker prints it again. It fills in the address, token and certificate. Kept on this device only."
+      layout="stacked" label="Connection code" control-id="remote-worker-code" help="The worker logs it on first start (docker compose logs), and 'python -m worker code' on the worker prints it again. It fills in the address, token and certificate."
       :save-state="codeState" :save-error="codeError">
       <div class="flex flex-wrap gap-2">
         <input id="remote-worker-code" v-model="codeText" type="password" class="settings-input flex-1 min-w-0" :placeholder="tokenSet ? 'Connected. Paste a new code to replace it.' : 'wlib-worker:…'" spellcheck="false" autocomplete="off" :disabled="!loaded" @change="commitCode" />
@@ -180,7 +180,7 @@ onMounted(() => onWebviewReady(() => { void load(); }));
     </SettingRow>
 
     <SettingRow data-settings-row="remote-worker-token" data-keywords="remote worker token password secret" data-settings-bound v-show="manualRowVisible('remote-worker-token')"
-      layout="stacked" label="Worker token" control-id="remote-worker-token" help="Filled in by the connection code. By hand: the token from the worker's token file. Kept on this device only and never shown again."
+      layout="stacked" label="Worker token" control-id="remote-worker-token" help="Filled in by the connection code. By hand: the token from the worker's token file. It is never shown again."
       :save-state="tokenState" :save-error="tokenError">
       <div class="flex flex-wrap gap-2">
         <input id="remote-worker-token" v-model="tokenText" type="password" class="settings-input flex-1 min-w-0" :placeholder="tokenSet ? 'Saved. Enter a new one to replace it.' : 'Not set'" spellcheck="false" autocomplete="off" :disabled="!loaded" @change="commitToken" />

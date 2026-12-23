@@ -10,6 +10,7 @@ import pytest
 from core.api import Api
 from core.database import add_game, get_game, init_db, update_game, update_setting
 import core.game_files as gf
+from core.game_saves import list_backups, read_backup_reason
 
 
 def _wait_gone(path, timeout=5.0):
@@ -82,6 +83,8 @@ def test_uninstall_remove_too_with_backup(env, monkeypatch):
     # The backup outlives the entry, moved aside under removed/.
     kept = list((backups / "removed").iterdir())
     assert len(kept) == 1
+    (name,) = list_backups(str(kept[0]))
+    assert read_backup_reason(str(kept[0]), name)["kind"] == "uninstall"
 
 
 def test_uninstall_empty_saves_folder_continues(env, monkeypatch):
@@ -277,3 +280,409 @@ def test_moving_or_uninstalling_game_refuses_mod_tools_and_save_restore(
         time.sleep(0.01)
     with api._tool_run(game_id, "extract"):
         pass
+
+
+def test_uninstall_retains_owned_journal_and_notes_and_handles_partial_batches(
+    env, monkeypatch
+):
+    from core import database
+
+    api, library, _backups = env
+    keep_id = _install(library / "KeepGame", title="KeepGame")
+    remove_id = _install(library / "RemoveGame", title="RemoveGame")
+    fail_id = _install(library / "FailGame", title="FailGame")
+
+    database.update_game(
+        keep_id,
+        {
+            "ownership": "unknown",
+            "play_status": "Completed",
+            "progress": "Finished route A",
+            "note_links": [{"label": "Guide", "url": "https://example.com/guide"}],
+        },
+    )
+    database.create_collection("Favorites", keep_id)
+    database.add_game_launch_target(
+        keep_id, "Bonus", str(library / "KeepGame" / "game.exe")
+    )
+    session_id = database.start_play_session(keep_id, "1.0")
+    database.record_play_tick(keep_id, session_id, 1800, is_final=True)
+
+    import core.game_saves
+
+    database.update_game(fail_id, {"ownership": "wishlist"})
+    # Give FailGame a save folder so save backup runs and fails on it.
+    fail_saves = library / "FailGame" / "save"
+    fail_saves.mkdir(parents=True)
+    (fail_saves / "a.sav").write_text("save", encoding="utf-8")
+    database.update_game(fail_id, {"save_path_override": str(fail_saves)})
+
+    # Partial batch: KeepGame succeeds, FailGame fails save backup.
+    def fake_backup(*_args, **_kwargs):
+        raise core.game_saves.GameSavesError("disk full")
+
+    monkeypatch.setattr(core.game_saves, "backup_saves", fake_backup)
+    batch = api.uninstall_games(
+        [keep_id, fail_id], {"backup_saves": True, "remove_from_library": False}
+    )
+    assert batch["uninstalled"] == 1 and batch["failed"] == 1
+
+    kept = database.get_game(keep_id)
+    assert kept is not None
+    assert kept["exe_path"] == ""
+    assert kept["ownership"] == "owned"
+    assert kept["play_status"] == "Completed"
+    assert kept["progress"] == "Finished route A"
+    assert kept["playtime_seconds"] == 1800
+    assert database.list_game_launch_targets(keep_id) == []
+    sessions = database.get_play_sessions(keep_id)
+    assert len(sessions) == 1 and sessions[0]["duration_seconds"] == 1800
+    all_by_id = {int(str(g["id"])): g for g in database.get_all_games()}
+    assert all_by_id[keep_id]["collections"] == ["Favorites"]
+    assert all_by_id[keep_id]["note_links"] == [
+        {"label": "Guide", "url": "https://example.com/guide"}
+    ]
+
+    # Failed game keeps both its executable and its original ownership.
+    failed_row = database.get_game(fail_id)
+    assert failed_row is not None
+    assert str(failed_row["exe_path"]).strip() != ""
+    assert failed_row["ownership"] == "wishlist"
+
+    # Remove-from-library removes both files and entry.
+    removed = api.uninstall_games(
+        [remove_id], {"backup_saves": False, "remove_from_library": True}
+    )
+    assert removed["success"] is True and removed["uninstalled"] == 1
+    assert database.get_game(remove_id) is None
+    assert not (library / "RemoveGame").exists()
+
+
+def test_prune_kept_versions_safety_in_use_and_crash_recovery(
+    env, tmp_path, monkeypatch
+):
+    import os
+    import time
+    import zipfile
+
+    import core.archive_install as ai
+    import core.game_files as gf
+    from core import database
+
+    _api, library, _backups = env
+    database.update_setting("library_folder_pattern", "{title}/{version}")
+    database.update_setting("previous_versions_keep", "1")
+
+    def make_build(folder_name, text):
+        root = library / "PruneGame" / folder_name
+        root.mkdir(parents=True, exist_ok=True)
+        exe = root / "Game.exe"
+        exe.write_text(text, encoding="utf-8")
+        return root, exe
+
+    v06_root, v06_exe = make_build("0.6", "0.6")
+    v07_root, v07_exe = make_build("0.7", "0.7")
+    v08_root, v08_exe = make_build("0.8", "0.8")
+    jp_root, jp_exe = make_build("jp", "jp")
+
+    gid = database.add_game("PruneGame", str(v08_exe), version="0.8")
+    assert gid is not None
+    t06 = database.add_game_launch_target(
+        gid,
+        "v0.6",
+        str(v06_exe),
+        version="0.6",
+        install_root=str(v06_root),
+        version_kind="kept",
+    )
+    t07 = database.add_game_launch_target(
+        gid,
+        "v0.7",
+        str(v07_exe),
+        version="0.7",
+        install_root=str(v07_root),
+        version_kind="kept",
+    )
+    t_jp = database.add_game_launch_target(
+        gid,
+        "Japanese",
+        str(jp_exe),
+        version="0.8-jp",
+        install_root=str(jp_root),
+        version_kind="installed",
+    )
+
+    # 1) Folder in use (v0.6) is kept with a note; v0.7 is pruned through the trash flow;
+    #    installed version (Japanese) is never pruned.
+    #    Simulate a crash during background trash delete by blocking _start_trash_delete!
+    started_trash: list[str] = []
+    real_start_trash = ai._start_trash_delete
+
+    def fake_start_trash(trash_path):
+        started_trash.append(trash_path)
+
+    def fake_folder_users(root):
+        if gf.real_path(root) == gf.real_path(str(v06_root)):
+            return [gf.FolderUser(pid=4242, name="Game.exe", game=True)]
+        return []
+
+    archive = tmp_path / "PruneGame-0.9.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("Game.exe", b"0.9")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(gf, "folder_users", fake_folder_users)
+        mp.setattr(ai, "_start_trash_delete", fake_start_trash)
+        res = ai.install_archive(
+            str(archive),
+            library_folder=str(library),
+            pattern="{title}/{version}",
+            title="PruneGame",
+            version="0.9",
+            game_id=gid,
+            old_version="keep",
+        )
+
+    assert res["success"] is True
+    # v0.8 was kept, v0.7 was pruned, v0.6 was in use (kept with note), Japanese untouched.
+    targets_after = {t["label"]: t for t in database.list_game_launch_targets(gid)}
+    assert "v0.8" in targets_after and targets_after["v0.8"]["version_kind"] == "kept"
+    assert "v0.6" in targets_after and targets_after["v0.6"]["id"] == t06["id"]
+    assert "Japanese" in targets_after and targets_after["Japanese"]["id"] == t_jp["id"]
+    assert "v0.7" not in targets_after
+    assert v06_root.is_dir()
+    assert jp_root.is_dir()
+    assert not v07_root.exists()
+    assert any("v0.6" in note and "Game.exe" in note for note in res["prune_notes"])
+    assert [p["id"] for p in res["pruned_versions"]] == [t07["id"]]
+
+    # Simulated crash: trash folder from v0.7 is still sitting in library root.
+    assert len(started_trash) == 1
+    leftover_trash = started_trash[0]
+    assert os.path.isdir(leftover_trash)
+
+    # 2) Next start sweeps the crashed removal cleanly.
+    monkeypatch.setattr(ai, "_start_trash_delete", real_start_trash)
+    swept = gf.sweep_leftovers([str(library)])
+    assert swept >= 1
+    deadline = time.monotonic() + 5.0
+    while os.path.exists(leftover_trash) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not os.path.exists(leftover_trash)
+
+
+def test_version_uninstall(env):
+    from core.database import add_game_launch_target, list_game_launch_targets
+
+    api, library, backups = env
+    old = library / "old"
+    saves = old / "saves"
+    saves.mkdir(parents=True)
+    (saves / "slot").write_bytes(b"save")
+    exe = old / "old.exe"
+    exe.touch()
+    gid = _install(library / "new", save_path_override=str(saves))
+    tid = add_game_launch_target(gid, "old", str(exe), version_kind="kept")["id"]
+    assert api.plan_game_uninstall([gid], {}, tid)["games"][0]["saves_inside_root"]
+    assert not api.uninstall_games([gid], {"target_id": True})["success"]
+    assert api.uninstall_games([gid], {"target_id": tid, "backup_saves": True})[
+        "success"
+    ]
+    assert backups.exists() and not old.exists()
+    assert get_game(gid)["exe_path"] == str(library / "new" / "Game.exe")
+    assert not list_game_launch_targets(gid)
+
+
+def test_version_bulk(env):
+    from core.database import add_game_launch_target
+
+    api, library, _ = env
+    ids = []
+    for i in range(2):
+        gid = _install(library / f"game{i}", title=f"game{i}")
+        ids.append(gid)
+        exe = library / f"old{i}" / "game.exe"
+        exe.parent.mkdir()
+        if i == 0:
+            exe.touch()
+        add_game_launch_target(gid, "old", str(exe), version_kind="installed")
+    assert all(row["versions"] for row in api.plan_game_uninstall(ids)["games"])
+    assert api.uninstall_games(ids)["failed"] == 1
+    for name in ("game", "old"):
+        assert not (library / f"{name}0").exists()
+        assert (library / f"{name}1").exists()
+
+
+def test_two_folders_of_one_game_go_aside_in_one_clock_tick(env, monkeypatch):
+    """Windows' clock can return one time_ns() for both folders."""
+    from core.database import add_game_launch_target
+
+    api, library, _ = env
+    gid = _install(library / "game")
+    exe = library / "old" / "game.exe"
+    exe.parent.mkdir()
+    exe.touch()
+    add_game_launch_target(gid, "old", str(exe), version_kind="installed")
+    monkeypatch.setattr(time, "time_ns", lambda: 1_700_000_000_000_000_000)
+    result = api.uninstall_games([gid])
+    assert result["success"] is True, result
+    assert not (library / "game").exists() and not (library / "old").exists()
+
+
+def test_version_events_for_make_default_prune_and_uninstalls(env):
+    from core import database
+
+    api, library, _backups = env
+    database.update_setting("previous_versions_keep", "1")
+
+    def make_build(folder_name, text):
+        root = library / "VerGame" / folder_name
+        root.mkdir(parents=True, exist_ok=True)
+        exe = root / "Game.exe"
+        exe.write_text(text, encoding="utf-8")
+        return root, exe
+
+    v06_root, v06_exe = make_build("0.6", "0.6")
+    v07_root, v07_exe = make_build("0.7", "0.7")
+    v08_root, v08_exe = make_build("0.8", "0.8")
+    v09_root, v09_exe = make_build("0.9", "0.9")
+
+    gid = database.add_game("VerGame", str(v09_exe), version="0.9")
+    assert gid is not None
+    database.add_version_event(gid, "0.9", "installed", at="2026-01-01T00:00:00+00:00")
+    t06 = database.add_game_launch_target(
+        gid,
+        "v0.6",
+        str(v06_exe),
+        version="0.6",
+        install_root=str(v06_root),
+        version_kind="kept",
+    )
+    t07 = database.add_game_launch_target(
+        gid,
+        "v0.7",
+        str(v07_exe),
+        version="0.7",
+        install_root=str(v07_root),
+        version_kind="kept",
+    )
+    t08 = database.add_game_launch_target(
+        gid,
+        "v0.8",
+        str(v08_exe),
+        version="0.8",
+        install_root=str(v08_root),
+        version_kind="installed",
+    )
+
+    # 1) Prune oldest kept version beyond limit=1 (v0.6 pruned, v0.7 kept).
+    pruned, notes = gf.prune_kept_versions(gid, 1)
+    assert [p["id"] for p in pruned] == [t06["id"]]
+    assert notes == []
+    events = [(e["version"], e["kind"]) for e in database.get_version_events(gid)]
+    assert ("0.6", "removed") in events
+
+    # 2) Make default on v0.7 records "made_default" for 0.7.
+    swapped = api.make_version_default(gid, t07["id"])
+    assert swapped["success"] is True
+    events = [(e["version"], e["kind"]) for e in database.get_version_events(gid)]
+    assert events[0] == ("0.7", "made_default")
+
+    # 3) Uninstall one version (v0.8) records "removed" for 0.8.
+    one_uninst = api.uninstall_games(
+        [gid], {"target_id": t08["id"], "backup_saves": False}
+    )
+    assert one_uninst["success"] is True
+    events = [(e["version"], e["kind"]) for e in database.get_version_events(gid)]
+    assert events[0] == ("0.8", "removed")
+
+    # 4) Full uninstall keeping the game in the library records "removed" for the
+    #    default (0.7) and remaining version target (0.9), and keeps all events.
+    full_uninst = api.uninstall_games([gid], {"backup_saves": False})
+    assert full_uninst["success"] is True
+    events = [(e["version"], e["kind"]) for e in database.get_version_events(gid)]
+    assert ("0.7", "removed") in events
+    assert ("0.9", "removed") in events
+    assert ("0.9", "installed") in events
+    assert ("0.7", "made_default") in events
+
+    # 5) Removing the game from the library cascades and deletes all its events.
+    database.delete_game(gid)
+    assert database.get_version_events(gid) == []
+
+
+def test_failed_event_write_does_not_fail_make_default_prune_or_uninstall(
+    env, monkeypatch, caplog
+):
+    import sqlite3
+    from core import database
+
+    api, library, _backups = env
+
+    def make_build(folder_name, text):
+        root = library / "SafeGame" / folder_name
+        root.mkdir(parents=True, exist_ok=True)
+        exe = root / "Game.exe"
+        exe.write_text(text, encoding="utf-8")
+        return root, exe
+
+    v06_root, v06_exe = make_build("0.6", "0.6")
+    v07_root, v07_exe = make_build("0.7", "0.7")
+    v08_root, v08_exe = make_build("0.8", "0.8")
+    v09_root, v09_exe = make_build("0.9", "0.9")
+
+    gid = database.add_game("SafeGame", str(v09_exe), version="0.9")
+    assert gid is not None
+    t06 = database.add_game_launch_target(
+        gid,
+        "v0.6",
+        str(v06_exe),
+        version="0.6",
+        install_root=str(v06_root),
+        version_kind="kept",
+    )
+    t07 = database.add_game_launch_target(
+        gid,
+        "v0.7",
+        str(v07_exe),
+        version="0.7",
+        install_root=str(v07_root),
+        version_kind="kept",
+    )
+    t08 = database.add_game_launch_target(
+        gid,
+        "v0.8",
+        str(v08_exe),
+        version="0.8",
+        install_root=str(v08_root),
+        version_kind="installed",
+    )
+
+    def boom(*_args, **_kwargs):
+        raise sqlite3.OperationalError("events write failed")
+
+    monkeypatch.setattr(database, "add_version_event", boom)
+
+    # Prune succeeds despite failed event write.
+    pruned, notes = gf.prune_kept_versions(gid, 1)
+    assert [p["id"] for p in pruned] == [t06["id"]]
+    assert notes == []
+
+    # Make default succeeds despite failed event write.
+    assert api.make_version_default(gid, t07["id"])["success"] is True
+    assert database.get_game(gid)["version"] == "0.7"
+
+    # Uninstall single version succeeds despite failed event write.
+    assert (
+        api.uninstall_games([gid], {"target_id": t08["id"], "backup_saves": False})[
+            "success"
+        ]
+        is True
+    )
+    assert not v08_root.exists()
+
+    # Full uninstall succeeds despite failed event write.
+    assert api.uninstall_games([gid], {"backup_saves": False})["success"] is True
+    assert database.get_game(gid)["exe_path"] == ""
+    assert database.get_version_events(gid) == []
+    assert "Failed to record version event" in caplog.text

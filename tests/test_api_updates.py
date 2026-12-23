@@ -1255,10 +1255,12 @@ def test_thread_completion_write_reports_only_new_transition():
     ) == [game_id]
 
 
-def test_check_for_updates_reports_newly_finished_for_wishlist_only(monkeypatch):
+@pytest.mark.parametrize("off", [True, False])
+def test_check_for_updates_reports_newly_finished_for_wishlist_only(monkeypatch, off):
     api = Api()
     url = "https://f95zone.to/threads/wishlist.125/"
-    add_game("Wishlisted", "", f95_url=url, version="1.0")
+    game_id = add_game("Wishlisted", "", f95_url=url, version="1.0")
+    update_game(game_id, {"update_checks_off": off})
     monkeypatch.setattr(
         api.scraper,
         "get_thread_version",
@@ -1272,9 +1274,57 @@ def test_check_for_updates_reports_newly_finished_for_wishlist_only(monkeypatch)
     first = _check_saved_thread(api, url)
     second = _check_saved_thread(api, url)
     assert first["has_update"] is False
-    assert first["newly_finished"] is True
+    assert first["newly_finished"] is not off
     assert second["newly_finished"] is False
     assert get_all_games()[0]["thread_completed"] == 1
+
+
+def test_check_for_updates_separates_ownership_and_installation(monkeypatch):
+    from core.database import get_game
+
+    api = Api()
+    owned_pathless_url = "https://f95zone.to/threads/owned-pathless.126/"
+    wish_missing_url = "https://f95zone.to/threads/wish-missing.127/"
+    owned_id = add_game(
+        "Owned Pathless",
+        "",
+        f95_url=owned_pathless_url,
+        version="1.0",
+        ownership="owned",
+    )
+    wish_id = add_game(
+        "Installed Wish",
+        "/nonexistent-drive/missing-game.exe",
+        f95_url=wish_missing_url,
+        version="1.0",
+        ownership="wishlist",
+    )
+    assert owned_id is not None and wish_id is not None
+    monkeypatch.setattr(
+        api.scraper,
+        "get_thread_version",
+        lambda *_args, **_kwargs: {
+            "success": True,
+            "version": "1.1",
+            "thread_completed": True,
+        },
+    )
+
+    owned_result = _check_saved_thread(api, owned_pathless_url)
+    assert owned_result["has_update"] is False
+    assert owned_result["newly_finished"] is False
+
+    wish_result = _check_saved_thread(api, wish_missing_url)
+    assert wish_result["has_update"] is True
+    assert wish_result["newly_finished"] is True
+
+    # Launching a configured missing file reports an error without changing ownership.
+    launch_result = api.launch_game(wish_id, "/nonexistent-drive/missing-game.exe")
+    assert launch_result["success"] is False
+    stored = get_game(wish_id)
+    assert stored is not None
+    assert stored["ownership"] == "wishlist"
+    assert stored["exe_path"] == "/nonexistent-drive/missing-game.exe"
 
 
 @pytest.mark.parametrize(
@@ -3051,9 +3101,6 @@ def test_install_rpgmaker_dependencies_reports_background_failure(
             if self._target is not None:
                 self._target()
 
-    class FailedRunResult:
-        returncode = 1
-
     monkeypatch.setattr(
         "shutil.which",
         lambda command: (
@@ -3061,7 +3108,7 @@ def test_install_rpgmaker_dependencies_reports_background_failure(
         ),
     )
     monkeypatch.setattr("threading.Thread", FakeThread)
-    monkeypatch.setattr("subprocess.run", lambda *_args, **_kwargs: FailedRunResult())
+    patch_api_name(monkeypatch, "run_host_job", lambda *_args, **_kwargs: 1)
 
     result = api.install_rpgmaker_dependencies(str(prefix_path), "")
     status = api.get_install_status(str(prefix_path), "")
@@ -3090,6 +3137,10 @@ def test_get_install_status_keeps_progress_shape_on_unsupported_hosts(monkeypatc
             "total": 0,
             "current": "",
             "error": "",
+            "cancelling": False,
+            "cancelled": False,
+            "prefix_changed": False,
+            "prefix": "",
         }
     assert status["dlls_installed"] is False
     assert status["rtps_installed"] is False
@@ -3222,7 +3273,7 @@ def test_install_rpgmaker_rtp_recovers_from_interrupted_download(monkeypatch, tm
     patch_api_name(monkeypatch, "get_rtp_dir", lambda: str(rtp_dir))
     monkeypatch.setattr("threading.Thread", RunInline)
     monkeypatch.setattr("shutil.which", lambda command: "/usr/bin/wine")
-    monkeypatch.setattr("subprocess.run", MagicMock())
+    patch_api_name(monkeypatch, "run_host_job", lambda *_args, **_kwargs: 0)
     monkeypatch.setattr(api, "_get_rtp_packages", lambda: packages)
     monkeypatch.setattr(api, "_open_url_with_targeted_tls_fallback", fake_open)
 
@@ -3260,8 +3311,8 @@ def test_install_rpgmaker_rtp_drops_a_failed_exe_download(monkeypatch, tmp_path)
     patch_api_name(monkeypatch, "get_rtp_dir", lambda: str(rtp_dir))
     monkeypatch.setattr("threading.Thread", RunInline)
     monkeypatch.setattr("shutil.which", lambda command: "/usr/bin/wine")
-    monkeypatch.setattr(
-        "subprocess.run", MagicMock(side_effect=RuntimeError("wine failed"))
+    patch_api_name(
+        monkeypatch, "run_host_job", MagicMock(side_effect=RuntimeError("wine failed"))
     )
     monkeypatch.setattr(api, "_get_rtp_packages", lambda: packages)
 
@@ -3904,7 +3955,8 @@ def test_inspect_archive_checks_library_folder_for_tool(monkeypatch, tmp_path):
     assert checked_folders == [library]
 
 
-def test_api_install_archive_new_game(tmp_path):
+@pytest.mark.parametrize("choice", [None, "unknown", "wishlist"])
+def test_api_install_archive_new_game(tmp_path, choice):
     api = Api()
     library = tmp_path / "lib"
     library.mkdir()
@@ -3925,12 +3977,14 @@ def test_api_install_archive_new_game(tmp_path):
             "pattern": "{title}/{version}",
             "title": "Eternum",
             "version": "0.8",
+            **({"ownership": choice} if choice else {}),
         }
     )
     assert result["success"] is True
     assert os.path.isfile(str(result["exe_path"]))
     games = get_all_games()
     assert len(games) == 1 and games[0]["version"] == "0.8"
+    assert games[0]["ownership"] == (choice or "owned")
     assert api.get_archive_install_status()["running"] is False
 
 
@@ -4172,15 +4226,15 @@ def test_install_rpgmaker_dependencies_flatpak_uses_host_spawn(monkeypatch, tmp_
             if self._target is not None:
                 self._target()
 
-    class OkRun:
-        returncode = 0
+    class OkProcess:
+        def __init__(self, cmd, **kwargs):
+            captured.append(list(cmd))
 
-    def _fake_run(cmd, **kwargs):
-        captured.append(list(cmd))
-        return OkRun()
+        def poll(self):
+            return 0
 
     monkeypatch.setattr("threading.Thread", FakeThread)
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    monkeypatch.setattr("subprocess.Popen", OkProcess)
 
     result = api.install_rpgmaker_dependencies(str(prefix_path), "")
     assert result["success"] is True
@@ -4396,7 +4450,13 @@ def test_launch_journal_keeps_launch_version_and_buffers_early_exit(
     assert isinstance(event, dict)
     assert event["lastPlayedVersion"] == "0.7"
     assert event["sessionId"] == sessions[0]["id"]
-    assert api.get_game_play_sessions(game_id)["sessions"] == sessions
+    from core.database import add_version_event, get_version_events
+
+    add_version_event(game_id, "0.7", "installed", at="2026-01-01T10:00:00+00:00")
+    events = get_version_events(game_id)
+    journal_res = api.get_game_play_sessions(game_id)
+    assert journal_res["sessions"] == sessions
+    assert journal_res["events"] == events
     monkeypatch.setattr(
         "core.database.get_play_sessions",
         MagicMock(side_effect=ValueError("unavailable")),
@@ -5064,7 +5124,8 @@ def test_normal_update_check_never_overwrites_cover(monkeypatch):
     assert "info_changed" not in entry and "previous" not in entry
 
 
-def test_refresh_info_records_previous_values_for_a_mixed_run(monkeypatch):
+@pytest.mark.parametrize("reuse_page", [False, True])
+def test_refresh_info_records_previous_values_for_a_mixed_run(monkeypatch, reuse_page):
     api = Api()
     urls = {
         "all": "https://f95zone.to/threads/all.11/",
@@ -5110,7 +5171,12 @@ def test_refresh_info_records_previous_values_for_a_mixed_run(monkeypatch):
 
     def batch(batch_urls, callback):
         for url in batch_urls:
-            callback(url, {"success": True, "version": "1.0"})
+            result = {"success": True, "version": "1.0"}
+            if reuse_page and url == urls["all"]:
+                result.update(
+                    pages[url], thread_main_post_checked_at="2026-02-01T00:00:00Z"
+                )
+            callback(url, result)
         return {}
 
     monkeypatch.setattr(api.scraper, "check_versions", batch)
@@ -5125,6 +5191,8 @@ def test_refresh_info_records_previous_values_for_a_mixed_run(monkeypatch):
         "cover_image_path": "https://img/old.jpg",
         "tags": "3dcg, my-pick",
         "f95_tags": "3dcg",
+        # Undo also puts back the (never written) tag edit record.
+        "tag_edits": "",
         "rating": "4.1/5 (30 reviews)",
         "rating_count": 30,
         "rating_updated_at": "2026-01-01T00:00:00+00:00",
@@ -5912,14 +5980,16 @@ def test_import_check_includes_active_lc_only_games():
     ]
 
 
-def _archived_library():
+def _archived_library(off):
     active = add_game(
         "Active", "/a", f95_url="https://f95zone.to/threads/1/", version="0.7"
     )
     archived = add_game(
         "Archived", "/b", f95_url="https://f95zone.to/threads/2/", version="0.7"
     )
-    update_game(archived, {"play_status": "Archived"})
+    update_game(
+        archived, {"update_checks_off": True} if off else {"play_status": "Archived"}
+    )
     return active, archived
 
 
@@ -5928,13 +5998,14 @@ def _archived_library():
     [
         lambda api, ids: api.check_all_updates(),
         lambda api, ids: api.check_all_updates(automatic=True),
-        lambda api, ids: api.check_all_updates(ids, skip_archived=True),
+        lambda api, ids: api.check_all_updates(ids, skip_muted=True),
     ],
     ids=["check-all", "automatic", "sync"],
 )
-def test_library_wide_checks_leave_out_archived_games(monkeypatch, call):
+@pytest.mark.parametrize("off", [False, True])
+def test_library_wide_checks_leave_out_archived_games(monkeypatch, call, off):
     api = Api()
-    active, archived = _archived_library()
+    active, archived = _archived_library(off)
     monkeypatch.setattr("threading.Thread", _InlineThread)
     checked: list[str] = []
 
@@ -5951,9 +6022,12 @@ def test_library_wide_checks_leave_out_archived_games(monkeypatch, call):
     assert [entry["id"] for entry in api.get_update_status()["results"]] == [active]
 
 
-def test_check_for_chosen_games_includes_archived_and_hides_its_update(monkeypatch):
+@pytest.mark.parametrize("off", [False, True])
+def test_check_for_chosen_games_includes_archived_and_hides_its_update(
+    monkeypatch, off
+):
     api = Api()
-    active, archived = _archived_library()
+    active, archived = _archived_library(off)
     sender = MagicMock()
     monkeypatch.setattr("core.desktop_notify.send_notification", sender)
     monkeypatch.setattr("threading.Thread", _InlineThread)
@@ -5970,16 +6044,19 @@ def test_check_for_chosen_games_includes_archived_and_hides_its_update(monkeypat
     by_id = {entry["id"]: entry for entry in api.get_update_status()["results"]}
     assert by_id[archived]["latest_version"] == "0.8"
     assert by_id[archived]["has_update"] is False
-    assert by_id[archived]["archived"] is True
+    assert by_id[archived]["archived"] is not off
+    assert by_id[archived]["checks_off"] is off
+    assert api.get_games_by_ids([archived])["games"][0]["latest_version"] == "0.8"
     assert by_id[active]["has_update"] is True
     assert by_id[active]["archived"] is False
     # Only the active game counts as a new update.
     sender.assert_called_once_with("1 game update", "Active")
 
 
-def test_single_check_of_archived_game_reports_no_update(monkeypatch):
+@pytest.mark.parametrize("off", [False, True])
+def test_single_check_of_archived_game_reports_no_update(monkeypatch, off):
     api = Api()
-    _, archived = _archived_library()
+    _, archived = _archived_library(off)
     monkeypatch.setattr(
         api.scraper,
         "get_thread_version",
@@ -5988,9 +6065,11 @@ def test_single_check_of_archived_game_reports_no_update(monkeypatch):
     result = _check_saved_thread(api, "https://f95zone.to/threads/2/")
     assert result["version"] == "0.7.1"
     assert result["has_update"] is False
-    assert result["archived"] is True
+    assert result["archived"] is not off
+    assert result["checks_off"] is off
     assert result["changed_game_ids"] == [archived]
     full = {game["id"]: game for game in api.get_games()}
+    assert full[archived]["update_checks_off"] is off
     assert api.get_games_by_ids([archived])["games"] == [full[archived]]
     assert (
         next(g for g in get_all_games() if g["id"] == archived)["latest_version"]
@@ -6117,7 +6196,8 @@ def test_older_catalog_states_do_not_undo_a_page_read(monkeypatch):
     assert game["thread_states_at"] == "2026-11-20T05:00:00Z"
 
 
-def test_single_check_reports_newly_abandoned(monkeypatch):
+@pytest.mark.parametrize("off", [False, True])
+def test_single_check_reports_newly_abandoned(monkeypatch, off):
     api = Api()
     game_id = add_game(
         "Single", "/g", f95_url="https://f95zone.to/threads/43/", version="0.7"
@@ -6136,17 +6216,20 @@ def test_single_check_reports_newly_abandoned(monkeypatch):
             }
         ),
     )
+    update_game(game_id, {"update_checks_off": off})
     # A stale catalog entry never overwrites the page read.
     monkeypatch.setattr(
         "core.game_lookup.f95_thread_entries",
         lambda ids: {"43": {"thread_onhold": False, "thread_abandoned": False}},
     )
     result = _check_saved_thread(api, "https://f95zone.to/threads/43/")
-    assert result["newly_abandoned"] is True
+    assert result["newly_abandoned"] is not off
+    assert not result["newly_finished"]
     assert get_all_games()[0]["thread_abandoned"] == 1
 
 
-def test_lc_feed_records_states_for_lc_only_games(monkeypatch):
+@pytest.mark.parametrize("off", [False, True])
+def test_lc_feed_records_states_for_lc_only_games(monkeypatch, off):
     update_setting("lc_enabled", "true")
     api = Api()
     lc_only = add_game(
@@ -6169,12 +6252,14 @@ def test_lc_feed_records_states_for_lc_only_games(monkeypatch):
         ],
     )
     monkeypatch.setattr("threading.Thread", _InlineThread)
-    assert api.check_all_updates()["success"]
+    update_game(lc_only, {"update_checks_off": off})
+    assert api.check_all_updates([lc_only, on_hold, no_prefixes])["success"]
     results = {r["id"]: r for r in api.get_update_status()["results"]}
     stored = {
         g["id"]: (g["thread_onhold"], g["thread_abandoned"]) for g in get_all_games()
     }
-    assert results[lc_only]["newly_abandoned"] is True
+    assert results[lc_only]["newly_abandoned"] is not off
+    assert not results[lc_only]["newly_finished"]
     assert stored[lc_only] == (0, 1)
     assert results[on_hold]["newly_abandoned"] is False
     assert stored[on_hold] == (1, 0)
@@ -6240,8 +6325,10 @@ def test_bulk_notification_counts_newly_abandoned_game(monkeypatch):
 def test_lc_page_states_never_decide_for_a_game_with_an_f95_thread(monkeypatch):
     update_setting("lc_enabled", "true")
     api = Api()
+    # add_game starts a metadata fetch thread; it would outlive the test and
+    # contact the real F95 site.
     monkeypatch.setattr(
-        api, "_fetch_metadata_after_add", lambda *_args, **_kwargs: None, raising=False
+        api, "_fetch_added_game_metadata", lambda *_args, **_kwargs: None
     )
     monkeypatch.setattr("core.game_lookup.f95_for_lc", lambda _lc_id: None)
     f95_entry = {
@@ -6434,3 +6521,189 @@ def test_a_bulk_check_with_a_vndb_only_game_completes(monkeypatch):
     assert (status["total"], status["checked"]) == (0, 0)
     assert (status["outcome"], status["error"]) == ("completed", "")
     assert status["results"] == []
+
+
+def test_source_health_bulk_cancel_single_and_skipped(monkeypatch, posted_events):
+    import time
+
+    from core import database, ryuugames, source_choices, vndb
+    from core.api_mixins.base import (
+        SOURCES_RESOLVED_ONCE_SETTING,
+        SOURCE_TAGS_MERGED_ONCE_SETTING,
+    )
+
+    database.init_db()
+    database.update_setting(SOURCES_RESOLVED_ONCE_SETTING, "1")
+    database.update_setting(SOURCE_TAGS_MERGED_ONCE_SETTING, "1")
+
+    api = Api()
+    api.window = object()  # type: ignore[assignment]
+    vn_id = add_game("VN Only", "")
+    assert vn_id is not None
+    database.replace_game_links(
+        vn_id,
+        "user",
+        [{"source": "vndb", "id": "v21", "url": "https://vndb.org/v21"}],
+    )
+    ryuu_id = add_game("Ryuu Only", "")
+    assert ryuu_id is not None
+    database.replace_game_links(
+        ryuu_id,
+        "user",
+        [{"source": "ryuugames", "id": "21", "url": "https://www.ryuugames.com/?p=21"}],
+    )
+
+    # 1. Local only skips all providers and records no failure.
+    database.update_setting("local_only", "true")
+    source_choices.forget_policy()
+    res_local = api.check_all_updates(automatic=True)
+    assert res_local["success"] is False
+    assert database.get_source_health() == []
+    database.update_setting("local_only", "false")
+    source_choices.forget_policy()
+
+    # 2. Turned-off VNDB records no VNDB failure.
+    database.update_setting("sources_off", '["vndb"]')
+    source_choices.forget_policy()
+    monkeypatch.setattr(
+        ryuugames,
+        "post_versions",
+        lambda ids: ryuugames.PostVersions(
+            found={pid: ryuugames.PostVersion("V1.0", "") for pid in ids}
+        ),
+    )
+    assert api.check_all_updates()["success"] is True
+    deadline = time.monotonic() + 10
+    while api.get_update_status()["running"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert all(row["site"] != "vndb" for row in database.get_source_health())
+    database.update_setting("sources_off", "[]")
+    source_choices.forget_policy()
+
+    # 3. Bulk check records VNDB 429, exposes source_failures, posts wlib-source-health with pending=True.
+    posted_events.clear()
+    monkeypatch.setattr(
+        vndb,
+        "read_vns",
+        lambda ids, cancelled=None: vndb.VnReads(
+            failed=set(ids),
+            rate_limited=True,
+            http_status=429,
+            error_code="rate_limited",
+        ),
+    )
+    assert api.check_all_updates()["success"] is True
+    deadline = time.monotonic() + 10
+    while api.get_update_status()["running"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    status = api.get_update_status()
+    assert any(
+        item["site"] == "vndb" and item["state"] == "cooldown"
+        for item in status["source_failures"]
+    )
+    health_events = [
+        detail for name, detail in posted_events if name == "wlib-source-health"
+    ]
+    assert health_events and health_events[-1] == {"pending": True}
+
+    # mark_source_health_seen clears pending and posts pending=False.
+    posted_events.clear()
+    seen_res = api.mark_source_health_seen()
+    assert seen_res["success"] is True
+    assert api.get_source_health()["pending"] is False
+    assert ("wlib-source-health", {"pending": False}) in posted_events
+
+    # 4. Single-game check records failure without setting pending and returns site + error_code.
+    database.update_setting("catalog_enabled", "0")
+    monkeypatch.setattr(
+        ryuugames,
+        "post_versions",
+        lambda ids: ryuugames.PostVersions(
+            failed=set(ids), error_code="ryuugames_unreachable"
+        ),
+    )
+    single_ryuu = api.check_game_for_updates(ryuu_id)
+    assert single_ryuu["success"] is False
+    assert single_ryuu["site"] == "ryuugames"
+    assert single_ryuu["error_code"] == "ryuugames_unreachable"
+    assert api.get_source_health()["pending"] is False
+
+    single_vn = api.check_game_for_updates(vn_id)
+    assert single_vn["success"] is False
+    assert single_vn["site"] == "vndb"
+    assert single_vn["error_code"] == "rate_limited"
+    assert api.get_source_health()["pending"] is False
+
+    # 5. Cancelled bulk check still writes outcomes seen before cancel.
+    f95_id = add_game("F95 Cancel", "")
+    assert f95_id is not None
+    database.update_game(f95_id, {"f95_url": "https://f95zone.to/threads/888/"})
+
+    def cancel_during_f95(urls, callback=None):  # noqa: ANN001
+        if callback and urls:
+            callback(
+                urls[0],
+                {
+                    "success": False,
+                    "code": "server_error",
+                    "http_status": 503,
+                    "error": "HTTP 503",
+                },
+            )
+        api.cancel_update_check()
+        return {}
+
+    monkeypatch.setattr(api.scraper, "check_versions", cancel_during_f95)
+    assert api.check_all_updates(game_ids=[f95_id])["success"] is True
+    deadline = time.monotonic() + 10
+    while api.get_update_status()["running"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    by_site = {
+        (row["site"], row["operation"]): row for row in api.get_source_health()["rows"]
+    }
+    assert by_site[("f95", "versions")]["state"] == "server_error"
+    assert by_site[("f95", "versions")]["pending"] is True
+
+
+def test_api_version_install_uses_preview_and_requires_name(tmp_path):
+    from core.database import list_game_launch_targets
+
+    api = Api()
+    library = tmp_path / "lib"
+    update_setting("library_folder", str(library))
+    update_setting("library_folder_pattern", "{engine}/{title}/{version}")
+    old = library / "Game"
+    old.mkdir(parents=True)
+    exe = old / "Game.exe"
+    exe.write_text("old")
+    game_id = add_game("Game", str(exe), engine="Unity", version="1.0")
+    assert game_id is not None
+    archive = tmp_path / "Game-2.0.zip"
+    _write_archive(archive, {"Game.exe": b"new"})
+    options = {
+        "archive_path": str(archive),
+        "game_id": game_id,
+        "title": "Game",
+        "engine": "",
+        "version": "",
+        "mode": "version",
+        "version_name": "  ",
+    }
+    assert not api.install_archive(options)["success"]
+    assert not list_game_launch_targets(game_id)
+    options["version_name"] = "Japanese"
+    preview = api.preview_install_destination(options)
+    assert preview["destination"] == str(library / "Game (Japanese)")
+    assert not preview["engine_pending"]
+    options["expected_destination"] = str(preview["destination"])
+    taken = library / "Game (Japanese)"
+    taken.mkdir()
+    assert not api.install_archive(options)["success"]
+    assert not list_game_launch_targets(game_id)
+    assert taken.is_dir()
+    taken.rmdir()
+    result = api.install_archive(options)
+    assert result["success"], result
+    assert result["destination"] == preview["destination"]
+    assert list_game_launch_targets(game_id)[0]["version"] == ""
+    assert exe.read_text() == "old"

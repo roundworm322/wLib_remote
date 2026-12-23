@@ -1,31 +1,16 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
-import {
-  IconArrowRight,
-  IconBook2,
-  IconFileImport,
-  IconPuzzle,
-  IconWorld,
-} from "@tabler/icons-vue";
-import { useRouter } from "vue-router";
+import { IconArrowRight, IconFolderPlus, IconWorld } from "@tabler/icons-vue";
+import AppLogo from "../AppLogo.vue";
 import { useOnboarding } from "../../composables/useOnboarding";
 
 const onboarding = useOnboarding();
-const router = useRouter();
-
-const handleSkip = async () => {
-  const mode = onboarding.mode.value;
-  await onboarding.skip();
-  if (mode === "first-run" && router.currentRoute.value.path !== "/") {
-    void router.push("/");
-  }
-};
+// The overlay runs Skip, so a failed save shows its retry there.
+const emit = defineEmits<{ skip: [] }>();
 
 const previewChips = [
-  { id: "catalog", label: "Game catalog", icon: IconBook2 },
-  { id: "lc", label: "Sources", icon: IconWorld },
-  { id: "import", label: "Import", icon: IconFileImport },
-  { id: "extension", label: "Extension", icon: IconPuzzle },
+  { id: "catalog", label: "Information sources", icon: IconWorld },
+  { id: "import", label: "Build your library", icon: IconFolderPlus },
 ];
 </script>
 
@@ -33,7 +18,7 @@ const previewChips = [
   <div class="welcome-step">
     <div class="welcome-hero">
       <div class="welcome-logo-wrap" aria-hidden="true">
-        <img src="/icon.svg" alt="" class="welcome-logo" />
+        <AppLogo class="welcome-logo" />
       </div>
 
       <h2 id="onboarding-step-title" tabindex="-1" class="welcome-title">
@@ -41,8 +26,8 @@ const previewChips = [
       </h2>
 
       <p class="welcome-lead">
-        Take a minute to choose how wLib handles the game catalog, game sources,
-        imports from other apps, and the browser extension.
+        Choose where wLib gets game information, then add your first games.
+        It takes two short steps.
       </p>
 
       <ul class="welcome-chips" aria-label="What setup covers">
@@ -68,7 +53,7 @@ const previewChips = [
           type="button"
           class="ui-card-btn ui-card-btn--link welcome-skip-btn"
           :disabled="onboarding.busy.value"
-          @click="handleSkip"
+          @click="emit('skip')"
         >
           Skip setup
         </button>
@@ -98,28 +83,15 @@ const previewChips = [
 .welcome-logo-wrap {
   width: 6.25rem;
   height: 6.25rem;
-  border-radius: 1.5rem;
+  border-radius: 1rem;
   display: flex;
   align-items: center;
   justify-content: center;
-  /* The logo is dark ink, so the tile stays light in both themes. */
-  background: radial-gradient(
-    circle at 50% 35%,
-    color-mix(in srgb, var(--brand) 14%, var(--text-primary)),
-    color-mix(in srgb, var(--brand) 26%, var(--text-secondary))
-  );
+  background: var(--bg-raised);
   border: 1px solid color-mix(in srgb, var(--brand) 34%, var(--border));
   box-shadow: var(--shadow-brand);
   margin-bottom: 1.5rem;
   animation: welcome-icon-in 300ms ease-out both;
-}
-
-.light .welcome-logo-wrap {
-  background: radial-gradient(
-    circle at 50% 35%,
-    color-mix(in srgb, var(--brand) 22%, var(--bg-raised)),
-    var(--bg-inset)
-  );
 }
 
 .welcome-logo {
@@ -150,7 +122,7 @@ const previewChips = [
 }
 
 .welcome-title {
-  font-size: 1.75rem;
+  font-size: 1.875rem;
   line-height: 1.2;
   font-weight: 750;
   letter-spacing: -0.02em;
@@ -161,7 +133,7 @@ const previewChips = [
 
 .welcome-lead {
   margin-top: 0.75rem;
-  font-size: 0.9375rem;
+  font-size: 1rem;
   line-height: 1.55;
   color: var(--text-secondary);
   text-wrap: pretty;
@@ -213,7 +185,7 @@ const previewChips = [
   gap: 0.5rem;
   min-width: 12rem;
   padding: 0.65rem 1.5rem;
-  font-size: 0.9375rem;
+  font-size: 1rem;
   font-weight: 650;
 }
 

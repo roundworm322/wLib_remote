@@ -5,10 +5,11 @@
 // import set wait for review: a banner offers Allow and Clear.
 import { computed, ref, useId, watch } from "vue";
 import FieldSaveFeedback from "../FieldSaveFeedback.vue";
+import LaunchCommandVariables from "../LaunchCommandVariables.vue";
 import { useFieldAutosave } from "../../composables/useFieldAutosave";
 import { gamesStore } from "../../composables/useGamesStore";
 import { api, type GameRecord } from "../../services/api";
-import { LAUNCH_COMMAND_HELP, LAUNCH_COMMAND_MAX, launchCommandError } from "../../utils/launchCommands";
+import { LAUNCH_COMMAND_HELP, LAUNCH_COMMAND_MAX, launchCommandError, launchCommandExample } from "../../utils/launchCommands";
 import { errorReason, notifyError } from "../../utils/toast";
 
 const props = defineProps<{
@@ -80,8 +81,8 @@ const review = async (action: "allow" | "clear") => {
 };
 
 const fields = computed(() => [
-  { key: "pre_launch_command" as const, label: "Before launch", model: before, save: beforeSave, placeholder: props.windows ? "e.g. C:\\Tools\\mount.bat" : "e.g. rclone mount saves: %game_dir%/save --daemon" },
-  { key: "post_exit_command" as const, label: "After exit", model: after, save: afterSave, placeholder: props.windows ? "e.g. C:\\Tools\\backup.bat" : "e.g. notify-send \"Done playing\"" },
+  { key: "pre_launch_command" as const, label: "Before launch", model: before, save: beforeSave },
+  { key: "post_exit_command" as const, label: "After exit", model: after, save: afterSave },
 ]);
 </script>
 
@@ -91,19 +92,19 @@ const fields = computed(() => [
       <p class="text-sm font-medium" style="color: var(--text-primary)">These commands came from a backup</p>
       <p class="text-xs" style="color: var(--text-secondary)">They do not run, and the game does not start, until you allow them. Read them first: they run on this computer.</p>
       <div class="flex flex-wrap gap-2 pt-1">
-        <button type="button" class="modal-btn ui-action-btn" :disabled="reviewBusy" data-testid="launch-commands-allow" @click="review('allow')">Allow</button>
-        <button type="button" class="modal-btn" :disabled="reviewBusy" data-testid="launch-commands-clear" @click="review('clear')">Clear</button>
+        <button type="button" class="ui-card-btn" :disabled="reviewBusy" data-testid="launch-commands-allow" @click="review('allow')">Allow</button>
+        <button type="button" class="ui-card-btn" :disabled="reviewBusy" data-testid="launch-commands-clear" @click="review('clear')">Clear</button>
       </div>
     </div>
     <div v-for="field in fields" :key="field.key">
-      <label :for="`${id}-${field.key}`" class="modal-label">{{ field.label }}</label>
+      <label :for="`${id}-${field.key}`" class="settings-field-label mb-1">{{ field.label }}</label>
       <input
         :id="`${id}-${field.key}`"
         v-model="field.model.value"
         type="text"
-        class="modal-input w-full font-mono"
+        class="settings-input w-full font-mono"
         :maxlength="LAUNCH_COMMAND_MAX + 100"
-        :placeholder="field.placeholder"
+        :placeholder="launchCommandExample(field.key, windows)"
         autocomplete="off"
         spellcheck="false"
         :aria-describedby="`${id}-help`"
@@ -113,12 +114,13 @@ const fields = computed(() => [
         @blur="focused = ''; void field.save.commit()"
         @keydown.enter.prevent="void field.save.commit()"
       />
-      <FieldSaveFeedback :state="field.save.state.value" :error="field.save.error.value" />
+      <FieldSaveFeedback :state="field.save.state.value" :error="field.save.error.value" :retry="field.save.retry.value" />
     </div>
     <p :id="`${id}-help`" class="text-xs" style="color: var(--text-secondary)">
-      {{ LAUNCH_COMMAND_HELP }} Commands for every game are in
+      {{ LAUNCH_COMMAND_HELP.oneGame }} Commands for every game are in
       <button type="button" class="underline" style="color: var(--brand-text)" @click="emit('settings')">Settings</button>.
     </p>
+    <LaunchCommandVariables />
   </div>
 </template>
 
