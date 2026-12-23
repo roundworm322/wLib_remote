@@ -248,7 +248,7 @@ the compose file. Without Docker, see the last rows and
 | `WLIB_WORKER_UID`, `WLIB_WORKER_GID` | required | *Compose.* The numeric user and group the worker runs as: the library's owner. |
 | `WLIB_WORKER_ADDRESS` | required | The NAS's IP address. Docker publishes the port on it only, and it goes into the connection code. Without Docker: the address (`host` or `host:port`) for the code; by default the listen address, when that is one LAN address. |
 | `WLIB_LIBRARY_HOST_PATH` | required | *Compose.* The library folder on the NAS, mounted at `/library`. |
-| `WLIB_WORKER_IMAGE` | `ghcr.io/roundworm322/wlib-worker:latest` | *Compose.* The image: a version such as `…:1.3.0`, or [one you built](#building-the-image). |
+| `WLIB_WORKER_IMAGE` | `ghcr.io/roundworm322/wlib-worker:latest` | *Compose.* The image: a version such as `…:2.0.0`, or [one you built](#building-the-image). |
 | `WLIB_WORKER_PORT` | `7841` | The port the devices use. |
 | `WLIB_WORKER_NAME` | the IP address | *Compose.* A name the devices reach the NAS by (`nas.lan`), for the connection code. |
 | `WLIB_WORKER_FOLDERS` | `/library` | Library folders as the worker sees them, `:`-separated. For more than one, add a volume for each in `compose.yaml`. A folder that is not there is not served until it appears. Without Docker: required. |
@@ -493,7 +493,7 @@ the same games:
 
 The worker and the apps must speak the same protocol (`PROTOCOL_VERSION`).
 It changes only when what they send each other changes, and a release that
-changes it says so: update the worker with the apps then. The last such
+changes it needs the worker and the apps updated together. The last such
 release is 2.0.0. Another wLib
 version is fine otherwise; *Test connection* names it. To update the worker,
 in the folder of `compose.yaml` (`up` alone keeps the image it has):

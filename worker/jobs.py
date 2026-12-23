@@ -276,7 +276,10 @@ class JobManager:
             return job.status()
 
     def undo(self, job_id: str, body: Mapping[str, object]) -> dict[str, object]:
-        """undo_placement() for a placed job; returns {"kept_new"}."""
+        """undo_placement() for a placed job; returns {"kept_new"}.
+
+        `discard`: the install was cancelled, so delete the new version too;
+        then `kept_new` is the folder it is still in, or ""."""
         library_updated = body.get("library_updated") is True
         new_default_exe = optional_text(body, "new_default_exe")
         raw_error = body.get("new_default_error")
@@ -312,6 +315,13 @@ class JobManager:
                 error={"error": str(exc), "error_code": protocol.CODE_UNDO_FAILED},
             )
             raise JobError(str(exc), protocol.CODE_UNDO_FAILED, 500) from exc
+        if body.get("discard") is True:
+            kept_new = kept_new or placed.destination
+            # A torrent's folder was moved there, not copied: it is the download.
+            if placed.source_kind != "folder" and archive_install.defer_remove_tree(
+                kept_new, placed.library_folder
+            ):
+                kept_new = ""
         self.downloads.install_ended(placed.archive_path, installed=False)
         result: dict[str, object] = {"kept_new": kept_new}
         self._end(job, protocol.STATE_UNDONE, result=result)
@@ -385,7 +395,12 @@ class JobManager:
         share is unlocked later)."""
         fresh = [f for f in self.config.served() if f not in self._swept]
         self._swept.update(fresh)
-        return sum(archive_install.sweep_trash(folder) for folder in fresh)
+        # A device's library folder can be one inside a served folder.
+        return sum(
+            archive_install.sweep_trash(path)
+            for folder in fresh
+            for path in (folder, *_folders_in(folder))
+        )
 
     def expire(self) -> None:
         self.mods.expire()
@@ -400,7 +415,6 @@ class JobManager:
         ):
             self._staging_swept = now
             for folder in self.config.served():
-                # A device's library folder can be one inside a served folder.
                 for path in (folder, *_folders_in(folder)):
                     _ = archive_install.cleanup_stale_staging(path)
 
@@ -525,9 +539,7 @@ class JobManager:
             # An archive from an inbox folder leaves the inbox list.
             # A torrent's files stay with the torrent.
             if not self.downloads.in_torrents(placed.archive_path):
-                moved = inbox.move_installed(self.config, placed)
-                if moved:
-                    result = {**result, "archive_moved_to": moved}
+                _ = inbox.move_installed(self.config, placed)
             self.downloads.install_ended(
                 placed.archive_path, installed=True, parts=placed.archive_parts
             )

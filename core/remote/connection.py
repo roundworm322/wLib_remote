@@ -235,7 +235,11 @@ class WorkerClient:
         library_updated: bool,
         new_default_exe: str,
         new_default_error: str | None,
+        *,
+        discard: bool = False,
     ) -> str:
+        """Undo a placed job; the folder its new version is still in, when it
+        was renamed or could not go (`discard`: delete it)."""
         result = self._call(
             "POST",
             f"/v1/jobs/{urllib.parse.quote(job_id)}/undo",
@@ -243,6 +247,7 @@ class WorkerClient:
                 "library_updated": library_updated,
                 "new_default_exe": new_default_exe,
                 "new_default_error": new_default_error,
+                "discard": discard,
             },
         )
         return str(result.get("kept_new") or "")

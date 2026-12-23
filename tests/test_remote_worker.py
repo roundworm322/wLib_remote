@@ -936,11 +936,14 @@ def test_old_versions_are_deleted_on_the_worker(lib, worker_process, monkeypatch
 def test_worker_resumes_trash_left_from_before(lib, tmp_path, inbox):
     left = lib / f"{ai.TRASH_PREFIX}{time.time_ns()}"
     (left / "x").mkdir(parents=True)
+    # A device's library folder can be one inside the served folder.
+    nested = lib / "games" / f"{ai.TRASH_PREFIX}{time.time_ns()}"
+    nested.mkdir(parents=True)
     keep = lib / f"{ai.TRASH_PREFIX}backup"
     keep.mkdir()
     jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
-    assert jobs.sweep_trash() == 1
-    assert _wait_gone(left)
+    assert jobs.sweep_trash() == 2
+    assert _wait_gone(left) and _wait_gone(nested)
     assert keep.is_dir()
 
 

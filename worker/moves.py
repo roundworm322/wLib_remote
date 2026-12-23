@@ -187,7 +187,7 @@ class Moves:
                 drop = ""
             status = move.status()
         if drop:
-            _drop(drop, self._trash_root(move.target))
+            self._drop(drop)
         return status
 
     def commit(self, move_id: str) -> dict[str, object]:
@@ -238,7 +238,7 @@ class Moves:
                         500,
                     ) from exc
             else:
-                _drop(move.final, self._trash_root(move.target))
+                self._drop(move.final)
             move.state = protocol.MOVE_REVERTED
             return move.status()
 
@@ -260,12 +260,12 @@ class Moves:
         for move in running:
             _ = self.cancel(move.id)
         if os.path.isdir(temp):
-            _drop(temp, self._trash_root(parent))
+            self._drop(temp)
         return {"accepted": True}
 
     def expire(self) -> None:
         now = self._clock()
-        drops: list[tuple[str, str]] = []
+        drops: list[str] = []
         with self._lock:
             for move in list(self._moves.values()):
                 lost = now - move.seen > ABANDON_SECONDS
@@ -279,21 +279,19 @@ class Moves:
                     move.abandoned = True
                     self._end_locked(move, protocol.MOVE_CANCELLED)
                     if move.temp:
-                        drops.append((move.temp, self._trash_root(move.target)))
+                        drops.append(move.temp)
                 elif move.ended and now - move.ended > KEEP_ENDED_SECONDS:
                     del self._moves[move.id]
-        for temp, target in drops:
-            _drop(temp, target)
+        for temp in drops:
+            self._drop(temp)
 
     # -- internals ------------------------------------------------------------
 
-    def _trash_root(self, folder: str) -> str:
-        """The served library folder holding `folder`: its trash is swept
-        when the worker starts, so a delete cut short is finished then."""
-        for root in self.config.served():
-            if within(folder, [root]):
-                return root
-        return ""
+    def _drop(self, path: str) -> None:
+        """Delete a folder in the background (trash) or, failing that, now."""
+        trash_root = archive_install.trash_root_for(path, self.config.served())
+        if not archive_install.defer_remove_tree(path, trash_root):
+            _ = remove_tree_collect(path)
 
     def _copy(self, move: Move) -> None:
         def on_bytes(count: int) -> None:
@@ -365,9 +363,3 @@ def _can_rename(source: str, target: str) -> bool:
         return False
     os.rmdir(there)
     return True
-
-
-def _drop(path: str, trash_root: str) -> None:
-    """Delete a folder in the background (trash) or, failing that, now."""
-    if not archive_install.defer_remove_tree(path, trash_root):
-        _ = remove_tree_collect(path)

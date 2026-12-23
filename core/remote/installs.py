@@ -354,6 +354,8 @@ def _check_before_copying(archive_path: str, args: InstallArgs) -> None:
             args["title"],
             args.get("version", ""),
         )
+        # Another device or the NAS may have just removed it.
+        refresh_folders([os.path.dirname(destination)])
         if os.path.lexists(destination):
             raise destination_exists(destination)
 

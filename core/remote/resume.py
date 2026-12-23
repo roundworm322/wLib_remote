@@ -14,13 +14,12 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 
 from core.archive_install import (
     ArchiveInstallError,
     PlacedInstall,
     RecordedInstall,
-    defer_remove_tree,
     install_result,
 )
 from core.remote import connection as remote_connection
@@ -158,14 +157,26 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
                 status.get("error"),
             )
             _cleaned_up_or_not(entry)
+        elif entry.cancelled and (
+            state == protocol.STATE_UNDONE and not status.get("error")
+        ):
+            kept = str((as_dict(status.get("result")) or {}).get("kept_new") or "")
+            if kept:
+                _failed(entry, f"It was cancelled, but its files stay in {kept}.")
         elif entry.cancelled and status.get("error_code") == protocol.CODE_CANCELLED:
             _log.info("%s was cancelled on the NAS", entry.title)
         else:
             _failed(entry, str(status.get("error") or "The install did not finish."))
         return False
     if entry.cancelled and entry.phase == pending.PHASE_PLACING:
-        _undo_placed(client, entry, as_dict(status.get("result")) or {})
-        return False
+        # The new version goes too: its folder would refuse the next install.
+        # How that ended is in the status, also when this answer is lost.
+        try:
+            _ = client.undo(entry.job, False, "", None, discard=True)
+        except WorkerError as exc:
+            _log.info("Could not undo %s yet: %s", entry.title, exc)
+            return False
+        return True
     try:
         result = remote_installs.complete_install(
             client, entry, status, background=True
@@ -187,27 +198,6 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
 
 def _wait(entry: pending.PendingInstall, reason: str) -> None:
     _note(entry.job, {**progress(entry.job), "waiting": True, "reason": reason})
-
-
-def _undo_placed(
-    client: remote_connection.WorkerClient,
-    entry: pending.PendingInstall,
-    result: Mapping[str, object],
-) -> None:
-    """The cancel came too late to stop it; nothing is recorded yet. Undo it and
-    delete the new version, whose folder would refuse the next install."""
-    placed = PlacedInstall.from_json(result)
-    try:
-        new = client.undo(entry.job, False, "", None) or placed.destination
-    except WorkerError as exc:
-        _log.info("Could not undo %s yet: %s", entry.title, exc)
-        return
-    pending.remove(entry.job)
-    # A torrent's folder was moved there, not copied: it is the download.
-    if placed.source_kind == "folder" or not defer_remove_tree(
-        new, placed.library_folder
-    ):
-        _failed(entry, f"It was cancelled, but its files stay in {new}.")
 
 
 def _cleaned_up_or_not(entry: pending.PendingInstall) -> None:

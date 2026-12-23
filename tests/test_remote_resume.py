@@ -769,7 +769,8 @@ class _Answers:
             raise self._status
         return self._status
 
-    def undo(self, job, *_args):
+    def undo(self, job, *_args, discard=False):
+        assert discard
         self.undone.append(job)
         return ""
 
@@ -836,8 +837,11 @@ def test_a_cancel_that_came_too_late_undoes_the_placed_install(monkeypatch):
     )
     entry = _pending(cancelled=True)
     client = _Answers({"state": protocol.STATE_PLACED})
+    assert resume.step(client, entry) is True
+    assert client.undone == [entry.job]
+    client = _Answers({"state": protocol.STATE_UNDONE, "result": {"kept_new": ""}})
     assert resume.step(client, entry) is False
-    assert client.undone == [entry.job] and pending.entries() == []
+    assert pending.entries() == []
 
 
 def test_a_followed_install_keeps_the_folders_it_started_with():
@@ -979,10 +983,22 @@ def placed(lib, inbox, worker, monkeypatch):
     return start
 
 
-def test_a_late_cancel_leaves_no_new_version_behind(lib, worker, monkeypatch, placed):
+@pytest.mark.parametrize("answered", [True, False])
+def test_a_late_cancel_leaves_no_new_version_behind(
+    lib, worker, monkeypatch, placed, answered
+):
     monkeypatch.setattr(resume, "on_failed", lambda *_: pytest.fail("reported"))
-    entry = placed()
-    assert resume.step(_client(worker), entry) is False
+    entry, client = placed(), _client(worker)
+    undo = client.undo
+
+    def lost(*args, **kwargs):
+        _ = undo(*args, **kwargs)
+        raise WorkerError("timed out", protocol.CODE_UNREACHABLE)
+
+    if not answered:
+        client.undo = lost
+    assert resume.step(client, entry) is answered
+    assert resume.step(client, entry) is False
     assert _wait_names(lib, []) == [] and pending.entries() == []
     assert database.get_all_games() == []
 
@@ -990,8 +1006,10 @@ def test_a_late_cancel_leaves_no_new_version_behind(lib, worker, monkeypatch, pl
 def test_a_late_cancel_says_when_the_files_stay(lib, worker, monkeypatch, placed):
     said = []
     monkeypatch.setattr(resume, "on_failed", lambda _e, message: said.append(message))
-    monkeypatch.setattr(resume, "defer_remove_tree", lambda *_: False)
-    assert resume.step(_client(worker), placed()) is False
+    entry = placed()
+    monkeypatch.setattr(ai, "defer_remove_tree", lambda *_: False)
+    assert resume.step(_client(worker), entry) is True
+    assert resume.step(_client(worker), entry) is False
     assert len(said) == 1 and str(lib / "Game") in said[0]
     assert _names(lib) == ["Game"] and pending.entries() == []
 

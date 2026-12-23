@@ -670,6 +670,29 @@ def test_next_start_removes_a_copy_the_library_never_took(libs, two_devices):
     assert (one / "Game" / "Game.exe").is_file()
 
 
+@pytest.mark.parametrize("taken", [True, False])
+def test_next_start_settles_the_copy_of_another_version(libs, two_devices, taken):
+    """Its folder holds none of the files of the version the game starts with."""
+    one, two = libs
+    game_id = _game(one / "Game-2.0")
+    old, copy = one / "Game-1.0", two / "Game-1.0"
+    _game_folder(old)
+    _game_folder(copy)
+    _ = core.database.add_game_launch_target(
+        game_id,
+        "v1.0",
+        str((copy if taken else old) / "Game.exe"),
+        version="1.0",
+        install_root=str(copy if taken else old),
+        version_kind="kept",
+    )
+    _ = gf.add_rename(game_id, str(old), str(copy), copy=True)
+    _ = gf.finish_interrupted_renames()
+    _wait_gone(old if taken else copy)
+    assert (copy if taken else old).is_dir() and (one / "Game-2.0").is_dir()
+    assert gf.list_renames() == []
+
+
 def test_next_start_keeps_folders_that_differ(libs, two_devices):
     one, two = libs
     game_id = _game(one / "Game")

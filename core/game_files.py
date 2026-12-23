@@ -1307,22 +1307,27 @@ def finish_interrupted_renames() -> int:
 def _settle_copy(record: RenameRecord) -> None:
     """Both folders of a worker's copy move are there: the library update was
     not seen. Keep the one the library names and delete the other."""
-    from core.database import get_game
+    from core.database import get_game, list_game_launch_targets
 
     try:
-        game = get_game(record.game_id)
+        # Another version's folder holds none of the default's files.
+        rows = [
+            get_game(record.game_id) or {},
+            *list_game_launch_targets(record.game_id),
+        ]
     except Exception:
         _log.exception("Could not read game %s", record.game_id)
         return
-    exe = absolute_game_path((game or {}).get("exe_path"))
-    real_exe = real_path(exe) if exe else ""
-    if real_exe and is_within_real(real_exe, real_path(record.dst)):
+    paths = [p for p in (absolute_game_path(r.get("exe_path")) for r in rows) if p]
+
+    def named(folder: str) -> bool:
+        real = real_path(folder)
+        return any(is_within_real(real_path(path), real) for path in paths)
+
+    in_src, in_dst = named(record.src), named(record.dst)
+    if in_dst and not in_src:
         extra = record.src  # moved; only the old folder's delete was missed
-    elif (
-        real_exe
-        and is_within_real(real_exe, real_path(record.src))
-        and _is_copy(record.dst, record.src)
-    ):
+    elif in_src and not in_dst and _is_copy(record.dst, record.src):
         extra = record.dst  # the copy the library never took
     else:
         _log.warning(

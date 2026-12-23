@@ -441,18 +441,9 @@ jobs:
           VERSION="${{ github.ref_name }}"
           REPO_URL="https://github.com/${{ github.repository }}"
           PREV_TAG="$(git describe --tags --abbrev=0 "${VERSION}^" 2>/dev/null || true)"
-          FORK_BASE=""
-          if [ -z "$PREV_TAG" ] && [ "$GITHUB_REPOSITORY" != "$UPSTREAM_REPO" ]; then
-            # A fork's first release on a wLib commit lists what the fork adds.
-            git fetch --quiet --no-tags "https://github.com/${UPSTREAM_REPO}.git" master
-            FORK_BASE="$(git merge-base FETCH_HEAD "$VERSION" || true)"
-          fi
           if [ -n "$PREV_TAG" ]; then
             RANGE="${PREV_TAG}..${VERSION}"
             COMPARE="[Full Changelog](${REPO_URL}/compare/${PREV_TAG}...${VERSION})"
-          elif [ -n "$FORK_BASE" ]; then
-            RANGE="${FORK_BASE}..${VERSION}"
-            COMPARE="Based on [wLib at ${FORK_BASE:0:7}](https://github.com/${UPSTREAM_REPO}/tree/${FORK_BASE}); the commits list what this fork adds."
           else
             RANGE="$VERSION"
             COMPARE="Full changelog unavailable (first tagged release)."
@@ -531,7 +522,7 @@ jobs:
           {
             echo "name=wLib ${GITHUB_REF_NAME} with the remote worker"
             echo "intro=wLib ${GITHUB_REF_NAME} from [${GITHUB_REPOSITORY}](https://github.com/${GITHUB_REPOSITORY}), a fork of [${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO}) with the optional remote worker for a library on a NAS. Without a worker set up it works as wLib. This build updates itself from this repository's releases."
-            echo "image=- Remote worker (Docker, x86_64): \`ghcr.io/${OWNER}/wlib-worker:${GITHUB_REF_NAME#v}\`; set it up with the [worker guide](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/worker/README.md)"
+            echo "image=- Remote worker (Docker, x86_64): \`ghcr.io/${OWNER}/wlib-worker:${GITHUB_REF_NAME#v}\`; set it up with the [worker guide](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/worker/README.md). Update a worker you already run together with the apps: they refuse each other when their protocols differ"
           } >> "$GITHUB_OUTPUT"
 
       - name: Create Release
