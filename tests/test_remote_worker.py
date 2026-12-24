@@ -326,6 +326,7 @@ def test_failed_database_write_undoes_the_update_on_the_worker(
     assert worker.jobs.hello()["served_folders"] == [str(lib)]
 
 
+@pytest.mark.skipif(os.sep != "/", reason="the worker runs on Linux only")
 def test_an_update_keeps_a_game_stored_with_a_home_path(
     tmp_path, lib, inbox, worker, monkeypatch
 ):

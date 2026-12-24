@@ -316,3 +316,12 @@ def test_a_share_mounted_at_a_new_path_is_named_by_it(tmp_path, kept):
     assert shares.from_worker("/library/Game", view.pairs) == str(new / "Game")
     # A folder still in the library is the worker's also while it is away.
     assert (str(old) in view.served) is (kept is not None)
+
+
+def test_a_home_path_is_sent_in_full(tmp_path, monkeypatch):
+    """On Windows too: the worker has another home, or none."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    pairs = ((str(tmp_path / "lib"), "/library"),)
+    sent = shares.to_worker(["~/lib/A/Game.exe", "~/other/B.exe"], pairs)
+    assert sent == ["/library/A/Game.exe", str(tmp_path / "other" / "B.exe")]
