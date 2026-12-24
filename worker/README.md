@@ -32,15 +32,15 @@ You need:
   [Releases](https://github.com/roundworm322/wLib_remote/releases)), with
   the share added as a library folder.
 
-1. **Get the two files.** On the NAS, in a new folder:
+1. **Get the two files.** On the NAS, make a new folder and save these two
+   files in it. Every setting in them is commented, so you can read what
+   they do first:
 
-   ```bash
-   curl -fsSLo compose.yaml https://raw.githubusercontent.com/roundworm322/wLib_remote/master/worker/compose.example.yaml
-   ```
-
-   ```bash
-   curl -fsSLo .env https://raw.githubusercontent.com/roundworm322/wLib_remote/master/worker/env.example
-   ```
+   - `compose.yaml`, the container: its folders, its port and its limits.
+     Nothing in it needs editing, unless you add library folders or an inbox.<br>
+     https://raw.githubusercontent.com/roundworm322/wLib_remote/master/worker/compose.example.yaml
+   - `.env`, your settings (the name starts with a dot).<br>
+     https://raw.githubusercontent.com/roundworm322/wLib_remote/master/worker/env.example
 
 2. **Fill in `.env`.** Four values are required:
 
@@ -50,8 +50,8 @@ You need:
    | `WLIB_WORKER_ADDRESS` | The NAS's IP address on your network, such as `192.168.1.20` | `hostname -I` on the NAS, or your router's list of devices |
    | `WLIB_LIBRARY_HOST_PATH` | The library folder on the NAS: the folder your devices mount | |
 
-   The rest can stay as it is. Downloads on the NAS work out of the box,
-   into a Docker volume.
+   The rest can stay as it is; [Settings](#settings) explains each one.
+   Downloads on the NAS work out of the box, into a Docker volume.
 
 3. **Start it.**
 

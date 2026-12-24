@@ -42,17 +42,42 @@ You need a NAS or home server that holds the game library, shares it with your d
 
 **1. The app.** Download wLib with the remote worker from the [Releases](https://github.com/roundworm322/wLib_remote/releases) page, in the same formats as wLib: AppImage, deb, rpm, Flatpak or tar.gz for Linux, MSI or portable ZIP for Windows. It replaces wLib and keeps its library (on Windows, uninstall a wLib of the same version first); without a worker it works exactly like wLib, less sync through Google Drive. Add the library share as a library folder (**Settings > Library**).
 
-**2. The worker.** On the NAS, in a new folder:
+**2. The worker.** On the NAS, make a new folder and save these two files in it. Open each link to read the file first; every setting in them is commented.
 
-```bash
-curl -fsSLo compose.yaml https://raw.githubusercontent.com/roundworm322/wLib_remote/master/worker/compose.example.yaml
+- **`compose.yaml`**, the container: which folders it gets, and the one port it opens. Nothing in it needs editing.<br>
+  https://raw.githubusercontent.com/roundworm322/wLib_remote/master/worker/compose.example.yaml
+- **`.env`**, your settings (the name starts with a dot).<br>
+  https://raw.githubusercontent.com/roundworm322/wLib_remote/master/worker/env.example
+
+Fill in the required values at the top of `.env`, for example:
+
+```ini
+WLIB_WORKER_UID=1000
+WLIB_WORKER_GID=1000
+WLIB_WORKER_ADDRESS=192.168.1.20
+WLIB_LIBRARY_HOST_PATH=/mnt/tank/games
 ```
 
-```bash
-curl -fsSLo .env https://raw.githubusercontent.com/roundworm322/wLib_remote/master/worker/env.example
-```
+| Required | What to put |
+| --- | --- |
+| `WLIB_WORKER_UID`, `WLIB_WORKER_GID` | The user and group that own the library files, as numbers: `stat -c '%u %g' /path/to/library` on the NAS prints them. The worker runs as this user. |
+| `WLIB_WORKER_ADDRESS` | The NAS's IP address on your home network. The worker is reachable on this address only. |
+| `WLIB_LIBRARY_HOST_PATH` | The library folder on the NAS: the one your devices mount. It must exist. |
 
-Open `.env` and fill in the four values at the top: the user and group that own the library (`stat -c '%u %g' /path/to/library` prints them), the NAS's IP address, and the library folder. Then:
+The rest is optional and can stay as it is:
+
+| Optional | Default | What it does |
+| --- | --- | --- |
+| `WLIB_WORKER_PORT` | `7841` | The port the devices use. |
+| `WLIB_WORKER_NAME` | the IP address | A name for the NAS, such as `nas.lan`, to use in the connection code. |
+| `WLIB_DOWNLOADS_HOST_PATH` | a Docker volume | The folder on the NAS for downloads that run there. Make it first, owned by the user above. |
+| `WLIB_WORKER_DOWNLOADS` | on | `off` keeps every download on the devices. |
+| `WLIB_WORKER_MAX_DOWNLOADS`, `WLIB_WORKER_DOWNLOAD_LIMIT` | `2`, no limit | File-host downloads at a time, and a speed limit in KiB/s. |
+| `WLIB_INBOX_HOST_PATH`, `WLIB_WORKER_INBOX` | none | A folder where another program puts archives, to install with **From NAS**. Also needs four lines uncommented in `compose.yaml`. |
+| `WLIB_WORKER_LOG_CODE` | `true` | `false` keeps the connection code out of the log. |
+| `WLIB_WORKER_REDACT_LOGS` | `false` | `true` leaves names, paths, addresses and the code out of the log, so you can share it. |
+
+The worker guide explains [every setting](worker/README.md#settings). Then start it, in the same folder:
 
 ```bash
 docker compose up -d
