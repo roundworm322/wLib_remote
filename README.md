@@ -93,6 +93,7 @@ Every device in the house does step 3 with the same code. The [worker guide](wor
 
 - Install a new game or an update from an archive on your device, in a folder of the NAS, or in one of its **inbox folders** (a download manager's output folder), with **From NAS** in the install dialog.
 - Everything the install dialog does stays the same: password-protected and multi-part archives, launch file choice, save carry-over, mods kept across updates, a build added as another version, the old version kept or removed.
+- **Continue in background** in the install dialog: go on using wLib while the install runs, and get a notification when it ends. The fork adds this because the worker makes it cheap: the NAS does the installing, not the computer you use wLib on, so that one stays fast. Installs on the device itself would slow it down, so there it is off until you turn on **Continue in background for installs on this device** in **Settings > Remote worker**.
 - Close the dialog or the app at any point: the install goes on on the NAS, and wLib adds the game to your library when it is done, at the next start too.
 - Move games between library folders on the NAS (a rename when they are on one filesystem), delete old versions, and measure folders for the **Storage** page there.
 - Works over **NFS** and **SMB**, with the library at another path on each device: wLib finds out which of its folders are the NAS's by itself. *Test connection* lists them and names an SMB mount that needs `closetimeo=0`.
@@ -108,13 +109,6 @@ Every device in the house does step 3 with the same code. The [worker guide](wor
 - One worker serves every device. Each keeps its own library database; sync works as in wLib.
 - Games other devices installed on the NAS are found at start and after a sync, with their launch files.
 - One install, move or mod change per game runs at a time, whichever device asked; other games install in parallel.
-
-### Also without a worker
-
-Two changes help on any device, with or without a NAS:
-
-- **Continue in background** in the install dialog: the install goes on while you use the rest of wLib, the game being updated stays locked, and a notification says how it ended. Installs on the NAS always offer it, once the archive is there; for installs on the device, turn on **Continue in background for installs on this device** in **Settings > Remote worker**.
-- **RAR check:** wLib uses a 7-Zip for `.rar` only when it has the RAR codec, and unrar otherwise, so a 7-Zip without it no longer fails every compressed RAR file.
 
 ### Security
 
