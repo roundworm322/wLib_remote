@@ -2,6 +2,7 @@
 """An update starts the file that the previous version started, in any subfolder."""
 
 import os
+import time
 import zipfile
 from pathlib import Path
 
@@ -20,6 +21,13 @@ def lib(tmp_path, monkeypatch):
     folder = tmp_path / "lib"
     folder.mkdir()
     return folder
+
+
+def _wait_for_trash(folder: Path, timeout: float = 5.0) -> None:
+    """Windows and network folders delete the old version in the background."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and any(folder.glob(".wlib-trash-*")):
+        time.sleep(0.01)
 
 
 def _install(lib: Path, version: str, files: list[str], **options: object):
@@ -281,6 +289,7 @@ def test_archive_with_every_season_replaces_the_whole_folder(lib):
     assert [t["exe_path"] for t in targets] == [str(root / "Season 2" / "game.sh")]
     assert (root / "Season 2" / "game.sh").read_text().startswith("2.0")
     assert result["unmoved_targets"] == []
+    _wait_for_trash(lib)
     assert sorted(os.listdir(lib)) == ["[Dev] Title"]
 
 
