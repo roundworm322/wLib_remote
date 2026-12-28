@@ -3,15 +3,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, cast, overload
 
 from core import database, display_server, game_lookup, lewdcorner
+from core.bridge_exposure import python_only
 from core.f95zone import extract_thread_id, is_thread_url, thread_urls_match
 from core.database import (
     normalize_launch_mode,
@@ -68,6 +71,7 @@ from core.manual_details import (
     ManualDetailError,
     decode_user_screenshots,
     screenshot_provider_for_url,
+    validate_user_screenshots,
 )
 from core.metadata_locks import (
     LOCKED_FIELDS_COLUMN,
@@ -85,6 +89,13 @@ from core.personal_bookmarks import (
 )
 from core.series import SeriesError
 from core.store_links import StoreLink, coerce_store_links
+
+
+_MAX_COPY_PLAN_FOLDERS = 100
+_IMAGE_FILE_TYPES = (
+    "Images (*.jpg;*.jpeg;*.png;*.webp;*.gif;*.avif)",
+    "All files (*.*)",
+)
 
 
 class _SiteLinkError(ValueError):
@@ -370,6 +381,24 @@ def _checked_collections(
     return names, None
 
 
+def _checked_site_tags(raw: object) -> tuple[list[str], dict[str, object] | None]:
+    from core.source_tags import MAX_TAG_EDITS
+
+    if raw is None:
+        return [], None
+    if isinstance(raw, list):
+        items = cast(list[object], raw)
+        if len(items) <= MAX_TAG_EDITS and all(
+            isinstance(tag, str) and tag.strip() and "," not in tag for tag in items
+        ):
+            return cast(list[str], items), None
+    return [], {
+        "success": False,
+        "error": "The original site tags are not valid.",
+        "error_code": "invalid_site_tags",
+    }
+
+
 def _entered_identity_keys(raw: object) -> list[str] | None:
     if raw is None:
         return []
@@ -517,6 +546,12 @@ if TYPE_CHECKING:
 _THREAD_ATTACH_LOCK = threading.Lock()
 
 
+def _list_revision(games: list[dict[str, object]]) -> str:
+    """Names this exact list; the page only compares it."""
+    data = json.dumps(games).encode()
+    return hashlib.blake2b(data, digest_size=16).hexdigest()
+
+
 class LibraryMixin(ApiBase):
     @staticmethod
     def _coerce_names_sequence(value: object) -> list[object] | None:
@@ -537,17 +572,51 @@ class LibraryMixin(ApiBase):
             resolved = os.path.abspath(expanded)
         return os.path.normcase(resolved)
 
-    def get_games(self) -> list[dict[str, object]]:
-        from core.database import get_all_games
+    @overload
+    def get_games(self, known: None = None) -> list[dict[str, object]]: ...
+    @overload
+    def get_games(self, known: object) -> dict[str, object]: ...
+    def get_games(
+        self, known: object = None
+    ) -> list[dict[str, object]] | dict[str, object]:
+        """The library list.
 
+        The page passes `known`, the revision of the list it has ("" for none).
+        The answer is then `{"revision", "games"}`, without `games` when the
+        list is still the same: a large library takes the page longer to
+        receive and compare than to build here.
+        """
         try:
-            games = get_all_games()
-            with database.settings_snapshot(), game_lookup.catalog_read_batch():
-                return self._build_game_records(games, all_games=True)
+            prepared = self._first_library.take()
+            if prepared is not None:
+                games, revision = prepared
+            else:
+                games, revision = self._library_records(), ""
+            if known is None:
+                return games
+            revision = revision or _list_revision(games)
+            if revision == known:
+                return {"revision": revision}
+            return {"revision": revision, "games": games}
         finally:
             # Without a window there is no renderer to report the first paint.
             if self.window is None:
                 self._catalog_start_ready.set()
+
+    def _library_records(self) -> list[dict[str, object]]:
+        games = database.get_all_games()
+        with database.settings_snapshot(), game_lookup.catalog_read_batch():
+            return self._build_game_records(games, all_games=True)
+
+    @python_only
+    def prepare_first_library(self) -> None:
+        """Build the list of the first get_games() call while the window loads."""
+
+        def build() -> tuple[list[dict[str, object]], str]:
+            games = self._library_records()
+            return games, _list_revision(games)
+
+        self._first_library.start(build)
 
     def get_games_by_ids(self, game_ids: object = None) -> dict[str, object]:
         """The library records of some games, for a partial refresh (design D8).
@@ -681,10 +750,11 @@ class LibraryMixin(ApiBase):
     def get_game_screenshots(self, game_id: int) -> dict[str, object]:
         """The gallery the game details show, with credits and content classes.
 
-        Personal links come first. The game's gallery choice picks and joins
-        the source galleries (a locked gallery shows its saved list). Site
-        permissions and this device's content switches apply before any
-        address is handed out: a hidden image is never requested. Store
+        The user's own files and links come first, in their one order. The
+        game's gallery choice picks and joins the source galleries (a locked
+        gallery shows its saved list). Site permissions and this device's
+        content switches apply before any address is handed out: a hidden
+        image is never requested. Store
         images get a 127.0.0.1:8183/artwork/ address that checks every
         request and redirect. Local data only.
         """
@@ -757,6 +827,51 @@ class LibraryMixin(ApiBase):
                 preview.append({**addresses, "content": content})
         return preview
 
+    def _own_screenshot_entries(
+        self, game: Mapping[str, object], off: Collection[str]
+    ) -> tuple[list[dict[str, object]], set[str]]:
+        """The user's own files and links in their order, each with the `item`
+        id that arrange and remove take, and every own link, shown or not."""
+        from core import user_screenshots as own
+
+        entries: list[dict[str, object]] = []
+        links: set[str] = set()
+        game_id = int(str(game["id"]))
+        for item in own.own_items(
+            game_id,
+            game.get("user_screenshots"),
+            game.get(own.USER_SCREENSHOT_FILES_COLUMN),
+        ):
+            if item.is_file:
+                # Without the server on port 8183 files cannot show, like covers.
+                addresses = (
+                    own.file_addresses(game_id, item.value)
+                    if self.library_sync.server_available
+                    else None
+                )
+            else:
+                links.add(item.value)
+                provider = screenshot_provider_for_url(
+                    item.value
+                ) or store_host_provider(item.value)
+                addresses = (
+                    None
+                    if provider and provider in off
+                    else self._screenshot_addresses(item.value, "", personal=True)
+                )
+            if addresses is not None:
+                entries.append(
+                    {
+                        "source": "personal",
+                        "credits": [],
+                        "content": "",
+                        "personal": True,
+                        "item": item.item_id,
+                        **addresses,
+                    }
+                )
+        return entries, links
+
     def _get_game_screenshots_snapshot(
         self, game: Mapping[str, object]
     ) -> dict[str, object]:
@@ -798,20 +913,9 @@ class LibraryMixin(ApiBase):
             gallery = merge_images((site, available.get(site, [])) for site in picked)
             gallery = classify_urls(gallery, known)
         filters = content_filter()
-        user_urls = decode_user_screenshots(game.get("user_screenshots"))
-        images: list[GalleryImage] = [
-            {
-                "url": url,
-                "credits": [],
-                "provider": "",
-                "listing_id": "",
-                "role": "",
-                "content": "",
-                "personal": True,
-            }
-            for url in user_urls
-        ]
-        seen_urls = set(user_urls)
+        # The user's own list comes first and no content switch applies to it.
+        screenshots, seen_urls = self._own_screenshot_entries(game, off)
+        images: list[GalleryImage] = []
         hidden = 0
         for image in gallery:
             if image["url"] in seen_urls:
@@ -821,7 +925,6 @@ class LibraryMixin(ApiBase):
                 hidden += 1
                 continue
             images.append(image)
-        screenshots: list[dict[str, object]] = []
         for image in images:
             url = image["url"]
             provider = screenshot_provider_for_url(url) or store_host_provider(url)
@@ -881,6 +984,149 @@ class LibraryMixin(ApiBase):
             and not any(not item["personal"] for item in screenshots),
         }
 
+    def _own_screenshots_answer(
+        self, game_id: int, *, changed: bool, **extra: object
+    ) -> dict[str, object]:
+        """The new gallery after a change of the own screenshots."""
+        result = self.get_game_screenshots(game_id)
+        if result.get("success"):
+            result.update(
+                added=[],
+                refused=[],
+                changed_game_ids=[game_id] if changed else [],
+            )
+            result.update(extra)
+        return result
+
+    def _change_own_screenshots(
+        self, game_id: object, change: Callable[[int], dict[str, object]]
+    ) -> dict[str, object]:
+        """Run one change for a checked game id; failures come back in words."""
+        import sqlite3
+
+        from core.user_screenshots import OwnScreenshotError
+
+        coerced_id = self._coerce_db_id(game_id)
+        if coerced_id is None or database.get_own_screenshots(coerced_id) is None:
+            return {
+                "success": False,
+                "error": "Game was not found",
+                "error_code": "game_not_found",
+            }
+        try:
+            return change(coerced_id)
+        except OwnScreenshotError as exc:
+            return {"success": False, "error": str(exc), "error_code": exc.code}
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            reason = exc.strerror if isinstance(exc, OSError) else ""
+            return {
+                "success": False,
+                "error": reason or str(exc) or "Could not change the screenshots.",
+            }
+
+    def _add_own_screenshots(
+        self, game_id: int, sources: Sequence[tuple[str, str | bytes]]
+    ) -> dict[str, object]:
+        from core.user_screenshots import add_images
+
+        result = add_images(game_id, sources)
+        return self._own_screenshots_answer(
+            game_id,
+            changed=bool(result.added),
+            added=result.added,
+            refused=result.refused,
+        )
+
+    def choose_game_screenshots(self, game_id: object = None) -> dict[str, object]:
+        """Pick image files and copy them to the game's own screenshots."""
+
+        def change(gid: int) -> dict[str, object]:
+            selected = self._pick_image_paths()
+            if not selected:
+                return {"success": True, "cancelled": True, "changed_game_ids": []}
+            return self._add_own_screenshots(
+                gid, [(os.path.basename(path), path) for path in selected]
+            )
+
+        return self._change_own_screenshots(game_id, change)
+
+    def add_game_screenshot(
+        self, game_id: object = None, data: object = ""
+    ) -> dict[str, object]:
+        """Add one pasted image, sent as base64."""
+        from core.user_screenshots import decode_pasted_image
+
+        def change(gid: int) -> dict[str, object]:
+            name = "Pasted image"
+            try:
+                image = decode_pasted_image(data)
+            except ValueError as exc:
+                refused = {"name": name, "reason": str(exc), "code": "failed"}
+                return self._own_screenshots_answer(
+                    gid, changed=False, refused=[refused]
+                )
+            return self._add_own_screenshots(gid, [(name, image)])
+
+        return self._change_own_screenshots(game_id, change)
+
+    def arrange_game_screenshots(
+        self, game_id: object = None, items: object = None
+    ) -> dict[str, object]:
+        """Put the visible own screenshots in the order of their `item` ids.
+
+        An own link that a turned-off site hides keeps its slot in the list."""
+        from core import user_screenshots as own
+
+        if not isinstance(items, list) or not all(
+            isinstance(item, str) for item in cast(list[object], items)
+        ):
+            return {"success": False, "error": "Screenshots must be a list of ids"}
+        order = cast(list[str], items)
+
+        def change(gid: int) -> dict[str, object]:
+            shown = self.get_game_screenshots(gid)
+            visible = {
+                str(entry["item"])
+                for entry in cast(list[dict[str, object]], shown.get("screenshots", []))
+                if "item" in entry
+            }
+            stored = database.get_own_screenshots(gid) or ("[]", "[]")
+            hidden = {item.item_id for item in own.own_items(gid, *stored)} - visible
+            own.arrange(gid, order, hidden)
+            return self._own_screenshots_answer(gid, changed=True)
+
+        return self._change_own_screenshots(game_id, change)
+
+    def remove_game_screenshot(
+        self, game_id: object = None, item: object = ""
+    ) -> dict[str, object]:
+        """Remove one own file or link. `position` is the place it had, for Undo."""
+        from core.user_screenshots import remove
+
+        if not isinstance(item, str) or not item:
+            return {"success": False, "error": "Choose a screenshot to remove."}
+
+        def change(gid: int) -> dict[str, object]:
+            position = remove(gid, item)
+            return self._own_screenshots_answer(gid, changed=True, position=position)
+
+        return self._change_own_screenshots(game_id, change)
+
+    def restore_game_screenshot(
+        self, game_id: object = None, url: object = "", position: object = 0
+    ) -> dict[str, object]:
+        """Undo of a removed link: this one link goes back to its old place."""
+        from core.user_screenshots import restore_link
+
+        if not isinstance(url, str) or type(position) is not int:
+            return {"success": False, "error": "This link cannot be restored."}
+
+        def change(gid: int) -> dict[str, object]:
+            restore_link(gid, url, position)
+            return self._own_screenshots_answer(gid, changed=True)
+
+        return self._change_own_screenshots(game_id, change)
+
     def _add_local_cover_url(
         self, game: dict[str, object], folders: CoverFolders | None = None
     ) -> None:
@@ -889,6 +1135,8 @@ class LibraryMixin(ApiBase):
         from core.game_covers import cached_cover_file, cover_file
 
         folders = folders or resolve_cover_folders()
+        # Only get_game_screenshots shows added files; the list needs no places.
+        _ = game.pop(database.USER_SCREENSHOT_FILES_COLUMN, None)
         cached_url = game.pop("cover_cache_url", None)
         name = game.pop("cover_cache", None)
         serving = self.library_sync.server_available
@@ -978,12 +1226,16 @@ class LibraryMixin(ApiBase):
             if sys.platform.startswith("linux")
             else self._browse_qt_dialog
         )
-        return picker(
-            "file",
-            file_types=(
-                "Images (*.jpg;*.jpeg;*.png;*.webp;*.gif;*.avif)",
-                "All files (*.*)",
-            ),
+        return picker("file", file_types=_IMAGE_FILE_TYPES)
+
+    def _pick_image_paths(self) -> list[str]:
+        """The picker for several images, in the order the picker gives them."""
+        if sys.platform.startswith("linux"):
+            return self._browse_linux_dialog(
+                "file", file_types=_IMAGE_FILE_TYPES, multiple=True
+            )
+        return self._browse_qt_dialog(
+            "file", file_types=_IMAGE_FILE_TYPES, multiple=True
         )
 
     def choose_game_cover(self, game_id: object = None) -> dict[str, object]:
@@ -1201,13 +1453,37 @@ class LibraryMixin(ApiBase):
         except (OSError, ValueError) as e:
             return {"success": False, "error": str(e) or "File not found"}
 
-    def scan_games_folder(self, folder: object = "") -> dict[str, object]:
-        from core.database import get_all_games
-        from core.game_scan import scan_games_folder
+    def scan_games_folder(
+        self, folder: object = "", pattern: object = ""
+    ) -> dict[str, object]:
+        """The games below `folder`, read with an optional folder pattern.
+
+        Rows have the pattern fields of `ScannedGame` only with a pattern.
+        """
+        from core.database import get_all_games, get_library_folders
+        from core.folder_pattern import FolderPatternError, parse_folder_pattern
+        from core.game_files import exe_in_folder, import_copy_target
+        from core.game_scan import (
+            PatternScan,
+            scan_games_by_pattern,
+            scan_games_folder,
+            scan_root,
+        )
 
         folder_str = os.path.expanduser(str(folder or "").strip())
         if not folder_str or not os.path.isdir(folder_str):
             return {"success": False, "error": "Folder not found"}
+        if not isinstance(pattern, str):
+            return {
+                "success": False,
+                "error": "The folder pattern must be text.",
+                "error_code": "invalid_pattern",
+            }
+        try:
+            levels = parse_folder_pattern(pattern) if pattern.strip() else None
+        except FolderPatternError as e:
+            return {"success": False, "error": str(e), "error_code": "invalid_pattern"}
+        root = scan_root(folder_str)
         try:
             known: set[str] = set()
             folded: dict[str, list[str]] = {}
@@ -1235,13 +1511,48 @@ class LibraryMixin(ApiBase):
                         continue
                 return False
 
-            games = [
-                {**game, "in_library": in_library(game["exe_path"])}
-                for game in scan_games_folder(folder_str)
-            ]
+            library_folders = [path for path in get_library_folders()[0] if path]
+
+            def copy_in_library(game_folder: str, exe_path: str) -> bool:
+                # An earlier import copied this folder: the library game has
+                # the same launch file where a copy would be.
+                launch_file = exe_in_folder(exe_path, game_folder)
+                if not launch_file:
+                    return False
+                targets = [
+                    import_copy_target(game_folder, root, os.path.expanduser(path))
+                    for path in library_folders
+                ]
+                return any(
+                    in_library(os.path.join(target, launch_file))
+                    for target in targets
+                    if target
+                )
+
+            scan = (
+                scan_games_by_pattern(folder_str, levels)
+                if levels
+                else PatternScan(scan_games_folder(folder_str))
+            )
+            games: list[dict[str, object]] = []
+            for game in scan.games:
+                known_game = in_library(game["exe_path"])
+                games.append(
+                    {
+                        **game,
+                        "in_library": known_game,
+                        "copy_in_library": not known_game
+                        and copy_in_library(game["folder"], game["exe_path"]),
+                    }
+                )
         except (OSError, ValueError) as e:
             return {"success": False, "error": str(e) or "Could not scan folder"}
-        return {"success": True, "games": games}
+        return {
+            "success": True,
+            "games": games,
+            "root": root,
+            "limit_reached": scan.limit_reached,
+        }
 
     def classify_manual_link(
         self, url: object = "", f95_url: object = "", lc_url: object = ""
@@ -1268,6 +1579,7 @@ class LibraryMixin(ApiBase):
         """
         from core.game_lookup import (
             combined_thread_entry,
+            f95_page_entry,
             f95_thread_entries,
             lc_thread_entries,
             lookup_lc_partner,
@@ -1302,7 +1614,7 @@ class LibraryMixin(ApiBase):
                 if f95_entry and lc_entry:
                     result["catalog_entry"] = combined_thread_entry(f95_entry, lc_entry)
                 elif f95_entry:
-                    result["catalog_entry"] = f95_entry
+                    result["catalog_entry"] = f95_page_entry(f95_entry)
         return result
 
     def add_game(
@@ -1341,6 +1653,7 @@ class LibraryMixin(ApiBase):
         entered_identities: object = None,
         dropped_cover_stage: object = None,
         collections: object = None,
+        site_tags: object = None,
         *,
         fetch_metadata: bool = True,
         match_links: Sequence[Mapping[str, str]] = (),
@@ -1413,6 +1726,7 @@ class LibraryMixin(ApiBase):
                 cleared_fields=cleared_fields,
                 entered_identities=entered_identities,
                 collections=collections,
+                site_tags=site_tags,
                 fetch_metadata=fetch_metadata,
                 match_links=match_links,
             )
@@ -1477,6 +1791,7 @@ class LibraryMixin(ApiBase):
         cleared_fields: object = None,
         entered_identities: object = None,
         collections: object = None,
+        site_tags: object = None,
         fetch_metadata: bool = True,
         match_links: Sequence[Mapping[str, str]] = (),
     ) -> dict[str, object]:
@@ -1591,9 +1906,7 @@ class LibraryMixin(ApiBase):
                     f"LewdCorner thread already in the library: {normalized_lc}"
                 )
             )
-            resp["existing_game_id"] = existing_lc["id"]
-            resp["existing_title"] = str(existing_lc.get("title") or "")
-            return resp
+            return self._with_existing_game(resp, existing_lc)
         partner_id = f95_for_lc(lc_id) if lc_id else None
         partner_url = f"https://f95zone.to/threads/{partner_id}/" if partner_id else ""
         partner_game = find_game_by_f95_url(partner_url) if partner_url else None
@@ -1612,9 +1925,7 @@ class LibraryMixin(ApiBase):
                         f"LewdCorner partner is already in the library: {normalized_lc}"
                     )
                 )
-                resp["existing_game_id"] = candidate["id"]
-                resp["existing_title"] = str(candidate.get("title") or "")
-                return resp
+                return self._with_existing_game(resp, candidate)
 
         lc_entry = (
             lc_thread_entries([lc_id]).get(lc_id, {}) if attach_lc_id is None else {}
@@ -1744,10 +2055,19 @@ class LibraryMixin(ApiBase):
                     "error": "A game with this URL is already in your library",
                     "error_code": "duplicate_url",
                 }
-                if dup_game is not None:
-                    dup_resp["existing_game_id"] = dup_game["id"]
-                    dup_resp["existing_title"] = str(dup_game.get("title") or "")
-                return dup_resp
+                # A store link can belong to several games; a thread cannot.
+                return self._with_existing_game(
+                    dup_resp,
+                    dup_game,
+                    same_thread=existing_thread is not None
+                    or (
+                        bool(partner_url)
+                        and dup_game is not None
+                        and thread_urls_match(
+                            str(dup_game.get("f95_url") or ""), partner_url
+                        )
+                    ),
+                )
 
         try:
             if attach_lc_id is not None:
@@ -1789,17 +2109,23 @@ class LibraryMixin(ApiBase):
                     # since the first check.
                     linked = get_game(attach_id)
                     if not linked or has_identity(linked, "f95"):
-                        return {
-                            "success": False,
-                            "error": "A game with this URL is already in your library",
-                            "error_code": "duplicate_url",
-                        }
+                        return self._with_existing_game(
+                            {
+                                "success": False,
+                                "error": "A game with this URL is already in your library",
+                                "error_code": "duplicate_url",
+                            },
+                            find_game_by_f95_url(normalized_url),
+                        )
                     if normalized_lc:
                         if has_identity(linked, "lc"):
-                            return self._integrity_error_response(
-                                sqlite3.IntegrityError(
-                                    f"LewdCorner thread already in the library: {normalized_lc}"
-                                )
+                            return self._with_existing_game(
+                                self._integrity_error_response(
+                                    sqlite3.IntegrityError(
+                                        f"LewdCorner thread already in the library: {normalized_lc}"
+                                    )
+                                ),
+                                find_game_by_lc_url(normalized_lc),
                             )
                         attach_fields["lc_url"] = normalized_lc
                     if validated_bookmarks:
@@ -1825,6 +2151,9 @@ class LibraryMixin(ApiBase):
                     database.add_chosen_collections(attach_id, chosen_collections)
                 game_id = attach_id
             else:
+                original_tags, problem = _checked_site_tags(site_tags)
+                if problem:
+                    return problem
                 game_id = add_game_fn(
                     title,
                     exe_path,
@@ -1854,6 +2183,7 @@ class LibraryMixin(ApiBase):
                     original_title=str(original_title or "").strip(),
                     ownership=parsed_ownership,
                     collections=chosen_collections,
+                    site_tags=original_tags if "tags" not in cleared else [],
                     **(
                         {"personal_bookmarks": validated_bookmarks}
                         if validated_bookmarks is not None
@@ -1946,6 +2276,134 @@ class LibraryMixin(ApiBase):
             }
         return {"success": False, "error": str(exc)}
 
+    @staticmethod
+    def _with_existing_game(
+        response: dict[str, object],
+        existing: Mapping[str, object] | None,
+        *,
+        same_thread: bool = True,
+    ) -> dict[str, object]:
+        """Name the library game that has the link already.
+
+        `same_thread` lets the UI offer to add the file to it as a part.
+        """
+        if existing is not None:
+            response["existing_game_id"] = existing["id"]
+            response["existing_title"] = str(existing.get("title") or "")
+            response["same_thread"] = same_thread
+        return response
+
+    def add_game_part(
+        self, game_id: object = None, fields: object = None
+    ) -> dict[str, object]:
+        """Add an executable on disk to a game as a part. Changes no files.
+
+        `fields`: `name`, `exe_path`, optional `version`, and `installed_name`
+        for a default target without a name. A game without an executable gets
+        the file as its default target.
+        """
+        import sqlite3
+
+        from core.api_mixins.launch import detect_part_root
+        from core.archive_install import (
+            absolute_game_path,
+            is_latest_version,
+            part_names_problem,
+            real_path,
+        )
+        from core.game_parts import installed_part_name
+
+        def refused(error: str, code: str, **extra: object) -> dict[str, object]:
+            return {"success": False, "error": error, "error_code": code, **extra}
+
+        coerced_id = self._coerce_db_id(game_id)
+        if coerced_id is None:
+            return refused("Game was not found", "game_not_found")
+        if not isinstance(fields, Mapping):
+            return refused("Fields must be an object", "invalid_fields")
+        values = cast(Mapping[str, object], fields)
+        texts: dict[str, str] = {}
+        for key in ("name", "exe_path", "version", "installed_name"):
+            value = values.get(key, "")
+            if not isinstance(value, str):
+                return refused("Part details must be text", "invalid_fields")
+            texts[key] = value.strip()
+        exe_path = absolute_game_path(texts["exe_path"])
+        if not exe_path or not os.path.isfile(exe_path):
+            return refused("The file was not found.", "missing_file")
+        name, version = texts["name"], texts["version"]
+        if not name:
+            return refused("Enter a name for the new part.", "invalid_part_name")
+
+        with self._status_lock:
+            busy = self._game_busy_reason(coerced_id)
+            if busy:
+                return refused(busy, "game_busy")
+            game = database.get_game(coerced_id)
+            if game is None:
+                return refused("Game was not found", "game_not_found")
+            targets = database.list_game_launch_targets(coerced_id)
+            key = os.path.normcase(real_path(exe_path))
+            if any(
+                path and os.path.normcase(real_path(absolute_game_path(path))) == key
+                for path in (
+                    str(game.get("exe_path") or ""),
+                    *(t["exe_path"] for t in targets),
+                )
+            ):
+                return refused(
+                    "The game already has this executable.", "duplicate_executable"
+                )
+            release = is_latest_version(game, version)
+            try:
+                if not str(game.get("exe_path") or "").strip():
+                    changes: dict[str, object] = {
+                        "exe_path": exe_path,
+                        "default_target_label": name,
+                        "default_launch_mode": "",
+                    }
+                    if release:
+                        changes["version"] = version
+                    if database.is_game_wishlisted(game):
+                        changes["ownership"] = database.OWNERSHIP_OWNED
+                    _ = database.update_game(
+                        coerced_id,
+                        changes,
+                        default_part=""
+                        if release
+                        else database.encode_default_part(exe_path, version),
+                    )
+                else:
+                    default_name = str(game.get("default_target_label") or "").strip()
+                    if not default_name and not texts["installed_name"]:
+                        return refused(
+                            "Enter the name of the installed part.",
+                            "installed_name_required",
+                            installed_name=installed_part_name(
+                                game, database.default_target_version(game)
+                            ),
+                        )
+                    problem = part_names_problem(
+                        game, targets, name, texts["installed_name"]
+                    )
+                    if problem:
+                        return refused(problem, "invalid_part_name")
+                    _ = database.add_game_part(
+                        coerced_id,
+                        label=name,
+                        exe_path=exe_path,
+                        version=version,
+                        install_root=detect_part_root(game, exe_path, version, None),
+                        is_release=release,
+                        default_label=default_name or texts["installed_name"],
+                    )
+            except (sqlite3.Error, ValueError) as exc:
+                return refused(str(exc) or "Could not add the part", "invalid_fields")
+
+        self._schedule_steam_sync()
+        self._refresh_synced_library()
+        return {"success": True, "changed_game_ids": [coerced_id]}
+
     def delete_game(self, game_id: object = None) -> dict[str, object]:
         import sqlite3
 
@@ -1999,6 +2457,24 @@ class LibraryMixin(ApiBase):
             return {"success": False, "error": str(exc) or "Could not delete game"}
         return {"success": True, "changed_game_ids": [coerced_id]}
 
+    def _retire_save_backups(self, game_id: int) -> None:
+        """Save backups outlive the library entry: they move aside, out of
+        reach of a later game that gets the same ID."""
+        from datetime import datetime
+
+        from core.game_saves import game_backup_dir
+        from core.save_backup_folder import REMOVED_FOLDER
+
+        _ = self._wait_for_auto_backup(game_id)
+        root = self._save_backups_root()
+        backup_dir = game_backup_dir(root, game_id)
+        if not os.path.isdir(backup_dir) or os.path.islink(backup_dir):
+            return
+        removed_root = os.path.join(root, REMOVED_FOLDER)
+        os.makedirs(removed_root, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        os.replace(backup_dir, os.path.join(removed_root, f"{game_id}_{stamp}"))
+
     def _remove_game_entry(
         self, coerced_id: int, previous_game: Mapping[str, object] | None
     ) -> None:
@@ -2023,20 +2499,11 @@ class LibraryMixin(ApiBase):
         except Exception as exc:
             print(f"[wLib] Failed to remove cover for game {coerced_id}: {exc}")
         try:
-            from datetime import datetime
-
-            from core.game_saves import game_backup_dir
-
-            # Save backups outlive the library entry: they move aside, out of
-            # reach of a later game that gets the same ID.
-            backup_dir = game_backup_dir(self._save_backups_root(), coerced_id)
-            if os.path.isdir(backup_dir) and not os.path.islink(backup_dir):
-                removed_root = os.path.join(self._save_backups_root(), "removed")
-                os.makedirs(removed_root, exist_ok=True)
-                stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-                os.replace(
-                    backup_dir, os.path.join(removed_root, f"{coerced_id}_{stamp}")
-                )
+            # A running move reads these folders: then this waits for its end.
+            if not self._save_backup_mover.run_after(
+                lambda: self._retire_save_backups(coerced_id)
+            ):
+                self._retire_save_backups(coerced_id)
         except Exception as exc:
             print(f"[wLib] Failed to keep save backups for game {coerced_id}: {exc}")
         try:
@@ -2149,7 +2616,10 @@ class LibraryMixin(ApiBase):
         with self._status_lock:
             self._uninstalling.discard(game_id)
 
-    def _backup_saves_before_uninstall(self, game_id: int) -> str | None:
+    def _backup_saves_before_uninstall(
+        self, game_id: int, made: set[str]
+    ) -> str | None:
+        """`made` holds the backups of this uninstall; the limit spares them."""
         from core.database import get_game, get_save_backup_keep
         from core.game_saves import (
             BackupReason,
@@ -2161,28 +2631,35 @@ class LibraryMixin(ApiBase):
         effective = self._effective_saves_folder(game_id)
         if not effective:
             return None
+        game = get_game(game_id) or {}
         try:
             with self._save_operation(game_id):
-                _ = backup_saves(
+                backup = backup_saves(
                     effective,
                     self._save_backups_root(),
                     game_id,
                     get_save_backup_keep(),
+                    protect=made,
                     reason=BackupReason(
-                        "uninstall",
-                        str((get_game(game_id) or {}).get("version") or "").strip(),
+                        "uninstall", database.default_target_version(game)
                     ),
+                    title=str(game.get("title") or ""),
                 )
         except NothingToBackUpError:
             return None
         except GameSavesError as exc:
             return str(exc) or "The save backup failed."
+        made.add(backup.name)
         return None
 
     def _backup_save_files_before_uninstall(
-        self, game_id: int, folder: str, files: Sequence[str] | None = None
+        self,
+        game_id: int,
+        folder: str,
+        files: Sequence[str] | None,
+        made: set[str],
     ) -> str | None:
-        from core.database import get_save_backup_keep
+        from core.database import get_game, get_save_backup_keep
         from core.game_saves import (
             BackupReason,
             GameSavesError,
@@ -2190,21 +2667,25 @@ class LibraryMixin(ApiBase):
             backup_saves,
         )
 
+        title = str((get_game(game_id) or {}).get("title") or "")
         try:
             with self._save_operation(game_id):
-                _ = backup_saves(
+                backup = backup_saves(
                     folder,
                     self._save_backups_root(),
                     game_id,
                     get_save_backup_keep(),
+                    protect=made,
                     files=files,
                     # The folder can be the default or a kept version: no version.
                     reason=BackupReason("uninstall"),
+                    title=title,
                 )
         except NothingToBackUpError:
             return None
         except GameSavesError as exc:
             return str(exc) or "The save backup failed."
+        made.add(backup.name)
         return None
 
     def _remove_entry_after_uninstall(self, game_id: int) -> None:
@@ -2233,16 +2714,29 @@ class LibraryMixin(ApiBase):
         ):
             return {"success": False, "error": "Choose one game version."}
         base = self._game_file_hooks()
+        # Each version can have saves of its own. The backups of one uninstall
+        # must not push each other out.
+        made: defaultdict[int, set[str]] = defaultdict(set)
         hooks = UninstallHooks(
             version_saves=base.version_saves,
-            backup_version=self._backup_save_files_before_uninstall,
+            backup_version=lambda game_id, folder: (
+                self._backup_save_files_before_uninstall(
+                    game_id, folder, None, made[game_id]
+                )
+            ),
             running=base.running,
             busy=base.busy,
             saves_folder=base.saves_folder,
             reserve=self._reserve_uninstall,
             release=self._release_uninstall,
-            backup_saves=self._backup_saves_before_uninstall,
-            backup_save_files=self._backup_save_files_before_uninstall,
+            backup_saves=lambda game_id: self._backup_saves_before_uninstall(
+                game_id, made[game_id]
+            ),
+            backup_save_files=lambda game_id, folder, files: (
+                self._backup_save_files_before_uninstall(
+                    game_id, folder, files, made[game_id]
+                )
+            ),
             remove_entry=self._remove_entry_after_uninstall,
         )
         results = run_uninstall(
@@ -2270,6 +2764,7 @@ class LibraryMixin(ApiBase):
                             else "remove"
                             if removed_from_lib
                             else "uninstall",
+                            removed_versions=(target,) if target else (),
                         )
                     except Exception as exc:
                         print(
@@ -2343,6 +2838,114 @@ class LibraryMixin(ApiBase):
             ]
         )
         return {"success": True, "queued": queued}
+
+    def _import_copy_destination(self, dest: object) -> str:
+        """The configured library folder that `dest` names, or "" for any other."""
+        from core.database import get_library_folders
+
+        wanted = self._normalize_compare_path(dest if isinstance(dest, str) else "")
+        for path in get_library_folders()[0]:
+            if wanted and self._normalize_compare_path(path) == wanted:
+                return os.path.abspath(os.path.expanduser(path))
+        return ""
+
+    def plan_import_copy(
+        self, folders: object = None, dest: object = "", root: object = ""
+    ) -> dict[str, object]:
+        """What the copy of up to 100 scanned game folders needs, and what blocks it.
+
+        `root` is the scanned folder. Each copy keeps its path below it, or
+        only its folder's name when `root` is empty.
+        """
+        from core.archive_install import library_folder_status
+        from core.game_files import plan_import_copy
+
+        if not isinstance(folders, list) or not isinstance(root, str):
+            return {"success": False, "error": "Choose the games to copy."}
+        paths = [
+            os.path.abspath(os.path.expanduser(path))
+            for path in cast(list[object], folders)
+            if isinstance(path, str) and path.strip()
+        ]
+        if len(paths) != len(cast(list[object], folders)):
+            return {"success": False, "error": "Choose the games to copy."}
+        if len(paths) > _MAX_COPY_PLAN_FOLDERS:
+            return {
+                "success": False,
+                "error": f"Too many folders (maximum {_MAX_COPY_PLAN_FOLDERS})",
+            }
+        destination = self._import_copy_destination(dest)
+        if not destination:
+            return {"success": False, "error": "Choose one of your library folders."}
+        try:
+            planned = plan_import_copy(
+                paths, destination, root=os.path.expanduser(root.strip())
+            )
+            status = library_folder_status(destination, False)
+        except Exception as exc:
+            return {"success": False, "error": str(exc) or "Could not check the copy."}
+        return {
+            "success": True,
+            "folders": planned,
+            "free_bytes": status["free_bytes"],
+        }
+
+    def start_game_copy(
+        self, items: object = None, dest: object = "", root: object = ""
+    ) -> dict[str, object]:
+        """Queue copies of imported games into a library folder.
+
+        Each item is `{game_id, folder, exe_path}`, with the folder and the
+        launch file of the scan. A game that starts another file (the import
+        joined the row to an installed game) is left out. `root` is the scanned
+        folder, as in `plan_import_copy()`. Each job checks its folder again.
+        """
+        from core.archive_install import library_folder_status
+        from core.game_files import (
+            MoveJob,
+            game_starts_scanned_file,
+            import_copy_target,
+        )
+
+        if not isinstance(items, list) or not items or not isinstance(root, str):
+            return {"success": False, "error": "Choose the games to copy."}
+        destination = self._import_copy_destination(dest)
+        if not destination:
+            return {"success": False, "error": "Choose one of your library folders."}
+        if not library_folder_status(destination, False)["available"]:
+            return {"success": False, "error": "The library folder is not available."}
+        scanned_folder = os.path.expanduser(root.strip())
+        jobs: list[MoveJob] = []
+        for raw in cast(list[object], items):
+            item = cast(Mapping[str, object], raw) if isinstance(raw, Mapping) else None
+            game_id = self._coerce_db_id(item.get("game_id")) if item else None
+            folder = item.get("folder") if item else None
+            exe_path = item.get("exe_path") if item else None
+            if (
+                game_id is None
+                or not isinstance(folder, str)
+                or not folder.strip()
+                or not isinstance(exe_path, str)
+                or not exe_path.strip()
+            ):
+                return {"success": False, "error": "Choose the games to copy."}
+            if not game_starts_scanned_file(
+                game_id, os.path.expanduser(folder), os.path.expanduser(exe_path)
+            ):
+                continue
+            source = os.path.abspath(os.path.expanduser(folder))
+            target = import_copy_target(source, scanned_folder, destination)
+            if not target:
+                return {"success": False, "error": "Choose the games to copy."}
+            jobs.append(
+                MoveJob(
+                    game_id=game_id,
+                    dest_parent=os.path.dirname(target),
+                    keep_source=True,
+                    source_root=source,
+                )
+            )
+        return {"success": True, "queued": self._game_moves.enqueue(jobs)}
 
     def get_move_status(self) -> dict[str, object]:
         return {"success": True, **self._game_moves.status()}
@@ -2449,6 +3052,24 @@ class LibraryMixin(ApiBase):
                 "error_code": "game_not_found",
             }
 
+        if updated_fields.get("user_screenshots") is not None:
+            # Added files count too, but an edit that adds no link always passes.
+            from core import user_screenshots as own
+
+            try:
+                new_links = validate_user_screenshots(
+                    updated_fields["user_screenshots"]
+                )
+            except ManualDetailError as exc:
+                return {"success": False, "error": str(exc), "error_code": exc.code}
+            old_links = decode_user_screenshots(stored.get("user_screenshots"))
+            if own.links_exceed_limit(coerced_id, len(old_links), len(new_links)):
+                return {
+                    "success": False,
+                    "error": own.LIMIT_MESSAGE,
+                    "error_code": "invalid_user_screenshots",
+                }
+
         # A user's tag edit is recorded apart from the source lists.
         updated_fields.update(user_tag_edit_fields(stored, updated_fields))
         if "f95_url" in updated_fields:
@@ -2459,6 +3080,19 @@ class LibraryMixin(ApiBase):
             updated_fields["launch_mode"] = normalize_launch_mode(
                 updated_fields["launch_mode"]
             )
+        if "default_launch_mode" in updated_fields:
+            try:
+                updated_fields["default_launch_mode"] = (
+                    database.validate_target_launch_mode(
+                        updated_fields["default_launch_mode"]
+                    )
+                )
+            except ValueError as exc:
+                return {
+                    "success": False,
+                    "error": str(exc),
+                    "error_code": "invalid_launch_mode",
+                }
         if "ownership" in updated_fields:
             raw_ownership = updated_fields["ownership"]
             if raw_ownership is None:
@@ -2485,7 +3119,7 @@ class LibraryMixin(ApiBase):
                 return {"success": False, "error": "The saves folder must be a path"}
             try:
                 updated_fields["save_path_override"] = validate_save_override(
-                    raw_override, self._save_backups_root()
+                    raw_override, self._save_backup_protected_folders()
                 )
             except GameSavesError as exc:
                 return {"success": False, "error": str(exc)}
@@ -2571,9 +3205,22 @@ class LibraryMixin(ApiBase):
                 "error_code": "invalid_launch_command",
             }
         except sqlite3.IntegrityError as exc:
-            return self._integrity_error_response(exc)
+            return self._with_existing_game(
+                self._integrity_error_response(exc),
+                database.find_game_by_f95_url(
+                    str(updated_fields.get("f95_url") or ""), exclude_id=coerced_id
+                )
+                or database.find_game_by_lc_url(
+                    str(updated_fields.get("lc_url") or ""), exclude_id=coerced_id
+                ),
+            )
         except (sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
             return {"success": False, "error": str(exc) or "Could not update game"}
+
+        if "version" in applied_fields:
+            database.rename_installed_release(
+                coerced_id, stored.get("version"), applied_fields["version"]
+            )
 
         if BASELINE_COLUMN not in updated_fields and (
             METADATA_LOCKED_COLUMN in applied_fields

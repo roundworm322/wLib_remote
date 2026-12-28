@@ -6,8 +6,10 @@ from io import BytesIO
 from email.message import Message
 import os
 import socket
+import sys
 import json
 import threading
+import time
 from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock
@@ -186,6 +188,7 @@ def test_extension_check_payload_includes_play_status_for_matches():
     assert json.loads(response_body) == {
         "exists": True,
         "playStatus": "Playing",
+        "playStatusLabel": "Playing",
         "wishlisted": False,
         "gameId": 1,
         "app_version": server_module.APP_VERSION,
@@ -222,6 +225,7 @@ def test_extension_check_reports_ownership_separately_from_executable():
     assert json.loads(owned_handler.wfile.getvalue()) == {
         "exists": True,
         "playStatus": "Completed",
+        "playStatusLabel": "Finished",
         "wishlisted": False,
         "gameId": 5,
         "app_version": server_module.APP_VERSION,
@@ -262,6 +266,31 @@ def test_extension_check_reports_ownership_separately_from_executable():
         "gameId": 7,
         "app_version": server_module.APP_VERSION,
     }
+
+
+@pytest.mark.parametrize(
+    ("ownership", "stored", "label"),
+    [
+        ("owned", "Backlog", "Backlog"),
+        ("wishlist", "Plan to Play", "Plan to play"),
+        ("wishlist", "Completed", "Finished"),
+    ],
+)
+def test_extension_check_sends_the_shown_status_name(ownership, stored, label):
+    url = "https://f95zone.to/threads/demo.123/"
+    handler = _make_extension_handler(
+        f"/api/check?url={url}",
+        matching_game={
+            "id": 8,
+            "f95_url": url,
+            "ownership": ownership,
+            "play_status": stored,
+        },
+    )
+    handler.do_GET()
+    body = json.loads(handler.wfile.getvalue())
+    assert (body["playStatus"], body["playStatusLabel"]) == (stored, label)
+    assert body["wishlisted"] is (ownership == "wishlist")
 
 
 def test_extension_check_payload_omits_play_status_for_missing_matches():
@@ -305,6 +334,7 @@ def test_extension_check_includes_app_and_extension_versions(monkeypatch):
     assert json.loads(cast(BytesIO, handler.wfile).getvalue().decode("utf-8")) == {
         "exists": True,
         "playStatus": "Playing",
+        "playStatusLabel": "Playing",
         "wishlisted": False,
         "gameId": 1,
         "app_version": server_module.APP_VERSION,
@@ -1339,7 +1369,9 @@ def _handler_reply(handler):
         ("b" * 64, "pairing_required"),
     ],
 )
-@pytest.mark.parametrize("path", ["/api/add", "/api/wishlist", "/api/thread-links"])
+@pytest.mark.parametrize(
+    "path", ["/api/add", "/api/wishlist", "/api/thread-links", "/api/page-marks"]
+)
 def test_unpaired_extension_cannot_post(monkeypatch, posted_events, path, token, code):
     window = MagicMock()
     monkeypatch.setattr(server_module, "window_ref", window)
@@ -1357,9 +1389,131 @@ def test_unpaired_extension_cannot_post(monkeypatch, posted_events, path, token,
     handler.send_response.assert_called_once_with(403)
     assert _handler_reply(handler)["error_code"] == code
     server_module.api_ref.add_game.assert_not_called()
+    server_module.api_ref.get_page_marks.assert_not_called()
+    assert set(_handler_reply(handler)) == {"success", "error", "error_code"}
     assert posted_events == (
         [("wlib-extension-pairing", None)] if code == "pairing_required" else []
     )
+
+
+def _post_page_marks(server, body, **headers):
+    connection = HTTPConnection(*server.server_address, timeout=3)
+    try:
+        connection.request(
+            "POST",
+            "/api/page-marks",
+            body if isinstance(body, str) else json.dumps(body),
+            headers={
+                "Host": "localhost:8183",
+                "Origin": "chrome-extension://wlib",
+                "X-wLib-Extension": PAIRED_EXTENSION_TOKEN,
+                **headers,
+            },
+        )
+        response = connection.getresponse()
+        data = response.read()
+        return response.status, json.loads(data) if data else None
+    finally:
+        connection.close()
+
+
+@pytest.fixture
+def marks_api(monkeypatch):
+    api = MagicMock()
+    api.get_page_marks.return_value = {
+        "marks": {"f95:48214": {"hidden": [{"kind": "tag", "label": "netorare"}]}},
+        "tags": {
+            "colors": {},
+            "hidden": ["netorare"],
+            "hidden_f95_ids": {"258": "netorare"},
+        },
+    }
+    api.get_startup_extension_sync_status.return_value = {
+        "success": True,
+        "installed_version": "1.4.0",
+    }
+    monkeypatch.setattr(server_module, "api_ref", api)
+    return api
+
+
+def test_page_marks_answer(extension_server, marks_api):
+    body = {"threads": {"f95": ["48214"], "lc": ["5583"]}}
+    status, reply = _post_page_marks(extension_server, body)
+    assert status == 200
+    assert reply == {
+        "success": True,
+        **marks_api.get_page_marks.return_value,
+        "app_version": server_module.APP_VERSION,
+        "extension_version": "1.4.0",
+    }
+    marks_api.get_page_marks.assert_called_once_with([("f95", "48214"), ("lc", "5583")])
+
+
+def test_page_marks_without_threads_asks_for_the_tags(extension_server, marks_api):
+    status, reply = _post_page_marks(extension_server, {"threads": {}})
+    assert (status, reply["success"]) == (200, True)
+    marks_api.get_page_marks.assert_called_once_with([])
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "",
+        "not json",
+        '"\\ud800',
+        [],
+        {"threads": ["1"]},
+        {"threads": {"f95": [48214]}},
+        {"threads": {"f95": [str(number) for number in range(1, 252)]}},
+    ],
+)
+def test_page_marks_refuses_a_bad_request(extension_server, marks_api, body):
+    status, reply = _post_page_marks(extension_server, body)
+    assert status == 400
+    assert reply["success"] is False and reply["error"]
+    marks_api.get_page_marks.assert_not_called()
+
+
+def test_page_marks_refuses_a_web_page(extension_server, marks_api):
+    status, reply = _post_page_marks(
+        extension_server, {"threads": {}}, Origin="https://f95zone.to"
+    )
+    assert status == 403
+    assert "marks" not in (reply or {})
+    marks_api.get_page_marks.assert_not_called()
+
+
+def test_page_marks_refuses_a_denied_extension(extension_server, marks_api):
+    from core.extension_pairing import store
+
+    token = "d" * 64
+    assert store().check(token, "chrome-extension://wlib")[0] == "pending"
+    request = store().snapshot()["pending"][0]
+    assert store().resolve(request["id"], False)
+    status, reply = _post_page_marks(
+        extension_server, {"threads": {}}, **{"X-wLib-Extension": token}
+    )
+    assert (status, reply["error_code"]) == (403, "pairing_denied")
+    assert set(reply) == {"success", "error", "error_code"}
+
+
+def test_page_marks_wait_for_startup(extension_server, marks_api, monkeypatch):
+    monkeypatch.setattr(server_module, "DATABASE_READY_TIMEOUT", 0.05)
+    extension_server.database_ready = threading.Event()
+    not_ready = {"success": False, "error": "Application is not ready"}
+    assert _post_page_marks(extension_server, {"threads": {}}) == (503, not_ready)
+    extension_server.database_ready.set()
+    assert _post_page_marks(extension_server, {"threads": {}})[0] == 200
+    monkeypatch.setattr(server_module, "api_ref", None)
+    assert _post_page_marks(extension_server, {"threads": {}}) == (503, not_ready)
+
+
+def test_page_marks_lookup_error(extension_server, marks_api):
+    marks_api.get_page_marks.side_effect = RuntimeError("secret path")
+    status, reply = _post_page_marks(extension_server, {"threads": {}})
+    assert status == 500
+    assert reply["error_code"] == "lookup_failed"
+    assert "marks" not in reply and "secret" not in reply["error"]
 
 
 def test_unpaired_check_reports_versions_but_not_the_library():
@@ -2016,3 +2170,189 @@ def test_extension_saves_only_page_identities(
     assert add_payload["suggested_links"] == []
     status, wished = send("POST", "/api/wishlist", page_body)
     assert status == 200 and links_of(wished["id"]) == {("dlsite", "RJ123")}
+
+
+@pytest.fixture
+def qt_window(widgets_app, monkeypatch):
+    """A real offscreen window behind /api/open. `open()` sends the request
+    from another thread, as a second start of wLib does."""
+    from PyQt6.QtWidgets import QWidget
+
+    from core import main_window
+
+    class Hook:
+        def __init__(self):
+            self.handlers = []
+
+        def __iadd__(self, handler):
+            self.handlers.append(handler)
+            return self
+
+    window = MagicMock()
+    window.events.before_show = Hook()
+    window.native = QWidget()
+    window.native.resize(900, 700)
+    main_window.install(window)
+    for handler in window.events.before_show.handlers:
+        handler()
+    monkeypatch.setattr(server_module, "window_ref", window)
+
+    def open_window():
+        handler = _make_extension_handler(
+            "/api/open", headers={"X-wLib-Extension": "1"}
+        )
+        worker = threading.Thread(target=handler.do_GET)
+        worker.start()
+        worker.join(5)
+        # The server never waits for the GUI thread.
+        assert not worker.is_alive()
+        handler.send_response.assert_called_once_with(200)
+        widgets_app.processEvents()
+        window.show.assert_not_called()
+
+    yield window.native, open_window
+    window.native.deleteLater()
+    widgets_app.processEvents()
+
+
+def test_a_second_start_shows_a_hidden_window(qt_window):
+    from core import main_window
+
+    native, open_window = qt_window
+    shown = []
+    main_window.set_hooks(
+        prepare=lambda: shown.append(("prepare", native.isVisible())),
+        shown=lambda: shown.append(("shown", native.isVisible())),
+    )
+    native.show()
+    native.hide()
+    open_window()
+    assert native.isVisible()
+    # The state is set before the window shows; the close control hears it after.
+    assert shown == [("prepare", False), ("shown", True)]
+
+
+def test_open_restores_a_minimized_window(qt_window):
+    native, open_window = qt_window
+    native.showMinimized()
+    open_window()
+    assert native.isVisible() and not native.isMinimized()
+
+
+@pytest.mark.parametrize("before", ["showMinimized", "hide", "show"])
+def test_open_keeps_a_maximized_window_maximized(qt_window, before):
+    from PyQt6.QtCore import Qt
+
+    native, open_window = qt_window
+    native.showMaximized()
+    if before == "showMinimized":
+        native.setWindowState(native.windowState() | Qt.WindowState.WindowMinimized)
+    else:
+        getattr(native, before)()
+    open_window()
+    assert native.isVisible() and native.isMaximized() and not native.isMinimized()
+
+
+def test_the_server_sleeps_until_a_request_and_still_stops_at_once():
+    class Counting(server_module.ExtensionServer):
+        rounds = 0
+
+        def service_actions(self):
+            self.rounds += 1
+
+    server = Counting(("127.0.0.1", 0), server_module.ExtensionRequestHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    time.sleep(1.2)
+    # The standard library looks twice a second whether it must stop.
+    assert server.rounds == 0
+    started = time.monotonic()
+    server.shutdown()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert time.monotonic() - started < 3
+    server.server_close()
+
+
+@pytest.fixture
+def own_screenshot():
+    from core import database
+    from core.user_screenshots import add_images, list_files, screenshots_folder
+
+    database.init_db()
+    game_id = database.add_game("Own", "")
+    assert game_id is not None
+    data = b"\x89PNG\r\n\x1a\nimage"
+    assert add_images(game_id, [("shot", data)]).added
+    [name] = list_files(game_id)
+    return game_id, name, data, screenshots_folder(game_id)
+
+
+def test_user_screenshot_route(own_screenshot):
+    game_id, name, data, folder = own_screenshot
+    thumb = name[:32] + ".thumb.webp"
+    (folder / thumb).write_bytes(b"small")
+    for asked, content, kind in ((name, data, "png"), (thumb, b"small", "webp")):
+        handler = _make_extension_handler(
+            f"/user-screenshots/{game_id}/{asked}",
+            headers={"Origin": "https://untrusted.example"},
+        )
+        handler.do_GET()
+        handler.send_response.assert_called_once_with(200)
+        headers = dict(call.args for call in handler.send_header.call_args_list)
+        assert headers["Content-Type"] == "image/" + kind
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert "immutable" in headers["Cache-Control"]
+        assert "Access-Control-Allow-Origin" not in headers
+        assert handler.wfile.getvalue() == content
+
+
+def test_user_screenshot_route_serves_nothing_else(own_screenshot):
+    game_id, name, _data, folder = own_screenshot
+    (folder / "notes.txt").write_text("private")
+    (folder.parent / "guide.txt").write_text("private")
+    for path in (
+        "",
+        f"{game_id}",
+        f"{game_id}/",
+        f"{game_id}/{'b' * 32}.png",
+        f"{game_id + 1}/{name}",
+        f"0{game_id}/{name}",
+        f"held/{name}",
+        f"{game_id}/notes.txt",
+        f"{game_id}/../guide.txt",
+        f"{game_id}/../../../wlib.db",
+        f"{game_id}/%2e%2e/guide.txt",
+        f"{game_id}%2f{name}",
+        f"{game_id}/screenshots/{name}",
+        f"{game_id}/{name}%00",
+        f"{game_id}/{name}/",
+        "../wlib.db",
+    ):
+        handler = _make_extension_handler("/user-screenshots/" + path)
+        handler.send_error = MagicMock()
+        handler.do_GET()
+        handler.send_error.assert_called_once_with(404)
+        assert handler.wfile.getvalue() == b""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links need rights on Windows")
+def test_user_screenshot_route_follows_no_link_out_of_the_folder(
+    own_screenshot, tmp_path
+):
+    game_id, name, data, folder = own_screenshot
+    secret = tmp_path / "secret.png"
+    secret.write_bytes(data)
+    linked = "c" * 32 + ".png"
+    (folder / linked).symlink_to(secret)
+    moved = tmp_path / "moved"
+    paths = [linked]
+    for asked in (*paths, name):
+        if asked == name:
+            # The whole folder replaced by a link.
+            folder.rename(moved)
+            folder.symlink_to(moved, target_is_directory=True)
+        handler = _make_extension_handler(f"/user-screenshots/{game_id}/{asked}")
+        handler.send_error = MagicMock()
+        handler.do_GET()
+        handler.send_error.assert_called_once_with(404)

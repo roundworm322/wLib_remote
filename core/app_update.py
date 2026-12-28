@@ -12,6 +12,7 @@ add options, but must accept these.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -64,8 +65,20 @@ PENDING_FILE_NAME = "app-update-pending.json"
 RESULT_FILE_NAME = "app-update-result.json"
 APPIMAGE_PART_PREFIX = ".wlib-update-"
 PART_SUFFIX = ".part"
-UPDATE_SUFFIX = ".update"
-OLD_SUFFIX = ".old"
+# The portable copy can share its folder with the user's own files: its ZIP has
+# no folder of its own, so "Extract here" puts wLib.exe beside the games. An
+# update may move or delete only these names, and its own two folders below.
+PORTABLE_NAMES = ("_internal", "wLib.exe", INSTALL_KIND_FILE)
+# Both are inside the install folder, under names that only wLib uses.
+PORTABLE_STAGED_NAME = ".wlib-app-update"
+PORTABLE_OLD_PREFIX = ".wlib-app-old-"
+# Versions up to 2.0.0 stage in `<install>.update`, beside the install folder.
+LEGACY_UPDATE_SUFFIX = ".update"
+# Written before a restart for an update while the window is hidden, so the new
+# version starts hidden too. The arguments of the helper and the MSI are a
+# contract between versions; this file is not.
+HIDDEN_RESTART_FILE_NAME = "app-update-hidden.json"
+HIDDEN_RESTART_SECONDS = 15 * 60.0
 AFTER_UPDATE_ARG = "--after-update"
 APPLY_UPDATE_ARG = "--apply-update"
 WAIT_PID_ARG = "--wait-pid"
@@ -747,8 +760,14 @@ def _retry(
             sleep(delay)
 
 
-def _copy_tree(src: str, dst: str) -> object:
-    return shutil.copytree(src, dst)
+def _copy_item(src: str, dst: str) -> object:
+    if os.path.isdir(src):
+        return shutil.copytree(src, dst)
+    return shutil.copy2(src, dst)
+
+
+def portable_staging_path(install: str) -> str:
+    return os.path.join(os.path.normpath(install), PORTABLE_STAGED_NAME)
 
 
 def apply_portable_swap(
@@ -759,46 +778,63 @@ def apply_portable_swap(
     sleep: Callable[[float], None] = time.sleep,
     attempts: int = 10,
     delay: float = 0.5,
-    copy_tree: Callable[[str, str], object] | None = None,
+    copy_item: Callable[[str, str], object] = _copy_item,
     rename: Callable[[str, str], None] = os.rename,
 ) -> SwapResult:
-    """Replace `install` with a copy of `staging` (design D6). Rolls back on failure."""
-    copy = _copy_tree if copy_tree is None else copy_tree
+    """Replace wLib's own files in `install` with a copy of `staging`. Rolls back
+    on failure.
+
+    The install folder itself is never renamed: it can hold the user's files, and
+    Windows refuses while it is the working directory of a process. This helper
+    has it as its own when the user started wLib with a double-click."""
     install = os.path.normpath(install)
-    old = install + OLD_SUFFIX
     if not wait_for_exit():
         return SwapResult(False, "The old wLib did not close in time.")
-    if not os.path.isdir(staging):
-        return SwapResult(False, "The new version is missing.")
-    if os.path.lexists(old):
-        shutil.rmtree(old, ignore_errors=True)
     try:
-        _retry(
-            lambda: rename(install, old), attempts=attempts, sleep=sleep, delay=delay
-        )
+        new_names = os.listdir(staging)
+    except OSError:
+        new_names = []
+    if "wLib.exe" not in new_names:
+        return SwapResult(False, "The new version is missing.")
+    old = os.path.join(install, f"{PORTABLE_OLD_PREFIX}{os.getpid()}")
+    moved: list[str] = []
+
+    def move(src: str, dst: str) -> None:
+        _retry(lambda: rename(src, dst), attempts=attempts, sleep=sleep, delay=delay)
+
+    def restore() -> str:
+        """Put the moved files back; returns why that failed, or ""."""
+        try:
+            while moved:
+                move(os.path.join(old, moved[-1]), os.path.join(install, moved[-1]))
+                _ = moved.pop()
+        except OSError as exc:
+            return f"The update failed and the old version is in {old}: {exc}"
+        with contextlib.suppress(OSError):
+            os.rmdir(old)
+        return ""
+
+    try:
+        shutil.rmtree(old, ignore_errors=True)
+        os.mkdir(old)
+        for name in dict.fromkeys((*PORTABLE_NAMES, *new_names)):
+            if os.path.lexists(os.path.join(install, name)):
+                move(os.path.join(install, name), os.path.join(old, name))
+                moved.append(name)
     except OSError as exc:
         return SwapResult(
             False,
-            "A file in the wLib folder is in use, so the folder could not be "
-            + f"replaced: {exc.strerror or exc}",
+            restore()
+            or "A wLib file is in use, so wLib could not be replaced: "
+            + f"{exc.strerror or exc}",
         )
     try:
-        _ = copy(staging, install)
+        for name in new_names:
+            _ = copy_item(os.path.join(staging, name), os.path.join(install, name))
     except (OSError, shutil.Error) as exc:
-        shutil.rmtree(install, ignore_errors=True)
-        try:
-            _retry(
-                lambda: rename(old, install),
-                attempts=attempts,
-                sleep=sleep,
-                delay=delay,
-            )
-        except OSError as restore_exc:
-            return SwapResult(
-                False,
-                f"The update failed and the old version is in {old}: {restore_exc}",
-            )
-        return SwapResult(False, f"Could not copy the new version: {exc}")
+        for name in new_names:
+            _ = _remove_path(os.path.join(install, name))
+        return SwapResult(False, restore() or f"Could not copy the new version: {exc}")
     return SwapResult(True)
 
 
@@ -812,7 +848,7 @@ class PendingUpdate:
     kind: str
     version: str
     from_version: str
-    # Portable: the staged `<install>.update` folder. MSI: the MSI file.
+    # Portable: the folder with the unpacked new version. MSI: the MSI file.
     path: str
     install: str = ""
     log_path: str = ""
@@ -862,6 +898,29 @@ def write_pending(path: str, pending: PendingUpdate) -> None:
 
 def read_result(path: str) -> dict[str, object] | None:
     return _read_json(path)
+
+
+def write_hidden_restart(path: str, version: str, now: float) -> None:
+    write_json_atomic(path, {"version": version, "at": now})
+
+
+HiddenRestart = Literal["none", "hidden", "failed"]
+
+
+def take_hidden_restart(path: str, running_version: str, now: float) -> HiddenRestart:
+    """Read and remove what a hidden wLib left before it restarted for an
+    update: "failed" when another version runs than the one it restarted for."""
+    data = _read_json(path)
+    remove_file(path)
+    if data is None:
+        return "none"
+    at = data.get("at")
+    if not isinstance(at, (int, float)) or not 0 <= now - at <= HIDDEN_RESTART_SECONDS:
+        return "none"
+    wanted = version_key(str(data.get("version") or ""))
+    if wanted is not None and wanted == version_key(running_version):
+        return "hidden"
+    return "failed"
 
 
 def finish_command(pending: PendingUpdate, pid: int) -> list[str]:
@@ -949,6 +1008,15 @@ def _remove_path(path: str) -> bool:
     return True
 
 
+def _holds_only_wlib(folder: str) -> bool:
+    """`folder` is an unpacked portable wLib with nothing else in it."""
+    try:
+        names = set(os.listdir(folder))
+    except OSError:
+        return False
+    return "wLib.exe" in names and names <= set(PORTABLE_NAMES)
+
+
 def cleanup_stale_update_files(
     *,
     staging_dir: str,
@@ -977,7 +1045,17 @@ def cleanup_stale_update_files(
         )
     if portable_install:
         base = os.path.normpath(portable_install)
-        candidates.extend([base + UPDATE_SUFFIX, base + OLD_SUFFIX])
+        try:
+            names = os.listdir(base)
+        except OSError:
+            names = []
+        candidates.extend(
+            os.path.join(base, name)
+            for name in names
+            if name == PORTABLE_STAGED_NAME or name.startswith(PORTABLE_OLD_PREFIX)
+        )
+        if _holds_only_wlib(base + LEGACY_UPDATE_SUFFIX):
+            candidates.append(base + LEGACY_UPDATE_SUFFIX)
     try:
         staged = os.listdir(staging_dir)
     except OSError:
@@ -1172,6 +1250,7 @@ class UpdatePaths:
     staging_dir: str
     pending: str
     result: str
+    hidden_restart: str = ""
 
 
 def default_paths() -> UpdatePaths:
@@ -1184,6 +1263,7 @@ def default_paths() -> UpdatePaths:
         staging_dir=os.path.join(get_cache_dir(), STAGING_DIR_NAME),
         pending=os.path.join(data, PENDING_FILE_NAME),
         result=os.path.join(data, RESULT_FILE_NAME),
+        hidden_restart=os.path.join(data, HIDDEN_RESTART_FILE_NAME),
     )
 
 
@@ -1206,9 +1286,7 @@ def update_target_problem(kind: str, size: int, paths: UpdatePaths) -> str | Non
     if kind in ("windows-portable", "windows-msi"):
         if kind == "windows-portable":
             # The extracted copy and the old folder kept for a rollback.
-            problem = writable_folder_problem(
-                os.path.dirname(os.path.normpath(paths.exe_dir)), size * 3
-            )
+            problem = writable_folder_problem(paths.exe_dir, size * 3)
             if problem:
                 return problem
         return _ensure_folder(paths.staging_dir) or writable_folder_problem(
@@ -1250,9 +1328,87 @@ def release_update_fields(
     return fields
 
 
+FLATPAK_APP_ID = "io.github.kirin_3.wLib"
+
+
+def start_command(
+    *,
+    environ: Mapping[str, str] | None = None,
+    frozen: bool | None = None,
+    executable: str | None = None,
+    platform: str | None = None,
+    flatpak: bool | None = None,
+    source_dir: str | None = None,
+) -> list[str]:
+    """The command that starts this wLib, for every kind of install. For
+    Flatpak it is a command of the host."""
+    env = os.environ if environ is None else environ
+    exe = sys.executable if executable is None else executable
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
+    host = sys.platform if platform is None else platform
+    if _default_flatpak() if flatpak is None else flatpak:
+        return ["flatpak", "run", FLATPAK_APP_ID]
+    if host == "win32" and is_frozen:
+        return [exe]
+    appimage = str(env.get("APPIMAGE") or "").strip()
+    if is_frozen and appimage:
+        return [appimage]
+    folder = (
+        os.path.dirname(os.path.abspath(exe))
+        if is_frozen
+        else source_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
+    # Packages, also the Nix one, which is not frozen. A source run can inherit
+    # the variable from another wLib.
+    launcher = str(env.get("WLIB_LAUNCHER") or "").strip()
+    if (
+        launcher
+        and os.path.isfile(launcher)
+        and os.path.realpath(os.path.dirname(launcher)) == os.path.realpath(folder)
+    ):
+        return [launcher]
+    if is_frozen:
+        return [exe]
+    return [exe, os.path.join(folder, "main.py")]
+
+
+def restart_command(
+    pid: int,
+    *,
+    environ: Mapping[str, str] | None = None,
+    frozen: bool | None = None,
+    executable: str | None = None,
+    platform: str | None = None,
+    flatpak: bool | None = None,
+    source_dir: str | None = None,
+) -> list[str]:
+    """The command that starts this wLib again once process `pid` has ended."""
+    from core.host_platform import host_command
+
+    in_flatpak = _default_flatpak() if flatpak is None else flatpak
+    command = start_command(
+        environ=environ,
+        frozen=frozen,
+        executable=executable,
+        platform=platform,
+        flatpak=in_flatpak,
+        source_dir=source_dir,
+    )
+    if in_flatpak:
+        # The sandbox, with all its processes, ends with its first one, so the
+        # host starts a new one. Process numbers mean nothing there: the new
+        # wLib waits for the lock of the data folder.
+        return host_command(command, watch_bus=False)
+    return [*command, AFTER_UPDATE_ARG, str(pid)]
+
+
 def spawn_detached(command: list[str]) -> int:
     """Start a process that outlives wLib, with no console window; returns its pid."""
-    from core.host_platform import host_tool_env, no_console_window
+    from core.host_platform import (
+        host_tool_env,
+        no_console_window,
+        without_packaged_ca_bundle,
+    )
 
     if sys.platform == "win32":
         flags = (  # pyright: ignore[reportUnreachable]
@@ -1276,6 +1432,6 @@ def spawn_detached(command: list[str]) -> int:
             stderr=subprocess.DEVNULL,
             close_fds=True,
             start_new_session=True,
-            env=host_tool_env(),
+            env=without_packaged_ca_bundle(host_tool_env()),
         )
     return process.pid

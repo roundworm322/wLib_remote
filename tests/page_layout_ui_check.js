@@ -7,7 +7,7 @@ async (page) => {
   const viewport = page.viewportSize();
   const assert = (ok, message) => { if (!ok) throw new Error(message); };
   const near = (a, b, tolerance = 1) => Math.abs(a - b) <= tolerance;
-  const centered = ["/updates", "/downloads", "/storage", "/import-export", "/sync", "/extension", "/settings", "/diagnostics", "/whats-new"];
+  const centered = ["/updates", "/downloads", "/stats", "/storage", "/import-export", "/sync", "/extension", "/settings", "/diagnostics", "/whats-new"];
   const open = async (path) => {
     await page.evaluate((path) => { location.hash = `#${path}`; }, path);
     await page.waitForFunction((path) => {
@@ -29,7 +29,7 @@ async (page) => {
       subtitle: subtitle && { border: getComputedStyle(subtitle).borderLeftWidth, padding: getComputedStyle(subtitle).paddingLeft, color: getComputedStyle(subtitle).color },
     };
   });
-  const keys = ["wlib-mock-settings", "wlib-theme", "wlib-nav-collapsed", "wlib-tv-mode"];
+  const keys = ["wlib-mock-settings", "wlib-theme", "wlib-style", "wlib-sidebar-girl", "wlib-nav-collapsed", "wlib-tv-mode"];
   const previous = await page.evaluate((keys) => keys.map((key) => [key, localStorage.getItem(key)]), keys);
   try {
     await page.evaluate(() => {
@@ -80,7 +80,7 @@ async (page) => {
       }
     }
 
-    // Sidebar: the gap between Downloads and Storage, expanded and collapsed.
+    // Sidebar: the gap between Stats and Storage, expanded and collapsed.
     await page.setViewportSize({ width: 1200, height: 800 });
     await open("/");
     const gaps = () => page.evaluate(() => {
@@ -92,13 +92,13 @@ async (page) => {
         bottom: boxes.at(-1).bottom, height: innerHeight,
       };
     });
-    const groupIndex = 3;
+    const groupIndex = 4;
     const checkGap = (state, label) => {
       const others = state.gaps.filter((_, index) => index !== groupIndex);
       assert(state.gaps[groupIndex] >= Math.max(...others) + 12, `${label}: gaps ${state.gaps}`);
     };
     const expanded = await gaps();
-    assert(expanded.names[groupIndex] === "#/downloads" && expanded.names[groupIndex + 1] === "#/storage", `Order: ${expanded.names}`);
+    assert(expanded.names[groupIndex - 1] === "#/downloads" && expanded.names[groupIndex] === "#/stats" && expanded.names[groupIndex + 1] === "#/storage", `Order: ${expanded.names}`);
     checkGap(expanded, "Expanded sidebar");
     await page.getByRole("button", { name: "Collapse navigation" }).click();
     await page.waitForTimeout(300);
@@ -106,13 +106,13 @@ async (page) => {
     await page.getByRole("button", { name: "Expand navigation" }).click();
     await page.waitForTimeout(300);
 
-    // Focus goes from Downloads to Storage, with Tab and with a controller.
-    await page.locator('aside nav a[href="#/downloads"]').focus();
+    // Focus goes from Stats to Storage, with Tab and with a controller.
+    await page.locator('aside nav a[href="#/stats"]').focus();
     await page.keyboard.press("Tab");
-    assert(await page.evaluate(() => document.activeElement?.getAttribute("href")) === "#/storage", "Tab does not go from Downloads to Storage");
-    await page.locator('aside nav a[href="#/downloads"]').focus();
+    assert(await page.evaluate(() => document.activeElement?.getAttribute("href")) === "#/storage", "Tab does not go from Stats to Storage");
+    await page.locator('aside nav a[href="#/stats"]').focus();
     await page.evaluate(async () => (await import("/src/utils/controllerActions.ts")).dispatchController({ type: "move", direction: "down" }, () => {}));
-    assert(await page.evaluate(() => document.activeElement?.getAttribute("href")) === "#/storage", "Controller Down does not go from Downloads to Storage");
+    assert(await page.evaluate(() => document.activeElement?.getAttribute("href")) === "#/storage", "Controller Down does not go from Stats to Storage");
 
     // A short window takes the gap away before it cuts an entry off.
     await page.setViewportSize({ width: 1200, height: 520 });
@@ -127,37 +127,77 @@ async (page) => {
     await page.locator("html.tv-mode").waitFor({ state: "attached" });
     await page.locator("aside nav a").first().waitFor();
     const tv = await gaps();
-    assert(tv.names.length === 9 && tv.bottom <= tv.height, `TV mode cuts entries off: ${tv.bottom} of ${tv.height}`);
+    assert(tv.names.length === 10 && tv.bottom <= tv.height, `TV mode cuts entries off: ${tv.bottom} of ${tv.height}`);
     await page.evaluate(() => localStorage.removeItem("wlib-tv-mode"));
     await page.reload();
     await page.locator("aside nav a").first().waitFor();
 
-    // The logo has 3:1 on the sidebar in both themes, and the theme button swaps it without a reload.
-    const logo = () => page.evaluate(async () => {
+    // The logo has 3:1 on the sidebar in both styles and themes, and the theme button swaps it without a reload.
+    const logo = (style, theme) => page.evaluate(async ([style, theme]) => {
+      (await import("/src/utils/stylePreference.ts")).setStylePreference(style);
+      (await import("/src/utils/themePreference.ts")).setThemePreference(theme);
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const canvas = new OffscreenCanvas(256, 256);
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      const paint = (color) => { context.clearRect(0, 0, 256, 256); context.fillStyle = color; context.fillRect(0, 0, 1, 1); return context.getImageData(0, 0, 1, 1).data; };
+      const luminance = ([r, g, b]) => [r, g, b].map((value) => value / 255).map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
+        .reduce((sum, value, index) => sum + value * [0.2126, 0.7152, 0.0722][index], 0);
+      const contrast = (a, b) => { const [low, high] = [luminance(a), luminance(b)].sort((x, y) => x - y); return (high + 0.05) / (low + 0.05); };
+      const background = [...paint(getComputedStyle(document.querySelector("aside")).backgroundColor)];
+      if (style === "ink") {
+        const drawing = document.querySelector("aside svg.app-logo");
+        const colors = [...drawing.querySelectorAll("path")].map((path) => getComputedStyle(path)).map((path) => path.fill === "none" ? path.stroke : path.fill);
+        return { count: document.querySelectorAll("aside .app-logo").length, name: drawing.getAttribute("aria-label"), worst: Math.min(...colors.map((color) => contrast([...paint(color)], background))) };
+      }
       const shown = [...document.querySelectorAll("aside .app-logo img")].filter((image) => getComputedStyle(image).display !== "none");
       const image = new Image();
       image.src = shown[0].src;
       await image.decode();
-      const canvas = new OffscreenCanvas(256, 256);
-      const context = canvas.getContext("2d");
+      context.clearRect(0, 0, 256, 256);
       context.drawImage(image, 0, 0, 256, 256);
-      const luminance = ([r, g, b]) => [r, g, b].map((value) => value / 255).map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
-        .reduce((sum, value, index) => sum + value * [0.2126, 0.7152, 0.0722][index], 0);
-      const contrast = (a, b) => { const [low, high] = [luminance(a), luminance(b)].sort((x, y) => x - y); return (high + 0.05) / (low + 0.05); };
-      const background = getComputedStyle(document.querySelector("aside")).backgroundColor.match(/\d+/g).slice(0, 3).map(Number);
       // Points inside the left arm, the right arm and the middle of the W.
       const points = [[30, 100], [215, 120], [170, 180], [100, 110]];
-      return { count: shown.length, src: shown[0].getAttribute("src"), worst: Math.min(...points.map(([x, y]) => contrast(context.getImageData(x, y, 1, 1).data, background))) };
-    });
-    const dark = await logo();
-    assert(dark.count === 1 && dark.src === "/icon-dark.svg" && dark.worst >= 3, `Dark logo: ${JSON.stringify(dark)}`);
+      return { count: shown.length, name: shown[0].alt, src: shown[0].getAttribute("src"), worst: Math.min(...points.map(([x, y]) => contrast(context.getImageData(x, y, 1, 1).data, background))) };
+    }, [style, theme]);
     await page.evaluate(() => { window.__sameLoad = true; });
-    await page.evaluate(async () => (await import("/src/utils/themePreference.ts")).setThemePreference("light"));
-    const light = await logo();
-    assert(light.count === 1 && light.src === "/icon.svg" && light.worst >= 3, `Light logo: ${JSON.stringify(light)}`);
-    assert(await page.evaluate(() => window.__sameLoad === true), "The theme switch reloaded the page");
+    for (const style of ["classic", "ink"]) {
+      for (const theme of ["dark", "light"]) {
+        const shown = await logo(style, theme);
+        assert(shown.count === 1 && shown.name === "wLib Logo" && shown.worst >= 3, `${style} ${theme} logo: ${JSON.stringify(shown)}`);
+        if (style === "classic") assert(shown.src === (theme === "dark" ? "/icon-dark.svg" : "/icon.svg"), `Classic ${theme} logo: ${shown.src}`);
+        assert(await page.locator("aside h1").textContent().then((text) => text.trim()) === "wLib", `${style}: no heading in the sidebar`);
+      }
+    }
+    assert(await page.evaluate(() => window.__sameLoad === true), "The style or theme switch reloaded the page");
 
-    return "Pages share one column and heading place, subtitles are plain, the sidebar has two groups and the logo is readable in both themes.";
+    // The girl in the sidebar: off at first, never moves an entry, and hides when she has no room or in Classic.
+    await page.evaluate(() => { localStorage.removeItem("wlib-style"); localStorage.removeItem("wlib-sidebar-girl"); });
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await page.goto(new URL("#/settings", page.url()).toString());
+    await page.reload();
+    await page.locator("#settings-sidebar-girl").waitFor({ state: "attached" });
+    const tops = () => page.locator("aside nav.sidebar-nav a").evaluateAll((all) => all.map((link) => link.getBoundingClientRect().top).join());
+    const girl = () => page.evaluate(() => {
+      const picture = document.querySelector(".sidebar-girl-picture"), box = picture?.parentElement.getBoundingClientRect(), own = picture?.getBoundingClientRect();
+      return picture && own.left < box.right ? Math.round(own.height) : 0;
+    });
+    assert(await page.locator(".sidebar-girl").count() === 0 && !(await page.locator("#settings-sidebar-girl").isChecked()), "The girl is on at first");
+    const before = await tops();
+    await page.locator('label:has(#settings-sidebar-girl)').click();
+    assert(await girl() >= 128, `At the first window size she is ${await girl()}px high`);
+    assert(await tops() === before, "She moved the sidebar entries");
+    await page.setViewportSize({ width: 1200, height: 1000 });
+    assert(await girl() === 204, `In a high window she is ${await girl()}px high`);
+    await page.setViewportSize({ width: 1200, height: 700 });
+    assert(await girl() === 0, "She is cut off in a short window");
+    await page.setViewportSize({ width: 1200, height: 1000 });
+    await page.getByRole("button", { name: "Collapse navigation" }).click();
+    assert(await page.locator(".sidebar-girl").count() === 0, "She is in the collapsed sidebar");
+    await page.getByRole("button", { name: "Expand navigation" }).click();
+    await page.locator("#appearance").getByRole("button", { name: "Classic", exact: true }).click();
+    assert(await page.locator(".sidebar-girl, #settings-sidebar-girl").count() === 0, "Classic shows the girl or her switch");
+
+    return "Pages share one column and heading place, subtitles are plain, the sidebar has two groups and the logo is readable in both styles and themes.";
   } finally {
     await page.evaluate((entries) => {
       for (const [key, value] of entries) value === null ? localStorage.removeItem(key) : localStorage.setItem(key, value);

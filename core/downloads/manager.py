@@ -24,7 +24,7 @@ from typing import cast, final
 from urllib.parse import urlsplit
 
 from core import extension_bridge
-from core.archive_formats import archive_suffix
+from core.archive_formats import archive_suffix, single_file_suffix
 from core.downloads import roots
 from core.downloads.hosts import buzzheavier, mega, pixeldrain
 from core.downloads.pacing import SpeedLimiter, host_limiter
@@ -32,7 +32,9 @@ from core.downloads.transfer import (
     DownloadError,
     DownloadPaused,
     FileInfo,
+    MSG_FILE_TYPE,
     delete_part,
+    file_type_problem,
     resume_part_name,
     safe_download_name,
     transfer,
@@ -40,10 +42,20 @@ from core.downloads.transfer import (
 
 Resolve = Callable[[Callable[[str], None], threading.Event], dict[str, object]]
 
+
+def job_file_prefix(job_id: str) -> str:
+    """How the finished files of a download in several files start (DLsite).
+
+    The job's ID is unique, so no other download has a file with this start.
+    """
+    return f"{job_id}-"
+
+
 MEGA_HOSTS = ("mega.nz", "www.mega.nz", "mega.co.nz", "www.mega.co.nz")
 # Hosts that can continue a file from a byte position.
 RESUMABLE_HOSTS = ("pixeldrain", "buzzheavier", "dlsite")
 SPEED_WINDOW_SECONDS = 3.0
+STALE_ARCHIVE_SECONDS = 7 * 86400
 
 # Outcomes (what the queue reads)
 IDLE = "idle"
@@ -119,8 +131,11 @@ class _Job:
         game_id: int,
         host: str,
         directory: Path | None = None,
+        mod: bool = False,
     ) -> None:
         self.id = job_id
+        # A mod must be an archive; a game can also be one launch file.
+        self.mod = mod
         self.game_id = game_id
         self.host = host
         self.directory: Path | None = directory
@@ -184,12 +199,15 @@ class DownloadManager:
         host: str,
         *,
         directory: Path | None = None,
+        mod: bool = False,
     ) -> None:
         """Create the in-memory record for a queue job (idempotent)."""
         with self._lock:
             existing = self._jobs.get(job_id)
             if existing is None:
-                self._jobs[job_id] = _Job(job_id, game_id, host, directory=directory)
+                self._jobs[job_id] = _Job(
+                    job_id, game_id, host, directory=directory, mod=mod
+                )
             elif directory is not None:
                 existing.directory = directory
 
@@ -226,20 +244,42 @@ class DownloadManager:
             job.signals.interrupt.set()
             return True
 
-    def forget(self, job_id: str, *, keep_partial: bool = False) -> None:
-        """Drop a job and stop its thread.
+    def forget(
+        self,
+        job_id: str,
+        *,
+        keep_partial: bool = False,
+        ended: Callable[[dict[str, object]], None] | None = None,
+    ) -> dict[str, object]:
+        """Drop a job, stop its thread and return its last snapshot.
 
         `keep_partial` also sets pause: the transfer checks pause before
         cancel, so it keeps a resumable partial file. Cancel still ends a
-        resolve or a probe at once.
+        resolve or a probe at once. A thread that still runs can take a while
+        to stop (a slow read), and can keep or publish a file: `ended` gets the
+        last snapshot after it, on a thread of its own.
         """
         with self._lock:
             job = self._jobs.pop(job_id, None)
-        if job is not None:
+            if job is None:
+                return {}
             if keep_partial:
                 job.signals.pause.set()
             job.signals.cancel.set()
             job.signals.interrupt.set()
+            thread = job.thread
+            running = thread is not None and thread.is_alive()
+            snapshot = job.snapshot()
+        if running and thread is not None and ended is not None:
+
+            def wait() -> None:
+                thread.join()
+                with self._lock:
+                    last = job.snapshot()
+                ended(last)
+
+            threading.Thread(target=wait, daemon=True).start()
+        return snapshot
 
     def restore_finished(
         self,
@@ -512,6 +552,7 @@ class DownloadManager:
                 pause=signals.pause,
                 limiter=self._limiter,
                 interrupt=signals.interrupt,
+                allow_single_file=not job.mod,
             )
         except Exception as exc:
             self._end(job, exc, signals)
@@ -527,7 +568,11 @@ class DownloadManager:
             job.bytes = current
             job.total = total
             job.samples.append((now, current))
-            while job.samples and now - job.samples[0][0] > SPEED_WINDOW_SECONDS:
+            # Keep the sample just before the window: a slow download can have
+            # none inside it, and its speed would read 0.
+            while len(job.samples) > 1 and (
+                now - job.samples[1][0] >= SPEED_WINDOW_SECONDS
+            ):
                 _ = job.samples.popleft()
             first_time, first_bytes = job.samples[0]
             job.speed = (
@@ -558,9 +603,17 @@ class DownloadManager:
             info = dlsite.probe(url, job.workno or "dlsite", index)
             # DLsite reuses names and fixed volume sizes across releases.
             # A common prefix keeps the volume set intact in the shared root.
-            info.name = f"{job.id}-{safe_download_name(info.name)}"
+            info.name = job_file_prefix(job.id) + safe_download_name(info.name)
             info.resume_key = f"{job.id}:{info.resume_key}"
             infos.append(info)
+        # A work can be one program, but not a program among other files.
+        single = len(infos) == 1 and not job.mod
+        if len(infos) > 1 and any(
+            file_type_problem(info.name, allow_single_file=False) for info in infos
+        ):
+            raise DownloadError(
+                f"{MSG_FILE_TYPE}: wLib cannot install this work from separate files"
+            )
         sizes = [info.size for info in infos]
         total = sum(size for size in sizes if size is not None)
         known_total = total if all(size is not None for size in sizes) else None
@@ -588,6 +641,8 @@ class DownloadManager:
             needed += remaining
         if needed and shutil.disk_usage(target_dir).free < needed:
             raise DownloadError(f"Not enough disk space: {needed} bytes needed")
+        with self._lock:
+            job.samples.clear()
         done: int = sum(path.stat().st_size for path in finished.values())
         paths: list[Path] = []
         for index, info in enumerate(infos):
@@ -618,6 +673,7 @@ class DownloadManager:
                 pause=signals.pause,
                 limiter=self._limiter,
                 interrupt=signals.interrupt,
+                allow_single_file=single,
             )
             paths.append(path)
             done = before + path.stat().st_size
@@ -675,19 +731,39 @@ class DownloadManager:
         except OSError:
             return False
 
+    def delete_job_files(self, job_id: str, *, directory: Path) -> None:
+        """Delete the finished files of a removed download in several files."""
+        prefix = job_file_prefix(job_id)
+        try:
+            paths = [
+                path
+                for path in directory.iterdir()
+                if path.name.startswith(prefix) and path.suffix != ".part"
+            ]
+        except OSError:
+            return
+        for path in paths:
+            _ = self.delete_archive(str(path), directory=directory)
+
     def cleanup(
-        self, keep_parts: Iterable[str] = (), *, now: float | None = None
+        self,
+        keep_parts: Iterable[str] = (),
+        *,
+        keep_jobs: Iterable[str] = (),
+        now: float | None = None,
     ) -> None:
         """Delete partial files no queued download can continue from, and old archives.
 
         Runs in every available known download root and skips missing roots.
         `keep_parts` names the partial files of waiting, paused or failed
-        downloads. Completed archives older than 7 days go unless an install
-        dialog holds them. The torrent area (`<root>/torrents/`) is a folder
-        and is never visited.
+        downloads. Completed archives and single game files older than 7 days go
+        unless an install dialog holds them, or they are finished files of a
+        download in several files whose ID is in `keep_jobs`. The torrent area
+        (`<root>/torrents/`) is a folder and is never visited.
         """
         now = now if now is not None else time.time()
         keep = set(keep_parts)
+        kept_prefixes = tuple(job_file_prefix(job_id) for job_id in keep_jobs)
         with self._lock:
             protected = set(self._open_archives)
             keep.update(job.part_name for job in self._jobs.values() if job.part_name)
@@ -710,8 +786,9 @@ class DownloadManager:
                         if path.name not in keep:
                             path.unlink()
                     elif (
-                        archive_suffix(path.name)
-                        and path.stat().st_mtime < now - 7 * 86400
+                        not path.name.startswith(kept_prefixes)
+                        and (archive_suffix(path.name) or single_file_suffix(path.name))
+                        and path.stat().st_mtime < now - STALE_ARCHIVE_SECONDS
                     ):
                         path.unlink()
                 except OSError:

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { NO_TAGS_FILTER } from './libraryGames.ts';
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import {
@@ -65,13 +66,13 @@ test('excluded values get "Excluded" chips after their included group', () => {
 
 test('thread state chips follow install state and name the state', () => {
   const chips = activeFilterChips({ statuses: [], install: 'installed', threadStates: ['finished', 'onhold'], sources: [], engines: [], tags: [], collection: 'All', statusLabels: {}, sourceLabels: {} });
-  assert.deepEqual(chips.map(c => c.label), ['Install state: Installed', 'Thread state: Finished', 'Thread state: On hold']);
+  assert.deepEqual(chips.map(c => c.label), ['Install state: Installed', 'Thread state: Completed', 'Thread state: On hold']);
   assert.deepEqual(chips.map(c => c.key), ['install:installed', 'thread:finished', 'thread:onhold']);
 });
 
 test('rating chip shows adjusted Rating step after install state', () => {
   const chips = activeFilterChips({ statuses: [], install: 'installed', minRating: '4.0', threadStates: ['finished'], sources: [], engines: [], tags: [], collection: 'All', statusLabels: {}, sourceLabels: {} });
-  assert.deepEqual(chips.map(c => c.label), ['Install state: Installed', 'Rating (adj.): 4.0+', 'Thread state: Finished']);
+  assert.deepEqual(chips.map(c => c.label), ['Install state: Installed', 'Rating (adj.): 4.0+', 'Thread state: Completed']);
   assert.deepEqual(chips.map(c => c.key), ['install:installed', 'rating:4.0', 'thread:finished']);
   assert.equal(chips[1]?.kind, 'rating');
   assert.equal(chips[1]?.value, '4.0');
@@ -226,4 +227,16 @@ test('filterTagMatch and filterSourceMatch defaults, rules detection, matching, 
     statusLabels: {}, sourceLabels: { f95: 'F95Zone' },
   });
   assert.deepEqual(allChips.map(c => c.label), ['Source: F95Zone', 'Tag: 3dcg']);
+});
+
+test('No tags chips display a label and keep the filter value for removal', () => {
+  const input = {
+    statuses: [], ownership: '', install: '', sources: [], engines: [],
+    tags: [NO_TAGS_FILTER], collection: 'All', statusLabels: {}, sourceLabels: {},
+  };
+  const [chip] = activeFilterChips(input);
+  assert.equal(chip.label, 'Tag: No tags');
+  assert.deepEqual(removeFilterValue(input.tags, chip.value), []);
+  assert.equal(activeFilterChips({ ...input, tagMatch: 'any' })[0].label, 'Any tag: No tags');
+  assert.equal(activeFilterChips({ ...input, tags: [], excludedTags: input.tags })[0].label, 'Excluded tag: No tags');
 });

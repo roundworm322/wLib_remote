@@ -2,7 +2,7 @@
 <!-- The Mods tab of Game Detail: the game's mods in their order, adding a mod
      from a file or a folder with a preview, and the state after an update. -->
 <script setup lang="ts">
-import { defaultTargetLabel, launchTargetDisplayLabel } from "../utils/libraryGames";
+import { defaultTargetLabel, isPartLaunchTarget, launchTargetDisplayLabel } from "../utils/libraryGames";
 import type { LaunchTarget } from "../services/api";
 import { computed, onBeforeUnmount, ref, useTemplateRef, watch } from "vue";
 import { IconFileZip, IconFolderPlus, IconLoader2, IconPlayerPlay, IconWorldDownload } from "@tabler/icons-vue";
@@ -16,7 +16,7 @@ import {
 } from "../services/api";
 import { useEventListener } from "../composables/useEventListener";
 import { confirmAction } from "../utils/confirm";
-import { dropInOrder, modProgressText, moveInOrder, restoreConfirmMessage, restoreMods, restoreWarnings } from "../utils/gameMods";
+import { dropInOrder, modProgressText, moveInOrder, restoreConfirmMessage, restoreMods, restoreNotice, restoreWarnings } from "../utils/gameMods";
 import { focusAfterRemoval } from "../utils/removalFocus";
 import { errorReason } from "../utils/toast";
 import GameModRow from "./GameModRow.vue";
@@ -35,8 +35,12 @@ export interface ModSeed {
 
 const props = defineProps<{
   gameId: number;
+  /** The other parts and versions, each with a folder and mods of its own. */
   versions: LaunchTarget[];
+  /** The version of the default target. */
   gameVersion: string;
+  /** The name of the default target, "" when it has none. */
+  defaultLabel?: string;
   /** Game Detail is open: the list loads for the tab label and badge. */
   open: boolean;
   /** The Mods tab shows: it drops the badge. */
@@ -424,12 +428,12 @@ const cancelJob = () => {
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2">
         <h3 class="detail-group-heading !mb-0">Mods</h3>
-        <span v-if="onNas" class="text-xs px-2 py-0.5 rounded-full" style="background: var(--surface-muted, var(--bg-tertiary)); color: var(--text-secondary)" data-testid="mods-on-nas" title="The remote worker on the NAS changes this game's mods">on NAS</span>
+        <span v-if="onNas" class="text-xs px-2 py-0.5 rounded-(--radius-full)" style="background: var(--surface-muted, var(--bg-tertiary)); color: var(--text-secondary)" data-testid="mods-on-nas" title="The remote worker on the NAS changes this game's mods">on NAS</span>
       </div>
       <label v-if="versions.length" class="flex items-center gap-2 text-sm">
-        Version
-        <select v-model="targetId" class="settings-input" aria-label="Mod version" @keydown.down.stop @keydown.up.stop :disabled="running || !!inspectResult">
-          <option :value="undefined">{{ defaultTargetLabel({version: gameVersion, launch_targets: versions}) }}</option>
+        {{ versions.some(isPartLaunchTarget) ? "Part" : "Version" }}
+        <select v-model="targetId" class="settings-input" :aria-label="versions.some(isPartLaunchTarget) ? 'Part with the mods' : 'Mod version'" @keydown.down.stop @keydown.up.stop :disabled="running || !!inspectResult">
+          <option :value="undefined">{{ defaultTargetLabel({default_target_label: defaultLabel ?? "", version: gameVersion, launch_targets: versions}) }}</option>
           <option v-for="version in versions" :key="version.id" :value="version.id">{{ launchTargetDisplayLabel(version) }}</option>
         </select>
       </label>
@@ -496,8 +500,7 @@ const cancelJob = () => {
 
     <div v-if="restoreList.length" class="mods-restore rounded-lg p-3 space-y-2" data-mods-restore>
       <p class="text-sm" style="color: var(--text-primary)">
-        The game update turned off {{ restoreList.length === 1 ? "1 mod" : `${restoreList.length} mods` }}:
-        {{ restoreList.map((mod) => mod.name).join(", ") }}.
+        {{ restoreNotice(restoreList) }}
       </p>
       <button type="button" class="ui-card-btn ui-card-btn--primary !text-xs" :disabled="locked" @click="restore">
         <IconPlayerPlay class="ui-action-icon" />

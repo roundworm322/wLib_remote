@@ -3,9 +3,11 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
+from hypothesis import Phase, settings
 
 
 ROOT_DIR = os.path.dirname(os.path.dirname(__file__))
@@ -18,6 +20,18 @@ if ROOT_DIR not in sys.path:
 # at the real ~/.local/share/wLib.
 _SESSION_DATA_DIR = tempfile.mkdtemp(prefix="wlib-test-data-")
 os.environ["WLIB_DATA_DIR"] = _SESSION_DATA_DIR
+
+# A longer search by hand: `pytest --hypothesis-profile thorough FILES`.
+settings.register_profile("thorough", max_examples=5000, deadline=None)
+# The same examples for every change that mutmut makes, and no time spent on
+# finding the smallest one.
+settings.register_profile(
+    "mutmut",
+    database=None,
+    deadline=None,
+    derandomize=True,
+    phases=(Phase.explicit, Phase.generate),
+)
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +54,26 @@ def pytest_sessionfinish(session, exitstatus):
     shutil.rmtree(_SESSION_DATA_DIR, ignore_errors=True)
 
 
+_REAL_HOME = os.path.expanduser("~")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_rpgmaker_runner(tmp_path_factory, monkeypatch):
+    """Launch tests must not see the NW.js versions of the developer's runner.
+
+    A test that sets its own HOME gets the runner of that home.
+    """
+    from core import rpgmaker_runner
+
+    real = rpgmaker_runner.runner_files_dir
+    missing = os.path.join(str(tmp_path_factory.getbasetemp()), "no-runner")
+    monkeypatch.setattr(
+        rpgmaker_runner,
+        "runner_files_dir",
+        lambda: missing if os.path.expanduser("~") == _REAL_HOME else real(),
+    )
+
+
 @pytest.fixture(autouse=True)
 def _fresh_ui_events():
     """Each test starts with an empty UI event queue (core/ui_events.py)."""
@@ -48,6 +82,30 @@ def _fresh_ui_events():
     _ = ui_events.reset_for_tests()
     yield
     _ = ui_events.reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_main_window():
+    """No test shows the window of another one (core/main_window.py)."""
+    from core import desktop_notify, main_window
+
+    yield
+    main_window.reset_for_tests()
+    desktop_notify.set_tray_sender(None)
+
+
+_qt_app: list[object] = []
+
+
+@pytest.fixture
+def widgets_app(monkeypatch):
+    """One offscreen QApplication for all tests, which a QWidget needs."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    _qt_app[:] = [app]
+    return app
 
 
 @pytest.fixture
@@ -90,6 +148,10 @@ def _stop_source_resolvers(monkeypatch):
 
     monkeypatch.setattr(SourceResolveService, "__init__", tracking_init)
     yield
+    # Adding a game fetches its metadata on a thread that ends with a resolve.
+    for thread in threading.enumerate():
+        if "_fetch_added_game_metadata" in thread.name:
+            thread.join(timeout=10)
     for service in created:
         service.shutdown()
 
@@ -117,6 +179,33 @@ def _stop_match_review_workers(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _stop_download_queues(monkeypatch):
+    """Stop each test's download queue threads before the next test.
+
+    A queue with an unfinished job ticks until it is closed. Each tick reads a
+    setting, so it would open (or create) the next test's database.
+    """
+    from core.downloads.queue import DownloadQueue
+
+    created: list[DownloadQueue] = []
+    real_init = DownloadQueue.__init__
+
+    def tracking_init(self: DownloadQueue, *args: object, **kwargs: object):
+        real_init(self, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+        created.append(self)
+
+    monkeypatch.setattr(DownloadQueue, "__init__", tracking_init)
+    yield
+    # Read before close(): the loop clears it when it ends.
+    threads = [queue._thread for queue in created]  # pyright: ignore[reportPrivateUsage]
+    for queue in created:
+        queue.close()
+    for thread in threads:
+        if thread is not None:
+            thread.join(timeout=10)
+
+
+@pytest.fixture(autouse=True)
 def _no_catalog_startup_check(monkeypatch):
     """Api() would otherwise start a real catalog download on every construction."""
     from core.catalog import CatalogClient
@@ -137,7 +226,9 @@ def _no_desktop_notifications(request, monkeypatch):
     import core.desktop_notify
 
     monkeypatch.setattr(
-        core.desktop_notify, "send_notification", lambda title, body: None
+        core.desktop_notify,
+        "send_notification",
+        lambda title, body, route="/updates": None,
     )
 
 
@@ -188,6 +279,31 @@ def _isolated_extension_pairing(tmp_path_factory, monkeypatch):
     _ = store.check(PAIRED_EXTENSION_TOKEN, "chrome-extension://paired")
     assert store.resolve(store.snapshot()["pending"][0]["id"], True)
     monkeypatch.setattr(pairing, "_store", store)
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--shard",
+        metavar="PART/PARTS",
+        help="run one part of the tests, such as 2/4 (tests/sharding.py)",
+    )
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    value = config.getoption("--shard")
+    if value is None:
+        return
+    from sharding import parse_shard, shard_numbers
+
+    try:
+        part, parts = parse_shard(value)
+    except ValueError as error:
+        raise pytest.UsageError(f"--shard: {error}") from None
+    numbers = shard_numbers([str(item.path) for item in items], parts)
+    pairs = list(zip(items, numbers, strict=True))
+    config.hook.pytest_deselected(items=[i for i, n in pairs if n != part])
+    items[:] = [i for i, n in pairs if n == part]
 
 
 def pytest_configure(config):

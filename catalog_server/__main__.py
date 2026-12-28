@@ -9,6 +9,7 @@ import signal
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict
 
 from core.catalog_format import SOURCES
 
@@ -34,8 +35,8 @@ from .locks import (
     serve_lock_held,
     tool_lock,
 )
-from .net import Pacer, Request, Transport, urllib_transport
-from .notify import build_report, send_report
+from .net import Pacer, PauseEvent, Request, Transport, urllib_transport
+from .notify import build_report, quick_check_alert, send_report
 from .publish import R2Storage, Storage
 from .runner import RunResult, accept_held_removals, run
 from .sources import STEPS, get_sources
@@ -80,6 +81,7 @@ class Args(argparse.Namespace):
     no_publish: bool = False
     force_publish: bool = False
     step: str = ""
+    source: str | None = None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -135,6 +137,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _ = commands.add_parser(
         "status", help="show the builder, recent runs, budgets, pauses and cursors"
+    )
+    errors_parser = commands.add_parser(
+        "errors", help="show what the sites answered when requests failed, newest first"
+    )
+    _ = errors_parser.add_argument(
+        "source", nargs="?", choices=list(STEPS), help="only this source"
     )
     accept_parser = commands.add_parser(
         "accept-removals",
@@ -205,6 +213,18 @@ def _status(folder: str) -> int:
     finally:
         catalog.close()
         state.close()
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _errors(folder: str, source: str | None) -> int:
+    catalog, state = open_stores(folder)
+    try:
+        found = state.errors(source)
+    finally:
+        catalog.close()
+        state.close()
+    report = [{**asdict(error), "at": iso(error.at)} for error in found]
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0
 
@@ -427,6 +447,8 @@ def main(
     folder = args.data_dir or data_dir()
     if args.command == "status":
         return _status(folder)
+    if args.command == "errors":
+        return _errors(folder, args.source)
     if args.command == "accept-removals":
         return _accept_removals(folder, args.step)
 
@@ -495,13 +517,26 @@ def main(
         if webhook is not None and storage is not None
         else None
     )
+    on_pause = (
+        quick_check_alert(webhook, webhook_transport, sleep)
+        if webhook is not None
+        else None
+    )
     with serve_lock(folder) as acquired:
         if not acquired:
             log.error("%s", ALREADY_RUNNING)
             return 1
         if args.command == "serve":
             return _serve(
-                folder, settings, browser, transport, sleep, storage, report, steps
+                folder,
+                settings,
+                browser,
+                transport,
+                sleep,
+                storage,
+                report,
+                on_pause,
+                steps,
             )
         catalog, state = open_stores(folder)
         browser = settings.browser(browser)
@@ -514,6 +549,7 @@ def main(
                 wait_for_budget=until,
                 proxies=settings.proxies,
                 transports=settings.transports(browser),
+                on_pause=on_pause,
             )
             result = run(
                 catalog,
@@ -554,6 +590,7 @@ def _serve(
     sleep: Callable[[float], None],
     storage: Storage | None,
     report: Callable[[RunResult], None] | None,
+    on_pause: Callable[[PauseEvent], None] | None,
     steps: Sequence[str],
 ) -> int:
     catalog, state = open_stores(folder)
@@ -568,6 +605,7 @@ def _serve(
             proxies=settings.proxies,
             transports=settings.transports(browser),
             may_wait=False,
+            on_pause=on_pause,
         )
         daemon = Daemon(
             catalog,

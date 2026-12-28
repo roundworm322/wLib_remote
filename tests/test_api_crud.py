@@ -1,5 +1,7 @@
 # pyright: reportMissingImports=false
 # SPDX-License-Identifier: GPL-3.0-or-later
+import json
+
 import pytest
 
 from core.api import Api
@@ -95,6 +97,14 @@ def test_manual_add_uses_sandbox_default(default):
     assert get_all_games()[0]["sandbox_enabled"] == int(default == "true")
 
 
+@pytest.mark.parametrize("default", ["false", "true"])
+def test_manual_add_uses_block_network_default(default, monkeypatch):
+    monkeypatch.setattr("core.database.is_windows", lambda: False)
+    update_setting("block_network_new_games", default)
+    assert Api().add_game("Manual game", "/game")["success"]
+    assert get_all_games()[0]["block_network"] == int(default == "true")
+
+
 def test_manual_add_with_typed_rating_has_no_review_count():
     result = Api().add_game("Typed rating", "/game", rating="4.5")
     assert result["success"] is True
@@ -158,6 +168,25 @@ def test_extension_add_uses_sandbox_default(default, monkeypatch):
     assert get_all_games()[0]["sandbox_enabled"] == int(default == "true")
 
 
+@pytest.mark.parametrize("default", ["false", "true"])
+def test_extension_add_uses_block_network_default(default, monkeypatch):
+    monkeypatch.setattr("core.database.is_windows", lambda: False)
+    update_setting("block_network_new_games", default)
+    api = Api()
+    monkeypatch.setattr(api, "_fetch_added_game_metadata", lambda *_: None)
+    result = api.add_game(
+        "Extension game",
+        "",
+        "https://f95zone.to/threads/game.123/",
+        version="1.0",
+        tags="RPG",
+        developer="Developer",
+        engine="RPGM",
+    )
+    assert result["success"]
+    assert get_all_games()[0]["block_network"] == int(default == "true")
+
+
 def test_tag_color_set_change_clear():
     api = Api()
     assert api.set_tag_color(" Sandbox ", "green")["tag_colors"] == {"sandbox": "green"}
@@ -168,6 +197,48 @@ def test_tag_color_set_change_clear():
     assert api.set_tag_color("sandbox", None)["tag_colors"] == {"other": "pink"}
     assert api.set_tag_color("OTHER", "")["tag_colors"] == {}
     assert not api.set_tag_color(" ", "blue")["success"]
+
+
+def test_tag_color_belongs_to_every_spelling():
+    from core.database import get_tag_colors, update_setting
+
+    api = Api()
+    # Two spellings with their own colors, stored before colors shared a key.
+    update_setting(
+        "tag_colors",
+        json.dumps({"big tits": "blue", "big-tits": "red", "rpg": "teal"}),
+    )
+    assert get_tag_colors() == {"big tits": "blue", "big-tits": "red", "rpg": "teal"}
+    assert api.set_tag_color("Big-Tits", "pink")["tag_colors"] == {
+        "big-tits": "pink",
+        "rpg": "teal",
+    }
+    assert api.set_tag_color("big tits", "green")["tag_colors"] == {
+        "rpg": "teal",
+        "big tits": "green",
+    }
+    assert api.set_tag_color("big_tits", None)["tag_colors"] == {"rpg": "teal"}
+
+
+def test_tag_colors_of_other_scripts_stay_apart():
+    api = Api()
+    assert api.set_tag_color("любимое 2", "blue")["success"]
+    assert api.set_tag_color("другое 2", "red")["tag_colors"] == {
+        "любимое 2": "blue",
+        "другое 2": "red",
+    }
+    assert api.set_tag_color("другое-2", "")["tag_colors"] == {"любимое 2": "blue"}
+
+
+def test_tag_color_set_again_does_not_change_the_setting():
+    from core.database import get_setting
+
+    api = Api()
+    _ = api.set_tag_color("rpg", "teal")
+    _ = api.set_tag_color("sandbox", "blue")
+    before = get_setting("tag_colors")
+    _ = api.set_tag_color("rpg", "teal")
+    assert get_setting("tag_colors") == before
 
 
 def test_diagnostics_payloads_and_log_folder_error(tmp_path, monkeypatch):
@@ -498,6 +569,15 @@ def test_sandbox_bulk_api_and_custom_path_validation():
     assert api.get_settings()["sandboxie_custom_path"] == r"C:\Sandboxie\Start.exe"
     assert api.save_settings({"sandbox_new_games": True})["success"]
     assert api.get_settings()["sandbox_new_games"] is True
+    assert api.get_settings()["block_network_new_games"] is False
+    assert api.save_settings({"block_network_new_games": True})["success"]
+    saved = api.get_settings()
+    assert saved["block_network_new_games"] is True
+    assert saved["sandbox_new_games"] is True
+    assert api.save_settings({"block_network_new_games": False})["success"]
+    saved = api.get_settings()
+    assert saved["block_network_new_games"] is False
+    assert saved["sandbox_new_games"] is True
 
 
 def test_locale_emulator_path_setting_validation():
@@ -1439,3 +1519,46 @@ def test_launch_target_version_marking_root_detection_and_unmarking(tmp_path):
     )
     assert v07_exe.exists()
     assert v09_exe.exists()
+
+
+def test_thread_duplicates_name_the_other_game(tmp_path):
+    """The UI offers to add the file to that game as a part."""
+    from core import database
+    from core.api import Api
+
+    f95 = "https://f95zone.to/threads/134764/"
+    lc = "https://lewdcorner.com/threads/4321/"
+    api = Api()
+    first = database.add_game("Scion", str(tmp_path / "a.exe"), f95, lc_url=lc)
+    second = database.add_game("Scion 2", str(tmp_path / "b.exe"))
+    assert first is not None and second is not None
+    exe = str(tmp_path / "c.exe")
+
+    replies = [
+        api.update_game(second, {"f95_url": f95}),
+        api.update_game(second, {"lc_url": lc}),
+        api.update_game(second, {"links": [{"url": f95}]}),
+        api.add_game("New", exe, f95),
+        api.add_game("New", exe, "", lc_url=lc),
+    ]
+    for reply in replies:
+        assert reply["success"] is False, reply
+        assert reply["error_code"] == "duplicate_url", reply
+        assert (reply["existing_game_id"], reply["existing_title"]) == (first, "Scion")
+        assert reply["same_thread"] is True
+    assert (database.get_game(second) or {})["f95_url"] in ("", None)
+
+
+def test_a_shared_store_link_is_not_the_same_thread(tmp_path):
+    from core import database
+    from core.api import Api
+
+    api = Api()
+    link = {"url": "https://store.steampowered.com/app/1234560/"}
+    first = api.add_game("Scion", str(tmp_path / "a.exe"), "", links=[link])
+    assert first["success"], first
+    reply = api.add_game("Other", str(tmp_path / "b.exe"), "", links=[link])
+    assert reply["error_code"] == "duplicate_url"
+    assert reply["existing_game_id"] == first["id"]
+    assert reply["same_thread"] is False
+    assert len(database.get_all_games()) == 1

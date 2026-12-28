@@ -27,6 +27,8 @@ from urllib.parse import urlsplit
 STATUS_INTERVAL = 1.0
 AUTOSAVE_INTERVAL = 300.0
 SHUTDOWN_WAIT = 8.0
+# The part of it that may go to writing received blocks to disk.
+SHUTDOWN_FLUSH_WAIT = 3.0
 # libtorrent can drop an alert when its queue is full, so a flush with no
 # cache_flushed_alert is asked for again after FLUSH_WAIT. "finished" is never
 # sent without that alert; after FLUSH_GIVE_UP the helper drops the torrent
@@ -41,6 +43,9 @@ MSG_BAD_TORRENT = "The torrent file is not valid"
 MSG_BAD_COMMAND = "Bad command"
 MSG_TORRENT_ERROR = "The torrent reported an error"
 MSG_FLUSH_TIMEOUT = "The downloaded files could not be written to disk"
+
+# How many ports to try before the helper runs without incoming connections.
+LISTEN_TRIES = 5
 
 if TYPE_CHECKING:
     import libtorrent as lt_types
@@ -137,6 +142,10 @@ def _free_port() -> int:
         return address[1]
 
 
+def _listen_interfaces(port: int) -> str:
+    return f"0.0.0.0:{port},[::]:{port}"
+
+
 def _write_atomic(path: str, data: bytes) -> None:
     """Replace `path` with an owner-only file: resume data holds the tracker passkey."""
     tmp = path + ".tmp"
@@ -182,13 +191,12 @@ class Engine:
         # With port 0 libtorrent opens a different port on each interface,
         # and listen_port() reports only the first one, which may not be the
         # one peers or the tracker reach. Use one free port everywhere.
-        port = _free_port()
         settings: dict[str, object] = {
             "enable_dht": False,
             "enable_lsd": False,
             "enable_upnp": bool(options.get("port_mapping")),
             "enable_natpmp": bool(options.get("port_mapping")),
-            "listen_interfaces": f"0.0.0.0:{port},[::]:{port}",
+            "listen_interfaces": _listen_interfaces(_free_port()),
             "download_rate_limit": _limit(options.get("download_kib")),
             "upload_rate_limit": _limit(options.get("upload_kib")),
             "alert_mask": int(lt.alert.category_t.status_notification)
@@ -197,6 +205,15 @@ class Engine:
         }
         # flags=0 leaves out the default plugins, so peer exchange stays off.
         self._session = lt.session(settings, 0)  # pyright: ignore[reportCallIssue, reportArgumentType]
+        # The system can refuse a port that looked free (Windows reserves
+        # ranges, another program can take it first). Port 0 means that
+        # libtorrent listens nowhere, so peers could not connect to wLib.
+        for _ in range(LISTEN_TRIES - 1):
+            if self.port > 0:
+                break
+            self._session.apply_settings(
+                {"listen_interfaces": _listen_interfaces(_free_port())}
+            )
 
     # --- commands ---------------------------------------------------------
 
@@ -416,9 +433,24 @@ class Engine:
 
     def shutdown(self, wait: float = SHUTDOWN_WAIT) -> None:
         """Save resume data for every torrent, then stop the session."""
+        deadline = time.monotonic() + wait
+        # Resume data holds the blocks of an unfinished piece only when they are
+        # on disk; the others would download again. So flush before the save.
+        waiting = [e for e in self._entries.values() if e.handle.is_valid()]
+        for entry in waiting:
+            entry.handle.pause()
+            entry.flushed = False
+            entry.flush_requested_at = time.monotonic()
+            entry.handle.flush_cache()
+        flush_deadline = min(deadline, time.monotonic() + SHUTDOWN_FLUSH_WAIT)
+        while (
+            not all(entry.flushed for entry in waiting)
+            and time.monotonic() < flush_deadline
+        ):
+            self._handle_alerts()
+            time.sleep(0.05)
         for entry in self._entries.values():
             self._request_save(entry)
-        deadline = time.monotonic() + wait
         while self._pending_saves > 0 and time.monotonic() < deadline:
             self._handle_alerts()
             time.sleep(0.05)
@@ -498,7 +530,7 @@ def run(stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
     next_tick = time.monotonic() + STATUS_INTERVAL
     while True:
         try:
-            line = lines.get(timeout=0.2)
+            line = lines.get(timeout=max(0.0, next_tick - time.monotonic()))
         except queue.Empty:
             line = ""
         if line is None:

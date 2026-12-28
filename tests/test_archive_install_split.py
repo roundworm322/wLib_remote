@@ -38,11 +38,14 @@ def _zip(path, entries):
 
 
 def _tree(root):
-    return {
+    found = {
         str(p.relative_to(root)): p.read_bytes()
         for p in sorted(root.rglob("*"))
         if p.is_file()
     }
+    # The list of installed files has their times too, which differ.
+    listed = json.loads(found.pop(".wlib-files.json", b'{"files": {}}'))["files"]
+    return found, {name: size for name, (size, *_rest) in listed.items()}
 
 
 def _no_database(monkeypatch):
@@ -96,6 +99,10 @@ def test_parts_give_the_same_result_as_install_archive(tmp_path):
         "removed_old": whole["removed_old"],
         "mods_moved": whole["mods_moved"],
         "mods_turned_off": whole["mods_turned_off"],
+        "added_files_kept": whole["added_files_kept"],
+        "added_files_mod": whole["added_files_mod"],
+        "added_files_error": whole["added_files_error"],
+        "prefix_settings": {},
     }
     row = database.get_game(int(str(recorded.game_id))) or {}
     assert row["exe_path"] == recorded.exe_path

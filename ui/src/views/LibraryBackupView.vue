@@ -1,5 +1,6 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
+import { usePageResume } from "../composables/usePageResume";
 import { useSitesOff } from "../composables/useSitesOff";
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch, type Component, type Ref } from "vue";
 import {
@@ -335,6 +336,20 @@ watch(sitesOff, (off) => {
   if (off.includes("f95") && activeTab.value === "f95") activeTab.value = "export";
   if (off.includes("dlsite") && activeTab.value === "dlsite") activeTab.value = "export";
 });
+
+// A page in the tray may be unloaded (utils/pageResume.ts), but only while
+// nothing is filled in or shown here.
+usePageResume("import-export", () => {
+  if (activeTab.value !== "export") return "an import page is open";
+  const untouched = !exportPath.value && !importPath.value && !importSections.value.length && !inspectResult.value
+    && !exportMessage.value && !exportError.value && !importMessage.value && !importError.value
+    && !exporting.value && !inspecting.value && !importing.value && !browsing.value && !encryptExport.value
+    && !exportPassphrase.value && !exportConfirmation.value && !importPassphrase.value
+    && !f95Account.busy && !f95Account.preview
+    && exportSections.value.length === defaultExportSections.length
+    && defaultExportSections.every((section) => exportSections.value.includes(section));
+  return untouched ? "" : "a backup is being prepared";
+});
 </script>
 
 <template>
@@ -359,7 +374,7 @@ watch(sitesOff, (off) => {
       <div class="backup-tabs" role="group" aria-label="Import and export options">
         <button
           type="button"
-          :class="['backup-tab', activeTab === 'export' ? 'backup-tab-active' : '']"
+          :class="['ui-tab backup-tab', activeTab === 'export' ? 'backup-tab-active' : '']"
           @click="activeTab = 'export'"
         >
           <IconFileExport />
@@ -367,7 +382,7 @@ watch(sitesOff, (off) => {
         </button>
         <button
           type="button"
-          :class="['backup-tab', activeTab === 'import' ? 'backup-tab-active' : '']"
+          :class="['ui-tab backup-tab', activeTab === 'import' ? 'backup-tab-active' : '']"
           @click="activeTab = 'import'"
         >
           <IconFileImport />
@@ -375,7 +390,7 @@ watch(sitesOff, (off) => {
         </button>
         <button
           type="button"
-          :class="['backup-tab', activeTab === 'external' ? 'backup-tab-active' : '']"
+          :class="['ui-tab backup-tab', activeTab === 'external' ? 'backup-tab-active' : '']"
           @click="openExternalTab"
         >
           <IconFileImport />
@@ -384,7 +399,7 @@ watch(sitesOff, (off) => {
         <button
           v-if="!sitesOff.includes('f95')"
           type="button"
-          :class="['backup-tab', activeTab === 'f95' ? 'backup-tab-active' : '']"
+          :class="['ui-tab backup-tab', activeTab === 'f95' ? 'backup-tab-active' : '']"
           @click="activeTab = 'f95'"
         >
           <IconWorldDownload />
@@ -393,7 +408,7 @@ watch(sitesOff, (off) => {
         <button
           v-if="!sitesOff.includes('dlsite')"
           type="button"
-          :class="['backup-tab', activeTab === 'dlsite' ? 'backup-tab-active' : '']"
+          :class="['ui-tab backup-tab', activeTab === 'dlsite' ? 'backup-tab-active' : '']"
           data-testid="backup-tab-dlsite"
           @click="activeTab = 'dlsite'"
         >
@@ -516,6 +531,11 @@ watch(sitesOff, (off) => {
             <span>New: {{ importCounts?.new_games ?? 0 }}</span>
             <span>Ambiguous: {{ importCounts?.ambiguous_games ?? 0 }}</span>
             <span v-if="importCounts?.companion_tools">Custom tools: {{ importCounts.companion_tools }}</span>
+          </div>
+
+          <div v-if="importCounts?.removed_games" class="backup-note" data-testid="backup-removed-games">
+            <IconInfoCircle />
+            <span>Holds the play history of {{ importCounts.removed_games }} removed {{ importCounts.removed_games === 1 ? "game" : "games" }}. It comes with user state.</span>
           </div>
 
           <div class="backup-note">
@@ -729,7 +749,7 @@ watch(sitesOff, (off) => {
   flex-direction: column;
   gap: 0.25rem;
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   padding: 0.75rem;
   color: var(--text-secondary);
   font-size: 0.875rem;
@@ -756,7 +776,7 @@ watch(sitesOff, (off) => {
   flex-direction: column;
   background: var(--bg-surface);
   border: 1px solid var(--border);
-  border-radius: 0.75rem;
+  border-radius: var(--radius-xl);
   box-shadow: var(--shadow-card);
   color: var(--text-primary);
 }
@@ -782,7 +802,7 @@ watch(sitesOff, (off) => {
   border-bottom: 2px solid transparent;
   color: var(--text-secondary);
   font-size: 0.875rem;
-  font-weight: 600;
+  font-weight: var(--tab-weight, 600);
 }
 
 .backup-tab svg,
@@ -793,8 +813,8 @@ watch(sitesOff, (off) => {
 }
 
 .backup-tab-active {
-  color: var(--brand-text);
-  border-color: var(--brand-mark);
+  color: var(--tab-active-text, var(--brand-text));
+  border-color: var(--tab-active-line, var(--brand-mark));
 }
 
 .backup-body {
@@ -822,7 +842,7 @@ watch(sitesOff, (off) => {
   min-width: 0;
   background: var(--bg-raised);
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   padding: 0.625rem 0.75rem;
   color: var(--text-primary);
   font-size: 0.875rem;
@@ -831,7 +851,7 @@ watch(sitesOff, (off) => {
 .backup-input:focus {
   outline: none;
   border-color: var(--brand);
-  box-shadow: 0 0 0 3px var(--brand-glow);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .backup-note,
@@ -841,7 +861,7 @@ watch(sitesOff, (off) => {
   align-items: flex-start;
   gap: 0.55rem;
   border: 1px solid var(--border);
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
   background: var(--bg-raised);
   padding: 0.75rem;
   color: var(--text-secondary);
@@ -872,7 +892,7 @@ watch(sitesOff, (off) => {
   align-items: center;
   padding: 0.75rem;
   border: 1px solid var(--border);
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
   background: var(--bg-inset);
 }
 
@@ -936,7 +956,7 @@ watch(sitesOff, (off) => {
 
 .backup-counts span {
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   padding: 0.35rem 0.55rem;
   color: var(--text-secondary);
   font-size: 0.75rem;
@@ -1012,10 +1032,10 @@ watch(sitesOff, (off) => {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   padding: 0.55rem 0.85rem;
   font-size: 0.8125rem;
-  font-weight: 650;
+  font-weight: var(--button-weight, 650);
 }
 
 .backup-primary {

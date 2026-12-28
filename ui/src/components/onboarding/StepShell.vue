@@ -45,7 +45,7 @@ const props = defineProps<{
 .step-icon-tile {
   width: 3rem;
   height: 3rem;
-  border-radius: 0.75rem;
+  border-radius: var(--radius-xl);
   background: var(--brand-glow);
   color: var(--brand-text);
   display: flex;
@@ -57,7 +57,8 @@ const props = defineProps<{
 .step-title {
   font-size: 1.5rem;
   line-height: 1.25;
-  font-weight: 700;
+  font-weight: var(--dialog-title-weight);
+  letter-spacing: var(--dialog-title-tracking);
   color: var(--text-primary);
   text-wrap: balance;
   outline: none;

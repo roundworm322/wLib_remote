@@ -1,7 +1,12 @@
 {
+  "acknowledge_data_folder_result": [],
   "add_discover_game": [
     "key",
     "selected"
+  ],
+  "add_dropped_screenshot": [
+    "stage_id",
+    "game_id"
   ],
   "add_game": [
     "title",
@@ -37,7 +42,8 @@
     "request_id",
     "entered_identities",
     "dropped_cover_stage",
-    "collections"
+    "collections",
+    "site_tags"
   ],
   "add_game_attachment": [
     "game_id",
@@ -49,6 +55,25 @@
     "options",
     "target_id"
   ],
+  "add_game_part": [
+    "game_id",
+    "fields"
+  ],
+  "add_game_screenshot": [
+    "game_id",
+    "data"
+  ],
+  "add_rpgm_plugin": [
+    "game_id",
+    "source",
+    "options",
+    "target_id"
+  ],
+  "add_rpgm_plugins_again": [
+    "game_id",
+    "revision",
+    "target_id"
+  ],
   "add_wlib_to_steam": [],
   "allow_launch_commands": [
     "game_id"
@@ -56,6 +81,10 @@
   "answer_browser_download": [
     "job_id",
     "choice"
+  ],
+  "answer_close_request": [
+    "answer",
+    "remember"
   ],
   "answer_seed_prompt": [
     "job_id",
@@ -85,6 +114,10 @@
   "approve_match_review": [
     "items"
   ],
+  "arrange_game_screenshots": [
+    "game_id",
+    "items"
+  ],
   "attach_game_source": [
     "game_id",
     "site",
@@ -96,7 +129,8 @@
     "game_id"
   ],
   "browse_archive_file": [
-    "start_path"
+    "start_path",
+    "game_files"
   ],
   "browse_attachment_file": [
     "start_path"
@@ -115,6 +149,9 @@
     "start_path"
   ],
   "browse_recipe_file": [
+    "start_path"
+  ],
+  "browse_rpgm_plugin_file": [
     "start_path"
   ],
   "browse_runner_file": [
@@ -138,10 +175,12 @@
     "game_id",
     "target_id"
   ],
+  "cancel_nwjs_download": [],
   "cancel_proton_download": [],
   "cancel_runtime_install": [
     "job"
   ],
+  "cancel_save_backup_move": [],
   "cancel_umu_runtime_prepare": [],
   "cancel_update_check": [],
   "cancel_web_media_conversion": [
@@ -179,6 +218,9 @@
   "choose_game_cover": [
     "game_id"
   ],
+  "choose_game_screenshots": [
+    "game_id"
+  ],
   "classify_manual_link": [
     "url",
     "f95_url",
@@ -196,8 +238,13 @@
   "clear_storage_game_folder": [
     "game_id"
   ],
+  "close_request_shown": [],
   "close_update_download_links": [
     "game_id"
+  ],
+  "close_update_trial": [
+    "game_id",
+    "target_id"
   ],
   "connect_dlsite_account": [],
   "connect_dropbox": [],
@@ -243,6 +290,9 @@
   "delete_companion_tool": [
     "tool_id"
   ],
+  "delete_discover_search": [
+    "name"
+  ],
   "delete_game": [
     "game_id"
   ],
@@ -251,6 +301,9 @@
   ],
   "delete_recipe": [
     "recipe_id"
+  ],
+  "delete_shelf_rpgm_plugin": [
+    "name"
   ],
   "detect_external_library": [
     "source"
@@ -284,7 +337,15 @@
   ],
   "dismiss_onboarding_intro": [],
   "dismiss_ownership_review": [],
+  "dismiss_rpgm_plugins": [
+    "game_id",
+    "target_id"
+  ],
   "download_cheat_engine": [],
+  "download_nwjs_version": [
+    "version",
+    "game_id"
+  ],
   "download_proton_ge": [],
   "download_umu": [],
   "export_library_backup": [
@@ -326,6 +387,17 @@
   "forget_download_root": [
     "path"
   ],
+  "forget_removed_game": [
+    "uid"
+  ],
+  "forget_removed_games": [],
+  "get_add_game_values": [
+    "identities"
+  ],
+  "get_added_game_files": [
+    "game_id",
+    "target_id"
+  ],
   "get_app_update_status": [],
   "get_app_version": [],
   "get_archive_install_status": [],
@@ -344,6 +416,7 @@
   "get_collections": [],
   "get_controller_presence": [],
   "get_cover_cache_status": [],
+  "get_data_folder": [],
   "get_diagnostics": [],
   "get_diagnostics_report": [],
   "get_diagnostics_tools": [],
@@ -351,10 +424,13 @@
   "get_discover_game": [
     "key"
   ],
+  "get_discover_hidden": [],
   "get_discover_screenshots": [
     "key"
   ],
+  "get_discover_searches": [],
   "get_discover_status": [],
+  "get_discover_taste": [],
   "get_dlsite_purchase_read_status": [],
   "get_download_accounts": [],
   "get_download_policy": [],
@@ -370,6 +446,11 @@
   "get_extension_pairing": [],
   "get_extension_service_status": [],
   "get_f95_account_read_status": [],
+  "get_game_changelog": [
+    "game_id",
+    "site",
+    "allow_network_once"
+  ],
   "get_game_companion_tools": [
     "game_id"
   ],
@@ -429,7 +510,9 @@
   "get_game_tracking": [
     "game_id"
   ],
-  "get_games": [],
+  "get_games": [
+    "known"
+  ],
   "get_games_by_ids": [
     "game_ids"
   ],
@@ -440,10 +523,12 @@
     "prefix_path",
     "proton_path"
   ],
+  "get_known_app_release": [],
   "get_launch_targets": [
     "game_id"
   ],
   "get_locale_emulator_status": [],
+  "get_login_entry": [],
   "get_match_review": [
     "include_rows"
   ],
@@ -458,6 +543,9 @@
   "get_nas_downloads": [
     "game_id"
   ],
+  "get_nwjs_download_status": [],
+  "get_nwjs_downloads": [],
+  "get_nwjs_versions": [],
   "get_onboarding_state": [],
   "get_ownership_review": [],
   "get_performance_tool_hints": [],
@@ -465,6 +553,11 @@
     "refresh"
   ],
   "get_platform_capabilities": [],
+  "get_play_stats": [
+    "kind",
+    "year",
+    "month"
+  ],
   "get_proton_download_status": [],
   "get_recipe_apply_status": [
     "game_id",
@@ -480,10 +573,14 @@
     "target_id"
   ],
   "get_rpgmaker_runner_install_status": [],
+  "get_rpgmaker_runner_options": [
+    "request"
+  ],
   "get_running_games": [],
   "get_sandbox_install_info": [],
   "get_sandbox_install_status": [],
   "get_sandbox_status": [],
+  "get_save_backup_move_status": [],
   "get_series_names": [],
   "get_settings": [],
   "get_source_health": [],
@@ -517,6 +614,10 @@
   "get_web_player_exports": [
     "game_id"
   ],
+  "hide_in_discover": [
+    "kind",
+    "value"
+  ],
   "import_dlsite_purchases": [
     "read_id",
     "worknos"
@@ -546,7 +647,9 @@
     "path",
     "game_id",
     "target_id",
-    "library_folder"
+    "library_folder",
+    "part_name",
+    "part_current"
   ],
   "inspect_external_library": [
     "source",
@@ -562,6 +665,12 @@
   "inspect_mod_source": [
     "game_id",
     "options",
+    "target_id"
+  ],
+  "inspect_rpgm_plugin": [
+    "game_id",
+    "source",
+    "name",
     "target_id"
   ],
   "install_archive": [
@@ -653,7 +762,12 @@
   ],
   "make_version_default": [
     "game_id",
-    "target_id"
+    "target_id",
+    "previous_kind",
+    "previous_default_label"
+  ],
+  "mark_discover_seen": [
+    "until"
   ],
   "mark_game_mods_seen": [
     "game_id",
@@ -667,7 +781,6 @@
     "game_ids",
     "include_live"
   ],
-  "maybe_auto_check": [],
   "next_unity_decensor_option": [
     "game_id",
     "target_id"
@@ -722,6 +835,9 @@
     "job_id"
   ],
   "pause_sync": [],
+  "plan_data_folder_change": [
+    "path"
+  ],
   "plan_game_move": [
     "game_ids",
     "dest_parent",
@@ -731,6 +847,14 @@
     "game_ids",
     "root_overrides",
     "target_id"
+  ],
+  "plan_import_copy": [
+    "folders",
+    "dest",
+    "root"
+  ],
+  "plan_save_backup_move": [
+    "folder"
   ],
   "prepare_umu_runtime": [],
   "preview_install_destination": [
@@ -769,12 +893,29 @@
     "mod_id",
     "target_id"
   ],
+  "remove_game_screenshot": [
+    "game_id",
+    "item"
+  ],
+  "remove_nwjs_version": [
+    "version"
+  ],
+  "remove_rpgm_plugin": [
+    "game_id",
+    "index",
+    "revision",
+    "target_id"
+  ],
   "remove_unity_decensor": [
     "game_id",
     "target_id"
   ],
   "rename_collection": [
     "old_name",
+    "new_name"
+  ],
+  "rename_discover_search": [
+    "name",
     "new_name"
   ],
   "rename_series": [
@@ -795,6 +936,12 @@
     "target_ids"
   ],
   "report_first_library_load": [],
+  "report_page_state": [
+    "may_unload",
+    "reason",
+    "state"
+  ],
+  "reset_discover_taste": [],
   "reset_download_policy": [],
   "reset_game_fields": [
     "game_id",
@@ -819,9 +966,30 @@
     "game_id",
     "target_id"
   ],
+  "restore_discover_hidden": [
+    "kind",
+    "entry"
+  ],
+  "restore_discover_search": [
+    "entry",
+    "index",
+    "was_default"
+  ],
+  "restore_discover_seen": [
+    "until",
+    "previous"
+  ],
+  "restore_discover_taste": [
+    "taste"
+  ],
   "restore_game_saves_backup": [
     "game_id",
     "backup_name"
+  ],
+  "restore_game_screenshot": [
+    "game_id",
+    "url",
+    "position"
   ],
   "restore_game_tag": [
     "game_id",
@@ -864,6 +1032,12 @@
   "save_companion_tool": [
     "tool"
   ],
+  "save_discover_search": [
+    "name",
+    "search",
+    "filters",
+    "mode"
+  ],
   "save_library_filter_presets": [
     "presets"
   ],
@@ -883,7 +1057,8 @@
     "data"
   ],
   "scan_games_folder": [
-    "folder"
+    "folder",
+    "pattern"
   ],
   "scan_unity_decensor": [
     "game_id",
@@ -892,12 +1067,22 @@
   "search_discover": [
     "params"
   ],
+  "search_discover_developers": [
+    "text"
+  ],
   "send_rpdl_torrent_to_watch_folder": [
     "torrent_id",
     "allow_network_once"
   ],
   "set_auto_check_setting": [
     "frequency"
+  ],
+  "set_default_discover_search": [
+    "name"
+  ],
+  "set_discover_taste": [
+    "tag",
+    "choice"
   ],
   "set_download_policy": [
     "policy"
@@ -981,6 +1166,9 @@
     "name",
     "positions"
   ],
+  "set_login_entry": [
+    "enabled"
+  ],
   "set_metadata_field_order": [
     "field",
     "order"
@@ -1058,6 +1246,11 @@
     "ui_busy"
   ],
   "start_app_update": [],
+  "start_data_folder_change": [
+    "path",
+    "action",
+    "target"
+  ],
   "start_dlsite_purchase_read": [
     "allow_network_once"
   ],
@@ -1067,6 +1260,11 @@
   ],
   "start_f95_account_read": [
     "allow_network_once"
+  ],
+  "start_game_copy": [
+    "items",
+    "dest",
+    "root"
   ],
   "start_game_move": [
     "game_ids",
@@ -1087,6 +1285,10 @@
     "replaces",
     "on_nas",
     "allow_network_once"
+  ],
+  "start_save_backup_move": [
+    "folder",
+    "without_moving"
   ],
   "start_storage_scan": [],
   "start_update_download": [
@@ -1113,6 +1315,7 @@
   "test_remote_worker": [
     "options"
   ],
+  "take_page_resume": [],
   "undo_game_gallery_choice": [
     "token"
   ],
@@ -1129,6 +1332,10 @@
   ],
   "undo_metadata_field_order": [
     "token"
+  ],
+  "unhide_in_discover": [
+    "kind",
+    "value"
   ],
   "uninstall_bepinex": [
     "game_id",

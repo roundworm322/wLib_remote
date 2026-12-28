@@ -12,6 +12,10 @@ export const LC_URL_ERROR = "Enter a LewdCorner thread URL.";
 export const ADD_GAME_FAILED = "Could not add the game. Try again.";
 export const DUPLICATE_GAME = "This game is already in your library.";
 
+/** Thread IDs already read, by text; emptied when it gets this large. */
+const threadIds = new Map<string, string>();
+const THREAD_IDS_MAX = 5000;
+
 /**
  * The thread ID of an F95Zone thread URL, as the backend reads it
  * (`core/f95zone.py` `is_thread_url`); "" for any other text.
@@ -20,6 +24,17 @@ export function f95ThreadId(value: unknown): string {
   if (typeof value !== "string") return "";
   const text = value.trim();
   if (!text) return "";
+  // Lists ask for each game again and again, and parsing a URL is slow.
+  let id = threadIds.get(text);
+  if (id === undefined) {
+    id = parseF95ThreadId(text);
+    if (threadIds.size >= THREAD_IDS_MAX) threadIds.clear();
+    threadIds.set(text, id);
+  }
+  return id;
+}
+
+function parseF95ThreadId(text: string): string {
   const input = /^(www\.)?f95zone\.to\//i.test(text) ? `https://${text}` : text;
   try {
     const url = new URL(input);
@@ -71,6 +86,8 @@ export interface AddGameError {
   message: string;
   /** The game that already has this thread or link, for "Open the game". */
   gameId?: number | undefined;
+  /** That game has the same thread and the form has an executable: it can become a part of it. */
+  partOf?: { gameId: number; title: string } | undefined;
   /** The field value that failed; the error hides when the user changes it. */
   value?: string | undefined;
   /** Unknown host candidate offered for explicit bookmark confirmation. */
@@ -109,6 +126,16 @@ export function findExistingGame(
   return linkGame ? { game: linkGame, field: "form" } : null;
 }
 
+/**
+ * Whether a library game has one of these F95 or LC threads (`site:id`). Only then
+ * can a file of the same thread be a part of it; a shared store page says less.
+ */
+export const hasThread = (game: Pick<GameRecord, "f95_url" | "lc_url"> | undefined, keys: readonly string[]): boolean => {
+  const f95 = f95ThreadId(game?.f95_url);
+  const lc = /\/threads\/(\d+)\//.exec(normalizeLcThreadUrl(game?.lc_url))?.[1];
+  return (!!f95 && keys.includes(`f95:${f95}`)) || (!!lc && keys.includes(`lc:${lc}`));
+};
+
 /** Where and how to show a failed `add_game` result. */
 export function addGameErrorFromResult(
   result: {
@@ -116,6 +143,7 @@ export function addGameErrorFromResult(
     error_code?: string | undefined;
     existing_game_id?: number | undefined;
     existing_title?: string | undefined;
+    same_thread?: boolean | undefined;
     bookmark_candidate?: BookmarkCandidate | undefined;
     collection?: string | undefined;
   },
@@ -170,6 +198,9 @@ export function addGameErrorFromResult(
       field,
       message,
       gameId,
+      ...(result.same_thread && typeof result.existing_game_id === "number" && attempt.exe_path?.trim()
+        ? { partOf: { gameId: result.existing_game_id, title: result.existing_title || "that game" } }
+        : {}),
       value: field === "f95" ? (attempt.f95_url ?? "").trim() : field === "lc" ? normalizeLcThreadUrl(attempt.lc_url) : undefined,
     };
   }
@@ -308,8 +339,10 @@ export type AddGameLookup =
  * The status line under the thread links. `previewShown`: the game preview shows
  * the engine and version, so a found lookup does not repeat them.
  */
-export function addGameLookupText(lookup: AddGameLookup | null, previewShown = false): string {
-  if (!lookup) return "";
+export function addGameLookupText(lookup: AddGameLookup | null, previewShown = false, siteFields: readonly string[] = []): string {
+  const siteText = siteFields.length ? `Filled ${joinNames(siteFields)} from the catalog.` : "";
+  if (!lookup) return siteText;
+  if (siteText && lookup.state !== "found") return `${addGameLookupText(lookup, previewShown)} ${siteText}`;
   if (lookup.state === "looking") return "Looking up the thread…";
   if (lookup.state === "failed") return "Could not look up this thread in the catalog. You can still save the game.";
   if (lookup.state === "not-found") {
@@ -323,8 +356,9 @@ export function addGameLookupText(lookup: AddGameLookup | null, previewShown = f
     ? []
     : [lookup.engine.trim(), lookup.version.trim() && `latest ${displayVersion(lookup.version)}`].filter(Boolean);
   const detail = facts.length ? ` (${facts.join(", ")})` : "";
-  return lookup.filled.length
-    ? `Filled ${joinNames(lookup.filled)} from the catalog${detail}.`
+  const filled = [...new Set([...lookup.filled, ...siteFields])];
+  return filled.length
+    ? `Filled ${joinNames(filled)} from the catalog${detail}.`
     : `Found in the catalog${detail}. Kept what you entered.`;
 }
 
@@ -382,7 +416,7 @@ export function addedGameMessage(
 
 /** A thread state for the game preview, with the Library card's words and colors. */
 export interface ThreadStateFact {
-  label: "Finished" | "On hold" | "Abandoned";
+  label: "Completed" | "On hold" | "Abandoned";
   tone: "finished" | "onhold" | "abandoned";
 }
 
@@ -393,7 +427,7 @@ export function threadStateFacts(states: {
   abandoned?: boolean | undefined;
 }): ThreadStateFact[] {
   const facts: ThreadStateFact[] = [];
-  if (states.completed) facts.push({ label: "Finished", tone: "finished" });
+  if (states.completed) facts.push({ label: "Completed", tone: "finished" });
   if (states.onhold) facts.push({ label: "On hold", tone: "onhold" });
   if (states.abandoned) facts.push({ label: "Abandoned", tone: "abandoned" });
   return facts;

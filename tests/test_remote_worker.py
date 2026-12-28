@@ -2,6 +2,7 @@
 """Installs through a remote worker running on this machine."""
 
 import hashlib
+import json
 import os
 import stat
 import sys
@@ -99,7 +100,12 @@ def _hash_walk(root):
                 out[rel] = ("dir", stat.S_IMODE(st.st_mode), "")
             else:
                 with open(path, "rb") as handle:
-                    digest = hashlib.sha256(handle.read()).hexdigest()
+                    data = handle.read()
+                if name == ".wlib-files.json":
+                    # The list of installed files has their times too.
+                    listed = json.loads(data)["files"]
+                    data = repr(sorted((k, v[0]) for k, v in listed.items())).encode()
+                digest = hashlib.sha256(data).hexdigest()
                 out[rel] = ("file", stat.S_IMODE(st.st_mode), digest)
     return out
 
@@ -262,6 +268,131 @@ def test_a_kept_or_added_version_matches_a_local_install(tmp_path, lib, inbox, w
     kinds = [(t["version"], t["version_kind"]) for t in there[1]]
     assert sorted(kinds) == [("2.0", "kept"), ("2.5", "installed")]
     assert not (lib / "Game" / "1.0").exists()  # beyond the limit of one
+
+
+def test_a_part_goes_beside_the_installed_one(lib, inbox, worker):
+    first = install_archive(
+        _zip(inbox / "s1.zip", {"Game/Game.exe": "s1"}),
+        library_folder=str(lib),
+        pattern="{title}/{version}",
+        title="Game",
+        version="S1",
+    )
+    result = install_archive_remote(
+        _client(worker),
+        _zip(inbox / "s2.zip", {"Game/Game.exe": "s2"}),
+        library_folder=str(lib),
+        pattern="{title}/{version}",
+        title="Game",
+        version="",
+        game_id=first["game_id"],
+        mode="part",
+        part="Season 2",
+        installed_part="Season 1",
+        make_default=True,
+        sleep=_no_sleep,
+    )
+    game = database.get_game(first["game_id"]) or {}
+    assert result["exe_path"] == str(lib / "Game" / "Season 2" / "Game.exe")
+    assert game["default_target_label"] == "Season 2"
+    assert game["exe_path"] == result["exe_path"]
+    (target,) = database.list_game_launch_targets(first["game_id"])
+    assert (target["label"], target["version_kind"]) == ("Season 1", "part")
+    assert (lib / "Game" / "S1" / "Game.exe").read_text() == "s1"
+
+
+def test_an_update_carries_the_prefix_and_added_files(lib, inbox, worker, monkeypatch):
+    first = install_archive(
+        _zip(inbox / "g1.zip", {"Game/Game.exe": "v1"}),
+        library_folder=str(lib),
+        pattern=SAME_FOLDER,
+        title="Game",
+        version="1.0",
+    )
+    folder = lib / "Game"
+    prefix = folder / "pfx"
+    (prefix / "drive_c").mkdir(parents=True)
+    (prefix / "drive_c" / "save.dat").write_text("save")
+    (folder / "patch.dat").write_text("mine")
+    database.update_game(first["game_id"], {"custom_prefix": str(prefix)})
+    connect = database.get_connection
+
+    def guarded(*args, **kwargs):
+        name = threading.current_thread().name
+        assert not name.startswith(("place-", "finish-")), "the worker read the library"
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(database, "get_connection", guarded)
+    result = install_archive_remote(
+        _client(worker),
+        _zip(inbox / "g2.zip", {"Game/Game.exe": "v2"}),
+        library_folder=str(lib),
+        pattern=SAME_FOLDER,
+        title="Game",
+        version="2.0",
+        game_id=first["game_id"],
+        sleep=_no_sleep,
+    )
+    assert (prefix / "drive_c" / "save.dat").read_text() == "save"
+    assert (folder / "Game.exe").read_text() == "v2"
+    assert not (folder / "patch.dat").exists()  # kept as a mod that is off
+    assert (result["added_files_kept"], result["added_files_error"]) == (1, "")
+    assert result["removed_old"] is True
+    assert (database.get_game(first["game_id"]) or {})["custom_prefix"] == str(prefix)
+
+
+def test_a_prefix_that_cannot_move_back_is_followed(lib, inbox, worker):
+    first = install_archive(
+        _zip(inbox / "g1.zip", {"Game/Game.exe": "v1"}),
+        library_folder=str(lib),
+        pattern=SAME_FOLDER,
+        title="Game",
+        version="1.0",
+    )
+    prefix = lib / "Game" / "pfx"
+    (prefix / "drive_c").mkdir(parents=True)
+    database.update_game(first["game_id"], {"custom_prefix": str(prefix)})
+    result = install_archive_remote(
+        _client(worker),
+        _zip(inbox / "g2.zip", {"Game/Game.exe": "v2", "Game/pfx/x.txt": "x"}),
+        library_folder=str(lib),
+        pattern=SAME_FOLDER,
+        title="Game",
+        version="2.0",
+        game_id=first["game_id"],
+        sleep=_no_sleep,
+    )
+    assert result["removed_old"] is False
+    assert "Wine prefix" in result["kept_old_folder_reason"]
+    kept = str((database.get_game(first["game_id"]) or {})["custom_prefix"])
+    assert kept != str(prefix) and os.path.isdir(os.path.join(kept, "drive_c"))
+
+
+@pytest.mark.parametrize("on_nas", [True, False])
+def test_a_single_game_file_installs_on_the_worker(
+    tmp_path, lib, inbox, worker, monkeypatch, on_nas
+):
+    monkeypatch.setattr(remote_installs, "_install_here", None)
+    from core.downloads import roots
+
+    device = tmp_path / "device"
+    device.mkdir()
+    monkeypatch.setattr(roots, "fixed_roots", lambda: [device])
+    source = (inbox if on_nas else device) / f"Story-{'a' * 32}.swf"
+    source.write_bytes(b"FWS story")
+    result = install_archive_remote(
+        _client(worker),
+        str(source),
+        library_folder=str(lib),
+        pattern="{title}",
+        title="Story",
+        source_kind="file",
+        sleep=_no_sleep,
+    )
+    # Only a file in wLib's own downloads loses the job id wLib added.
+    name = source.name if on_nas else "Story.swf"
+    assert result["exe_path"] == str(lib / "Story" / name)
+    assert (lib / "Story" / name).read_bytes() == b"FWS story"
 
 
 def test_cancel_during_extraction_leaves_nothing(

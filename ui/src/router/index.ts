@@ -2,6 +2,8 @@
 import { confirmLeave } from "../utils/leaveGuard";
 import { createRouter, createWebHashHistory } from "vue-router";
 import type { RouteRecordRaw } from "vue-router";
+import { askStatsAhead } from "../composables/useStatsAhead";
+import { statsAllowed } from "../composables/useStatsEnabled";
 import LibraryView from "../views/LibraryView.vue";
 
 // Keep the launch route eager. Load each other page on its first visit.
@@ -10,6 +12,7 @@ const SettingsView = () => import("../views/SettingsView.vue");
 const ExtensionView = () => import("../views/ExtensionView.vue");
 const UpdatesView = () => import("../views/UpdatesView.vue");
 const DownloadsView = () => import("../views/DownloadsView.vue");
+const StatsView = () => import("../views/StatsView.vue");
 const StorageView = () => import("../views/StorageView.vue");
 const LibraryBackupView = () => import("../views/LibraryBackupView.vue");
 const SyncView = () => import("../views/SyncView.vue");
@@ -37,6 +40,17 @@ const routes: RouteRecordRaw[] = [
     path: "/downloads",
     name: "downloads",
     component: DownloadsView,
+  },
+  {
+    path: "/stats",
+    name: "stats",
+    component: StatsView,
+    // Also for a page that comes back from the tray.
+    beforeEnter: async () => {
+      if (!(await statsAllowed())) return "/";
+      askStatsAhead();
+      return true;
+    },
   },
   {
     path: "/storage",

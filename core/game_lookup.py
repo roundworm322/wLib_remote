@@ -246,12 +246,12 @@ def _catalog_page(
                             "version": _version(data.get("version")),
                         }
                     if source == "ryuugames":
-                        for field, target in (
+                        for id_field, target in (
                             ("rj_codes", "dlsite"),
                             ("steam_ids", "steam"),
                             ("vndb_ids", "vndb"),
                         ):
-                            for value in _strings(data.get(field)):
+                            for value in _strings(data.get(id_field)):
                                 # A live post can still name a removed row.
                                 if (link := link_from_id(target, value)) and _current(
                                     conn, target, value
@@ -548,9 +548,13 @@ def _catalog_thread_entries(
                         "language": data.get("language") or "",
                         "external_links": _detail_links(data.get("external_ids")),
                         "links": _detail_store_links(data.get("external_ids")),
+                        # "import" for a row the builder copied from another
+                        # database; None when it read the thread itself, and
+                        # in a catalog without the column.
+                        "origin": data.get("origin"),
                     }
                     if source == "lc":
-                        entry.update(tier=data.get("tier"), origin=data.get("origin"))
+                        entry["tier"] = data.get("tier")
                     results[str(data["thread_id"])] = entry
     except (sqlite3.Error, OSError, ValueError):
         return {}
@@ -633,6 +637,12 @@ def f95_thread_entries(thread_ids: Sequence[str]) -> dict[str, dict[str, object]
     return _catalog_thread_entries("f95", thread_ids)
 
 
+def f95_page_entry(entry: Mapping[str, object]) -> dict[str, object]:
+    """An F95 entry as the page and the extension get it: without `origin`,
+    which only wLib's own update decisions read."""
+    return {key: value for key, value in entry.items() if key != "origin"}
+
+
 # Thread entry keys the shared selector decides, by resolved field name.
 _ENTRY_FIELDS: dict[str, str] = {
     "title": "title",
@@ -670,6 +680,7 @@ def combined_thread_entry(
         and not database.lc_plus_effective()
     ):
         lc = {}
+    f95 = f95_page_entry(f95)
     entry = {**lc, **{key: value for key, value in f95.items() if value}}
     candidates = [
         Candidate(
@@ -1172,6 +1183,8 @@ class CatalogTagNames:
     sites: dict[str, TagMapSite] = field(default_factory=dict)
     # F95 tag names by `tag_key`, so an LC slug gets the F95 spelling.
     f95_names: dict[str, str] = field(default_factory=dict)
+    # F95Zone's tag numbers by `tag_key`: its tiles have only the numbers.
+    f95_ids: dict[str, list[int]] = field(default_factory=dict)
 
 
 _tag_names_lock = threading.Lock()
@@ -1182,13 +1195,14 @@ def _read_catalog_tag_names(conn: sqlite3.Connection) -> CatalogTagNames:
     tables = _catalog_tables(conn)
     names = CatalogTagNames()
     if "f95_tag_names" in tables:
-        for (raw,) in cast(
-            list[tuple[object]],
-            conn.execute("SELECT name FROM f95_tag_names ORDER BY id").fetchall(),
+        for number, raw in cast(
+            list[tuple[int, object]],
+            conn.execute("SELECT id, name FROM f95_tag_names ORDER BY id").fetchall(),
         ):
             name = _clean_text(raw)
-            if name and (key := tag_key(name)) and key not in names.f95_names:
-                names.f95_names[key] = name
+            if name and (key := tag_key(name)):
+                _ = names.f95_names.setdefault(key, name)
+                names.f95_ids.setdefault(key, []).append(number)
     if "tag_map" not in tables:
         return names
     rows = cast(

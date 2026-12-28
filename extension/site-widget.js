@@ -12,7 +12,8 @@
         }
     });
     const placementHelper = globalThis.WLibWidgetPlacement;
-    const placementPromise = placementHelper ? placementHelper.load() : Promise.resolve({side:'right',collapsed:false});
+    const loadPlacement = () => placementHelper ? placementHelper.load() : Promise.resolve({side:'right',collapsed:false});
+    const placementPromise = loadPlacement();
     let showing = false;
     const icons = {arrowRight:'arrow-right.svg',arrowDownLeft:'arrow-down-left.svg',libraryPlus:'library-plus.svg',externalLink:'external-link.svg'};
     function image(file, className, size, alt = '') {
@@ -20,13 +21,34 @@
         img.width = size; img.height = size; img.decoding = 'async'; if (!alt) img.setAttribute('aria-hidden','true');
         return img;
     }
-    const logo = () => image('icon.svg','wlib-logo',28,'wLib');
+    const logo = file => image(file,'wlib-logo',28,'wLib');
     const icon = name => image(icons[name],'wlib-icon',16);
     const toneClasses = {'plan to play':'plan-to-play',playing:'playing','waiting for update':'waiting','on hold':'on-hold',completed:'completed',archived:'archived',abandoned:'archived'};
     const playStatusClass = status => `wlib-play-status--${toneClasses[String(status || '').trim().toLowerCase()] || 'not-started'}`;
     async function show(page, extra = [], metadata = {}) {
         if ((!page && !metadata.url) || showing || document.getElementById('wlib-store-widget')) return;
         showing = true;
+        // The "wLib widget" switch opens and closes the box while the page stays.
+        let on = false, close, placement = placementPromise, busy = false;
+        const update = async () => {
+            if (busy) return;
+            busy = true;
+            try {
+                while (on !== Boolean(close)) {
+                    if (on) {
+                        const current = await (placement || loadPlacement());
+                        placement = undefined;
+                        if (on) close = render(page,extra,metadata,current);
+                    } else { close(); close = undefined; }
+                }
+            } finally { busy = false; }
+        };
+        const follow = globalThis.WLibPageSettings?.follow;
+        if (follow) follow(({widget}) => { on = widget; void update(); });
+        else { on = true; await update(); }
+    }
+    function render(page, extra, metadata, placement) {
+        placementHelper?.loadFont?.();
         const links = [...new Map([page,...extra].filter(Boolean).map(link => [`${link.source}:${link.id}`,link])).values()];
         const payload = {url:'',pageUrl:location.href,links,title:document.querySelector('meta[property="og:title"]')?.content || document.querySelector('h1')?.textContent?.trim() || document.title,coverImage:document.querySelector('meta[property="og:image"]')?.content || '',tags:[]};
         Object.assign(payload, metadata);
@@ -34,20 +56,19 @@
         const ids = links.map(link => `${link.source}:${link.id}`);
         const root = document.createElement('section'); root.id = 'wlib-store-widget'; root.className = 'wlib-add-container wlib-site-widget'; root.setAttribute('aria-label','wLib');
         const header = document.createElement('div'); header.className = 'wlib-header-row';
-        const brand = document.createElement('div'); brand.className = 'wlib-brand'; brand.append(logo());
+        const brand = document.createElement('div'); brand.className = 'wlib-brand'; brand.append(logo('logo.svg'));
         const collapse = document.createElement('button'); collapse.type = 'button'; collapse.className = 'wlib-collapse-btn'; collapse.setAttribute('aria-label','Collapse wLib widget'); collapse.append(icon('arrowDownLeft'));
         const side = document.createElement('button'); side.type = 'button'; side.className = 'wlib-side-btn'; side.append(icon('arrowRight'));
         const headerActions = document.createElement('div'); headerActions.className = 'wlib-header-actions'; headerActions.append(side,collapse);
-        header.append(brand,headerActions);
+        header.append(image('halftone.svg','wlib-dots',124),brand,headerActions);
         const body = document.createElement('div'); body.className = 'wlib-widget-body';
         const warning = document.createElement('p'); warning.className = 'wlib-outdated-warning'; warning.hidden = true; warning.textContent = 'Your wLib app is out of date. Some actions may not work.';
         const actions = document.createElement('div'); actions.className = 'wlib-action-row';
         const library = document.createElement('div'); library.className = 'wlib-library-status-block';
         const status = document.createElement('p'); status.className = 'wlib-status'; status.setAttribute('aria-live','polite');
         body.append(warning,actions,library,status);
-        const expand = document.createElement('button'); expand.type = 'button'; expand.className = 'wlib-collapsed-toggle'; expand.setAttribute('aria-label','Expand wLib widget'); expand.append(logo());
+        const expand = document.createElement('button'); expand.type = 'button'; expand.className = 'wlib-collapsed-toggle'; expand.setAttribute('aria-label','Expand wLib widget'); expand.append(logo('icon.svg'));
         root.append(header,body,expand);
-        let placement = await placementPromise;
         const apply = (state, animate = true) => {
             if (placementHelper) placementHelper.apply(root,state,{animate});
             else {
@@ -61,7 +82,7 @@
         side.addEventListener('click',() => update({...placement,side:placement.side === 'left' ? 'right' : 'left'}));
         collapse.addEventListener('click',() => update({...placement,collapsed:true}));
         expand.addEventListener('click',() => update({...placement,collapsed:false}));
-        placementHelper?.watch(next => {
+        const stopWatchingPlacement = placementHelper?.watch(next => {
             if (next.side === placement.side && next.collapsed === placement.collapsed) return;
             placement = next; apply(next);
         });
@@ -81,9 +102,11 @@
             library.replaceChildren();
             if (!state.exists) return;
             const playStatus = state.wishlisted ? 'Wishlisted' : (typeof state.playStatus === 'string' && state.playStatus.trim()) || 'Not Started';
+            // The color follows the stored status, the word follows the app.
+            const label = (!state.wishlisted && typeof state.playStatusLabel === 'string' && state.playStatusLabel.trim()) || playStatus;
             const divider = document.createElement('div'); divider.className = 'wlib-status-divider';
             const line = document.createElement('p'); line.className = 'wlib-library-status-line'; line.append('Status: ');
-            const value = document.createElement('span'); value.className = `wlib-play-status ${playStatusClass(playStatus)}`; value.textContent = playStatus;
+            const value = document.createElement('span'); value.className = `wlib-play-status ${playStatusClass(playStatus)}`; value.textContent = label;
             line.append(value); library.append(divider,line);
         }
         let disarmReturnCheck;
@@ -123,6 +146,7 @@
             if (state.attach_lc_available) button('Attach LC thread', async () => {
                 const reply = await send({action:'wishlistGameInWLib',payload:{action:'attach_lc',url:pageUrl}});
                 if (reply?.data?.attached) {
+                    globalThis.WLibPageMarks?.refresh();
                     await check();
                     status.textContent = 'Thread attached';
                 } else failure(reply);
@@ -137,12 +161,14 @@
                     status.textContent = 'Finish adding the game in wLib…';
                     disarmReturnCheck ??= WLibWidgetRecheck.armReturnCheck(async () => {
                         const state = await check({onReturn: true});
+                        if (state?.exists) globalThis.WLibPageMarks?.refresh();
                         return Boolean(state?.exists);
                     });
                 },{iconName:'libraryPlus'});
                 button('Wishlist',async () => {
                     const reply = await send({action:'wishlistGameInWLib',payload});
                     if (reply?.success || reply?.error_code === 'duplicate_url') {
+                        globalThis.WLibPageMarks?.refresh();
                         await check(); status.textContent = reply.success ? 'Wishlisted' : 'Already in wLib';
                     } else failure(reply);
                 },{variant:'secondary'});
@@ -150,6 +176,11 @@
             return state;
         }
         void check();
+        return () => {
+            stopReturnCheck();
+            stopWatchingPlacement?.();
+            root.remove();
+        };
     }
     globalThis.WLibSiteWidget = {show};
 })();

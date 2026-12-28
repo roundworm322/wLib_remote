@@ -68,7 +68,7 @@ provide(settingsGroupTitle, toRef(props, "title"));
   gap: 0.125rem 0.5rem;
   width: 100%;
   text-align: left;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
 }
 .settings-group-toggle[aria-expanded="true"] { flex-wrap: nowrap; }
 .settings-group-toggle[aria-expanded="true"] > .settings-group-name { min-width: 0; }
@@ -117,7 +117,7 @@ provide(settingsGroupTitle, toRef(props, "title"));
 .settings-group-title {
   font-size: 1rem;
   line-height: 1.5rem;
-  font-weight: 600;
+  font-weight: var(--section-heading-weight);
   color: var(--text-primary);
 }
 .settings-group-description {

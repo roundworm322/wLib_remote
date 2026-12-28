@@ -184,6 +184,8 @@ def legacy_lc_active(game: Mapping[str, object], lc_enabled: bool) -> bool:
 
 
 _TRAILING_GROUP_RE = re.compile(r"\s*\[([^\[\]]*)\]\s*$")
+# The pattern gets much slower as the text grows; real titles stay far below this.
+MAX_TITLE_CHARS = 500
 
 
 def split_title(text: str) -> tuple[str, str | None]:
@@ -191,9 +193,9 @@ def split_title(text: str) -> tuple[str, str | None]:
     last group when there are two or more ("[v1.2.0] [opopoworld]").
 
     A copy of the catalog builder's `split_title` (catalog_server/sources/lc_plus.py),
-    which the app bundle must not import."""
+    which the app bundle must not import. Only this copy cuts an overlong title."""
     groups: list[str] = []
-    rest = text
+    rest = text.strip()[:MAX_TITLE_CHARS]
     while (match := _TRAILING_GROUP_RE.search(rest)) is not None and match.start() > 0:
         groups.insert(0, match.group(1).strip())
         rest = rest[: match.start()]
@@ -345,10 +347,13 @@ class FeedPage:
     oldest_at: str
     newest_at: str
     has_more: bool
+    # How many threads the category has; None when LC sends no usable number.
+    total: int | None = None
 
 
 # Since 2026-12-02 the feed sends compact items: short keys, no `node_id`
-# (`cat=Games` lists only the game forums) and badges as
+# (the categories wLib reads, `Games`, `AI` and `AI+`, list only game forums;
+# since about 2026-12-11 `Games` has no AI games) and badges as
 # `[name, kind, slug, color]` without prefix IDs. Both formats are read.
 _COMPACT_FEED_KEYS = {
     "t": "title",
@@ -451,11 +456,15 @@ def parse_feed_page(body: str) -> FeedPage:
     if raw_items and unreadable == len(cast(list[object], raw_items)):
         # Every item failed: LC changed its format again. "No updates" would hide it.
         raise LcUpdateError("lc_extract_failed")
+    total = page.get("total")
     return FeedPage(
         versions,
         min(dates, default=""),
         max(dates, default=""),
         page.get("hasMore") is True,
+        total
+        if isinstance(total, int) and not isinstance(total, bool) and total >= 0
+        else None,
     )
 
 

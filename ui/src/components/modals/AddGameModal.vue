@@ -70,6 +70,7 @@ import {
   f95ThreadId,
   f95UrlError,
   findMatchingTitles,
+  hasThread,
   keepKnownCollections,
   launchOptionsChanged,
   launchOptionsSummary,
@@ -85,10 +86,13 @@ import {
   createRequestGate,
   deliberateBlanks,
   emptyLayers,
+  fieldOrigin,
+  DRAFT_FIELDS,
   remoteVersion,
   replaceLayer,
   resolveDraft,
   setTyped,
+  submittedDraft,
   type DraftField,
   type DraftLayer,
   type DraftLayers,
@@ -143,6 +147,7 @@ interface AddGamePayload {
   version: string;
   cover_image: string;
   tags: string;
+  site_tags?: string[];
   rating: string;
   developer: string;
   engine: string;
@@ -175,6 +180,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   save: [payload: AddGamePayload];
   "open-game": [gameId: number];
+  /** The file becomes a part of the game that has the thread. */
+  "add-part": [game: { gameId: number; title: string }, exePath: string];
 }>();
 
 const route = useRoute();
@@ -373,9 +380,10 @@ const draftField = (field: DraftField) => computed<string>({
 // The selection layer: the chosen catalog group, then its thread's catalog entry.
 const candidateValues = ref<DraftLayer>({});
 const threadValues = ref<DraftLayer>({});
-// The chosen group's values count only while one of its identities stays selected.
+const previewSites = new Set(["dlsite", "steam", "vndb", "itch", "ryuugames"]);
+// Store-only selections use the preview layer. Other matches keep their group values.
 const refreshSelection = () => {
-  const group = appliedMatch.value && currentMatch.value ? candidateValues.value : {};
+  const group = currentMatch.value?.selected.some(key => !previewSites.has(key.split(":")[0] ?? "")) ? candidateValues.value : {};
   const thread = replaceLayer(emptyLayers(), "selection", threadValues.value).selection;
   layers.value = replaceLayer(layers.value, "selection", { ...group, ...thread });
 };
@@ -437,6 +445,9 @@ const shownError = computed(() => {
   if (error.field === "lc" && error.value !== undefined && normalizeLcThreadUrl(lcUrl.value) !== error.value) return null;
   return error;
 });
+const offerPart = (error: Pick<AddGameError, "partOf"> | null) => {
+  if (error?.partOf) emit("add-part", error.partOf, exePath.value.trim());
+};
 const fieldError = (field: AddGameError["field"]) => (shownError.value?.field === field ? shownError.value : null);
 const activeBookmarkCandidate = computed<BookmarkCandidate | null>(() => {
   if (bookmarkOffer.value) return bookmarkOffer.value;
@@ -459,6 +470,13 @@ const exeError = ref("");
 const matchCandidates = ref<GameMatchCandidate[]>([]);
 const matchReasons = ref<GameMatchReason[]>([]);
 const matchConflict = ref<GameMatchConflict | null>(null);
+type ThreadOwner = { gameId: number; title: string };
+const ownerOfThread = (game: { id: number; title: string }, keys: readonly string[]): ThreadOwner | undefined =>
+  hasThread(gamesStore.games.value.find((entry) => entry.id === game.id), keys) ? { gameId: game.id, title: game.title } : undefined;
+/** The game with the thread that the catalog found for the file. */
+const matchOwner = ref<ThreadOwner | undefined>();
+/** Offers the file of the form to the library game that has its thread. */
+const partOwner = computed(() => (exePath.value.trim() ? lookupOwner.value ?? matchOwner.value : undefined));
 // The applied match: its selected identities and the field values it filled,
 // so a changed selection replaces only what the match filled.
 // `origin`: "file" for a match of the chosen file, "search" for a choice in the shared input.
@@ -540,7 +558,11 @@ const shownLookup = computed<AddGameLookup | null>(() => {
   const current = target.source === "f95" ? f95Url.value.trim() : normalizeLcThreadUrl(lcUrl.value);
   return current === target.url ? lookup.value : null;
 });
-const lookupText = computed(() => addGameLookupText(shownLookup.value, showPreview.value));
+const lookupText = computed(() => {
+  const fields = DRAFT_FIELDS.filter(field => fieldOrigin(layers.value, field) === "site")
+    .map(field => field === "coverImage" ? "cover" : field);
+  return addGameLookupText(shownLookup.value, showPreview.value, fields);
+});
 const version = draftField("version");
 // The version an extension page sent: a reference, never the installed version.
 const extensionVersion = ref("");
@@ -875,10 +897,11 @@ const parseImportedTags = (rawTags: string): string => {
 // Unsaved input: any value the user can enter differs from the form as it opened.
 const draftKey = () => addGameDraftKey({
   ownership: ownershipUserChosen.value ? ownership.value : "",
-  links: links.value, personalBookmarks: personalBookmarks.value, otherSitePages: otherSitePages.value, title: title.value,
+  links: links.value, personalBookmarks: personalBookmarks.value, otherSitePages: otherSitePages.value,
+  ...resolveDraft(clearLayer(layers.value, "site")),
+  blanks: JSON.stringify(deliberateBlanks(layers.value)),
   originalTitle: originalTitle.value, exePath: exePath.value, f95Url: f95Url.value,
-  lcUrl: lcUrl.value, version: version.value, coverImage: coverImage.value, tags: tags.value,
-  rating: rating.value, developer: developer.value, engine: engine.value,
+  lcUrl: lcUrl.value,
   launchMode: launchMode.value, commandLineArgs: commandLineArgs.value,
   collections: collectionsDraftValue(tickedCollections.value, newGameCollection.value),
 });
@@ -920,7 +943,8 @@ watch(
     if (imported) {
       links.value = readStoreLinks(queryText(query.links));
       // The page's values are the extension layer: edits and selections win over them.
-      layers.value = replaceLayer(emptyLayers(), "extension", {
+      // The store values stay until the links change: the same page can be sent twice.
+      layers.value = replaceLayer({ ...emptyLayers(), site: layers.value.site }, "extension", {
         title: readQueryValue(query.title),
         coverImage: readQueryValue(query.coverImage),
         tags: parseImportedTags(readQueryValue(query.tags)),
@@ -1072,6 +1096,7 @@ function resetForm() {
   matchCandidates.value = [];
   matchReasons.value = [];
   matchConflict.value = null;
+  matchOwner.value = undefined;
   appliedMatch.value = null;
   acknowledgedTitleKey.value = "";
 }
@@ -1137,6 +1162,7 @@ const installFromArchive = async () => {
       return;
     }
   }
+  const submitted = submittedDraft(layers.value);
   const seed = {
     ...(droppedCover.value ? { droppedCoverStage: droppedCover.value.stageId } : {}),
     ...(ownershipUserChosen.value ? { ownership: ownership.value } : {}),
@@ -1144,8 +1170,9 @@ const installFromArchive = async () => {
     links: [...links.value, ...submittedSiteLinks.value],
     ...(personalBookmarks.value.length ? { personalBookmarks: personalBookmarks.value.map((item) => ({ ...item })) } : {}),
     title: title.value, version: version.value, creator: developer.value,
-    engine: engine.value, f95Url: f95Url.value, coverImage: coverImage.value,
-    tags: tags.value, rating: rating.value,
+    engine: engine.value, f95Url: f95Url.value, coverImage: submitted.coverImage,
+    tags: submitted.tags, rating: submitted.rating,
+    siteTags: submitted.site_tags, clearedFields: deliberateBlanks(layers.value),
     lcUrl: normalizeLcThreadUrl(lcUrl.value), lcDismissed: dismissedLc.value,
     screenshots: selectedScreenshots.value,
     ...(threadCompleted.value !== undefined ? { threadCompleted: threadCompleted.value } : {}),
@@ -1259,6 +1286,7 @@ const applyMatchCandidate = (
   matchCandidates.value = [];
   matchReasons.value = [];
   matchConflict.value = null;
+  matchOwner.value = undefined;
   if (fill.filledF95) {
     void lookupPartner("f95");
   } else if (fill.filledLc) {
@@ -1272,11 +1300,14 @@ const inspectExePath = async () => {
   const path = exePath.value.trim();
   const request = ++inspectRequest;
   const revision = selectionRevision;
-  // A previous query must not reopen the suggestions over a file choice.
-  resetLookup();
+  // A previous query must not reopen the suggestions over a file choice. A thread
+  // that a library game has stays: this file can be a part of that game.
+  if (lookupOwner.value) listOpen.value = false;
+  else resetLookup();
   matchCandidates.value = [];
   matchReasons.value = [];
   matchConflict.value = null;
+  matchOwner.value = undefined;
   // A choice in the shared input stays; only a match of the last file goes.
   const searchChoice = appliedMatch.value?.origin === "search";
   if (!searchChoice) clearMatchFill();
@@ -1303,6 +1334,7 @@ const inspectExePath = async () => {
         const conflict = result.conflict ?? result.match.conflict;
         if (conflict) {
           matchConflict.value = conflict;
+          matchOwner.value = ownerOfThread(conflict, candidateIdentities(result.match).map((item) => item.key));
         } else {
           applyMatchCandidate(result.match);
         }
@@ -1468,7 +1500,7 @@ let lookupTimer: ReturnType<typeof setTimeout> | undefined;
 const listOpen = ref(false);
 const activeOption = ref(-1);
 // Why the last choice was refused, with the game to open when it is a duplicate.
-const lookupMessage = ref<{ text: string; gameId?: number | undefined } | null>(null);
+const lookupMessage = ref<{ text: string; gameId?: number | undefined; owner?: ThreadOwner | undefined } | null>(null);
 // Only a reply for the text in the field counts.
 const currentReply = computed(() => (lookupReplyFor.value === lookupInputText().trim() ? lookupReply.value : null));
 const options = computed(() => lookupOptions(currentReply.value, lookupInputText()));
@@ -1476,6 +1508,12 @@ const shownOptions = computed(() => (listOpen.value ? options.value : []));
 const lookupStatusText = computed(() =>
   lookupMessage.value?.text || lookupStatus(currentReply.value, lookupLooking.value, lookupInputText()),
 );
+/** The library game that has the thread the user looked up. A file can be added to it as a part. */
+const lookupOwner = computed(() => {
+  const reply = currentReply.value;
+  if (reply?.kind === "identity" && reply.identity && reply.existing) return ownerOfThread(reply.existing, [reply.identity.key]);
+  return lookupMessage.value?.owner;
+});
 const activeOptionId = computed(() => {
   const option = shownOptions.value[activeOption.value];
   return option ? `add-game-option-${option.id}` : undefined;
@@ -1632,11 +1670,38 @@ const draftIdentities = (includeMatch: boolean) => {
   return items;
 };
 
+const siteGate = createRequestGate();
+const storeKeys = computed(() => {
+  const keys = draftIdentities(true)
+    .filter(({ site }) => previewSites.has(site))
+    .map(({ site, id }) => `${site}:${id}`);
+  return [...new Set(keys)].sort();
+});
+watch([isOpen, () => JSON.stringify(storeKeys.value)], async ([open], _, onCleanup) => {
+  const token = siteGate.begin();
+  onCleanup(() => siteGate.cancel());
+  if (!open) return;
+  const keys = storeKeys.value;
+  // Keep a match usable while the local lookup runs or if the bridge fails.
+  const fromMatch = currentMatch.value?.selected.some(key => keys.includes(key));
+  layers.value = replaceLayer(layers.value, "site", fromMatch ? candidateValues.value : {});
+  if (!keys.length) return;
+  const reply = await api.getAddGameValues(keys).catch(() => null);
+  // Without catalog values for the links, the match keeps its own.
+  if (token.current && reply?.success && Object.values(reply.values ?? {}).some(Boolean)) {
+    layers.value = replaceLayer(layers.value, "site", reply.values ?? {});
+  }
+}, { immediate: true });
+
 const selectIdentity = (identity: AddGameLookupIdentity | { key: string; site: string; id: string; url: string }, candidate: GameMatchCandidate | null) => {
   lookupMessage.value = null;
   listOpen.value = false;
   if (candidate?.conflict) {
-    lookupMessage.value = { text: `Already in your library as ${candidate.conflict.title}.`, gameId: candidate.conflict.id };
+    lookupMessage.value = {
+      text: `Already in your library as ${candidate.conflict.title}.`,
+      gameId: candidate.conflict.id,
+      owner: ownerOfThread(candidate.conflict, candidateIdentities(candidate).map((item) => item.key)),
+    };
     return;
   }
   if (siteTaken(identity.site, identity.id, draftIdentities(!candidate))) {
@@ -1940,6 +2005,7 @@ const removeSelected = async (item: SelectedItem) => {
 const save = () => {
   if (!canSave.value || unfinishedInput()) return;
   const blanks = deliberateBlanks(layers.value);
+  const submitted = submittedDraft(layers.value);
   const entered = enteredIdentityKeys();
   archiveLinkError.value = null;
   submittedPages.value = otherSitePages.value;
@@ -1960,9 +2026,10 @@ const save = () => {
     ...(threadAbandoned.value !== undefined ? { thread_abandoned: threadAbandoned.value } : {}),
     ...(threadStatesSeenAt.value ? { thread_states_seen_at: threadStatesSeenAt.value } : {}),
     version: versionToSave(version.value, exePath.value, remote.value.value),
-    cover_image: coverImage.value,
-    tags: tags.value,
-    rating: rating.value,
+    cover_image: submitted.coverImage,
+    tags: submitted.tags,
+    ...(submitted.site_tags ? { site_tags: submitted.site_tags } : {}),
+    rating: submitted.rating,
     developer: developer.value,
     engine: engine.value,
     launch_mode: launchMode.value,
@@ -2139,10 +2206,12 @@ defineExpose({ acceptsDrops, hasGameFile: () => !!exePath.value.trim(), useDropp
               >
                 Open the game
               </button>
+              <button v-if="partOwner && lookupOwner" type="button" class="ui-card-btn" data-testid="lookup-offer-part" @click="offerPart({ partOf: partOwner })">Add the file below to it as a part…</button>
             </p>
             <div v-if="fieldError('site')" id="add-game-site-error" class="add-game-error" role="alert">
               <span>{{ fieldError('site')?.message }}</span>
               <button v-if="fieldError('site')?.gameId" type="button" class="ui-card-btn" @click="emit('open-game', fieldError('site')?.gameId ?? 0)">Open the game</button>
+              <button v-if="fieldError('site')?.partOf" type="button" class="ui-card-btn" data-testid="offer-part" @click="offerPart(fieldError('site'))">Add this file to it as a part…</button>
             </div>
           </div>
 
@@ -2284,11 +2353,13 @@ defineExpose({ acceptsDrops, hasGameFile: () => !!exePath.value.trim(), useDropp
             <div v-else-if="fieldError('f95')" id="add-game-f95-error" class="add-game-error" role="alert">
               <span>{{ fieldError('f95')?.message }}</span>
               <button v-if="fieldError('f95')?.gameId" type="button" class="ui-card-btn" @click="emit('open-game', fieldError('f95')?.gameId ?? 0)">Open the game</button>
+              <button v-if="fieldError('f95')?.partOf" type="button" class="ui-card-btn" data-testid="offer-part" @click="offerPart(fieldError('f95'))">Add this file to it as a part…</button>
             </div>
             <p v-if="shownLcError" id="add-game-lc-error" class="add-game-error" role="alert">{{ shownLcError }}</p>
             <div v-else-if="fieldError('lc')" id="add-game-lc-error" class="add-game-error" role="alert">
               <span>{{ fieldError('lc')?.message }}</span>
               <button v-if="fieldError('lc')?.gameId" type="button" class="ui-card-btn" @click="emit('open-game', fieldError('lc')?.gameId ?? 0)">Open the game</button>
+              <button v-if="fieldError('lc')?.partOf" type="button" class="ui-card-btn" data-testid="offer-part" @click="offerPart(fieldError('lc'))">Add this file to it as a part…</button>
             </div>
           </div>
 
@@ -2577,6 +2648,11 @@ defineExpose({ acceptsDrops, hasGameFile: () => !!exePath.value.trim(), useDropp
             </div>
             <PathStatus :path="exePath" kind="file" />
             <p v-if="exeError || fieldError('exe')" id="add-game-exe-error" class="add-game-error" role="alert">{{ exeError || fieldError('exe')?.message }}</p>
+            <!-- The thread belongs to a library game: the file can be another season or episode of it. -->
+            <div v-if="partOwner" class="add-game-match-conflict mt-2" data-testid="exe-offer-part">
+              <span>{{ partOwner.title }} already has this thread.</span>
+              <button type="button" class="ui-card-btn" @click="offerPart({ partOf: partOwner })">Add this file to it as a part…</button>
+            </div>
             <p id="add-game-exe-hint" class="add-game-hint mt-2">
               The .exe or .sh file that launches the game.
               <span>Leave empty to keep it not installed.</span>
@@ -2772,6 +2848,7 @@ defineExpose({ acceptsDrops, hasGameFile: () => !!exePath.value.trim(), useDropp
         <div v-if="fieldError('form')" class="add-game-error basis-full" role="alert">
           <span>{{ fieldError('form')?.message }}</span>
           <button v-if="fieldError('form')?.gameId" type="button" class="ui-card-btn" @click="emit('open-game', fieldError('form')?.gameId ?? 0)">Open the game</button>
+              <button v-if="fieldError('form')?.partOf" type="button" class="ui-card-btn" data-testid="offer-part" @click="offerPart(fieldError('form'))">Add this file to it as a part…</button>
         </div>
         <!-- An archive on disk: the install dialog adds the game with these details. -->
         <button
@@ -2821,13 +2898,14 @@ html.tv-mode .add-game-dialog {
 
 .add-game-dialog {
   background: var(--bg-surface);
-  border: 1px solid var(--border);
+  border: var(--popup-border-width, 1px) solid var(--popup-border, var(--border));
   box-shadow: var(--shadow-modal);
 }
 /* Dialog title: the headline size with its 20px accent icon (DESIGN.md). */
 .add-game-heading {
   font-size: 1.125rem;
-  font-weight: 700;
+  font-weight: var(--dialog-title-weight);
+  letter-spacing: var(--dialog-title-tracking);
   line-height: 1.75rem;
   color: var(--text-primary);
 }
@@ -2924,7 +3002,7 @@ html.tv-mode .add-game-dialog {
   overflow-y: auto;
   padding: 0.25rem;
   border: 1px solid var(--border);
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
   background: var(--bg-raised);
 }
 .add-game-suggestion {
@@ -2934,7 +3012,7 @@ html.tv-mode .add-game-dialog {
   gap: 0.125rem;
   width: 100%;
   padding: 0.5rem 0.625rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   text-align: left;
   color: var(--text-primary);
   font-size: 0.875rem;
@@ -2976,7 +3054,7 @@ html.tv-mode .add-game-dialog {
   max-width: 100%;
   padding: 0.125rem 0.25rem 0.125rem 0.625rem;
   border: 1px solid var(--border);
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
   background: var(--bg-raised);
   font-size: 0.75rem;
   color: var(--text-secondary);
@@ -2996,7 +3074,7 @@ html.tv-mode .add-game-dialog {
   gap: 0.5rem;
   padding: 0.75rem;
   border: 1px solid var(--border);
-  border-radius: 0.75rem;
+  border-radius: var(--radius-xl);
   background: var(--bg-raised);
 }
 .add-game-paste-mode {
@@ -3051,7 +3129,7 @@ html.tv-mode .add-game-dialog {
   gap: 0.75rem;
   padding: 0.75rem;
   border: 1px solid var(--border);
-  border-radius: 0.75rem;
+  border-radius: var(--radius-xl);
   background: var(--bg-raised);
 }
 .add-game-preview-cover {
@@ -3060,7 +3138,7 @@ html.tv-mode .add-game-dialog {
   aspect-ratio: 16 / 9;
   flex-shrink: 0;
   overflow: hidden;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   background: var(--bg-inset);
 }
 .add-game-preview-title {
@@ -3126,7 +3204,7 @@ html.tv-mode .add-game-dialog {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.25rem 0.5rem;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   text-align: left;
 }
 .add-game-disclosure:focus-visible {
@@ -3223,7 +3301,7 @@ html.tv-mode .add-game-dialog {
   margin-top: 0.5rem;
   padding: 0.625rem 0.75rem;
   border: 1px solid var(--border);
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
   background: var(--bg-raised);
   font-size: 0.75rem;
   line-height: 1.1rem;
@@ -3243,7 +3321,7 @@ html.tv-mode .add-game-dialog {
   margin-top: 0.5rem;
   padding: 0.75rem;
   border: 1px solid var(--border);
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
   background: var(--bg-raised);
 }
 
@@ -3253,7 +3331,7 @@ html.tv-mode .add-game-dialog {
   gap: 0.5rem;
   padding: 0.5rem 0.625rem;
   border: 1px solid var(--border);
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
   background: var(--bg-raised);
 }
 

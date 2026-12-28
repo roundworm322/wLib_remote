@@ -8,17 +8,24 @@ version = "0.0.0"
 # CI and releases use 3.12 (.python-version); wlib.sh accepts a newer system Python.
 requires-python = ">=3.12"
 dependencies = [
-  "pywebview[qt]>=5.0",
-  # PyQt6-WebEngine ships its Qt binaries separately from PyQt6 and lags behind
-  # its releases. Unpinned, the resolver pairs a newer Qt core with an older
-  # WebEngine and QtWebEngineCore fails to load ("procedure could not be found"
-  # on Windows). Bump all four together, to versions built for the same Qt
-  # release.
-  "PyQt6==6.11.0",
-  "PyQt6-Qt6==6.11.2",
-  "PyQt6-WebEngine==6.11.0",
-  "PyQt6-WebEngine-Qt6==6.11.2",
-  "libtorrent==2.1.1",
+  # pywebview 7 changes the JavaScript bridge, and wLib replaces parts of the
+  # Qt backend of 6.x. Raise the limit only together with that adaptation.
+  "pywebview[qt]>=5.0,<7",
+  # The tested Qt set. Exact pins, because wlib.sh installs from this file and
+  # not from uv.lock. Qt WebEngine has its own version numbers, so they differ
+  # from the Qt version. Within a pair (bindings and their -Qt6 libraries) the
+  # major and minor version must agree, or QtWebEngineCore can fail to load
+  # ("procedure could not be found" on Windows). Bump all four together.
+  "PyQt6==6.12.2",
+  "PyQt6-Qt6==6.12.1",
+  "PyQt6-WebEngine==6.140.1",
+  "PyQt6-WebEngine-Qt6==6.140.1",
+  # Held back: with 2.1.3 a running client does not reconnect to a restarted
+  # peer within 20 seconds. Update only when
+  # test_resume_does_not_redownload_finished_pieces passes with the newer one.
+  # It has no wheels for Python 3.14: wlib.sh then uses the distribution's
+  # package, or runs wLib without torrent downloads.
+  "libtorrent==2.1.1; python_version < '3.14'",
   "pyinstaller>=6.0.0",
   "certifi>=2024.0.0",
   "cryptography>=44.0.0",
@@ -30,6 +37,7 @@ dependencies = [
 [dependency-groups]
 dev = [
   "basedpyright>=1.31.3",
+  "hypothesis",
   "pytest",
   "ruff",
 ]
@@ -38,14 +46,15 @@ dev = [
 # wLib is an app, not an installable package.
 package = false
 # Lock only the platforms that wLib ships for, and fail the lock when a package
-# has no wheel for one of them.
+# has no wheel for one of them. Python 3.15 is left out: cryptography needs a
+# separate resolution there.
 environments = [
-  "sys_platform == 'linux' and platform_machine == 'x86_64'",
-  "sys_platform == 'win32' and platform_machine == 'AMD64'",
+  "sys_platform == 'linux' and platform_machine == 'x86_64' and python_full_version < '3.15'",
+  "sys_platform == 'win32' and platform_machine == 'AMD64' and python_full_version < '3.15'",
 ]
 required-environments = [
-  "sys_platform == 'linux' and platform_machine == 'x86_64'",
-  "sys_platform == 'win32' and platform_machine == 'AMD64'",
+  "sys_platform == 'linux' and platform_machine == 'x86_64' and python_full_version < '3.15'",
+  "sys_platform == 'win32' and platform_machine == 'AMD64' and python_full_version < '3.15'",
 ]
 
 [tool.ruff]
@@ -80,3 +89,22 @@ ignore = [
   "B009",
   "B010",
 ]
+
+[tool.mutmut]
+# By hand, for one module at a time (see docs/build.md). For another module,
+# change `only_mutate` and the tests; do not commit that.
+# A hidden folder, so that a plain `pytest` doesn't collect the copied tests.
+mutants_dir = ".mutmut"
+# Start every run with empty caches. With the default, a cached function still
+# gives its answers from before the change, and store_links.py looks untested.
+process_isolation = "forkserver"
+source_paths = ["core"]
+only_mutate = ["core/versions.py"]
+also_copy = ["catalog_server", "extension", "main.py"]
+pytest_add_cli_args_test_selection = [
+  "tests/test_version_order.py",
+  "tests/test_versions_properties.py",
+]
+pytest_add_cli_args = ["-p", "no:cacheprovider", "--hypothesis-profile", "mutmut"]
+# Other words in a message or a log line: nearly always noise.
+disable_mutation_types = ["string"]

@@ -174,6 +174,30 @@ def test_configure_ssl_certificates_uses_a_valid_requests_bundle(monkeypatch, tm
     assert os.environ["CURL_CA_BUNDLE"] == str(bundle)
 
 
+def _packaged_ca_bundle(root) -> str:
+    path = root / "_internal" / "certifi" / "cacert.pem"
+    path.parent.mkdir(parents=True)
+    path.write_text("certificate", encoding="utf-8")
+    return str(path)
+
+
+def test_configure_ssl_certificates_ignores_the_bundle_of_another_wlib(
+    monkeypatch, tmp_path
+):
+    """After an in-app update the old AppImage mount is still there at startup (#164)."""
+    old = _packaged_ca_bundle(tmp_path / ".mount_wLib-vOLD" / "usr" / "bin")
+    new_dir = tmp_path / ".mount_wLib-vNEW" / "usr" / "bin"
+    new = _packaged_ca_bundle(new_dir)
+    monkeypatch.setattr(main.sys, "executable", str(new_dir / "wlib-bin"))
+    for name in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        monkeypatch.setenv(name, old)
+
+    assert main.configure_ssl_certificates() == new
+
+    for name in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        assert os.environ[name] == new
+
+
 def test_cleanup_legacy_browser_data_removes_owned_dirs_only(monkeypatch, tmp_path):
     data = tmp_path / "data"
     monkeypatch.setenv("WLIB_DATA_DIR", str(data))
@@ -588,21 +612,42 @@ def test_extract_native_renderer_details_includes_profile_cache_path():
     assert details["qt_profile_http_user_agent"] == "Fake User Agent"
 
 
+class _StartApi:
+    """The parts of `Api` that `start_desktop()` uses for a hidden start."""
+
+    def __init__(self, *, hidden_start: bool = False) -> None:
+        self.hidden_start = hidden_start
+
+    def setup_unfinished(self) -> bool:
+        return False
+
+    def prepare_first_library(self) -> None: ...
+
+    def start_schedule(self, *, hidden: bool = False) -> None: ...
+
+    def stop_schedule(self) -> None: ...
+
+    def follow_login_entry(self) -> None: ...
+
+
 def test_main_runs_webview_cache_cleanup_before_importing_webview(monkeypatch):
     call_order: list[str] = []
     fake_window = MagicMock()
     fake_webview = MagicMock()
     fake_webview.create_window.return_value = fake_window
 
-    class FakeApi:
+    class FakeApi(_StartApi):
         steam_sync = None
         _start_steam_sync = MagicMock()
+        install_close_control = MagicMock()
+        stop_close_control = MagicMock()
         cover_cache = MagicMock()
         controller_watcher = MagicMock()
         cover_cards = MagicMock()
         library_sync = MagicMock()
         launcher = MagicMock()
         prepare_app_update_on_start = MagicMock()
+        finish_data_folder_move_on_start = MagicMock()
         finish_app_update_on_exit = MagicMock()
 
         def sync_extension_files(self):
@@ -670,15 +715,18 @@ def test_extension_server_starts_before_slow_webview_startup(monkeypatch):
         lambda _timeout: order.append("window loaded") or True
     )
 
-    class FakeApi:
+    class FakeApi(_StartApi):
         steam_sync = None
         _start_steam_sync = MagicMock()
+        install_close_control = MagicMock()
+        stop_close_control = MagicMock()
         cover_cache = MagicMock()
         controller_watcher = MagicMock()
         cover_cards = MagicMock()
         library_sync = MagicMock()
         launcher = MagicMock()
         prepare_app_update_on_start = MagicMock()
+        finish_data_folder_move_on_start = MagicMock()
         finish_app_update_on_exit = MagicMock()
 
         def sync_extension_files(self):
@@ -905,7 +953,7 @@ def test_main_focuses_running_instance_instead_of_starting(monkeypatch):
     monkeypatch.setattr(main, "setup_app_log", setup_log)
     monkeypatch.setattr(main, "configure_ssl_certificates", lambda: None)
     monkeypatch.setattr(main, "bind_extension_server", lambda: None)
-    monkeypatch.setattr(main, "focus_running_instance", lambda: True)
+    monkeypatch.setattr(main, "focus_running_instance", lambda **_k: True)
     monkeypatch.setattr(main, "load_webview_module", load_webview)
     monkeypatch.setattr(main.sys, "argv", ["main.py"])
 
@@ -928,7 +976,12 @@ def test_packaged_smoke_does_not_create_logs(tmp_path, monkeypatch):
         "import_module",
         lambda name: MagicMock() if name.startswith("PyQt6.") else import_module(name),
     )
-    for relative in ("ui/dist/index.html", "extension/manifest.json", "wlib.png"):
+    for relative in (
+        "ui/dist/index.html",
+        "extension/manifest.json",
+        "wlib.png",
+        "wlib-tray.png",
+    ):
         asset = tmp_path / relative
         asset.parent.mkdir(parents=True, exist_ok=True)
         asset.write_text("fixture")
@@ -1031,15 +1084,18 @@ def test_main_terminates_vite_when_webview_fails(monkeypatch):
     monkeypatch.setattr(main, "start_vite_dev_server", lambda: vite_process)
     monkeypatch.setattr(main.sys, "argv", ["main.py"])
 
-    class FakeApi:
+    class FakeApi(_StartApi):
         steam_sync = None
         _start_steam_sync = MagicMock()
+        install_close_control = MagicMock()
+        stop_close_control = MagicMock()
         cover_cache = MagicMock()
         controller_watcher = MagicMock()
         cover_cards = MagicMock()
         library_sync = MagicMock()
         launcher = MagicMock()
         prepare_app_update_on_start = MagicMock()
+        finish_data_folder_move_on_start = MagicMock()
         finish_app_update_on_exit = MagicMock()
 
         def sync_extension_files(self):
@@ -1080,15 +1136,18 @@ def test_main_flushes_playtime_before_the_final_sync(monkeypatch):
     fake_webview = MagicMock()
     fake_webview.create_window.return_value = MagicMock()
 
-    class FakeApi:
+    class FakeApi(_StartApi):
         steam_sync = None
         _start_steam_sync = MagicMock()
+        install_close_control = MagicMock()
+        stop_close_control = MagicMock()
         cover_cache = MagicMock()
         controller_watcher = MagicMock()
         cover_cards = MagicMock()
         library_sync = MagicMock()
         launcher = MagicMock()
         prepare_app_update_on_start = MagicMock()
+        finish_data_folder_move_on_start = MagicMock()
         finish_app_update_on_exit = MagicMock()
 
         def sync_extension_files(self):
@@ -1144,15 +1203,18 @@ def test_main_gives_the_extension_server_the_api_and_the_window(monkeypatch):
     fake_webview.create_window.return_value = window
     seen: dict[str, object] = {}
 
-    class FakeApi:
+    class FakeApi(_StartApi):
         steam_sync = None
         _start_steam_sync = MagicMock()
+        install_close_control = MagicMock()
+        stop_close_control = MagicMock()
         cover_cache = MagicMock()
         controller_watcher = MagicMock()
         cover_cards = MagicMock()
         library_sync = MagicMock()
         launcher = MagicMock()
         prepare_app_update_on_start = MagicMock()
+        finish_data_folder_move_on_start = MagicMock()
         finish_app_update_on_exit = MagicMock()
 
         def sync_extension_files(self):
@@ -1221,15 +1283,18 @@ def test_main_terminates_vite_when_window_creation_fails(monkeypatch):
     fake_webview = MagicMock()
     fake_webview.create_window.side_effect = RuntimeError("no display")
 
-    class FakeApi:
+    class FakeApi(_StartApi):
         steam_sync = None
         _start_steam_sync = MagicMock()
+        install_close_control = MagicMock()
+        stop_close_control = MagicMock()
         cover_cache = MagicMock()
         controller_watcher = MagicMock()
         cover_cards = MagicMock()
         library_sync = MagicMock()
         launcher = MagicMock()
         prepare_app_update_on_start = MagicMock()
+        finish_data_folder_move_on_start = MagicMock()
         finish_app_update_on_exit = MagicMock()
 
         def sync_extension_files(self):
@@ -1380,7 +1445,7 @@ def test_main_shows_an_error_when_the_data_dir_is_read_only(monkeypatch):
     shown = []
     monkeypatch.setattr(main, "configure_ssl_certificates", lambda: "")
     monkeypatch.setattr(main, "bind_extension_server", lambda: None)
-    monkeypatch.setattr(main, "focus_running_instance", lambda: False)
+    monkeypatch.setattr(main, "focus_running_instance", lambda **_k: False)
     monkeypatch.setattr(main, "data_dir_problem", lambda path: "cannot write")
     monkeypatch.setattr(main, "show_fatal_startup_error", shown.append)
     monkeypatch.setattr(main, "setup_app_log", lambda *_a, **_k: pytest.fail("logged"))
@@ -1473,7 +1538,7 @@ def test_main_reports_a_damaged_database_and_exits(monkeypatch):
     shown = []
     server = MagicMock()
 
-    def damaged_api():
+    def damaged_api(**_kwargs):
         raise DatabaseDamagedError("The library database is damaged.")
 
     monkeypatch.setattr(main, "configure_ssl_certificates", lambda: None)
@@ -1541,6 +1606,8 @@ class _FakeNative:
         self.state = state
         self.accept = accept
         self.size = (1200, 800)
+        # What Qt remembers of a maximized window; None: Qt lost it (Linux).
+        self.normal = None
         self.calls = []
 
     def saveGeometry(self):  # noqa: N802
@@ -1552,6 +1619,9 @@ class _FakeNative:
             self.state = "maximized"
         return self.accept
 
+    def isVisible(self):  # noqa: N802
+        return False
+
     def isMinimized(self):  # noqa: N802
         return self.state == "minimized"
 
@@ -1560,6 +1630,11 @@ class _FakeNative:
 
     def isFullScreen(self):  # noqa: N802
         return False
+
+    def normalGeometry(self):  # noqa: N802
+        from PyQt6.QtCore import QRect
+
+        return QRect(300, 150, *(self.normal or self.size))
 
     def windowState(self):  # noqa: N802
         return self.state
@@ -1575,6 +1650,9 @@ class _FakeNative:
 
     def resize(self, width, height):
         self.calls.append(("resize", width, height))
+
+    def hide(self):
+        self.calls.append("hide")
 
 
 class _FakeStateWindow:
@@ -1827,9 +1905,11 @@ def test_start_webview_installs_the_daemon_page_server(monkeypatch, tmp_path):
 
     made: list[dict[str, object]] = []
 
+    server = MagicMock()
+
     def fake_make_server(host, port, app, **kwargs):
         made.append({"host": host, "port": port, **kwargs})
-        return MagicMock()
+        return server
 
     monkeypatch.setattr(page_server, "make_server", fake_make_server)
     adapter = installed(host="127.0.0.1", port=4321)
@@ -1842,6 +1922,8 @@ def test_start_webview_installs_the_daemon_page_server(monkeypatch, tmp_path):
     assert page_server.PageServer.block_on_close is False
     assert page_server.PageServer.allow_reuse_address is (sys.platform != "win32")
     assert page_server.PageRequestHandler.timeout == page_server.REQUEST_TIMEOUT
+    # Nothing stops this server, so it must not wake wLib to look.
+    server.serve_forever.assert_called_once_with(poll_interval=3600.0)
 
 
 def test_missing_page_server_patch_point_logs_and_continues(capsys):
@@ -1999,17 +2081,21 @@ def test_main_shows_an_error_when_the_page_server_port_stays_busy(
     monkeypatch.setattr(main, "DEV_MODE", False)
     monkeypatch.setattr(main.sys, "argv", ["main.py"])
 
-    class FakeApi:
+    class FakeApi(_StartApi):
         steam_sync = None
         _start_steam_sync = MagicMock()
+        install_close_control = MagicMock()
+        stop_close_control = MagicMock()
         cover_cache = MagicMock()
         controller_watcher = MagicMock()
         cover_cards = MagicMock()
         launcher = MagicMock()
         prepare_app_update_on_start = MagicMock()
+        finish_data_folder_move_on_start = MagicMock()
         finish_app_update_on_exit = MagicMock()
 
-        def __init__(self):
+        def __init__(self, *, hidden_start: bool = False):
+            super().__init__(hidden_start=hidden_start)
             self.library_sync = library_sync
 
         def sync_extension_files(self):
@@ -2396,3 +2482,230 @@ def test_watch_gpu_guard_stable_needs_a_loaded_event(tmp_path):
         main.watch_gpu_guard_stable(types.SimpleNamespace(), str(tmp_path / "g"))
         is False
     )
+
+
+class _ClosableWindow:
+    """PyWebView's rule: a closing handler that returns False stops a close."""
+
+    def __init__(self):
+        self.events = MagicMock()
+        self.events.before_show = _FakeEvent()
+        self.events.closing = _FakeEvent()
+        self.native = None
+        self.closed = False
+
+    def close(self):
+        self.closed = self.closed or False not in self.events.closing.fire()
+
+    destroy = close
+
+
+@pytest.fixture
+def close_control(monkeypatch):
+    """An Api with a window, a tray and one running download."""
+    from core.api import Api
+    from core.running_work import WorkItem
+
+    monkeypatch.setattr(
+        "core.background.running_work", lambda _api: [WorkItem("download", 1)]
+    )
+    monkeypatch.setattr("core.tray.TrayIcon.available", lambda _tray: True)
+
+    def make(choice, gaming_mode=False):
+        api = Api()
+        assert api.save_settings({"close_behavior": choice})["success"]
+        window = _ClosableWindow()
+        hidden = []
+        monkeypatch.setattr(
+            "core.background.main_window.run_on_gui", lambda call, **_k: call()
+        )
+        monkeypatch.setattr(
+            "core.tray.main_window.run_on_gui", lambda call, **_k: call()
+        )
+        api.install_close_control(
+            window,
+            destroy=window.destroy,
+            hide=lambda: hidden.append(True),
+            icon_path="",
+            gaming_mode=lambda: gaming_mode,
+        )
+        made.append(api)
+        return api, window, hidden
+
+    made = []
+    yield make
+    for api in made:
+        # Ends the threads of the controller and the tray.
+        api._background.request_quit()
+        api.stop_close_control()
+
+
+def test_close_to_the_tray_hides_the_window(close_control):
+    api, window, hidden = close_control("tray")
+    window.close()
+    assert not window.closed and hidden == [True]
+    # A page that is frozen cannot report that it lost the focus.
+    assert api._window_focused is False
+
+
+@pytest.mark.parametrize(
+    "leave",
+    [
+        # The tray's Quit and the shutdown signals.
+        lambda api: api._background.close.request_quit(),
+        # The restart after an app update or a data folder change.
+        lambda api: api._app_update_close_window(),
+    ],
+)
+@pytest.mark.parametrize("hidden_first", [False, True])
+def test_these_exits_always_quit(close_control, leave, hidden_first):
+    api, window, hidden = close_control("tray")
+    if hidden_first:
+        window.close()
+        assert not window.closed
+    hidden.clear()
+    leave(api)
+    assert window.closed and hidden == []
+
+
+def test_the_end_of_the_session_always_quits(close_control):
+    api, window, hidden = close_control("tray")
+    api._background.close.session_ends()
+    window.close()
+    assert window.closed and hidden == []
+
+
+def test_closing_in_gaming_mode_always_quits(close_control):
+    _api, window, hidden = close_control("tray", gaming_mode=True)
+    window.close()
+    assert window.closed and hidden == []
+
+
+def test_the_choice_applies_from_the_next_close(close_control):
+    api, window, _hidden = close_control("tray")
+    assert api.save_settings({"close_behavior": "quit"})["success"]
+    window.close()
+    assert window.closed
+
+
+def test_the_answer_to_the_question(close_control, posted_events):
+    api, window, hidden = close_control("ask")
+    api.set_window(window)
+    assert api.close_request_shown() == {"success": False}
+    assert not api.answer_close_request("keep")["success"]
+    window.close()
+    assert not window.closed and hidden == []
+    assert api.close_request_shown() == {"success": True}
+    assert not api.answer_close_request("later")["success"]
+    assert api.answer_close_request("cancel", True) == {"success": True}
+    assert api.get_settings()["close_behavior"] == "ask"
+
+    window.close()
+    assert api.answer_close_request("keep", True) == {"success": True}
+    assert hidden == [True] and not window.closed
+    assert api.get_settings()["close_behavior"] == "finish"
+    requests = [event for event in posted_events if event[0] == "wlib-close-request"]
+    assert requests[0][1]["work"][0]["kind"] == "download"
+
+
+def test_quit_now_can_be_remembered(close_control):
+    api, window, _hidden = close_control("ask")
+    window.close()
+    assert api.answer_close_request("quit", True) == {"success": True}
+    assert window.closed
+    assert api.get_settings()["close_behavior"] == "quit"
+
+
+def test_only_the_close_control_ends_the_main_window():
+    """Any other caller could end up in the tray instead of quitting: use
+    `request_quit()` (core/app_close.py)."""
+    import ast
+    from pathlib import Path
+
+    root = Path(main.__file__).parent
+    found = []
+    for path in [root / "main.py", *sorted((root / "core").rglob("*.py"))]:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            named = isinstance(node, ast.Attribute) and node.attr == "destroy"
+            by_name = isinstance(node, ast.Constant) and node.value == "destroy"
+            if named or by_name:
+                found.append(path.relative_to(root).as_posix())
+    # main.py hands the window's destroy() to the close control, which calls it
+    # in request_quit() only.
+    assert found == ["main.py", "core/app_close.py"]
+
+
+def test_a_hidden_window_keeps_its_state(monkeypatch):
+    from core import steam_env, window_state
+
+    monkeypatch.setattr(steam_env, "gaming_mode", lambda: False)
+    watched = []
+    monkeypatch.setattr(
+        main, "_watch_resizes", lambda _widget, callback: watched.append(callback)
+    )
+    native = _FakeNative(geometry=b"max-bytes")
+    window = _FakeStateWindow(native)
+    hidden = main.track_window_state(window)
+    window.events.before_show.fire()
+    native.size = (1500, 900)
+    watched[0](False)
+    native.state = "maximized"
+    native.size = (1920, 1010)
+    watched[0](True)
+
+    hidden.hide()
+    assert native.calls[-1] == "hide"
+    saved = window_state.SavedWindowState(b"max-bytes", (1500, 900))
+    assert window_state.load() == saved
+
+    # A hidden widget reports a wrong size; a quit now keeps the saved state.
+    native.size = (640, 480)
+    native.geometry = b"wrong"
+    native.state = "normal"
+    watched[0](False)
+    window.events.closing.fire()
+    assert window_state.load() == saved
+
+    native.state = "maximized"
+    native.calls.clear()
+    hidden.prepare()
+    assert ("restoreGeometry", b"max-bytes") in native.calls
+    assert ("resize", 1500, 900) in native.calls
+
+    # Windows: Qt still knows the normal size, so nothing may touch it.
+    monkeypatch.setattr(main, "qt_platform_name", lambda: "windows")
+    monkeypatch.setattr(main, "_on_a_screen", lambda _widget: True)
+    native.normal = (1500, 900)
+    hidden.hide()
+    native.calls.clear()
+    hidden.prepare()
+    assert native.calls == []
+
+    # But a window without a screen moves to another one.
+    monkeypatch.setattr(main, "_on_a_screen", lambda _widget: False)
+    hidden.hide()
+    native.calls.clear()
+    hidden.prepare()
+    assert native.calls == [("restoreGeometry", b"wrong")]
+
+
+def test_redirected_output_takes_letters_outside_the_code_page(tmp_path):
+    # Windows writes redirected output in the system code page.
+    import subprocess
+
+    env = {
+        **os.environ,
+        "PYTHONUTF8": "0",
+        "PYTHONIOENCODING": "cp1252",
+        "WLIB_DATA_DIR": str(tmp_path / "data"),
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", "import main; print('folder \u591c')"],
+        cwd=os.path.dirname(os.path.abspath(main.__file__)),
+        env=env,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert b"folder \\u591c" in result.stdout

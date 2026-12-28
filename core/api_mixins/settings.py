@@ -10,6 +10,7 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, cast
 
@@ -28,7 +29,18 @@ from core.app_version import APP_VERSION
 from core.artwork import SHOW_MATURE_SETTING, SHOW_UNCLASSIFIED_SETTING, ContentFilter
 from core.catalog import CATALOG_OPTIONAL_SETTING
 from core.api_mixins.base import ApiBase
-from core import display_server, lewdcorner, render_mode, source_tags
+from core.app_close import CHOICES, CLOSE_BEHAVIOR_SETTING, normalize_choice
+from core.download_notifications import DOWNLOAD_NOTIFICATIONS_SETTING
+from core.keep_awake import KEEP_AWAKE_SETTING
+from core import (
+    display_server,
+    lewdcorner,
+    play_history,
+    render_mode,
+    runner_scripts,
+    source_tags,
+)
+from core.play_history import STATS_SETTING
 from core.source_choices import (
     ALL_POLICY_SETTINGS,
     LOCAL_ONLY_SETTING,
@@ -169,8 +181,14 @@ class SettingsMixin(ApiBase):
         return {**self.get_catalog_status(), "started": started}
 
     def get_settings(self) -> dict[str, object]:
+        from core import save_backup_folder
         from core.database import (
+            AUTO_BACKUP_SAVES_SETTING,
+            AUTO_SAVE_BACKUP_KEEP_SETTING,
             DEFAULT_LIBRARY_FOLDER_PATTERN,
+            auto_backup_saves_enabled,
+            count_removed_games,
+            get_auto_save_backup_keep,
             get_collections,
             get_custom_play_statuses,
             get_library_filter_presets,
@@ -180,6 +198,7 @@ class SettingsMixin(ApiBase):
             get_save_backup_keep,
             get_setting,
             get_tag_colors,
+            get_update_old_version,
             settings_snapshot,
         )
         from core.downloads import roots as download_roots
@@ -198,6 +217,7 @@ class SettingsMixin(ApiBase):
             )
 
             previous_versions_keep = get_previous_versions_keep()
+            backup_folder = save_backup_folder.configured_folder()
             return {
                 "proton_path": str(get_setting_fn("proton_path") or ""),
                 "wine_prefix_path": str(get_setting_fn("wine_prefix_path") or ""),
@@ -210,14 +230,29 @@ class SettingsMixin(ApiBase):
                 "backup_saves_on_version_switch": (
                     get_setting_fn("backup_saves_on_version_switch") != "false"
                 ),
+                AUTO_BACKUP_SAVES_SETTING: auto_backup_saves_enabled(),
+                AUTO_SAVE_BACKUP_KEEP_SETTING: get_auto_save_backup_keep() or "all",
+                # Device-local; changed only by a move (core/save_backup_move.py).
+                "save_backup_folder": backup_folder,
+                "save_backup_folder_available": save_backup_folder.is_available(
+                    save_backup_folder.root_for_folder(backup_folder)
+                ),
                 "previous_versions_keep": (
                     "all" if previous_versions_keep is None else previous_versions_keep
                 ),
+                "update_old_version": get_update_old_version(),
                 "urm_rpa_path": str(get_setting_fn("urm_rpa_path") or ""),
                 "enable_logging": get_setting_fn("enable_logging") == "true",
                 "sandbox_new_games": get_setting_fn("sandbox_new_games") == "true",
+                "block_network_new_games": (
+                    get_setting_fn("block_network_new_games") == "true"
+                ),
                 "gamemode_enabled": get_setting_fn("gamemode_enabled") == "true",
                 "mangohud_enabled": get_setting_fn("mangohud_enabled") == "true",
+                # Blank until the user chose something, then ids or "none".
+                runner_scripts.SETTING: runner_scripts.normalize_scripts(
+                    get_setting_fn(runner_scripts.SETTING)
+                ),
                 **self._gamescope_settings_payload(get_setting_fn),
                 display_server.GAME_DISPLAY_SERVER_SETTING: display_server.normalize_setting_value(
                     get_setting_fn(display_server.GAME_DISPLAY_SERVER_SETTING)
@@ -242,6 +277,17 @@ class SettingsMixin(ApiBase):
                 "launch_commands_review": get_setting_fn("launch_commands_review")
                 == "1",
                 "update_notifications": get_setting_fn("update_notifications") != "off",
+                # Device-local: what closing the window does, and whether this
+                # desktop has a tray (core/app_close.py, core/tray.py).
+                CLOSE_BEHAVIOR_SETTING: normalize_choice(
+                    get_setting_fn(CLOSE_BEHAVIOR_SETTING)
+                ),
+                "tray_available": self._background.tray_available(),
+                # Device-local (core/keep_awake.py).
+                KEEP_AWAKE_SETTING: get_setting_fn(KEEP_AWAKE_SETTING) == "true",
+                DOWNLOAD_NOTIFICATIONS_SETTING: (
+                    get_setting_fn(DOWNLOAD_NOTIFICATIONS_SETTING) != "off"
+                ),
                 "rpgmaker_linux_runner_path": rpgmaker_linux_runner_path,
                 "rpgmaker_linux_runner_status": self.launcher.get_rpgmaker_linux_runner_status(
                     rpgmaker_linux_runner_path
@@ -305,6 +351,11 @@ class SettingsMixin(ApiBase):
                 "source_tags_enabled": source_tags.setting_enabled(
                     get_setting_fn(source_tags.SETTING)
                 ),
+                STATS_SETTING: play_history.enabled_value(
+                    get_setting_fn(STATS_SETTING)
+                ),
+                # For the question that turns Stats off.
+                "removed_games_count": count_removed_games(),
                 # Device-local (core/artwork.py): store artwork classes shown
                 # on this device. Never exported or synced.
                 SHOW_MATURE_SETTING: ContentFilter.from_settings(
@@ -483,14 +534,21 @@ class SettingsMixin(ApiBase):
 
     def set_tag_color(self, tag: object, swatch: object = None) -> dict[str, object]:
         from core.database import TAG_COLOR_SWATCHES, get_tag_colors, update_setting
+        from core.tag_keys import color_key
 
         if not isinstance(tag, str) or not tag.strip():
             return {"success": False, "error": "Tag must be a nonempty name"}
         if swatch is not None and swatch != "" and swatch not in TAG_COLOR_SWATCHES:
             return {"success": False, "error": "Unknown tag color"}
         with _tag_color_lock:
-            colors = get_tag_colors()
             name = tag.strip().lower()
+            key = color_key(name)
+            # One color for all spellings: the others go with a set or a clear.
+            colors = {
+                stored: color
+                for stored, color in get_tag_colors().items()
+                if stored == name or color_key(stored) != key
+            }
             if swatch is None or swatch == "":
                 _ = colors.pop(name, None)
             else:
@@ -504,10 +562,16 @@ class SettingsMixin(ApiBase):
         from core.database import (
             CANONICAL_PLAY_STATUSES,
             DEFAULT_LIBRARY_FOLDER_PATTERN,
+            PLAY_STATUS_LABELS,
             PREVIOUS_VERSIONS_KEEP_MAX,
             PREVIOUS_VERSIONS_KEEP_SETTING,
+            UPDATE_OLD_VERSION_CHOICES,
+            UPDATE_OLD_VERSION_SETTING,
+            AUTO_BACKUP_SAVES_SETTING,
+            AUTO_SAVE_BACKUP_KEEP_SETTING,
             SAVE_BACKUP_KEEP_MAX,
             get_collections,
+            get_custom_play_statuses,
             get_setting,
             normalize_play_status,
             registered_collection,
@@ -656,6 +720,40 @@ class SettingsMixin(ApiBase):
                     "error": "Device override sources must be a list of sites",
                 }
             sources_off_override = normalize_sources_off(override_items)
+        default_scripts: str | None = None
+        if runner_scripts.SETTING in settings_map:
+            raw_scripts = settings_map[runner_scripts.SETTING]
+            default_scripts = runner_scripts.normalize_scripts(raw_scripts)
+            if not isinstance(raw_scripts, str) or (
+                raw_scripts.strip() and not default_scripts
+            ):
+                return {
+                    "success": False,
+                    "field": runner_scripts.SETTING,
+                    "error": "Unknown RPG Maker script",
+                }
+        close_choice: str | None = None
+        if CLOSE_BEHAVIOR_SETTING in settings_map:
+            raw_choice = settings_map[CLOSE_BEHAVIOR_SETTING]
+            if raw_choice not in CHOICES:
+                return {
+                    "success": False,
+                    "field": CLOSE_BEHAVIOR_SETTING,
+                    "error": "Choose what closing the window does",
+                }
+            close_choice = str(raw_choice)
+        for switch_key, label in (
+            (KEEP_AWAKE_SETTING, "Keep the computer awake while downloading"),
+            (DOWNLOAD_NOTIFICATIONS_SETTING, "Download notifications"),
+        ):
+            if switch_key in settings_map and not isinstance(
+                settings_map[switch_key], bool
+            ):
+                return {
+                    "success": False,
+                    "field": switch_key,
+                    "error": f"{label} must be true or false",
+                }
         local_only_value: bool | None = None
         if LOCAL_ONLY_SETTING in settings_map:
             raw_local_only = settings_map[LOCAL_ONLY_SETTING]
@@ -666,6 +764,14 @@ class SettingsMixin(ApiBase):
                     "error": "Local only must be true or false",
                 }
             local_only_value = raw_local_only
+        if STATS_SETTING in settings_map and not isinstance(
+            settings_map[STATS_SETTING], bool
+        ):
+            return {
+                "success": False,
+                "field": STATS_SETTING,
+                "error": "Stats must be true or false",
+            }
         lc_plus_mode: str | None = None
         if lewdcorner.LC_PLUS_MODE in settings_map:
             raw_mode = settings_map[lewdcorner.LC_PLUS_MODE]
@@ -783,6 +889,15 @@ class SettingsMixin(ApiBase):
                 }
             folder_pair = folders, canonical
         custom_statuses: list[str] = []
+        # The list the page changed; without it the sent list replaces all.
+        known_statuses: list[str] | None = None
+        raw_known = settings_map.get("custom_play_statuses_known")
+        if isinstance(raw_known, list):
+            known_statuses = [
+                status.strip()
+                for status in cast(list[object], raw_known)
+                if isinstance(status, str)
+            ]
         if "custom_play_statuses" in settings_map:
             raw_statuses = settings_map["custom_play_statuses"]
             if not isinstance(raw_statuses, list):
@@ -790,7 +905,11 @@ class SettingsMixin(ApiBase):
                     "success": False,
                     "error": "Play statuses must be a list of names",
                 }
-            seen = {status.casefold() for status in CANONICAL_PLAY_STATUSES}
+            built_in = {status.casefold() for status in CANONICAL_PLAY_STATUSES}
+            # A custom "Finished" from before a built-in status got this name stays.
+            stored = {status.casefold() for status in get_custom_play_statuses()}
+            seen = {label.casefold() for label in PLAY_STATUS_LABELS.values()}
+            seen -= stored - built_in
             for status in cast(list[object], raw_statuses):
                 if not isinstance(status, str) or not 1 <= len(status.strip()) <= 40:
                     return {
@@ -803,8 +922,9 @@ class SettingsMixin(ApiBase):
                         "success": False,
                         "error": f"Play status '{name}' already exists",
                     }
-                # Legacy aliases (e.g. "Replaying") would be rewritten to a built-in status on save.
-                if normalize_play_status(name) != name:
+                # No menu shows a built-in stored name like "Completed", and legacy aliases
+                # (e.g. "Replaying") would be rewritten to a built-in status on save.
+                if name.casefold() in built_in or normalize_play_status(name) != name:
                     return {
                         "success": False,
                         "error": f"Play status '{name}' is reserved",
@@ -812,29 +932,20 @@ class SettingsMixin(ApiBase):
                 seen.add(name.casefold())
                 custom_statuses.append(name)
 
-        save_backup_keep: str | None = None
-        if "save_backup_keep" in settings_map:
-            raw_keep = settings_map["save_backup_keep"]
-            if isinstance(raw_keep, bool):
-                raw_keep = None
-            if isinstance(raw_keep, (int, str)):
-                candidate = str(raw_keep).strip()
-                if candidate == "all":
-                    save_backup_keep = candidate
-                elif candidate.isascii() and candidate.isdigit():
-                    try:
-                        parsed_keep = int(candidate)
-                    except (ValueError, OverflowError):
-                        # A bridge payload can contain more digits than Python
-                        # will convert; treat it like any other invalid value.
-                        parsed_keep = 0
-                    if 1 <= parsed_keep <= SAVE_BACKUP_KEEP_MAX:
-                        save_backup_keep = candidate
-            if save_backup_keep is None:
+        backup_limits: dict[str, str] = {}
+        for limit_key, limit_label in (
+            ("save_backup_keep", "Save backups to keep"),
+            (AUTO_SAVE_BACKUP_KEEP_SETTING, "Automatic backups to keep"),
+        ):
+            if limit_key not in settings_map:
+                continue
+            limit = self._backup_limit_text(settings_map[limit_key])
+            if limit is None:
                 return {
                     "success": False,
-                    "error": f"Save backups to keep must be 'all' or 1–{SAVE_BACKUP_KEEP_MAX}",
+                    "error": f"{limit_label} must be 'all' or 1–{SAVE_BACKUP_KEEP_MAX}",
                 }
+            backup_limits[limit_key] = limit
 
         previous_versions_keep: str | None = None
         if PREVIOUS_VERSIONS_KEEP_SETTING in settings_map:
@@ -856,6 +967,19 @@ class SettingsMixin(ApiBase):
                 return {
                     "success": False,
                     "error": f"Previous versions to keep must be 'all' or 1–{PREVIOUS_VERSIONS_KEEP_MAX}",
+                }
+
+        update_old_version: str | None = None
+        if UPDATE_OLD_VERSION_SETTING in settings_map:
+            raw_old_ver = settings_map[UPDATE_OLD_VERSION_SETTING]
+            if isinstance(raw_old_ver, str):
+                candidate = raw_old_ver.strip().lower()
+                if candidate in UPDATE_OLD_VERSION_CHOICES:
+                    update_old_version = candidate
+            if update_old_version is None:
+                return {
+                    "success": False,
+                    "error": "Old version after an update must be 'remove', 'try', or 'keep'",
                 }
 
         for key in (
@@ -971,6 +1095,8 @@ class SettingsMixin(ApiBase):
                 "html_builtin_player",
                 "web_player_devtools",
                 "backup_saves_on_version_switch",
+                AUTO_BACKUP_SAVES_SETTING,
+                STATS_SETTING,
             ):
                 if tool_key in settings_map:
                     update_setting_fn(
@@ -980,6 +1106,13 @@ class SettingsMixin(ApiBase):
                 update_setting_fn(
                     "sandbox_new_games",
                     "true" if settings_map["sandbox_new_games"] is True else "false",
+                )
+            if "block_network_new_games" in settings_map:
+                update_setting_fn(
+                    "block_network_new_games",
+                    "true"
+                    if settings_map["block_network_new_games"] is True
+                    else "false",
                 )
             if "sandboxie_custom_path" in settings_map:
                 update_setting_fn(
@@ -1095,12 +1228,14 @@ class SettingsMixin(ApiBase):
                 now_on = settings_map[source_tags.SETTING] is not False
                 update_setting_fn(source_tags.SETTING, "true" if now_on else "false")
                 source_tags_changed = now_on != was_on
-            if save_backup_keep is not None:
-                update_setting_fn("save_backup_keep", save_backup_keep)
+            for limit_key, limit in backup_limits.items():
+                update_setting_fn(limit_key, limit)
             if previous_versions_keep is not None:
                 update_setting_fn(
                     PREVIOUS_VERSIONS_KEEP_SETTING, previous_versions_keep
                 )
+            if update_old_version is not None:
+                update_setting_fn(UPDATE_OLD_VERSION_SETTING, update_old_version)
             policy_before = current_policy()
             if sources_off is not None:
                 pending[SOURCES_OFF_SETTING] = json.dumps(sources_off)
@@ -1140,11 +1275,28 @@ class SettingsMixin(ApiBase):
                 pending[display_key] = display_value
             if new_game_collection is not None:
                 pending[NEW_GAME_COLLECTION_SETTING] = new_game_collection
+            if default_scripts is not None:
+                # "none" is a choice; a blank value never replaces another
+                # device's default in a backup or sync file.
+                pending[runner_scripts.SETTING] = (
+                    default_scripts or runner_scripts.NO_SCRIPTS
+                )
+            if close_choice is not None:
+                pending[CLOSE_BEHAVIOR_SETTING] = close_choice
+            if KEEP_AWAKE_SETTING in settings_map:
+                pending[KEEP_AWAKE_SETTING] = (
+                    "true" if settings_map[KEEP_AWAKE_SETTING] is True else "false"
+                )
+            if DOWNLOAD_NOTIFICATIONS_SETTING in settings_map:
+                pending[DOWNLOAD_NOTIFICATIONS_SETTING] = (
+                    "on" if settings_map[DOWNLOAD_NOTIFICATIONS_SETTING] else "off"
+                )
             update_settings(
                 pending,
                 custom_play_statuses=custom_statuses
                 if "custom_play_statuses" in settings_map
                 else None,
+                known_play_statuses=known_statuses,
             )
             policy_after = current_policy()
             sites_changed = (
@@ -1205,11 +1357,35 @@ class SettingsMixin(ApiBase):
                 torrent_supervisor.apply_limits()
             if queue_values:
                 self._download_queue.apply_settings()
+            if close_choice is not None:
+                self._background.set_close_choice(close_choice)
+            if KEEP_AWAKE_SETTING in pending:
+                self._background.keep_awake.setting_changed()
         except (OSError, sqlite3.Error, TypeError, ValueError, OverflowError) as exc:
             # The page shows plain words for common causes, so keep the raw one here.
             print(f"[wLib] Could not save settings: {type(exc).__name__}: {exc}")
             return {"success": False, "error": str(exc) or "Could not save settings"}
         return {"success": True}
+
+    @staticmethod
+    def _backup_limit_text(value: object) -> str | None:
+        """'all' or '1' to '99' as stored, or None for an invalid value."""
+        from core.database import SAVE_BACKUP_KEEP_MAX
+
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            return None
+        text = str(value).strip()
+        if text == "all":
+            return text
+        if not text.isascii() or not text.isdigit():
+            return None
+        try:
+            number = int(text)
+        except (ValueError, OverflowError):
+            # A bridge payload can contain more digits than Python will
+            # convert; treat it like any other invalid value.
+            return None
+        return text if 1 <= number <= SAVE_BACKUP_KEEP_MAX else None
 
     @staticmethod
     def _gamescope_settings_payload(
@@ -1326,14 +1502,43 @@ class SettingsMixin(ApiBase):
                 print(f"[wLib] Could not open developer tools: {e}")
 
     def check_app_updates(self) -> dict[str, object]:
-        """Latest wLib release, fetched once per session (GitHub allows 60 anonymous calls/hour)."""
+        """Latest wLib release. Fetched when wLib knows none yet; the schedule
+        looks again every day (GitHub allows 60 anonymous calls an hour)."""
         with self._app_release_lock:
             if self._app_release is None:
-                result = self._fetch_app_release()
-                if not result.get("success"):
-                    return result
-                self._app_release: dict[str, object] | None = result
+                return self._look_for_app_release()
             return dict(self._app_release)
+
+    def get_known_app_release(self) -> dict[str, object]:
+        """The release that the last look found, without a request."""
+        release = self._app_release
+        if release is None:
+            return {"success": True, "version": ""}
+        return dict(release)
+
+    def _refresh_app_release(self) -> None:
+        """The daily look. A failed one keeps the last good answer."""
+        with self._app_release_lock:
+            _ = self._look_for_app_release()
+
+    def _look_for_app_release(self) -> dict[str, object]:
+        """Ask for the newest release now. The caller holds the lock."""
+        try:
+            result = self._fetch_app_release()
+        except Exception as exc:
+            result: dict[str, object] = {"success": False, "error": str(exc)}
+        if not result.get("success"):
+            self._app_release_failed_at: float | None = time.time()
+            return result
+        known = self._app_release
+        self._app_release: dict[str, object] | None = result
+        self._app_release_at: float | None = time.time()
+        if known is None or known.get("version") != result.get("version"):
+            self._post_ui_event(
+                "wlib-app-release", {"version": str(result.get("version") or "")}
+            )
+            self._background.release_changed()
+        return dict(result)
 
     def _fetch_app_release(self) -> dict[str, object]:
         """Newest stable wLib release plus the notes of every newer release.

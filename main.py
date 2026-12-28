@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from __future__ import annotations
 
-import errno
 import hashlib
 import importlib
+import io
 import json
 import os
 import ssl
@@ -15,10 +15,17 @@ import tempfile
 import threading
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 from enum import Enum
 from typing import IO, TYPE_CHECKING, Protocol, cast, final, override
 from collections.abc import Buffer, Callable, MutableMapping
 from urllib.parse import quote
+
+# Windows writes redirected output in the system code page. A path with other
+# letters must not stop the start: write such letters as escapes.
+for _stream in (sys.stdout, sys.stderr):
+    if isinstance(_stream, io.TextIOWrapper):
+        _stream.reconfigure(errors="backslashreplace")
 
 # --smoke-test must never touch the user's real library. core.database resolves
 # the data directory at import time, so pick an isolated temporary one before
@@ -28,14 +35,16 @@ if "--smoke-test" in sys.argv and not (os.environ.get("WLIB_DATA_DIR") or "").st
     _smoke_data_dir = tempfile.mkdtemp(prefix="wlib-smoke-")
     os.environ["WLIB_DATA_DIR"] = _smoke_data_dir
 
+# The Windows uninstaller runs this before it removes the files.
+if __name__ == "__main__" and "--remove-login-entry" in sys.argv:
+    from core.login_entry import remove_own_entry
+
+    raise SystemExit(remove_own_entry())
+
 # Runner dispatch precedes importing the API, WebView, Qt, and server setup.
 if __name__ == "__main__" and "--launch" in sys.argv:
-    from core.steam_runner import run
-    from core.app_log import setup_app_log
-    from core.host_platform import get_data_dir
+    from core.data_folder_start import prepare_runner
 
-    # The running app owns rotation of the shared log.
-    _ = setup_app_log(get_data_dir(), rotate=False)
     try:
         launch_id = int(sys.argv[sys.argv.index("--launch") + 1])
         if launch_id <= 0 or sys.platform != "linux":
@@ -43,6 +52,18 @@ if __name__ == "__main__" and "--launch" in sys.argv:
     except (ValueError, IndexError):
         print("Usage: wlib --launch <game id>", file=sys.stderr)
         raise SystemExit(2) from None
+    # Before the log and the database: neither may be made in a missing folder.
+    _runner_problem = prepare_runner()
+    from core.steam_runner import run, show_error_in_app
+
+    if _runner_problem:
+        show_error_in_app(launch_id, _runner_problem)
+        raise SystemExit(1)
+    from core.app_log import setup_app_log
+    from core.host_platform import get_data_dir
+
+    # The running app owns rotation of the shared log.
+    _ = setup_app_log(get_data_dir(), rotate=False)
     raise SystemExit(run(launch_id))
 
 # The built-in web game player is its own process: it never loads the API,
@@ -77,7 +98,7 @@ if __name__ == "__main__" and "--torrent-helper" in sys.argv:
     raise SystemExit(torrent_helper.run())
 
 # The Windows portable update helper (`--apply-update`) runs from the staged
-# new version, with no window. It swaps the install folder after the old wLib
+# new version, with no window. It replaces wLib's own files after the old wLib
 # exits. The options are a contract between versions (core/app_update.py).
 if __name__ == "__main__" and "--apply-update" in sys.argv:
     from core import app_update
@@ -102,14 +123,30 @@ if __name__ == "__main__" and "--apply-update" in sys.argv:
         )
     )
 
+# The data folder must be known before core.database reads it, at import. A
+# waiting move or a missing folder gets its own window here, and then wLib
+# starts again.
+if __name__ == "__main__" and "--smoke-test" not in sys.argv:
+    from core.data_folder import needs_start_step
+
+    if needs_start_step():
+        from core import data_folder_start
+
+        data_folder_start.run(sys.argv)
+
 from core.api import APP_VERSION, Api  # noqa: E402
 from core.app_log import setup_app_log  # noqa: E402
 from core.diagnostics import record_renderer_stage  # noqa: E402
 from core import exit_watchdog  # noqa: E402
+from core.instance_lock import acquire_instance_lock, wait_for_previous_instance  # noqa: E402
+from core.login_entry import HIDDEN_ARG  # noqa: E402
 from core.page_server import install_page_server_adapter  # noqa: E402
 from core import render_mode  # noqa: E402
 from core.webview_threads import guard_bridge_replies, install_daemon_bridge_threads  # noqa: E402
-from core.webview_permissions import install_qt_feature_permission_handler  # noqa: E402
+from core.webview_permissions import (  # noqa: E402
+    install_qt_feature_permission_handler,
+    stop_automatic_media_access,
+)
 from core.renderer_network_guard import install_renderer_network_guard  # noqa: E402
 from core import extension_server as extension_server_module  # noqa: E402
 from core.extension_server import (  # noqa: E402
@@ -118,13 +155,13 @@ from core.extension_server import (  # noqa: E402
     VITE_DEV_SERVER,
     ExtensionServer,
     bind_extension_server,
-    window_minimized,
 )
 from core.host_platform import (  # noqa: E402
     get_cache_root,
     get_data_dir,
     get_legacy_browser_dirs,
     is_linux,
+    is_packaged_ca_bundle,
     is_windows,
     mark_wlib_owned,
 )
@@ -144,10 +181,13 @@ RENDERER_DIAGNOSTICS_MAX_BYTES = 512 * 1024
 # collapses to its icon rail, and below 1080 the Library filters open as a drawer.
 MIN_WINDOW_SIZE = (800, 600)
 COVER_SERVICES_START_LIMIT_SECONDS = 5.0
+HIDDEN_LOAD_LIMIT_SECONDS = 600.0
+# Windows ends a program about five seconds after it said that the session ends.
+SESSION_END_SYNC_SECONDS = 3.0
 renderer_log_lock = threading.Lock()
 
 if TYPE_CHECKING:
-    from PyQt6.QtCore import Qt
+    from PyQt6.QtCore import QRect, Qt
     from webview import Window
 
 
@@ -162,6 +202,7 @@ class WebviewModule(Protocol):
         height: int,
         min_size: tuple[int, int],
         background_color: str,
+        hidden: bool = False,
     ) -> Window: ...
 
     def start(
@@ -199,19 +240,49 @@ class _LoadedServicesApi(Protocol):
 
     def wait_for_first_library_load(self, timeout: float) -> bool: ...
 
+    def start_schedule(self, *, hidden: bool = False) -> None: ...
+
+    def follow_login_entry(self) -> None: ...
+
+
+class _Launcher(Protocol):
+    def shutdown(self) -> None: ...
+
+
+class _LibrarySync(Protocol):
+    def finish(self, timeout: float = 10) -> None: ...
+
+
+class _SessionEndApi(Protocol):
+    @property
+    def launcher(self) -> _Launcher: ...
+
+    @property
+    def library_sync(self) -> _LibrarySync: ...
+
 
 def run_loaded_services(
     loaded: WaitEvent,
     api: _LoadedServicesApi,
     *,
+    hidden: bool = False,
     loaded_timeout: float = 60.0,
     cover_start_limit: float = COVER_SERVICES_START_LIMIT_SECONDS,
 ) -> None:
+    """Start what waits for the page. `loaded` stays set, so this runs once per
+    start of wLib, not for a page that loads again after it was unloaded."""
+    if hidden:
+        # Nobody waits for the page, and a login can take minutes.
+        api.start_schedule(hidden=True)
+        loaded_timeout = max(loaded_timeout, HIDDEN_LOAD_LIMIT_SECONDS)
     if loaded.wait(loaded_timeout):
         api.controller_watcher.start()
         _ = api.wait_for_first_library_load(cover_start_limit)
         api.cover_cache.start()
         api.cover_cards.start()
+    # Also without a page: neither needs one.
+    api.start_schedule()
+    api.follow_login_entry()
 
 
 class RendererEvents(Protocol):
@@ -430,6 +501,13 @@ def configure_ssl_certificates() -> str | None:
     ):
         if value and not os.path.isfile(value):
             print(f"[wLib] Ignoring missing {env_name}: {value}")
+            _ = os.environ.pop(env_name, None)
+        # After an in-app update, older versions pass on the path inside their
+        # own AppImage mount. It still exists now but is gone once they exit.
+        elif is_packaged_ca_bundle(value) and os.path.realpath(
+            value
+        ) != os.path.realpath(bundled_certifi_path):
+            print(f"[wLib] Ignoring {env_name} from another wLib: {value}")
             _ = os.environ.pop(env_name, None)
     existing_cert_file = (os.environ.get("SSL_CERT_FILE") or "").strip()
     existing_requests_bundle = (os.environ.get("REQUESTS_CA_BUNDLE") or "").strip()
@@ -1237,6 +1315,8 @@ def start_webview(
     # pywebview's own handler raises on PyQt6, so clipboard writes hang.
     if not install_qt_feature_permission_handler():
         print("[wLib] Could not replace the WebView permission handler.")
+    if not stop_automatic_media_access():
+        print("[wLib] Could not turn off automatic camera and microphone access.")
     # Local only and turned-off sites also apply to the window's own requests.
     if not install_renderer_network_guard():
         print("[wLib] Could not install the WebView network guard.")
@@ -1305,30 +1385,20 @@ class _EventHook(Protocol):
     def __iadd__(self, handler: Callable[[], None]) -> _EventHook: ...
 
 
-def track_minimized(window: object) -> None:
-    """Keep window_minimized current, so "Open in wLib" restores only a
-    minimized window (restoring a maximized one would shrink it)."""
-    events = cast(object, getattr(window, "events", None))
-    for name, handler in (
-        ("minimized", window_minimized.set),
-        ("restored", window_minimized.clear),
-        ("maximized", window_minimized.clear),
-    ):
-        hook = cast(_EventHook | None, getattr(events, name, None))
-        if hook is not None:
-            hook += handler
-
-
 class _GeometryWidget(Protocol):
     def saveGeometry(self) -> Buffer: ...  # noqa: N802
 
     def restoreGeometry(self, geometry: bytes) -> bool: ...  # noqa: N802
+
+    def isVisible(self) -> bool: ...  # noqa: N802
 
     def isMinimized(self) -> bool: ...  # noqa: N802
 
     def isMaximized(self) -> bool: ...  # noqa: N802
 
     def isFullScreen(self) -> bool: ...  # noqa: N802
+
+    def normalGeometry(self) -> QRect: ...  # noqa: N802
 
     def windowState(self) -> Qt.WindowState: ...  # noqa: N802
 
@@ -1339,6 +1409,8 @@ class _GeometryWidget(Protocol):
     def height(self) -> int: ...
 
     def resize(self, width: int, height: int) -> None: ...
+
+    def hide(self) -> None: ...
 
 
 # Keeps the main window's resize filter alive; Qt holds no Python reference.
@@ -1369,20 +1441,55 @@ def _watch_resizes(widget: object, callback: Callable[[bool], None]) -> None:
     _window_resize_filter = resize_filter
 
 
+def qt_platform_name() -> str:
+    from PyQt6.QtGui import QGuiApplication
+
+    return QGuiApplication.platformName()
+
+
+def _has_normal_size(widget: _GeometryWidget, size: tuple[int, int]) -> bool:
+    """Whether an expanded widget shows again with this normal size. On Linux
+    Qt still reports it while hidden, but forgets it at the show."""
+    if qt_platform_name() != "windows":
+        return False
+    normal = widget.normalGeometry()
+    return (normal.width(), normal.height()) == size
+
+
+def _on_a_screen(widget: _GeometryWidget) -> bool:
+    from PyQt6.QtGui import QGuiApplication
+
+    normal = widget.normalGeometry()
+    return any(
+        screen.geometry().intersects(normal) for screen in QGuiApplication.screens()
+    )
+
+
 def _set_normal_size(widget: _GeometryWidget, size: tuple[int, int]) -> None:
     """Make ``size`` the normal size of a hidden maximized or fullscreen
     widget, so "restore down" goes back to it."""
     from PyQt6.QtCore import Qt
 
+    if _has_normal_size(widget, size):
+        # The position would be lost.
+        return
     state = widget.windowState()
     widget.setWindowState(Qt.WindowState.WindowNoState)
     widget.resize(*size)
     widget.setWindowState(state)
 
 
-def track_window_state(window: object) -> None:
+@dataclass(frozen=True)
+class HiddenWindow:
+    """Hide the main window and get it ready to show again. GUI thread only."""
+
+    hide: Callable[[], None]
+    prepare: Callable[[], None]
+
+
+def track_window_state(window: object, *, start_hidden: bool = False) -> HiddenWindow:
     """Restore the main window's last size and maximized state before it
-    first shows, and save them when it closes.
+    first shows, and save them when it closes or hides.
 
     pywebview runs before_show and closing handlers on the GUI thread. Gaming
     Mode (gamescope) sizes the window itself, so it neither restores nor saves.
@@ -1390,12 +1497,25 @@ def track_window_state(window: object) -> None:
     With the Qt Wayland plugin, a maximize that the compositor starts makes Qt
     keep the maximized size as the normal size. So wLib records the last
     normal size itself and saves it next to Qt's geometry.
+
+    With `start_hidden` the window is not shown at the start. Until its first
+    show nothing is saved, and that show restores the saved state again: the
+    screens can be other ones by then.
     """
     from core import steam_env, window_state
 
+    def hide_only() -> None:
+        widget = cast(_GeometryWidget | None, getattr(window, "native", None))
+        if widget is not None:
+            widget.hide()
+
     if steam_env.gaming_mode():
-        return
+        return HiddenWindow(hide_only, lambda: None)
     events = cast(object, getattr(window, "events", None))
+    # While hidden, a widget can report a wrong size: neither remember nor
+    # save one. This is Qt's geometry from before.
+    hidden: tuple[bytes, tuple[int, int] | None] | None = None
+    never_shown = start_hidden
     # The last two sizes the window had while not maximized, fullscreen or
     # minimized, newest last.
     normal_sizes: list[tuple[int, int]] = []
@@ -1408,30 +1528,48 @@ def track_window_state(window: object) -> None:
 
     def remember_normal_size(state_changed: bool = False) -> None:
         widget = native()
-        if widget is None or widget.isMinimized():
+        if widget is None or widget.isMinimized() or hidden is not None or never_shown:
             return
         size = (widget.width(), widget.height())
         if not expanded(widget):
             if not normal_sizes or normal_sizes[-1] != size:
                 normal_sizes[:] = [*normal_sizes[-1:], size]
-        elif state_changed and len(normal_sizes) == 2 and normal_sizes[-1] == size:
+        elif (
+            state_changed
+            and len(normal_sizes) == 2
+            and normal_sizes[-1] == size
+            and qt_platform_name() == "wayland"
+        ):
             # Qt Wayland resizes to the maximized size before it reports the
             # maximized state, so that newest size was never a normal one.
+            # Elsewhere the state can come first, with the normal size.
             _ = normal_sizes.pop()
+
+    def normal_size(widget: _GeometryWidget) -> tuple[int, int] | None:
+        """The size that "restore down" gives a maximized or fullscreen window."""
+        if not normal_sizes or not expanded(widget):
+            return None
+        if normal_sizes[-1] == (widget.width(), widget.height()):
+            # The resize came before the state on another platform too.
+            return normal_sizes[0]
+        return normal_sizes[-1]
+
+    def restore_saved(widget: _GeometryWidget) -> None:
+        saved = window_state.load()
+        if saved is not None:
+            if not widget.restoreGeometry(saved.geometry):
+                print("[wLib] Ignoring saved window state that Qt did not accept")
+            elif saved.normal_size is not None and expanded(widget):
+                _set_normal_size(widget, saved.normal_size)
+                normal_sizes[:] = [saved.normal_size]
+        remember_normal_size()
 
     def restore() -> None:
         try:
             widget = native()
             if widget is None:
                 return
-            saved = window_state.load()
-            if saved is not None:
-                if not widget.restoreGeometry(saved.geometry):
-                    print("[wLib] Ignoring saved window state that Qt did not accept")
-                elif saved.normal_size is not None and expanded(widget):
-                    _set_normal_size(widget, saved.normal_size)
-                    normal_sizes[:] = [saved.normal_size]
-            remember_normal_size()
+            restore_saved(widget)
             _watch_resizes(widget, remember_normal_size)
         except Exception as e:
             print(f"[wLib] Failed to restore window state: {e}")
@@ -1440,25 +1578,87 @@ def track_window_state(window: object) -> None:
         try:
             widget = native()
             # A minimized state must never come back; keep the last saved one.
-            if widget is None or widget.isMinimized():
+            if (
+                widget is None
+                or widget.isMinimized()
+                or hidden is not None
+                or never_shown
+            ):
                 return
-            size = normal_sizes[-1] if normal_sizes and expanded(widget) else None
-            window_state.save(bytes(widget.saveGeometry()), size)
+            window_state.save(bytes(widget.saveGeometry()), normal_size(widget))
         except Exception as e:
             print(f"[wLib] Failed to save window state: {e}")
+
+    def hide() -> None:
+        nonlocal hidden, never_shown
+        if never_shown:
+            shown = native()
+            if shown is None or not shown.isVisible():
+                return
+            # Something showed it without prepare().
+            never_shown = False
+        # Again, because the window can change while the question is open.
+        save()
+        widget = native()
+        if widget is not None:
+            hidden = (bytes(widget.saveGeometry()), normal_size(widget))
+            widget.hide()
+
+    def prepare() -> None:
+        """Before the hidden window shows, as at a start: Qt forgets the normal
+        size of a maximized window on Linux, and `restoreGeometry()` moves a
+        window whose screen is gone to another one."""
+        nonlocal hidden, never_shown
+        try:
+            widget = native()
+            if widget is None:
+                return
+            if never_shown:
+                never_shown = False
+                restore_saved(widget)
+                return
+            if hidden is None:
+                return
+            geometry, size = hidden
+            if (
+                size is not None
+                and _has_normal_size(widget, size)
+                and _on_a_screen(widget)
+            ):
+                # `restoreGeometry()` breaks the normal size of a maximized
+                # window that Windows only hid.
+                return
+            _ = widget.restoreGeometry(geometry)
+            if size is not None and expanded(widget):
+                _set_normal_size(widget, size)
+        except Exception as e:
+            print(f"[wLib] Failed to prepare the window: {e}")
+        finally:
+            hidden = None
 
     for name, handler in (("before_show", restore), ("closing", save)):
         hook = cast(_EventHook | None, getattr(events, name, None))
         if hook is not None:
             hook += handler
+    return HiddenWindow(hide, prepare)
 
 
-def focus_running_instance() -> bool:
-    """Ask the process serving port 8183 to show its window."""
+def prepare_first_paint(hidden: HiddenWindow) -> None:
+    """Right before a hidden window shows; on the GUI thread."""
+    from core import ui_events
+
+    ui_events.wake_page()
+    hidden.prepare()
+
+
+def focus_running_instance(*, hidden: bool = False) -> bool:
+    """Ask the process serving port 8183 to show its window. A hidden start
+    only asks whether it is a wLib."""
     import urllib.request
 
     request = urllib.request.Request(
-        "http://127.0.0.1:8183/api/open", headers={EXTENSION_REQUEST_HEADER: "1"}
+        "http://127.0.0.1:8183/api/open" + ("?hidden=1" if hidden else ""),
+        headers={EXTENSION_REQUEST_HEADER: "1"},
     )
     # Never route this loopback call through a configured HTTP proxy.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -1580,6 +1780,8 @@ def run_packaged_smoke_test() -> int:
             # mismatch only fails here, not on `import webview`.
             "PyQt6.QtWebEngineWidgets",
             "cryptography.hazmat.primitives.ciphers.aead",
+            # Keep awake (core/keep_awake.py).
+            *(("PyQt6.QtDBus",) if is_linux() else ()),
         ):
             _ = importlib.import_module(module_name)
 
@@ -1591,6 +1793,7 @@ def run_packaged_smoke_test() -> int:
             os.path.join(bundle_root, "ui", "dist", "index.html"),
             os.path.join(bundle_root, "extension", "manifest.json"),
             os.path.join(bundle_root, "wlib.png"),
+            os.path.join(bundle_root, "wlib-tray.png"),
         )
         missing_assets = [path for path in required_assets if not os.path.isfile(path)]
         if missing_assets:
@@ -1617,8 +1820,10 @@ def run_packaged_smoke_test() -> int:
 
 def data_dir_problem(path: str) -> str | None:
     """Why wLib cannot keep its library in `path`, or None when it can."""
+    from core.data_folder import make_data_folder
+
     try:
-        os.makedirs(path, exist_ok=True)
+        make_data_folder(path)
         with tempfile.NamedTemporaryFile(dir=path, prefix=".wlib-write-check-"):
             pass
     except OSError as exc:
@@ -1725,58 +1930,6 @@ def restore_ctrl_c() -> None:
         _ = signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
-def acquire_instance_lock(path: str) -> IO[bytes] | None:
-    """Hold the data directory until the returned file is closed."""
-    os.makedirs(path, exist_ok=True)
-    # Keep the lock file in place so all launches lock the same file.
-    lock = open(os.path.join(path, ".wlib-instance.lock"), "a+b")
-    try:
-        if sys.platform == "win32":
-            import msvcrt  # pyright: ignore[reportUnreachable]
-
-            _ = lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BaseException as exc:
-        if (
-            isinstance(exc, OSError)
-            and exc.errno in _NO_LOCK_SUPPORT
-            and not is_windows()
-        ):
-            # Some network and FUSE filesystems refuse file locks. Start
-            # without the lock; the extension port still stops a second copy.
-            print(
-                f"[wLib] Data folder cannot be locked ({exc.strerror or exc}); continuing without the lock."
-            )
-            return lock
-        lock.close()
-        if isinstance(exc, BlockingIOError) or (
-            isinstance(exc, OSError) and exc.errno == errno.EACCES and is_windows()
-        ):
-            return None
-        raise
-    return lock
-
-
-# flock() errors that mean "this filesystem has no locks", not "already locked".
-_NO_LOCK_SUPPORT = frozenset({errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS})
-
-
-def wait_for_previous_instance(argv: list[str]) -> None:
-    """`--after-update <pid>`: let the old wLib finish its shutdown first (60 s limit)."""
-    from core.app_update import parse_after_update_pid, wait_for_pid_exit
-
-    pid = parse_after_update_pid(argv)
-    if pid is None or pid == os.getpid():
-        return
-    print(f"[wLib] Waiting for the previous wLib (pid {pid}) to close...")
-    if not wait_for_pid_exit(pid):
-        print("[wLib] The previous wLib is still running; starting anyway.")
-
-
 class InstanceWait(Enum):
     FOCUSED = "focused"
     TIMED_OUT = "timed_out"
@@ -1801,20 +1954,22 @@ def wait_for_instance_lock(
     sleep: Callable[[float], None] = time.sleep,
     lock_interval: float = 0.25,
     focus_interval: float = 2.0,
+    hidden: bool = False,
 ) -> IO[bytes] | InstanceWait:
     """Wait for another wLib to let go of the data folder.
 
     Asks it to show its window first, and again about every two seconds: a
     copy that is still starting answers once its extension server runs.
     Returns the lock, FOCUSED when the other copy showed its window, or
-    TIMED_OUT.
+    TIMED_OUT. A `hidden` start leaves the window of the other copy alone and
+    gets FOCUSED when that copy runs.
     """
     deadline = clock() + timeout
     next_focus = clock()
     told = False
     while True:
         if clock() >= next_focus:
-            if focus_running_instance():
+            if focus_running_instance(hidden=hidden):
                 return InstanceWait.FOCUSED
             next_focus = clock() + focus_interval
         lock = acquire_instance_lock(path)
@@ -1836,15 +1991,19 @@ def main() -> None:
     restore_ctrl_c()
     ssl_summary = configure_ssl_certificates()
     wait_for_previous_instance(sys.argv)
+    hidden = HIDDEN_ARG in sys.argv
 
     try:
         instance_lock = acquire_instance_lock(APP_DATA_DIR)
         if instance_lock is None:
             print("[wLib] wLib is already running for this data folder.")
-            waited = wait_for_instance_lock(APP_DATA_DIR)
+            waited = wait_for_instance_lock(APP_DATA_DIR, hidden=hidden)
             if waited is InstanceWait.FOCUSED:
                 return
             if waited is InstanceWait.TIMED_OUT:
+                if hidden:
+                    # Nobody waits for this start.
+                    return
                 show_fatal_startup_error(STILL_CLOSING_MESSAGE)
                 raise SystemExit(1)
             instance_lock = waited
@@ -1867,6 +2026,41 @@ def main() -> None:
         _ = exit_watchdog.arm(os.path.join(APP_DATA_DIR, "logs", "wlib.log"))
 
 
+def finish_with_session(api: _SessionEndApi) -> None:
+    """Windows shuts down, restarts or logs off: it ends wLib a few seconds from
+    now, before the clean-up of `start_desktop()` runs. The quick steps first."""
+    steps: tuple[tuple[str, Callable[[], object]], ...] = (
+        (
+            "clear the graphics guard",
+            lambda: render_mode.disarm_guard(render_mode.guard_path(APP_DATA_DIR)),
+        ),
+        ("save the playtime", api.launcher.shutdown),
+        (
+            "finish the sync",
+            lambda: api.library_sync.finish(timeout=SESSION_END_SYNC_SECONDS),
+        ),
+    )
+    for name, step in steps:
+        try:
+            _ = step()
+        except Exception as exc:
+            print(f"[wLib] Could not {name} at the end of the session: {exc}")
+
+
+def wants_hidden_start(argv: list[str], restart: str, data_dir: str) -> bool:
+    """Whether wLib starts in the tray: at login, or after an update that
+    restarted a hidden wLib (`restart` is from `take_hidden_restart()`)."""
+    from core import steam_env
+
+    return (
+        (HIDDEN_ARG in argv or restart == "hidden")
+        and restart != "failed"
+        and not steam_env.gaming_mode()
+        # This start shows a message about the graphics.
+        and not render_mode.last_run_failed(data_dir)
+    )
+
+
 def start_desktop(ssl_summary: str | None) -> Callable[[], None] | None:
     """Run the app; returns the step that finishes a staged update after exit."""
     global window_ref
@@ -1880,7 +2074,9 @@ def start_desktop(ssl_summary: str | None) -> Callable[[], None] | None:
 
     extension_server = bind_extension_server()
     # Older wLib processes only advertise ownership through the extension port.
-    if extension_server is None and focus_running_instance():
+    if extension_server is None and focus_running_instance(
+        hidden=HIDDEN_ARG in sys.argv
+    ):
         print("[wLib] wLib is already running; showing its window instead.")
         return
 
@@ -1914,13 +2110,24 @@ def start_desktop(ssl_summary: str | None) -> Callable[[], None] | None:
 
     from core.database import DatabaseDamagedError
 
+    from core import app_update, steam_env
+
+    restart = app_update.take_hidden_restart(
+        app_update.default_paths().hidden_restart, APP_VERSION, time.time()
+    )
+    hidden = wants_hidden_start(sys.argv, restart, APP_DATA_DIR)
     try:
-        api = Api()
+        api = Api(hidden_start=hidden)
     except DatabaseDamagedError as exc:
         if extension_server is not None:
             extension_server.server_close()
         show_fatal_startup_error(str(exc))
         raise SystemExit(1) from exc
+    hidden = hidden and not api.setup_unfinished()
+    if hidden:
+        print("[wLib] Starting in the tray, without a window.")
+    else:
+        api.prepare_first_library()
     # The database is ready, and Qt has not read its variables yet.
     render_decision = prepare_render_mode(APP_DATA_DIR)
     record_renderer_stage(
@@ -1941,6 +2148,8 @@ def start_desktop(ssl_summary: str | None) -> Callable[[], None] | None:
         api.prepare_app_update_on_start()
     except Exception as exc:
         print(f"[wLib] Failed to read the last app update: {exc}")
+    # Only now, with the library open in its folder, an old copy may go.
+    api.finish_data_folder_move_on_start()
     extension_server_module.api_ref = api
     database_ready.set()
     sync_result = api.sync_extension_files()
@@ -1968,8 +2177,6 @@ def start_desktop(ssl_summary: str | None) -> Callable[[], None] | None:
         # Give Vite a second to start
         time.sleep(2)
 
-    from core import steam_env
-
     url = gaming_mode_start_url(url, steam_env.gaming_mode())
 
     library_sync_started = False
@@ -1982,15 +2189,33 @@ def start_desktop(ssl_summary: str | None) -> Callable[[], None] | None:
             height=800,
             min_size=MIN_WINDOW_SIZE,
             background_color="#101014",
+            hidden=hidden,
         )
         guard_bridge_replies(window)
         window_ref = window
         extension_server_module.window_ref = window
-        _ = install_shutdown_signals(
-            cast(_DestroyableWindow, cast(object, window)).destroy
+        from core import main_window
+
+        main_window.install(window, starts_hidden=hidden)
+        hidden_window = track_window_state(window, start_hidden=hidden)
+        main_window.set_hooks(
+            hide=hidden_window.hide,
+            prepare=lambda: prepare_first_paint(hidden_window),
         )
-        track_minimized(window)
-        track_window_state(window)
+        icon_path = os.path.join(script_dir, "wlib.png")
+        # After track_window_state(), so the state is saved before a close
+        # hides the window. From here on only `request_quit()` ends wLib.
+        closing = api.install_close_control(
+            window,
+            destroy=cast(_DestroyableWindow, cast(object, window)).destroy,
+            hide=hidden_window.hide,
+            icon_path=os.path.join(script_dir, "wlib-tray.png"),
+            gaming_mode=steam_env.gaming_mode,
+            start_hidden=hidden,
+            session_end=lambda: finish_with_session(api),
+        )
+        if install_shutdown_signals(closing.request_quit):
+            main_window.signals_are_watched()
         # Events to the page go through the GUI-thread dispatcher (design D5),
         # so no sender waits for the page.
         from core import ui_events
@@ -2003,6 +2228,8 @@ def start_desktop(ssl_summary: str | None) -> Callable[[], None] | None:
         if not render_decision.software:
             _ = watch_gpu_guard_stable(window, render_mode.guard_path(APP_DATA_DIR))
         api.set_window(window)
+        if restart == "failed":
+            api.show_failed_app_update()
         cleanup_legacy_browser_data_async()
 
         if extension_server is not None:
@@ -2013,6 +2240,7 @@ def start_desktop(ssl_summary: str | None) -> Callable[[], None] | None:
             run_loaded_services(
                 cast(RendererDiagnosticsWindow, cast(object, window)).events.loaded,
                 api,
+                hidden=hidden,
             )
 
         threading.Thread(target=start_loaded_services, daemon=True).start()
@@ -2022,7 +2250,6 @@ def start_desktop(ssl_summary: str | None) -> Callable[[], None] | None:
 
         # Start the PyWebView UI loop
         # We set debug=False so it doesn't open the Web Inspector automatically
-        icon_path = os.path.join(script_dir, "wlib.png")
         try:
             start_webview(
                 webview_module,
@@ -2035,6 +2262,8 @@ def start_desktop(ssl_summary: str | None) -> Callable[[], None] | None:
             show_fatal_startup_error(str(exc))
             raise SystemExit(1) from exc
     finally:
+        api.stop_close_control()
+        api.stop_schedule()
         if api.steam_sync is not None:
             api.steam_sync.stop()
         api.controller_watcher.stop()
@@ -2056,7 +2285,10 @@ def start_desktop(ssl_summary: str | None) -> Callable[[], None] | None:
         except Exception as e:
             print(f"[wLib] Failed to flush playtime on shutdown: {e}")
         if library_sync_started:
-            api.library_sync.finish(timeout=10)
+            try:
+                api.library_sync.finish(timeout=10)
+            except Exception as e:  # e.g. the drive of the data folder is gone
+                print(f"[wLib] Failed to finish the sync: {e}")
         # Cleanup Vite server when startup fails or the window closes,
         # otherwise the npm dev process leaks.
         stop_vite_dev_server(vite_process)

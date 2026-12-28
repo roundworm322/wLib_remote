@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import json
+import os
+
 import pytest
 
 from core.api import Api
@@ -30,6 +33,8 @@ def test_guess_title_and_version_from_folder_names():
         ("Game_v0.5_compressed", ("Game", "0.5")),
         ("Game_v0.5_part1_compressed", ("Game", "0.5")),
         ("Game-0.3-win-linux", ("Game", "0.3")),
+        ("Box_Pusher-1.0-x86_64", ("Box Pusher", "1.0")),
+        ("Game-0.3-linux-amd64", ("Game", "0.3")),
         # A part word that belongs to the name stays.
         ("Lust Academy - Part 2", ("Lust Academy - Part 2", "")),
         ("Some_Part2", ("Some Part2", "")),
@@ -55,6 +60,24 @@ def test_scanned_game_add_uses_sandbox_default(tmp_path, default):
     )
     assert result["success"]
     assert get_all_games()[0]["sandbox_enabled"] == int(default == "true")
+
+
+@pytest.mark.parametrize("default", ["false", "true"])
+def test_scanned_game_add_uses_block_network_default(tmp_path, default, monkeypatch):
+    monkeypatch.setattr("core.database.is_windows", lambda: False)
+    update_setting("block_network_new_games", default)
+    folder = tmp_path / "Scanned Game"
+    folder.mkdir()
+    (folder / "Game.exe").touch()
+    api = Api()
+    scanned = api.scan_games_folder(str(tmp_path))["games"]
+    assert len(scanned) == 1
+    game = scanned[0]
+    result = api.add_game(
+        game["title"], game["exe_path"], version=game["version"], engine=game["engine"]
+    )
+    assert result["success"]
+    assert get_all_games()[0]["block_network"] == int(default == "true")
 
 
 @pytest.mark.parametrize(
@@ -659,3 +682,134 @@ def test_dynrpg_folders(tmp_path):
     (other / "DynLoader.DLL").write_bytes(b"x")
     assert uses_dynrpg(str(other))
     assert not uses_dynrpg(str(tmp_path / "missing"))
+
+
+def test_scan_returns_the_games_own_folder(tmp_path):
+    folder = tmp_path / "Quest" / "build"
+    folder.mkdir(parents=True)
+    (folder / "Quest.exe").touch()
+    (game,) = scan_games_folder(str(tmp_path))
+    assert game["exe_path"] == str(folder / "Quest.exe")
+    assert game["folder"] == str(tmp_path / "Quest")
+
+
+def test_scan_knows_a_copy_only_by_folder_name_and_launch_file(tmp_path):
+    library, source = tmp_path / "Library", tmp_path / "old"
+    for folder in (
+        library / "Same" / "build",
+        source / "Same" / "build",
+        library / "Other",
+        source / "Other",
+        source / "New",
+    ):
+        folder.mkdir(parents=True)
+    for path in (
+        library / "Same" / "build" / "Game.exe",
+        source / "Same" / "build" / "Game.exe",
+        library / "Other" / "A.exe",
+        source / "Other" / "B.exe",
+        source / "New" / "Game.exe",
+    ):
+        path.touch()
+    api = Api()
+    update_setting("library_folders", json.dumps([str(library)]))
+    update_setting("library_folder", str(library))
+    add_game("Same", str(library / "Same" / "build" / "Game.exe"))
+    add_game("Other", str(library / "Other" / "A.exe"))
+
+    def copies(folder):
+        games = api.scan_games_folder(str(folder))["games"]
+        return {
+            game["title"]: (game["in_library"], game["copy_in_library"])
+            for game in games
+        }
+
+    assert copies(source) == {
+        "New": (False, False),
+        "Other": (False, False),
+        "Same": (False, True),
+    }
+    assert copies(library) == {"Other": (True, False), "Same": (True, False)}
+
+
+def test_scan_with_a_pattern_knows_library_games_and_copies(tmp_path):
+    library, source = tmp_path / "Library", tmp_path / "old"
+    copied = os.path.join("Dev", "Quest", "0.8", "Game.exe")
+    known = os.path.join("Dev", "Tale", "1.0", "Game.exe")
+    # The same version folder and launch file as the copied game.
+    other = os.path.join("Studio", "Once", "0.8", "Game.exe")
+    for path in (library / copied, source / copied, source / known, source / other):
+        path.parent.mkdir(parents=True)
+        path.touch()
+    api = Api()
+    update_setting("library_folders", json.dumps([str(library)]))
+    update_setting("library_folder", str(library))
+    add_game("Quest", str(library / copied))
+    add_game("Tale", str(source / known))
+
+    result = api.scan_games_folder(str(source), " {creator}/{title}/{version} ")
+
+    assert result["root"] == str(source)
+    assert {
+        game["title"]: (game["in_library"], game["copy_in_library"])
+        for game in result["games"]
+    } == {"Quest": (False, True), "Tale": (True, False), "Once": (False, False)}
+
+
+def test_pattern_fields_are_only_sent_with_a_pattern(tmp_path):
+    (tmp_path / "Dev" / "Quest").mkdir(parents=True)
+    (tmp_path / "Dev" / "Quest" / "Quest.exe").touch()
+    api = Api()
+    fields = {"developer", "fits_pattern", "match_folder", "older_version"}
+    for pattern in ("", "  "):
+        (game,) = api.scan_games_folder(str(tmp_path), pattern)["games"]
+        assert not fields & set(game)
+    (game,) = api.scan_games_folder(str(tmp_path), "{creator}/{title}")["games"]
+    assert fields <= set(game)
+
+
+def test_a_developer_from_a_folder_is_kept_when_a_site_is_linked(tmp_path):
+    from core.database import get_game
+    from core.sources.resolve import apply_choice_detailed
+
+    api = Api()
+    stored = {}
+    for developer in ("Studio_ One", ""):
+        exe = tmp_path / (developer or "none") / "Game.exe"
+        exe.parent.mkdir()
+        exe.touch()
+        added = api.add_game(
+            title=f"Game {developer}",
+            exe_path=str(exe),
+            developer=developer,
+            fetch_metadata=False,
+        )
+        row = get_game(added["id"])
+        assert row is not None and row["developer"] == developer
+        updates, _accepted = apply_choice_detailed(row, {"developer": "Studio: One"})
+        stored[developer] = updates.get("developer", row["developer"])
+    assert stored == {"Studio_ One": "Studio_ One", "": "Studio: One"}
+
+
+def test_a_launch_file_outside_the_folder_is_no_copy(tmp_path, monkeypatch):
+    # A Windows junction inside the game folder can lead to another drive.
+    library, source = tmp_path / "Library", tmp_path / "old"
+    for folder in (library / "Shared", source / "Shared", source / "Game"):
+        folder.mkdir(parents=True)
+    (library / "Shared" / "Game.exe").touch()
+    (source / "Shared" / "Game.exe").touch()
+    api = Api()
+    update_setting("library_folders", json.dumps([str(library)]))
+    update_setting("library_folder", str(library))
+    add_game("Shared", str(library / "Shared" / "Game.exe"))
+    row = {
+        "title": "Game",
+        "version": "",
+        "engine": "",
+        "exe_path": str(source / "Shared" / "Game.exe"),
+        "folder": str(source / "Game"),
+    }
+    monkeypatch.setattr("core.game_scan.scan_games_folder", lambda _root: [row])
+
+    (game,) = api.scan_games_folder(str(source))["games"]
+    assert game["copy_in_library"] is False

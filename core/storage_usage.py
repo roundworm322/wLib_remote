@@ -35,9 +35,17 @@ from core import power
 from core.catalog import package_data_files
 from core.archive_install import (
     absolute_game_path,
-    destination_forms,
+    default_part_folder,
     is_within_real,
+    part_destination_forms,
     real_path,
+)
+from core.database import default_target_version
+from core.save_backup_folder import (
+    current_root,
+    default_root,
+    game_id_from_backup_dir,
+    is_available,
 )
 from core.remote import hooks as remote_hooks
 from core.host_platform import (
@@ -60,6 +68,8 @@ MARKER_SUBDIRS = frozenset(
     {"bin", "bin64", "binaries", "win64", "win32", "x64", "x86", "x86_64", "lib"}
 )
 
+USER_FILES_LABEL = "Your covers, screenshots and attachments"
+
 CATEGORY_ORDER: tuple[tuple[str, str], ...] = (
     ("games", "Games"),
     ("download_archives", "Download archives"),
@@ -72,6 +82,7 @@ CATEGORY_ORDER: tuple[tuple[str, str], ...] = (
     ("sandboxes", "Sandboxes"),
     ("removed_game_data", "Data of removed games"),
     ("cover_cache", "Cover cache"),
+    ("user_files", USER_FILES_LABEL),
     ("other_caches", "Other caches"),
     ("catalog", "Catalog"),
     ("catalog_optional", "Optional catalog data"),
@@ -769,6 +780,19 @@ def _guard_reason(
     return ""
 
 
+def unsafe_game_root(root: str, library_folders: Sequence[str]) -> bool:
+    """True when `root` is a shared folder (home, a drive, a library), not one game's."""
+    return bool(
+        _guard_reason(
+            root,
+            "",
+            [real_path(folder) for folder in library_folders if folder],
+            real_path(os.path.expanduser("~")),
+            (),
+        )
+    )
+
+
 def _game_id_of(game: Mapping[str, object]) -> int | None:
     raw = game.get("id")
     if isinstance(raw, bool):
@@ -793,15 +817,20 @@ def _pattern_root(
     if not title:
         return ""
     creator = str(game.get("developer") or "")
-    version = str(game.get("version") or "")
+    version = default_target_version(game)
+    targets = game.get("launch_targets")
+    part_folder = default_part_folder(
+        game,
+        cast(list[Mapping[str, object]], targets) if isinstance(targets, list) else [],
+    )
     engine = str(game.get("engine") or "")
     best = ""
     best_real = ""
     for folder in library_folders:
         if not folder:
             continue
-        for candidate in destination_forms(
-            folder, pattern, creator, title, version, engine
+        for candidate in part_destination_forms(
+            folder, pattern, creator, title, version, engine, part_folder
         ):
             cand_real = real_path(candidate)
             if not is_within_real(exe_real, cand_real):
@@ -1029,6 +1058,8 @@ class VersionReport(TypedDict):
     bytes: int
     # Measured as its own folder: false when its files count with an outer folder.
     measured: NotRequired[bool]
+    # A part of the game (season, episode), not another version of it.
+    part: NotRequired[bool]
 
 
 def _measure_unit(unit: ScanUnit, budget: MeasureBudget) -> Measure:
@@ -1075,6 +1106,8 @@ class GamePlanEntry:
 class ScanPlan:
     units: list[ScanUnit]
     games: dict[int, GamePlanEntry]
+    # The chosen save backup folder could not be reached.
+    save_backups_missing: bool = False
 
 
 @dataclass(frozen=True)
@@ -1088,6 +1121,8 @@ class PlanInput:
     torrent_folders: dict[str, int] = field(
         default_factory=dict
     )  # real_path -> game_id
+    # This device's folder for save backups; "": the default in `data_dir`.
+    save_backups_root: str = ""
     home_dir: str = field(default_factory=lambda: os.path.expanduser("~"))
 
 
@@ -1227,6 +1262,19 @@ def build_scan_plan(plan_input: PlanInput) -> ScanPlan:
     # Track game-root units so we can populate `shared_with` on rows sharing a folder.
     game_root_units: dict[str, list[int]] = {}
 
+    # Folders of save backups by game, listed once for the whole library.
+    save_backups_root = plan_input.save_backups_root or default_root(data_dir)
+    save_folders: dict[int, str] = {}
+    try:
+        for name in sorted(os.listdir(save_backups_root)):
+            saves_id = game_id_from_backup_dir(name)
+            if saves_id is not None:
+                _ = save_folders.setdefault(
+                    saves_id, os.path.join(save_backups_root, name)
+                )
+    except OSError:
+        pass
+
     # 1. Per-game units: game folder, saves, player, sandbox, single-game custom prefix.
     for game in plan_input.games:
         gid = _game_id_of(game)
@@ -1267,6 +1315,8 @@ def build_scan_plan(plan_input: PlanInput) -> ScanPlan:
                     "nested": item.nested,
                     "bytes": 0,
                 }
+                if item.part:
+                    version["part"] = True
                 versions.append(version)
                 # A covered version counts with its outer folder.
                 if item.covered or item.holds_default:
@@ -1295,8 +1345,8 @@ def build_scan_plan(plan_input: PlanInput) -> ScanPlan:
             _ = add_unit("games", folder, f"{title} ({label})", (gid, "game"))
             has_any_part = True
 
-        saves_dir = os.path.join(data_dir, "save-backups", str(gid))
-        if os.path.isdir(saves_dir) and not os.path.islink(saves_dir):
+        saves_dir = save_folders.get(gid, "")
+        if saves_dir and os.path.isdir(saves_dir) and not os.path.islink(saves_dir):
             _ = add_unit("save_backups", saves_dir, f"{title} (saves)", (gid, "saves"))
             has_any_part = True
 
@@ -1388,8 +1438,7 @@ def build_scan_plan(plan_input: PlanInput) -> ScanPlan:
                 )
         _ = add_unit("torrent_data", folder, label, owner)
 
-    # 3. Orphan / removed save backup folders under `save-backups/`.
-    save_backups_root = os.path.join(data_dir, "save-backups")
+    # 3. Orphan / removed save backup folders beside the games' own.
     if os.path.isdir(save_backups_root):
         try:
             for entry in sorted(os.scandir(save_backups_root), key=lambda e: e.name):
@@ -1442,6 +1491,21 @@ def build_scan_plan(plan_input: PlanInput) -> ScanPlan:
         if os.path.isdir(folder) and not os.path.islink(folder):
             _ = add_unit("cover_cache", folder, "Cover cache")
 
+    # 8b. The user's own files, on Linux and Windows: local covers directly in
+    # `covers/` and all of `attachments/` (added screenshots and held files
+    # too). They may have no other copy, so no clean-up action takes them.
+    covers = os.path.join(data_dir, "covers")
+    if os.path.isdir(covers) and not os.path.islink(covers):
+        try:
+            for entry in sorted(os.scandir(covers), key=lambda e: e.name):
+                if entry.is_file(follow_symlinks=False):
+                    _ = add_unit("user_files", entry.path, USER_FILES_LABEL)
+        except OSError:
+            pass
+    attachments = os.path.join(data_dir, "attachments")
+    if os.path.isdir(attachments) and not os.path.islink(attachments):
+        _ = add_unit("user_files", attachments, USER_FILES_LABEL)
+
     # 9. Other caches (`bepinex-cache/`, `install-scratch/`, `webview/`).
     for name in ("bepinex-cache", "install-scratch", "webview"):
         folder = os.path.join(data_dir, name)
@@ -1472,7 +1536,11 @@ def build_scan_plan(plan_input: PlanInput) -> ScanPlan:
         if os.path.isdir(folder) and not os.path.islink(folder):
             _ = add_unit("logs_and_backups", folder, "Logs and database backups")
 
-    return ScanPlan(units=units_order, games=game_entries)
+    return ScanPlan(
+        units=units_order,
+        games=game_entries,
+        save_backups_missing=not is_available(save_backups_root),
+    )
 
 
 # ── Report structure & helpers ───────────────────────────────────────────
@@ -1484,6 +1552,8 @@ class CategoryReport(TypedDict):
     bytes: int
     files: int
     percent: float
+    # The folder was not available during the scan, so the size is unknown.
+    unavailable: NotRequired[bool]
 
 
 class GamePartsReport(TypedDict):
@@ -1590,6 +1660,7 @@ def _default_load_plan_input() -> PlanInput:
         wine_prefix_path=wine_prefix,
         data_dir=data_dir,
         picked_roots=picked,
+        save_backups_root=current_root(data_dir),
     )
 
 
@@ -1910,6 +1981,10 @@ class StorageScanService:
             }
             for cid, label in CATEGORY_ORDER
         ]
+        if plan.save_backups_missing:
+            for category in categories:
+                if category["id"] == "save_backups":
+                    category["unavailable"] = True
         report: StorageReport = {
             "version": STORAGE_REPORT_VERSION,
             "scanned_at": datetime.fromtimestamp(now_epoch, tz=UTC).isoformat(),
@@ -1926,11 +2001,15 @@ class StorageScanService:
 
     # --- Game change notifications & single-game recount (Tasks 3.4, 3.5) ---
 
-    def game_changed(self, game_id: int, kind: ChangeKind) -> bool:
+    def game_changed(
+        self, game_id: int, kind: ChangeKind, removed_versions: Collection[int] = ()
+    ) -> bool:
         """React to install, update, move, uninstall or removal of `game_id`.
 
         Install, update, move and uninstall mark the row changed (uninstall also
         drops the deleted game folder from the sizes). Removal drops the row.
+        `removed_versions` are launch targets whose folders are deleted: they
+        leave the row's list and its sizes.
         Returns True if a background single-game recount was started.
         """
         if kind == "remove":
@@ -1957,6 +2036,9 @@ class StorageScanService:
                 row["changed"] = True
                 if kind == "uninstall":
                     self._apply_game_uninstall(report, row)
+                    recalculate_category_percents(report)
+                elif removed_versions:
+                    self._apply_versions_removed(report, row, removed_versions)
                     recalculate_category_percents(report)
                 save_report(report, self._data_dir())
             if kind == "uninstall":
@@ -2017,6 +2099,28 @@ class StorageScanService:
         row["total_bytes"] = (
             parts["saves"] + parts["player"] + parts["sandbox"] + parts["prefix"]
         )
+
+    @classmethod
+    def _apply_versions_removed(
+        cls,
+        report: StorageReport,
+        row: GameStorageReport,
+        removed: Collection[int],
+    ) -> None:
+        versions = row.get("versions", [])
+        kept = [item for item in versions if item["target_id"] not in removed]
+        freed = sum(item["bytes"] for item in versions if item not in kept)
+        if kept:
+            row["versions"] = kept
+        else:
+            _ = row.pop("versions", None)
+        parts = row["parts"]
+        freed = min(freed, parts["game"])
+        parts["game"] -= freed
+        row["total_bytes"] = max(0, row["total_bytes"] - freed)
+        # A folder that another game still shares stays on disk.
+        if not row["shared_with_ids"]:
+            cls._adjust_category(report, "games", -freed)
 
     @classmethod
     def _apply_game_removal(
@@ -2099,6 +2203,9 @@ class StorageScanService:
                             old_row["parts"]["game"]
                             - sum(v["bytes"] for v in old_row.get("versions", [])),
                         )
+
+                    if plan.save_backups_missing and old_row is not None:
+                        new_parts["saves"] = old_row["parts"]["saves"]
 
                     cat_map = {cat["id"]: cat for cat in report["categories"]}
                     if old_row is not None:
@@ -2194,8 +2301,13 @@ def notify_storage_game_starting(owner: object) -> None:
         service.on_game_starting()
 
 
-def notify_storage_game_changed(owner: object, game_id: int, kind: ChangeKind) -> None:
+def notify_storage_game_changed(
+    owner: object,
+    game_id: int,
+    kind: ChangeKind,
+    removed_versions: Collection[int] = (),
+) -> None:
     """Forward a game change event to `owner._storage` when present."""
     service = getattr(owner, "_storage", None)
     if isinstance(service, StorageScanService):
-        _ = service.game_changed(game_id, kind)
+        _ = service.game_changed(game_id, kind, removed_versions)

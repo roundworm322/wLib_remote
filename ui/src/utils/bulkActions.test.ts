@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  addTagCsv, applyBulkGameMatches, checksSnapshot, engineSnapshot, findLinksDisabledReason, findLinksNothingMessage, isAutoApplyMatch,
-  launchModeApplicable, launchModeSnapshot, removeTagCsv, runBulk, runBulkSaveBackup,
+  addTagCsv, applyBulkGameMatches, blockNetworkSnapshot, checksSnapshot, engineSnapshot, findLinksDisabledReason, findLinksNothingMessage, isAutoApplyMatch,
+  launchModeApplicable, launchModeSnapshot, noInternetOnApplicable, noInternetOnDisabledReason, removeTagCsv, runBulk, runBulkSaveBackup,
   runtimeSnapshot, sandboxSnapshot, statusSnapshot, tagsSnapshot, versionSnapshot, wineApplicable,
 } from "./bulkActions.ts";
 import type { AppliedGameMatch, GameRecord } from "../services/api.ts";
@@ -20,12 +20,18 @@ test("bulk actions serialize, count failures and restore only successes", async 
   assert.deepEqual(order, ["apply1", "apply2", "apply3", "undo1"]);
 });
 
-test("snapshots restore version before skipped version and status with finished version", async () => {
+test("snapshots restore version before skipped version and status with finished version and completion date", async () => {
   const calls: Record<string, unknown>[] = [];
   const update = async (_id: number, fields: Record<string, unknown>) => { calls.push(fields); return { success: true }; };
   await versionSnapshot(game(1), update)();
   await statusSnapshot(game(1), update)();
-  assert.deepEqual(calls, [{ version: "1" }, { skipped_version: "2" }, { play_status: "Playing", finished_version: "0" }]);
+  await statusSnapshot({ ...game(1), completed_at: "2026-05-03T12:00:00+02:00" }, update)();
+  assert.deepEqual(calls, [
+    { version: "1" },
+    { skipped_version: "2" },
+    { play_status: "Playing", finished_version: "0", completed_at: "" },
+    { play_status: "Playing", finished_version: "0", completed_at: "2026-05-03T12:00:00+02:00" },
+  ]);
 });
 
 test("wine and launch-mode helpers skip games they cannot affect", () => {
@@ -63,8 +69,11 @@ test("runtime, sandbox, tags and engine snapshots restore previous values", asyn
   await engineSnapshot(g, update)();
   assert.deepEqual(calls, [
     { custom_prefix: "/p", proton_version: "GE" }, { launch_mode: "wine_proton" }, { sandbox_enabled: true },
-    { tags: "a, b", tags_user_edited: false }, { engine: "Unity" },
+    { tags: "a, b", tags_user_edited: false, tag_edits: null }, { engine: "Unity" },
   ]);
+  const edits = { removed: ["c"], added: ["b"], visible: ["a", "b"] };
+  await tagsSnapshot({ ...g, tags_user_edited: true, tag_edits: edits }, update)();
+  assert.deepEqual(calls.at(-1), { tags: "a, b", tags_user_edited: true, tag_edits: edits });
 });
 
 test("bulk save backup skips unavailable games and continues past failures", async () => {
@@ -171,4 +180,35 @@ test("Undo restores the original check choice only", async () => {
   });
   item.update_checks_off = false;
   await restore();
+});
+
+test("noInternetOnApplicable and disabled reason follow Linux and Windows sandbox rules", () => {
+  const plain = game(1);
+  const sandboxed = { ...game(2), sandbox_enabled: true };
+  const blocked = { ...game(3), block_network: true };
+  const both = { ...game(4), sandbox_enabled: true, block_network: true };
+
+  assert.equal(noInternetOnApplicable(plain, "linux"), true);
+  assert.equal(noInternetOnApplicable(sandboxed, "linux"), true);
+  assert.equal(noInternetOnApplicable(blocked, "linux"), false);
+  assert.equal(noInternetOnApplicable(both, "linux"), false);
+
+  assert.equal(noInternetOnApplicable(plain, "windows"), false);
+  assert.equal(noInternetOnApplicable(sandboxed, "windows"), true);
+  assert.equal(noInternetOnApplicable(blocked, "windows"), false);
+  assert.equal(noInternetOnApplicable(both, "windows"), false);
+
+  assert.equal(noInternetOnDisabledReason([plain, blocked], "linux"), "");
+  assert.match(noInternetOnDisabledReason([blocked, both], "linux"), /already/);
+  assert.equal(noInternetOnDisabledReason([plain, sandboxed], "windows"), "");
+  assert.match(noInternetOnDisabledReason([plain, blocked], "windows"), /sandbox/i);
+  assert.match(noInternetOnDisabledReason([blocked, both], "windows"), /already/);
+});
+
+test("blockNetworkSnapshot restores only block_network", async () => {
+  const calls: Record<string, unknown>[] = [];
+  const update = async (_id: number, fields: Record<string, unknown>) => { calls.push(fields); return { success: true }; };
+  await blockNetworkSnapshot({ ...game(1), block_network: true, sandbox_enabled: true }, update)();
+  await blockNetworkSnapshot({ ...game(2), block_network: false, sandbox_enabled: true }, update)();
+  assert.deepEqual(calls, [{ block_network: true }, { block_network: false }]);
 });

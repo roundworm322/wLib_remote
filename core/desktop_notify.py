@@ -8,9 +8,9 @@ import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
-from core.host_platform import host_command, host_which
+from core.host_platform import host_command, host_which, is_windows
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +43,18 @@ def build_update_summary(
     if len(titles) > 2:
         body += f" and {len(titles) - 2} more"
     return ", ".join(counts), body
+
+
+def build_nothing_new(checked: int, failed: int, error: str = "") -> tuple[str, str]:
+    """The end of a check from the tray that found nothing."""
+    if failed and not checked:
+        return "Update check failed", "No game could be checked."
+    if error and not failed:
+        return "Update check failed", error
+    body = f"wLib checked {checked} game{'s' if checked != 1 else ''}."
+    if failed:
+        body += f" {failed} could not be checked."
+    return "No new game updates", body
 
 
 def _send(title: str, body: str) -> None:
@@ -104,7 +116,27 @@ def _send(title: str, body: str) -> None:
         logger.debug("Desktop notification failed", exc_info=True)
 
 
-def send_notification(title: str, body: str) -> None:
+# On Windows the tray icon shows the notification (core/tray.py). It gets the
+# title, the body and the page that a click opens.
+_tray_sender: Callable[[str, str, str], None] | None = None
+
+
+def set_tray_sender(sender: Callable[[str, str, str], None] | None) -> None:
+    global _tray_sender
+    _tray_sender = sender
+
+
+def send_notification(title: str, body: str, route: str = "/updates") -> None:
+    """Best effort. `route` is the page of the app that a click opens, where
+    the system tells wLib about clicks (Windows)."""
+    if is_windows():
+        sender = _tray_sender
+        if sender is not None:
+            try:
+                sender(title, body, route)
+            except Exception:
+                logger.debug("Windows notification failed", exc_info=True)
+        return
     if not sys.platform.startswith("linux"):
         return
     try:

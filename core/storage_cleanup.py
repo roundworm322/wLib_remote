@@ -28,8 +28,13 @@ from datetime import datetime
 from typing import Literal, final
 
 from core.archive_install import is_within_real, real_path
+from core import save_backup_folder
 from core.catalog import package_data_files
-from core.game_saves import BACKUP_NAME_PATTERN, BACKUP_TIMESTAMP_FORMAT, list_backups
+from core.game_saves import (
+    BACKUP_NAME_PATTERN,
+    BACKUP_TIMESTAMP_FORMAT,
+    excess_backups,
+)
 from core.host_platform import get_data_dir
 from core.storage_usage import (
     ActionSummary,
@@ -127,10 +132,16 @@ class CleanupContext:
     running_games: Callable[[], Sequence[int]] = lambda: ()
     open_archives: Callable[[], Collection[str]] = lambda: ()
     ready_queue_archives: Callable[[], Collection[str]] = lambda: ()
+    # How the finished files of each queued download in several files start.
+    queue_file_prefixes: Callable[[], Collection[str]] = lambda: ()
     archive_install_running: Callable[[], bool] = lambda: False
     rpgm_runner_preparing: Callable[[], bool] = lambda: False
     bepinex_running: Callable[[], bool] = lambda: False
     save_backup_keep: Callable[[], int | None] = lambda: None
+    auto_save_backup_keep: Callable[[], int | None] = lambda: None
+    # This device's folder for save backups; None: the default or chosen folder.
+    save_backups_root: Callable[[], str] | None = None
+    save_backups_moving: Callable[[], bool] = lambda: False
     saves_busy_games: Callable[[], Collection[int]] = lambda: ()
     protected_backups: Callable[[int], Collection[str]] = lambda _gid: ()
     default_proton_path: Callable[[], str] = lambda: ""
@@ -139,6 +150,12 @@ class CleanupContext:
     # Turns optional catalog data off, then deletes it (core/catalog.py).
     remove_catalog_optional: Callable[[], dict[str, object]] | None = None
     game_title: Callable[[int], str] = lambda _gid: ""
+
+
+def _save_backups_root(ctx: CleanupContext) -> str:
+    if ctx.save_backups_root is not None:
+        return ctx.save_backups_root()
+    return save_backup_folder.current_root(ctx.data_dir())
 
 
 def _norm_key(path: str) -> str:
@@ -198,7 +215,7 @@ def _allowed_roots(action: CleanupActionId, ctx: CleanupContext) -> list[str]:
             os.path.join(base, "web-player", "removed"),
         ]
     if action == "save_backups":
-        return [os.path.join(base, "save-backups")]
+        return [_save_backups_root(ctx)]
     if action == "proton_builds":
         return [os.path.join(base, "proton")]
     if action == "cover_cache":
@@ -218,8 +235,15 @@ def action_blocked_reason(action: CleanupActionId, ctx: CleanupContext) -> str |
         if ctx.rpgm_runner_preparing():
             return "The RPG Maker runner is being set up."
     elif action == "save_backups":
-        if ctx.save_backup_keep() is None:
-            return '"Save backups to keep per game" is set to Keep all.'
+        if ctx.save_backups_moving():
+            return f"{save_backup_folder.MSG_MOVING}."
+        if not save_backup_folder.is_available(_save_backups_root(ctx)):
+            return f"{save_backup_folder.MSG_UNAVAILABLE}."
+        if ctx.save_backup_keep() is None and ctx.auto_save_backup_keep() is None:
+            return (
+                '"Save backups to keep per game" and "Automatic backups to keep'
+                ' per game" are set to Keep all.'
+            )
     elif action == "proton_builds":
         if ctx.running_games():
             return "A game started by wLib is running."
@@ -227,6 +251,14 @@ def action_blocked_reason(action: CleanupActionId, ctx: CleanupContext) -> str |
         if ctx.bepinex_running():
             return "A BepInEx install or update is running."
     return None
+
+
+def _kept_backups(keep: int | None, kind: str) -> str:
+    if keep is None:
+        return f"all {kind} backups"
+    if keep == 1:
+        return f"the newest {kind} backup"
+    return f"the newest {keep} {kind} backups"
 
 
 def _action_copy(action: CleanupActionId, ctx: CleanupContext) -> tuple[str, str]:
@@ -244,12 +276,12 @@ def _action_copy(action: CleanupActionId, ctx: CleanupContext) -> tuple[str, str
             "Removed game sandboxes and built-in player storage can hold game saves.",
         )
     if action == "save_backups":
-        keep = ctx.save_backup_keep()
-        if keep is None:
+        auto_keep, keep = ctx.auto_save_backup_keep(), ctx.save_backup_keep()
+        if auto_keep is None and keep is None:
             return ("All save backups stay.", "")
-        if keep == 1:
-            return ("The newest backup for each game stays.", "")
-        return (f"The newest {keep} backups for each game stay.", "")
+        automatic = _kept_backups(auto_keep, "automatic")
+        others = _kept_backups(keep, "other")
+        return (f"For each game, {automatic} and {others} stay.", "")
     if action == "proton_builds":
         return (
             "Proton builds used by any game, the default runner, and Steam, Lutris or umu builds stay.",
@@ -334,9 +366,10 @@ def _list_download_archive_targets(
     for path in ctx.ready_queue_archives():
         if path:
             protected_real.add(os.path.normcase(real_path(path)))
+    queued_prefixes = tuple(ctx.queue_file_prefixes())
 
-    # The RPG Maker runner and mkxp-z installs download into the same folder
-    # and unpack from there; keep their archives while that install runs.
+    # The RPG Maker runner, mkxp-z and NW.js installs download into the same
+    # folder and unpack from there; keep their archives while one runs.
     runner_busy = ctx.rpgm_runner_preparing()
 
     targets: list[CleanupTarget] = []
@@ -350,7 +383,7 @@ def _list_download_archive_targets(
             budget.check_cancelled()
             if entry.name == "torrents":
                 continue
-            if entry.name.endswith(".part"):
+            if entry.name.endswith(".part") or entry.name.startswith(queued_prefixes):
                 continue
             if runner_busy and entry.name.startswith(RUNNER_DOWNLOAD_PREFIX):
                 continue
@@ -394,9 +427,10 @@ def _list_save_backup_targets(
     ctx: CleanupContext, budget: MeasureBudget
 ) -> list[CleanupTarget]:
     keep = ctx.save_backup_keep()
-    if keep is None:
+    auto_keep = ctx.auto_save_backup_keep()
+    if (keep is None and auto_keep is None) or ctx.save_backups_moving():
         return []
-    root = os.path.join(ctx.data_dir(), "save-backups")
+    root = _save_backups_root(ctx)
     if not os.path.isdir(root):
         return []
     busy_games = set(ctx.saves_busy_games())
@@ -410,16 +444,15 @@ def _list_save_backup_targets(
         budget.check_cancelled()
         if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
             continue
-        if not entry.name.isascii() or not entry.name.isdigit():
-            continue
-        game_id = int(entry.name)
-        if game_id in busy_games:
+        game_id = save_backup_folder.game_id_from_backup_dir(entry.name)
+        if game_id is None or game_id in busy_games:
             continue
         protected = set(ctx.protected_backups(game_id))
-        excess = list_backups(entry.path)[keep:]
+        excess = [
+            *excess_backups(entry.path, auto_keep, automatic=True, protect=protected),
+            *excess_backups(entry.path, keep, automatic=False, protect=protected),
+        ]
         for backup_name in excess:
-            if backup_name in protected:
-                continue
             backup_path = os.path.join(entry.path, backup_name)
             m = measure(backup_path, budget)
             targets.append(
@@ -894,7 +927,7 @@ class StorageCleanupService:
 
         elif action == "save_backups":
             affected_gids = {t.game_id for t in targets if t.game_id is not None}
-            save_root = os.path.join(data_dir, "save-backups")
+            save_root = _save_backups_root(ctx)
             b_sum = f_sum = 0
             if os.path.isdir(save_root):
                 for entry in os.scandir(save_root):
@@ -903,12 +936,9 @@ class StorageCleanupService:
                     m = measure(entry.path)
                     b_sum += m.bytes
                     f_sum += m.files
-                    if (
-                        entry.name.isascii()
-                        and entry.name.isdigit()
-                        and int(entry.name) in affected_gids
-                    ):
-                        row = report["games"].get(entry.name)
+                    game_id = save_backup_folder.game_id_from_backup_dir(entry.name)
+                    if game_id in affected_gids:
+                        row = report["games"].get(str(game_id))
                         if row is not None:
                             row["parts"]["saves"] = m.bytes
                             parts = row["parts"]

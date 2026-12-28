@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /** Opens the global install-from-archive dialog (hosted in App.vue). */
-import type { GameOwnership, OldVersionChoice, PersonalBookmark, StoreLink } from "../services/api";
+import type { AddGameExtra, GameOwnership, InstallSourceKind, OldVersionChoice, PartInstallPlan, PersonalBookmark, SourceHint, StoreLink, UpdateOldVersionSetting } from "../services/api";
 
 export interface InstallArchiveSeed {
   droppedCoverStage?: string;
@@ -23,6 +23,8 @@ export interface InstallArchiveSeed {
   threadStatesSeenAt?: string;
   coverImage: string;
   tags: string | string[];
+  siteTags?: string[] | undefined;
+  clearedFields?: AddGameExtra["cleared_fields"];
   rating: string;
 }
 
@@ -34,6 +36,9 @@ export interface InstallArchiveRequest {
   archivePassword?: string | undefined;
   /** The version a queued download fetched; it labels the install unless the user edits it. */
   version?: string | undefined;
+  /** The part of the game (season, episode) that the download is, and whether it has the thread's current release. */
+  part?: string | undefined;
+  partCurrent?: boolean | undefined;
   /** The Add Game dialog handed its draft over: it gets the draft back when the install is cancelled. */
   returnToAddGame?: boolean | undefined;
 }
@@ -44,6 +49,42 @@ export interface InstallArchiveRequest {
  */
 export const knownInstallVersion = (downloadVersion: string | undefined, latestVersion: string | null | undefined): string =>
   downloadVersion?.trim() || latestVersion?.trim() || "";
+
+/** What an install does with an installed game; "" while the user still has to choose. */
+export type InstallChoice = "update" | "part" | "version" | "";
+
+/** The choice that a file preselects. */
+export const plannedChoice = (plan: PartInstallPlan | undefined): InstallChoice =>
+  plan?.mode === "ask" ? "" : plan?.mode === "part" ? "part" : "update";
+
+/** Why nothing is preselected. */
+export const planReasonText = (plan: PartInstallPlan | undefined): string => {
+  if (plan?.mode !== "ask") return "";
+  return plan.reason === "file_unnamed"
+    ? "The file names no part of this game, so wLib does not know what it replaces. Choose what to do with it."
+    : `wLib does not know which part is installed. Choose whether ${plan.name || "the new part"} replaces it or goes beside it.`;
+};
+
+/**
+ * The version the field starts with. The thread's version belongs to its current
+ * part, so any other part starts with the version in the file name, or empty.
+ */
+export const installVersionDefault = (state: {
+  choice: InstallChoice;
+  /** The download or the file name names a part, and whether it is the current one. */
+  part: string;
+  partCurrent: boolean;
+  /** The target that an update replaces has the game's installed release. */
+  replacesRelease: boolean;
+  fileVersion: string;
+  /** The download's version, else the game's latest version. */
+  threadVersion: string;
+}): string => {
+  const current = state.part
+    ? state.partCurrent
+    : state.choice === "part" ? false : state.choice === "version" || state.replacesRelease;
+  return current ? state.threadVersion || state.fileVersion : state.fileVersion;
+};
 
 export function formatInstallError(res: { error?: string | undefined; error_code?: string | undefined } | null | undefined): string {
   if (res?.error_code === "install_cancelled") return "Install cancelled. Nothing was changed.";
@@ -82,10 +123,28 @@ export const openInstallArchive = (request: InstallArchiveRequest = {}): void =>
 /** Select deletion only for archives staged by wLib. */
 export const defaultDeleteArchive = (downloadedByWlib: boolean | undefined): boolean => downloadedByWlib === true;
 
-/** The "Remove old version", "Keep as previous version" and "Delete archive after install" choices. */
+/** wLib copies nothing beside a single game file. */
+export const SINGLE_FILE_NOTE = "wLib copies only this one file into your library.";
+
+const SINGLE_FILE_HINTS: Record<SourceHint, (newGame: boolean) => string> = {
+  installer: () => "This file looks like an installer, not the game itself. Run it once, then choose the game's real file.",
+  self_extractor: () => "This file looks like a self-extracting archive. Run it once to unpack the game, then choose the game's real file.",
+  needs_files: (newGame) =>
+    "This file needs the other files in its folder, so the game will probably not start on its own. " +
+    (newGame ? "To add the whole folder, use Import folder." : "Use the archive of the new version, if there is one."),
+};
+
+/** The warnings for a single game file; a code from a newer backend shows nothing. */
+export const singleFileWarnings = (hints: readonly SourceHint[] | undefined, newGame: boolean): string[] =>
+  (hints ?? []).flatMap((hint) => (Object.hasOwn(SINGLE_FILE_HINTS, hint) ? [SINGLE_FILE_HINTS[hint](newGame)] : []));
+
+export const deleteSourceLabel = (kind: InstallSourceKind): string =>
+  kind === "file" ? "Delete the file after install" : "Delete archive after install";
+
+/** The "Remove old version", "Keep until I've tried the new version", "Keep as previous version" and "Delete archive after install" choices. */
 export interface ArchiveInstallChoices {
   removeOld: boolean;
-  oldVersionChoice: "remove" | "keep";
+  oldVersionChoice: UpdateOldVersionSetting;
   deleteArchive: boolean;
 }
 
@@ -94,33 +153,45 @@ export interface ArchiveInstallChoices {
  * inspected before; inspecting the same source again (a new library folder or
  * launch target) keeps what the user chose. `removeOld` is the user's choice,
  * not the checkbox: the old folder is removed only while it is also removable.
+ *
+ * `doubtful` is a file with a warning, which may not be the game: the update then
+ * starts with a choice that keeps the old version, whatever Settings says.
  */
 export const choicesAfterInspect = (
   previous: ArchiveInstallChoices | null,
   downloadedByWlib: boolean | undefined,
   torrentSource: boolean,
+  oldVersionDefault?: UpdateOldVersionSetting,
+  doubtful = false,
 ): ArchiveInstallChoices =>
   previous
     ? { ...previous }
     : {
-        removeOld: true,
-        oldVersionChoice: "remove",
+        removeOld: !doubtful,
+        oldVersionChoice:
+          oldVersionDefault === "try" || oldVersionDefault === "keep"
+            ? oldVersionDefault
+            : doubtful ? "try" : "remove",
         deleteArchive: torrentSource ? false : defaultDeleteArchive(downloadedByWlib),
       };
 
 /**
- * The `old_version` an update sends. With keep offered, "keep" only on the user's pick;
- * otherwise a folder that cannot be removed stays on disk ("leave").
+ * The `old_version` an update sends. With keep offered, "try" requires a removable
+ * folder and falls back to "keep" when the folder cannot be removed; "remove"
+ * falls back to "leave" so a keep is never chosen silently.
  */
 export const resolveOldVersionChoice = (state: {
   canKeep: boolean;
-  choice: "remove" | "keep";
+  choice: UpdateOldVersionSetting;
   removable: boolean;
   removeOld: boolean;
 }): OldVersionChoice => {
-  if (state.canKeep && state.choice === "keep") return "keep";
+  if (state.canKeep) {
+    if (state.choice === "keep") return "keep";
+    if (state.choice === "try") return state.removable ? "try" : "keep";
+    return state.removable ? "remove" : "leave";
+  }
   if (!state.removable) return "leave";
-  if (state.canKeep) return "remove";
   return state.removeOld ? "remove" : "leave";
 };
 

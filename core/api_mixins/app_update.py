@@ -11,14 +11,15 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping
-from typing import cast
 
 from core import app_update as au
 from core.api_mixins.settings import SettingsMixin
 from core.app_version import APP_VERSION
 from core.bridge_exposure import python_only
 from core.host_platform import host_open_env, host_which, no_console_window
+from core.running_work import file_jobs
 
 # The states the Updates page shows (design D12).
 ACTIVE_STATES = frozenset({"downloading", "verifying", "staging"})
@@ -98,6 +99,10 @@ class AppUpdateMixin(SettingsMixin):
         with self._app_update_lock:
             return str(self._app_update_status.get("state") or "idle")
 
+    def _app_update_pending(self) -> bool:
+        """Whether an update downloads, or waits for its install or restart."""
+        return self._app_update_state() not in ("idle", "failed")
+
     def _app_update_busy(self) -> tuple[str, str]:
         """(kind, reason) when the restart must wait now, else ("", "") (D11).
 
@@ -105,22 +110,10 @@ class AppUpdateMixin(SettingsMixin):
         """
         if self.get_running_games():
             return "game", "A game is running. wLib restarts when it closes."
-        with self._status_lock:
-            files_busy = bool(
-                self._uninstalling or self._removing or self._web_media_jobs
-            )
-            importing = bool(self._library_imports_running)
-        if importing:
+        jobs = file_jobs(self)
+        if jobs.importing:
             return "import", "A library import is running. wLib restarts when it ends."
-        with self._tool_lock:
-            files_busy = files_busy or bool(self._tool_status)
-        with self._saves_busy_lock:
-            files_busy = files_busy or bool(self._saves_writing)
-        if self._archive_install_status.get("running") is True:
-            files_busy = True
-        if self._game_moves.status().get("running") is True:
-            files_busy = True
-        if files_busy:
+        if jobs:
             return "files", "wLib is changing game files. It restarts when that ends."
         return "", ""
 
@@ -215,29 +208,50 @@ class AppUpdateMixin(SettingsMixin):
                 state="waiting_idle", busy_reason=busy, busy_kind=busy_kind
             )
             return {"success": False, "error": busy, "error_code": "busy"}
+        self._app_update_mark_hidden()
         if kind in ("windows-portable", "windows-msi"):
             pending_path = self._app_update_paths().pending
             pending = au.read_pending(pending_path)
             if pending is None:
+                self._app_update_clear_hidden()
                 return {"success": False, "error": "The staged update is missing."}
             pending.relaunch = True
             try:
                 au.write_pending(pending_path, pending)
             except OSError as exc:
+                self._app_update_clear_hidden()
                 return {"success": False, "error": f"Could not save the update: {exc}"}
         else:
             command = self._app_update_restart_command(kind)
             if not command:
+                self._app_update_clear_hidden()
                 return {"success": False, "error": "wLib cannot find its new version."}
             try:
                 _ = self._app_update_spawn(command)
             except OSError as exc:
+                self._app_update_clear_hidden()
                 return {"success": False, "error": f"Could not start wLib: {exc}"}
         self._app_update_set(state="restarting", busy_reason="", busy_kind="")
         timer = threading.Timer(0.3, self._app_update_close_window)
         timer.daemon = True
         timer.start()
         return {"success": True}
+
+    def _app_update_mark_hidden(self) -> None:
+        """A wLib without its window comes back without it."""
+        close = self._background.close
+        path = self._app_update_paths().hidden_restart
+        if close is None or not close.hidden or not path:
+            return
+        with self._app_update_lock:
+            version = str(self._app_update_status.get("version") or "")
+        try:
+            au.write_hidden_restart(path, version, time.time())
+        except OSError as exc:
+            print(f"[wLib] The new version will show its window: {exc}")
+
+    def _app_update_clear_hidden(self) -> None:
+        au.remove_file(self._app_update_paths().hidden_restart)
 
     def open_app_update_installer(self) -> dict[str, object]:
         """Open the downloaded deb/rpm in the installer app again."""
@@ -417,9 +431,9 @@ class AppUpdateMixin(SettingsMixin):
             return
         if kind == "windows-portable":
             install = self._app_update_paths().exe_dir
-            staged = install + au.UPDATE_SUFFIX
+            staged = au.portable_staging_path(install)
             needed = au.zip_uncompressed_size(dest)
-            problem = au.writable_folder_problem(os.path.dirname(install), needed * 2)
+            problem = au.writable_folder_problem(install, needed * 2)
             if problem:
                 raise au.AppUpdateError(problem, "no_space")
             cleanup.append(staged)
@@ -545,12 +559,8 @@ class AppUpdateMixin(SettingsMixin):
         return []
 
     def _app_update_close_window(self) -> None:
-        window = self.window
-        if window is None:
-            return
-        destroy = cast(object, getattr(window, "destroy", None))
-        if callable(destroy):
-            try:
-                _ = destroy()
-            except Exception as exc:
-                print(f"[wLib] Could not close the window for the update: {exc}")
+        """Quit for a restart. Never hides the window (core/app_close.py)."""
+        try:
+            self._background.request_quit()
+        except Exception as exc:
+            print(f"[wLib] Could not close the window for the update: {exc}")

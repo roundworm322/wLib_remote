@@ -525,11 +525,15 @@ jobs:
             echo "image=- Remote worker (Docker, x86_64): \`ghcr.io/${OWNER}/wlib-worker:${GITHUB_REF_NAME#v}\`; set it up with the [worker guide](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/worker/README.md). Update a worker you already run together with the apps: they refuse each other when their protocols differ"
           } >> "$GITHUB_OUTPUT"
 
+      # Releases are immutable once published, so all files must go up first.
+      # For stable tags the action does that itself. It publishes a pre-release
+      # before the upload, so keep that one a draft and publish it below.
       - name: Create Release
+        id: release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           name: ${{ steps.fork.outputs.name }}
-          draft: false
+          draft: ${{ contains(github.ref_name, '-') }}
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: false
           files: release-artifacts/**
@@ -556,6 +560,13 @@ jobs:
             ### Full Changelog
 
             ${{ steps.changelog.outputs.compare }}
+
+      - name: Publish the pre-release draft
+        if: contains(github.ref_name, '-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+        run: gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false --jq .html_url
 
   aur:
     name: Publish AUR Package
@@ -633,3 +644,40 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/worker-image.sh publish wlib-worker:build "$GITHUB_REF_NAME"
+
+  website:
+    name: Rebuild wlib.app
+    # The website reads the latest release, the notes and PRIVACY.md when it
+    # builds. Stable tags only, because it shows the latest stable release.
+    # Only wLib's own project has the site.
+    if: github.repository == 'kirin-3/wLib' && startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
+    needs: publish
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions: {}
+
+    steps:
+      - name: Start the build and wait for the new version
+        env:
+          BUILD_HOOK: ${{ secrets.WLIB_SITE_BUILD_HOOK }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BUILD_HOOK" ]; then
+            echo "::warning::WLIB_SITE_BUILD_HOOK is not set; wlib.app was not rebuilt."
+            exit 0
+          fi
+          VERSION="${GITHUB_REF_NAME#v}"
+          for attempt in 1 2 3; do
+            curl -fsS --retry 5 --retry-all-errors --max-time 30 -X POST -d '{}' "$BUILD_HOOK"
+            for _ in $(seq 20); do
+              sleep 15
+              page="$(curl -fsS --max-time 20 https://wlib.app/download/ || true)"
+              if grep -qF "Get wLib ${VERSION}<" <<< "$page"; then
+                echo "wlib.app shows ${VERSION}."
+                exit 0
+              fi
+            done
+            echo "wlib.app does not show ${VERSION} yet (attempt ${attempt})."
+          done
+          echo "::error::wlib.app was not updated to ${VERSION}. The release itself is fine; check the site's deploys on Netlify."
+          exit 1

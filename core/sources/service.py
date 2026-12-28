@@ -7,7 +7,7 @@ import json
 import sqlite3
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast, final
@@ -45,6 +45,7 @@ from core.sources.identity import (
 from core.sources.registry import get_provider
 from core.sources.resolve import (
     apply_choice_detailed,
+    choose,
     decide,
     merge_source_values,
     resolution_write_lock,
@@ -259,12 +260,60 @@ def _catalog_observations(
     )
 
 
+def preview_source_values(identities: Sequence[StoreLink]) -> dict[str, str]:
+    """Resolve a new game's selected links against the local catalog only."""
+    if not identities or not _catalog_available():
+        return {}
+    game: dict[str, object] = {"id": 0, "links": identities}
+    with database.settings_snapshot(), game_lookup.catalog_read_batch():
+        settings = _Eligibility.now()
+        refs = sources_for_games_detailed(
+            [game], lc_enabled=settings.lc_enabled, lc_plus=settings.lc_plus
+        )[0].sources
+        withdrawn = game_lookup.unavailable_metadata_sources(
+            [(ref.site, ref.external_id) for ref in refs]
+        )
+        values: dict[str, SourceValues] = {}
+        for ref in refs:
+            if (ref.site, ref.external_id) in withdrawn:
+                continue
+            provider = get_provider(ref.site)
+            if provider is not None:
+                entry = provider.catalog_values([ref]).get(ref.external_id)
+                if entry:
+                    values[ref.site] = entry
+        if not values:
+            return {}
+        chosen = choose(
+            game,
+            refs,
+            values,
+            orders=normalize_field_orders(database.get_setting(FIELD_ORDER_SETTING)),
+        )
+        tags = merge_game_tags(
+            game,
+            refs,
+            values,
+            catalog_on=True,
+            tags_enabled=source_tags_enabled(database.get_setting(SOURCE_TAGS_SETTING)),
+        )
+        return {
+            "title": str(chosen.get("title") or ""),
+            "developer": str(chosen.get("developer") or ""),
+            "engine": str(chosen.get("engine") or ""),
+            "coverImage": str(chosen.get("cover_image_path") or ""),
+            "rating": str(chosen.get("rating") or ""),
+            "tags": str(tags.get("tags") or ""),
+        }
+
+
 def resolve_games(
     game_ids: Sequence[int] | None = None,
     *,
     batch_size: int = BATCH_SIZE,
     force_fields: Mapping[int, frozenset[str]] | None = None,
     snapshot_previous: bool = False,
+    background: bool = False,
 ) -> ResolveResult:
     """Resolve shared metadata fields for the requested games (or all games).
 
@@ -274,6 +323,9 @@ def resolve_games(
     removed identities) is checked again inside the transaction: a source
     that stopped being eligible meanwhile gives no value. Never sends any
     network request.
+
+    A `background` pass follows something other than the user's action on these
+    games (a sync, a new catalog), so its values are no change to upload.
     """
     result = ResolveResult()
     target_ids = _load_target_ids(game_ids)
@@ -567,10 +619,11 @@ def resolve_games(
                     result.previous_by_game[gid] = previous
 
                 assignments = ", ".join(f"{col} = ?" for col in updates)
-                _ = conn.execute(
-                    f"UPDATE games SET {assignments} WHERE id = ?",
-                    (*updates.values(), gid),
-                )
+                with database.no_sync_change(conn) if background else nullcontext():
+                    _ = conn.execute(
+                        f"UPDATE games SET {assignments} WHERE id = ?",
+                        (*updates.values(), gid),
+                    )
                 result.changed_ids.append(gid)
                 if set(updates) - {BASELINE_COLUMN} - _HIDDEN_TAG_COLUMNS:
                     result.visible_changed_ids.append(gid)
@@ -852,7 +905,9 @@ class SourceResolveService:
                     if target_db_path and database.DB_PATH != target_db_path:
                         continue
                     if run_all or batch_ids:
-                        result = resolve_games(batch_ids, batch_size=self._batch_size)
+                        result = resolve_games(
+                            batch_ids, batch_size=self._batch_size, background=True
+                        )
                         if result.visible_changed_ids and self._on_change is not None:
                             try:
                                 self._on_change(result.visible_changed_ids)

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { normalizeGraphicsFallback, normalizeGraphicsRendering } from "../../utils/renderingMode";
-import type { GamescopeSettings, LcPlusMode, LcPlusTier, OnboardingProfile, OnboardingStatus, OnboardingStepId, RpgmakerLinuxRunnerStatus, SaveBackupKeep, SettingsResponse } from "../api";
+import type { CloseBehavior, GamescopeSettings, LcPlusMode, LcPlusTier, OnboardingProfile, OnboardingStatus, OnboardingStepId, RpgmakerLinuxRunnerStatus, SaveBackupKeep, SettingsResponse, UpdateOldVersionSetting } from "../api";
 import { FILTER_OPTIONS, SCALER_OPTIONS, WINDOW_MODE_OPTIONS, argsError, fpsLimitError, normalizeResolution } from "../../utils/gamescope";
 import type { LibraryFilterSet } from "../../utils/libraryFilters";
 import type { LibraryFilterPreset } from "../../utils/libraryViewState";
 import { parseOwnership } from "../../utils/ownership";
 import { FILTER_MIN_RATING_VALUES, VALID_SORT_FIELDS, normalizeSourceIssueFilters, type FilterInstallState, type FilterMinRating, type FilterOwnership } from "../../utils/libraryViewState";
 import { isRecord } from "./games";
+import { mockSaveBackupsAvailable } from "./saveBackupsAvailable";
+import { mockRemovedGames } from "./stats";
 import { normalizeDisplayServer } from "../../utils/displayServer";
 
 const MOCK_SETTINGS_STORAGE_KEY = "wlib-mock-settings";
@@ -30,7 +32,9 @@ export const DEFAULT_MOCK_SETTINGS: SettingsResponse = {
   easyrpg_player_path: "",
   easyrpg_rtp_2000: "",
   easyrpg_rtp_2003: "",
+  rpgmaker_runner_scripts: "",
   sandbox_new_games: false,
+  block_network_new_games: false,
   sandboxie_custom_path: "",
   locale_emulator_path: "",
   torrent_seed_mode: "ask",
@@ -78,8 +82,13 @@ export const DEFAULT_MOCK_SETTINGS: SettingsResponse = {
   download_detection_enabled: true,
   storage_recount_after_changes: false,
   save_backup_keep: "all",
+  auto_backup_saves: false,
+  auto_save_backup_keep: 5,
+  save_backup_folder: "",
+  save_backup_folder_available: true,
   backup_saves_on_version_switch: true,
   previous_versions_keep: 1,
+  update_old_version: "remove",
   catalog_enabled: true,
   catalog_optional_data: false,
   sources_off: [],
@@ -98,6 +107,8 @@ export const DEFAULT_MOCK_SETTINGS: SettingsResponse = {
     { id: "animesharing", display_name: "Anime-Sharing", capabilities: ["identify", "values"] },
   ],
   source_tags_enabled: true,
+  stats_enabled: true,
+  removed_games_count: 0,
   artwork_show_mature: true,
   artwork_show_unclassified: true,
   lc_enabled: false,
@@ -112,7 +123,13 @@ export const DEFAULT_MOCK_SETTINGS: SettingsResponse = {
   link_private_window: false,
   graphics_rendering: "auto",
   graphics_fallback: null,
+  close_behavior: "ask",
+  tray_available: true,
+  keep_awake_downloads: false,
+  download_notifications: true,
 };
+
+export const CLOSE_BEHAVIORS: readonly CloseBehavior[] = ["ask", "finish", "tray", "quit"];
 
 const lcPlusTier = (value: unknown): LcPlusTier => value === "plus" || value === "standard" ? value : "";
 // Mock rule like the backend: an old "I have LC Plus" on is Yes, anything else without a mode is Auto.
@@ -233,7 +250,9 @@ export const normalizeMockSettings = (value: unknown): SettingsResponse => {
     easyrpg_player_path: typeof source.easyrpg_player_path === "string" ? source.easyrpg_player_path : "",
     easyrpg_rtp_2000: typeof source.easyrpg_rtp_2000 === "string" ? source.easyrpg_rtp_2000 : "",
     easyrpg_rtp_2003: typeof source.easyrpg_rtp_2003 === "string" ? source.easyrpg_rtp_2003 : "",
+    rpgmaker_runner_scripts: typeof source.rpgmaker_runner_scripts === "string" ? source.rpgmaker_runner_scripts : "",
     sandbox_new_games: source.sandbox_new_games === true,
+    block_network_new_games: source.block_network_new_games === true,
     sandboxie_custom_path: typeof source.sandboxie_custom_path === "string" ? source.sandboxie_custom_path : "",
     locale_emulator_path: typeof source.locale_emulator_path === "string" ? source.locale_emulator_path : "",
     torrent_seed_mode: source.torrent_seed_mode === "always" || source.torrent_seed_mode === "never" ? source.torrent_seed_mode : "ask",
@@ -264,6 +283,11 @@ export const normalizeMockSettings = (value: unknown): SettingsResponse => {
         ? source.enable_logging
         : DEFAULT_MOCK_SETTINGS.enable_logging,
     update_notifications: source.update_notifications !== false,
+    close_behavior: CLOSE_BEHAVIORS.find((choice) => choice === source.close_behavior) ?? "ask",
+    // `wlib-mock-settings` with tray_available: false stands for a desktop without a tray.
+    tray_available: source.tray_available !== false,
+    keep_awake_downloads: source.keep_awake_downloads === true,
+    download_notifications: source.download_notifications !== false,
     rpgmaker_linux_runner_path: rpgmakerRunnerPath,
     rpgmaker_linux_runner_status: rpgmakerRunnerStatus,
     library_folder:
@@ -302,8 +326,18 @@ export const normalizeMockSettings = (value: unknown): SettingsResponse => {
         ? source.storage_recount_after_changes
         : DEFAULT_MOCK_SETTINGS.storage_recount_after_changes,
     save_backup_keep: isSaveBackupKeep(source.save_backup_keep) ? source.save_backup_keep : "all",
+    auto_backup_saves: source.auto_backup_saves === true,
+    auto_save_backup_keep: isSaveBackupKeep(source.auto_save_backup_keep) ? source.auto_save_backup_keep : 5,
+    save_backup_folder: typeof source.save_backup_folder === "string" ? source.save_backup_folder : "",
+    save_backup_folder_available: mockSaveBackupsAvailable(),
     backup_saves_on_version_switch: source.backup_saves_on_version_switch !== false,
     previous_versions_keep: isSaveBackupKeep(source.previous_versions_keep) ? source.previous_versions_keep : 1,
+    update_old_version:
+      source.update_old_version === "remove" ||
+      source.update_old_version === "try" ||
+      source.update_old_version === "keep"
+        ? (source.update_old_version as UpdateOldVersionSetting)
+        : "remove",
     catalog_enabled: source.catalog_enabled !== false,
     catalog_optional_data: source.catalog_optional_data === true,
     // Like the backend: known provider ids only, in provider order.
@@ -333,6 +367,8 @@ export const normalizeMockSettings = (value: unknown): SettingsResponse => {
     local_only: source.local_only === true,
     providers: DEFAULT_MOCK_SETTINGS.providers,
     source_tags_enabled: source.source_tags_enabled !== false,
+    stats_enabled: source.stats_enabled !== false,
+    removed_games_count: mockRemovedGames().length,
     artwork_show_mature: source.artwork_show_mature !== false,
     artwork_show_unclassified: source.artwork_show_unclassified !== false,
     lc_enabled: source.lc_enabled === true,

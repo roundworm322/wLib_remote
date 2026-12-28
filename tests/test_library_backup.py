@@ -14,6 +14,7 @@ from core.api_mixins.base import (
     SOURCES_RESOLVED_ONCE_SETTING,
     SOURCE_TAGS_MERGED_ONCE_SETTING,
 )
+from core import database
 from core.database import (
     add_game,
     add_game_launch_target,
@@ -32,6 +33,7 @@ from core.database import (
     update_setting,
 )
 from core.library_backup import (
+    SUPPORTED_IMPORT_SECTIONS,
     BACKUP_FORMAT,
     BACKUP_FORMAT_VERSION,
     SECTION_METADATA,
@@ -229,6 +231,54 @@ def test_backup_sandbox_value_overrides_local_default(enabled):
     backup["games"][0]["launch_config"]["sandbox_enabled"] = not enabled
     assert apply_library_backup(backup)["updated"] == 1
     assert get_all_games()[0]["sandbox_enabled"] == int(not enabled)
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_backup_and_sync_missing_block_network_stays_off_despite_default(
+    sync, monkeypatch
+):
+    monkeypatch.setattr("core.database.is_windows", lambda: False)
+    update_setting("block_network_new_games", "true")
+    payload = base_backup(
+        [
+            {
+                "metadata": {
+                    "title": "Legacy Backup Game",
+                    "f95_url": "https://f95zone.to/threads/legacy.321/",
+                },
+                "user_state": {"play_status": "Playing"},
+                "launch_config": {"launch_mode": "native"},
+            }
+        ]
+    )
+    result = apply_library_backup(payload, sync=sync)
+    assert result["created"] == 1
+    assert get_all_games()[0]["block_network"] == 0
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_backup_and_sync_without_block_network_default_keeps_local_setting(sync):
+    update_setting("block_network_new_games", "true")
+    payload = {
+        **base_backup([]),
+        "settings": {"general": {"sandbox_new_games": "false"}},
+    }
+    apply_library_backup(payload, {"sections": [SECTION_SETTINGS_GENERAL]}, sync=sync)
+    assert get_setting("block_network_new_games") == "true"
+
+
+def test_block_network_new_games_round_trips_in_backup_and_sync():
+    update_setting("block_network_new_games", "true")
+    backup = build_library_backup({"sections": [SECTION_SETTINGS_GENERAL]})
+    sync = build_sync_backup("2026-12-24T00:00:00Z", "dev-a")
+    assert backup["settings"]["general"]["block_network_new_games"] == "true"
+    assert sync["settings"]["general"]["block_network_new_games"] == "true"
+    update_setting("block_network_new_games", "false")
+    apply_library_backup(backup, {"sections": [SECTION_SETTINGS_GENERAL]})
+    assert get_setting("block_network_new_games") == "true"
+    update_setting("block_network_new_games", "false")
+    apply_library_backup(sync, {"sections": [SECTION_SETTINGS_GENERAL]}, sync=True)
+    assert get_setting("block_network_new_games") == "true"
 
 
 def test_sandboxie_path_import_on_linux_is_reported_and_skipped(tmp_path, monkeypatch):
@@ -619,12 +669,13 @@ def test_library_filter_presets_keep_or_groups_and_match_choices_through_backup(
                 "filterStatuses": ["Plan to play"],
                 "filterTagMatch": "any",
                 "filterSourceMatch": "all",
-                "filterTags": ["3dcg", "sandbox"],
+                "filterTags": ["3dcg", "sandbox", "\u0000none"],
                 "orGroups": [
                     {
                         "filterInstallState": "wishlist",
                         "filterStatuses": ["Not started"],
                         "filterSources": ["f95", "lc"],
+                        "filterExcludedTags": ["\u0000none"],
                         "filterSourceMatch": "all",
                         "filterTagMatch": "any",
                     }
@@ -651,6 +702,7 @@ def test_library_filter_presets_keep_or_groups_and_match_choices_through_backup(
     assert preset["filterInstallState"] == "installed"
     assert preset["filterStatuses"] == ["Plan to play"]
     assert preset["filterTagMatch"] == "any"
+    assert preset["filterTags"] == ["3dcg", "sandbox", "\u0000none"]
     assert preset["filterSourceMatch"] == "all"
     assert len(preset["orGroups"]) == 1
     assert preset["orGroups"][0]["filterOwnership"] == "wishlist"
@@ -659,6 +711,7 @@ def test_library_filter_presets_keep_or_groups_and_match_choices_through_backup(
     assert preset["orGroups"][0]["filterSources"] == ["f95", "lc"]
     assert preset["orGroups"][0]["filterSourceMatch"] == "all"
     assert preset["orGroups"][0]["filterTagMatch"] == "any"
+    assert preset["orGroups"][0]["filterExcludedTags"] == ["\u0000none"]
 
 
 def test_collections_and_membership_round_trip(tmp_path):
@@ -2641,6 +2694,64 @@ def test_import_settings_preserves_json_types(tmp_path):
     assert get_setting("auto_update_check") == "hourly"
 
 
+@pytest.mark.parametrize(
+    ("local", "general", "mode", "expected"),
+    [
+        # A file of an older wLib has only the old key.
+        ("daily", {"auto_update_check": "weekly"}, "overwrite", "daily"),
+        ("daily", {"auto_update_check": "off"}, "overwrite", "off"),
+        ("off", {"auto_update_check": "monthly"}, "overwrite", "monthly"),
+        # Never chosen there: the export writes a blank value.
+        (
+            "start",
+            {"auto_update_check_frequency": "", "auto_update_check": "weekly"},
+            "overwrite",
+            "start",
+        ),
+        (
+            "off",
+            {"auto_update_check_frequency": "daily", "auto_update_check": "weekly"},
+            "overwrite",
+            "daily",
+        ),
+        (
+            "",
+            {"auto_update_check_frequency": "daily", "auto_update_check": "weekly"},
+            "fill_missing",
+            "weekly",
+        ),
+        (
+            "off",
+            {"auto_update_check_frequency": "daily", "auto_update_check": "weekly"},
+            "fill_missing",
+            "off",
+        ),
+        (
+            "weekly",
+            {"auto_update_check_frequency": "catalog", "auto_update_check": "off"},
+            "overwrite",
+            "catalog",
+        ),
+        # An older wLib exported Off, or turned the checks on.
+        ("catalog", {"auto_update_check": "off"}, "overwrite", "catalog"),
+        ("catalog", {"auto_update_check": "weekly"}, "overwrite", "weekly"),
+    ],
+)
+def test_check_frequency_from_a_file(tmp_path, local, general, mode, expected):
+    api = Api()
+    if local:
+        assert api.set_auto_check_setting(local)["success"] is True
+    path = write_backup(
+        tmp_path / "frequency.json",
+        {**base_backup([]), "settings": {"general": general}},
+    )
+    result = api.import_library_backup(
+        str(path), {"sections": [SECTION_SETTINGS_GENERAL], "merge_mode": mode}
+    )
+    assert result["success"] is True
+    assert api.get_auto_check_setting()["frequency"] == expected
+
+
 def test_import_settings_normalizes_boolean_strings(tmp_path):
     """Mixed-case booleans must be stored as the lowercase "true"/"false"."""
     api = Api()
@@ -4386,6 +4497,13 @@ def test_blank_setting_in_a_sync_mirror_restores_the_default():
     assert html_builtin_player_enabled()
 
 
+LC_FEED_CURSORS = (
+    "lc_feed_read_at",
+    "lc_feed_read_at_ai",
+    "lc_feed_read_at_ai_plus",
+)
+
+
 def test_lc_backup_round_trip_merge_and_restore(tmp_path, monkeypatch):
     lc = "https://lewdcorner.com/threads/21/"
     dismissed = "https://lewdcorner.com/threads/22/"
@@ -4402,7 +4520,8 @@ def test_lc_backup_round_trip_merge_and_restore(tmp_path, monkeypatch):
     assert get_all_games()[0]["lc_mode"] == "on"
     update_game(game_id, {"lc_mode": "off"})
     update_game(game_id, versions)
-    update_setting("lc_feed_read_at", versions["lc_latest_at"])
+    for key in LC_FEED_CURSORS:
+        update_setting(key, versions["lc_latest_at"])
     update_setting("lc_enabled", "1")
     update_setting("lc_plus", "1")
     update_setting("lc_plus_mode", "yes")
@@ -4411,7 +4530,8 @@ def test_lc_backup_round_trip_merge_and_restore(tmp_path, monkeypatch):
     )
     assert backup["games"][0]["metadata"]["lc_dismissed"] == "22"
     assert backup["settings"]["general"]["lc_plus"] == "1"
-    assert "lc_feed_read_at" not in backup["settings"]["general"]
+    assert not set(LC_FEED_CURSORS) & set(backup["settings"]["general"])
+    assert "lc_feed_read_at" not in json.dumps(backup)
 
     monkeypatch.setattr("core.database.DB_PATH", str(tmp_path / "restored.db"))
     init_db()
@@ -4421,7 +4541,7 @@ def test_lc_backup_round_trip_merge_and_restore(tmp_path, monkeypatch):
     assert result["created"] == 1
     restored = get_all_games()[0]
     assert {key: restored[key] for key in versions} == versions
-    assert get_setting("lc_feed_read_at") is None
+    assert [get_setting(key) for key in LC_FEED_CURSORS] == [None, None, None]
     assert restored["lc_url"] == lc
     assert restored["lc_mode"] == "off"
     assert restored["lc_dismissed"] == "22"
@@ -5908,6 +6028,64 @@ def test_previous_versions_keep_setting_is_device_local_and_validates(tmp_path):
     assert PREVIOUS_VERSIONS_KEEP_SETTING not in sync_general
 
 
+def test_update_old_version_setting_is_device_local_and_validates(tmp_path):
+    from core.api import Api
+    from core.api_mixins.base import (
+        SOURCE_TAGS_MERGED_ONCE_SETTING,
+        SOURCES_RESOLVED_ONCE_SETTING,
+    )
+    from core.database import (
+        UPDATE_OLD_VERSION_SETTING,
+        get_update_old_version,
+        update_setting,
+    )
+    from core.library_backup import (
+        SECTION_SETTINGS_GENERAL,
+        SECTION_SETTINGS_PATHS,
+        build_library_backup,
+        build_sync_backup,
+    )
+
+    update_setting(SOURCES_RESOLVED_ONCE_SETTING, "1")
+    update_setting(SOURCE_TAGS_MERGED_ONCE_SETTING, "1")
+    api = Api()
+    # Default is "remove".
+    assert get_update_old_version() == "remove"
+    assert api.get_settings()["update_old_version"] == "remove"
+
+    for valid in ("try", "keep", "remove"):
+        assert api.save_settings({"update_old_version": valid})["success"] is True
+        assert get_update_old_version() == valid
+        assert api.get_settings()["update_old_version"] == valid
+
+    # Invalid inputs refused on save.
+    for bad in ("leave", "auto", "", 1, True, False, None):
+        res = api.save_settings({"update_old_version": bad})
+        assert res["success"] is False, f"expected failure for {bad!r}"
+
+    # Invalid stored values read as "remove".
+    for bad_stored in ("", "leave", "invalid", "1"):
+        update_setting(UPDATE_OLD_VERSION_SETTING, bad_stored)
+        assert get_update_old_version() == "remove"
+        assert api.get_settings()["update_old_version"] == "remove"
+
+    # Device-local: absent from exports and sync files.
+    update_setting(UPDATE_OLD_VERSION_SETTING, "try")
+    exported = build_library_backup(
+        {"sections": [SECTION_SETTINGS_GENERAL, SECTION_SETTINGS_PATHS]}
+    )
+    settings_section = cast(dict[str, object], exported.get("settings", {}))
+    general = cast(dict[str, object], settings_section.get("general", {}))
+    paths = cast(dict[str, object], settings_section.get("paths", {}))
+    assert UPDATE_OLD_VERSION_SETTING not in general
+    assert UPDATE_OLD_VERSION_SETTING not in paths
+
+    sync_payload = build_sync_backup("2026-12-21T00:00:00Z", "dev-a")
+    sync_settings = cast(dict[str, object], sync_payload.get("settings", {}))
+    sync_general = cast(dict[str, object], sync_settings.get("general", {}))
+    assert UPDATE_OLD_VERSION_SETTING not in sync_general
+
+
 def test_backup_saves_on_version_switch_setting_default_export_sync_and_blank_backup():
     from core.api import Api
     from core.api_mixins.base import (
@@ -6074,3 +6252,830 @@ def test_restored_and_synced_games_skip_the_new_game_collection(sync):
     assert apply_library_backup(backup, None, sync=sync)["created"] == 2
     games = {game["title"]: game["collections"] for game in get_all_games()}
     assert games == {"Plain": [], "Sorted": ["Backlog"]}
+
+
+def test_update_trial_columns_stay_device_local_and_survive_same_machine_import(
+    tmp_path,
+):
+    v08_dir = tmp_path / "TrialBackupGame" / "0.8"
+    v09_dir = tmp_path / "TrialBackupGame" / "0.9"
+    v08_dir.mkdir(parents=True)
+    v09_dir.mkdir(parents=True)
+    v08_exe = v08_dir / "Game.sh"
+    v09_exe = v09_dir / "Game.sh"
+    v08_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    v09_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    game_id = add_game(
+        "Trial Backup Game",
+        str(v09_exe),
+        version="0.9",
+        f95_url="https://f95zone.to/threads/trial-backup.901/",
+    )
+    assert game_id is not None
+    add_game_launch_target(
+        game_id,
+        "v0.8",
+        str(v08_exe),
+        version="0.8",
+        install_root=str(v08_dir),
+        version_kind="kept",
+        trial_root=str(v09_dir),
+        trial_seconds=185,
+    )
+
+    backup = build_library_backup(
+        {"sections": [SECTION_METADATA, SECTION_LAUNCH_TARGETS]}
+    )
+    sync_payload = build_sync_backup("2026-12-20T00:00:00Z", "dev-a")
+    exported_game = backup["games"][0]
+    assert "update_trial" not in exported_game
+    assert "update_trial" not in exported_game["metadata"]
+    assert len(exported_game[SECTION_LAUNCH_TARGETS]) == 1
+    exported_target = exported_game[SECTION_LAUNCH_TARGETS][0]
+    assert "trial_root" not in exported_target
+    assert "trial_seconds" not in exported_target
+    for payload in (backup, sync_payload):
+        dumped = json.dumps(payload)
+        assert "trial_root" not in dumped
+        assert "trial_seconds" not in dumped
+
+    # Import on the same computer keeps the open question by executable.
+    _ = apply_library_backup(
+        backup, {"sections": [SECTION_METADATA, SECTION_LAUNCH_TARGETS]}
+    )
+    same_targets = list_game_launch_targets(game_id)
+    assert len(same_targets) == 1
+    assert same_targets[0]["trial_root"] == str(v09_dir)
+    assert same_targets[0]["trial_seconds"] == 185
+    assert get_all_games()[0]["update_trial"] is not None
+
+    # Import into an empty library has no question.
+    delete_game(game_id)
+    assert get_all_games() == []
+    _ = apply_library_backup(
+        backup, {"sections": [SECTION_METADATA, SECTION_LAUNCH_TARGETS]}
+    )
+    fresh_game = get_all_games()[0]
+    fresh_targets = list_game_launch_targets(int(str(fresh_game["id"])))
+    assert len(fresh_targets) == 1
+    assert fresh_targets[0]["version_kind"] == "kept"
+    assert fresh_targets[0]["trial_root"] == ""
+    assert fresh_targets[0]["trial_seconds"] == 0
+    assert fresh_game["update_trial"] is None
+
+
+def test_automatic_save_backup_settings_default_validation_export_and_sync():
+    from core.api import Api
+    from core.api_mixins.base import (
+        SOURCE_TAGS_MERGED_ONCE_SETTING,
+        SOURCES_RESOLVED_ONCE_SETTING,
+    )
+    from core.database import (
+        auto_backup_saves_enabled,
+        get_auto_save_backup_keep,
+        get_setting,
+        update_setting,
+    )
+    from core.library_backup import (
+        SECTION_SETTINGS_GENERAL,
+        SYNC_SECTIONS,
+        apply_library_backup,
+        build_library_backup,
+        build_sync_backup,
+    )
+
+    def general(payload: object) -> dict[str, object]:
+        settings = cast(dict[str, object], cast(dict[str, object], payload)["settings"])
+        return cast(dict[str, object], settings["general"])
+
+    update_setting(SOURCES_RESOLVED_ONCE_SETTING, "1")
+    update_setting(SOURCE_TAGS_MERGED_ONCE_SETTING, "1")
+    api = Api()
+    sections = {"sections": [SECTION_SETTINGS_GENERAL]}
+
+    # Off, and 5, when nothing was ever stored.
+    assert auto_backup_saves_enabled() is False
+    assert get_auto_save_backup_keep() == 5
+    assert api.get_settings()["auto_backup_saves"] is False
+    assert api.get_settings()["auto_save_backup_keep"] == 5
+    blank = build_library_backup(sections)
+    assert general(blank)["auto_backup_saves"] == ""
+    assert general(blank)["auto_save_backup_keep"] == ""
+
+    for bad in ("0", 0, 100, -1, "x", 2.5, True, None, [5]):
+        result = api.save_settings({"auto_save_backup_keep": bad})
+        assert result["success"] is False, bad
+        assert "Automatic backups to keep" in str(result["error"])
+    assert get_setting("auto_save_backup_keep") is None
+    # A value that another program stored is read as the default.
+    for bad in ("0", "100", "x"):
+        update_setting("auto_save_backup_keep", bad)
+        assert get_auto_save_backup_keep() == 5
+
+    assert api.save_settings({"auto_save_backup_keep": "all"})["success"] is True
+    assert get_auto_save_backup_keep() is None
+    assert api.get_settings()["auto_save_backup_keep"] == "all"
+    assert api.save_settings({"auto_save_backup_keep": 7})["success"] is True
+    assert api.get_settings()["auto_save_backup_keep"] == 7
+    assert api.save_settings({"auto_backup_saves": True})["success"] is True
+    assert auto_backup_saves_enabled() is True
+    # Saving one field leaves the other limit alone.
+    assert api.get_settings()["save_backup_keep"] == "all"
+
+    # A blank value in a backup keeps the values of this device.
+    _ = apply_library_backup(blank, sections)
+    assert auto_backup_saves_enabled() is True
+    assert get_auto_save_backup_keep() == 7
+
+    exported = build_library_backup(sections)
+    synced = build_sync_backup("2026-12-23T00:00:00Z", "dev-a")
+    for payload in (exported, synced):
+        assert general(payload)["auto_backup_saves"] == "true"
+        assert general(payload)["auto_save_backup_keep"] == "7"
+
+    update_setting("auto_backup_saves", "false")
+    update_setting("auto_save_backup_keep", "2")
+    _ = apply_library_backup(exported, sections)
+    assert auto_backup_saves_enabled() is True
+    assert get_auto_save_backup_keep() == 7
+
+    # The switch must not come back as "false" from a blank mirrored value.
+    general(synced)["auto_backup_saves"] = ""
+    general(synced)["auto_save_backup_keep"] = ""
+    _ = apply_library_backup(
+        synced, {"sections": SYNC_SECTIONS}, mirror=True, sync=True
+    )
+    assert get_setting("auto_backup_saves") == ""
+    assert get_auto_save_backup_keep() == 5
+
+
+def test_the_save_backup_folder_never_leaves_the_device(tmp_path: Path):
+    from core.database import update_setting
+    from core.library_backup import (
+        SUPPORTED_SECTIONS,
+        build_library_backup,
+        build_sync_backup,
+    )
+
+    for key, value in {
+        "save_backup_folder": str(tmp_path / "secret-folder"),
+        "save_backup_device_folder": "secret-host-1234abcd",
+        "save_backup_move": '{"from": "secret-old"}',
+    }.items():
+        update_setting(key, value)
+    for payload in (
+        build_library_backup({"sections": list(SUPPORTED_SECTIONS)}),
+        build_sync_backup("2026-12-23T00:00:00Z", "dev-a"),
+    ):
+        text = json.dumps(payload)
+        assert "secret" not in text
+        assert "save_backup_folder" not in text
+
+
+HIDDEN_LOCAL = {
+    "games": [{"title": "Local", "ids": ["f95:1"]}],
+    "developers": ["Studio X"],
+    "tags": [],
+}
+HIDDEN_INCOMING = {
+    "games": [
+        {"title": "Same game", "ids": ["f95:1", "lc:9"]},
+        {"title": "Theirs", "ids": ["dlsite:RJ01234567"]},
+    ],
+    "developers": ["studio-x"],
+    "tags": ["netorare"],
+}
+
+
+def _import_hidden(incoming: object, **options: object) -> object:
+    payload = base_backup([])
+    payload["settings"] = {"general": {"discover_hidden": incoming}, "paths": {}}
+    mirror = options.pop("mirror", False) is True
+    _ = apply_library_backup(
+        payload,
+        {"sections": ["settings_general"], **options},
+        mirror=mirror,
+        sync=mirror,
+    )
+    raw = get_setting("discover_hidden")
+    return json.loads(raw) if raw else raw
+
+
+@pytest.mark.parametrize("merge_mode", ["overwrite", "fill_missing"])
+@pytest.mark.parametrize("native", [False, True])
+def test_hidden_list_import_adds_and_removes_nothing(merge_mode, native):
+    update_setting("discover_hidden", json.dumps(HIDDEN_LOCAL))
+    incoming = HIDDEN_INCOMING if native else json.dumps(HIDDEN_INCOMING)
+    assert _import_hidden(incoming, merge_mode=merge_mode) == {
+        "games": [
+            {"title": "Local", "ids": ["f95:1", "lc:9"]},
+            HIDDEN_INCOMING["games"][1],
+        ],
+        "developers": ["Studio X"],
+        "tags": ["netorare"],
+    }
+
+
+def test_hidden_list_mirror_matches_the_file_and_can_empty_the_list():
+    update_setting("discover_hidden", json.dumps(HIDDEN_LOCAL))
+    assert _import_hidden(json.dumps(HIDDEN_INCOMING), mirror=True) == HIDDEN_INCOMING
+    empty = {"games": [], "developers": [], "tags": []}
+    assert _import_hidden(json.dumps(empty)) == HIDDEN_INCOMING
+    assert _import_hidden(json.dumps(empty), mirror=True) == empty
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize(
+    "incoming", ["", None, "not json", "[]", "{}", '{"tags": [1]}', 7, True]
+)
+def test_unreadable_hidden_list_keeps_the_local_one(mirror, incoming):
+    update_setting("discover_hidden", json.dumps(HIDDEN_LOCAL))
+    assert _import_hidden(incoming, mirror=mirror) == HIDDEN_LOCAL
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_file_without_a_hidden_list_keeps_the_local_one(mirror):
+    update_setting("discover_hidden", json.dumps(HIDDEN_LOCAL))
+    payload = base_backup([])
+    payload["settings"] = {"general": {"enable_logging": "true"}, "paths": {}}
+    _ = apply_library_backup(
+        payload, {"sections": ["settings_general"]}, mirror=mirror, sync=mirror
+    )
+    assert json.loads(get_setting("discover_hidden")) == HIDDEN_LOCAL
+
+
+def test_hidden_list_round_trip(tmp_path):
+    update_setting("discover_hidden", json.dumps(HIDDEN_LOCAL, ensure_ascii=False))
+    path = str(tmp_path / "hidden.json")
+    sections = {"sections": ["settings_general"]}
+    assert Api().export_library_backup(sections, path)["success"]
+    update_setting("discover_hidden", "")
+    assert Api().import_library_backup(path, sections)["success"]
+    assert json.loads(get_setting("discover_hidden")) == HIDDEN_LOCAL
+
+
+SEARCHES_LOCAL = {
+    "searches": [{"name": "My VNs", "search": "local", "filters": {"sort": "title"}}],
+    "default": "",
+}
+SEARCHES_INCOMING = {
+    "searches": [
+        {"name": "my vns", "search": "theirs", "filters": {}},
+        {
+            "name": "Sandbox",
+            "search": "",
+            # A site and a key of a newer wLib stay.
+            "filters": {"includeSites": ["newsite"], "newKey": 3},
+        },
+    ],
+    "default": "Sandbox",
+}
+
+
+def _import_searches(incoming: object, **options: object) -> object:
+    payload = base_backup([])
+    general = {"discover_saved_searches": incoming}
+    payload["settings"] = {"general": general, "paths": {}}
+    mirror = options.pop("mirror", False) is True
+    _ = apply_library_backup(
+        payload,
+        {"sections": ["settings_general"], **options},
+        mirror=mirror,
+        sync=mirror,
+    )
+    raw = get_setting("discover_saved_searches")
+    return json.loads(raw) if raw else raw
+
+
+@pytest.mark.parametrize("merge_mode", ["overwrite", "fill_missing"])
+@pytest.mark.parametrize("native", [False, True])
+def test_saved_searches_import_changes_and_removes_nothing(merge_mode, native):
+    update_setting("discover_saved_searches", json.dumps(SEARCHES_LOCAL))
+    incoming = SEARCHES_INCOMING if native else json.dumps(SEARCHES_INCOMING)
+    assert _import_searches(incoming, merge_mode=merge_mode) == {
+        "searches": [
+            SEARCHES_LOCAL["searches"][0],
+            SEARCHES_INCOMING["searches"][1],
+        ],
+        "default": "Sandbox",
+    }
+
+
+def test_saved_searches_import_keeps_the_local_default():
+    local = {**SEARCHES_LOCAL, "default": "My VNs"}
+    update_setting("discover_saved_searches", json.dumps(local))
+    merged = _import_searches(json.dumps(SEARCHES_INCOMING))
+    assert merged["default"] == "My VNs"
+
+
+def test_saved_searches_import_stops_at_the_limit():
+    def entries(prefix, count):
+        return [
+            {"name": f"{prefix}{i}", "search": "", "filters": {}} for i in range(count)
+        ]
+
+    local = {"searches": entries("L", 49), "default": ""}
+    update_setting("discover_saved_searches", json.dumps(local))
+    incoming = {"searches": entries("F", 5), "default": "F4"}
+    merged = _import_searches(json.dumps(incoming))
+    assert [item["name"] for item in merged["searches"]][-2:] == ["L48", "F0"]
+    assert (len(merged["searches"]), merged["default"]) == (50, "")
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_one_bad_saved_search_is_dropped(mirror):
+    good = SEARCHES_INCOMING["searches"][1]
+    incoming = {"searches": [{"search": "x", "filters": {}}, good], "default": ""}
+    assert _import_searches(json.dumps(incoming), mirror=mirror) == {
+        "searches": [good],
+        "default": "",
+    }
+
+
+def test_saved_searches_mirror_matches_the_file_and_can_empty_the_list():
+    update_setting("discover_saved_searches", json.dumps(SEARCHES_LOCAL))
+    incoming = json.dumps(SEARCHES_INCOMING)
+    assert _import_searches(incoming, mirror=True) == SEARCHES_INCOMING
+    empty = {"searches": [], "default": ""}
+    assert _import_searches(json.dumps(empty)) == SEARCHES_INCOMING
+    assert _import_searches(json.dumps(empty), mirror=True) == empty
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize(
+    "incoming", ["", None, "not json", "[]", "{}", '{"searches": [1]}', 7, True]
+)
+def test_unreadable_saved_searches_keep_the_local_ones(mirror, incoming):
+    update_setting("discover_saved_searches", json.dumps(SEARCHES_LOCAL))
+    assert _import_searches(incoming, mirror=mirror) == SEARCHES_LOCAL
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_file_without_saved_searches_keeps_the_local_ones(mirror):
+    update_setting("discover_saved_searches", json.dumps(SEARCHES_LOCAL))
+    payload = base_backup([])
+    payload["settings"] = {"general": {"enable_logging": "true"}, "paths": {}}
+    _ = apply_library_backup(
+        payload, {"sections": ["settings_general"]}, mirror=mirror, sync=mirror
+    )
+    assert json.loads(get_setting("discover_saved_searches")) == SEARCHES_LOCAL
+
+
+def test_saved_searches_round_trip(tmp_path):
+    update_setting("discover_saved_searches", json.dumps(SEARCHES_INCOMING))
+    path = str(tmp_path / "searches.json")
+    sections = {"sections": ["settings_general"]}
+    assert Api().export_library_backup(sections, path)["success"]
+    update_setting("discover_saved_searches", "")
+    assert Api().import_library_backup(path, sections)["success"]
+    assert json.loads(get_setting("discover_saved_searches")) == SEARCHES_INCOMING
+
+
+TASTE_LOCAL = {"boost": ["strategy"], "ignore": ["sandbox"]}
+TASTE_INCOMING = {"boost": ["Sandbox", "puzzle"], "ignore": ["Strategy", "ntr"]}
+
+
+def _import_taste(incoming: object, **options: object) -> object:
+    payload = base_backup([])
+    payload["settings"] = {"general": {"discover_taste": incoming}, "paths": {}}
+    mirror = options.pop("mirror", False) is True
+    _ = apply_library_backup(
+        payload,
+        {"sections": ["settings_general"], **options},
+        mirror=mirror,
+        sync=mirror,
+    )
+    raw = get_setting("discover_taste")
+    return json.loads(raw) if raw else raw
+
+
+@pytest.mark.parametrize("merge_mode", ["overwrite", "fill_missing"])
+@pytest.mark.parametrize("native", [False, True])
+def test_taste_import_adds_and_keeps_the_local_choice(merge_mode, native):
+    update_setting("discover_taste", json.dumps(TASTE_LOCAL))
+    incoming = TASTE_INCOMING if native else json.dumps(TASTE_INCOMING)
+    assert _import_taste(incoming, merge_mode=merge_mode) == {
+        "boost": ["strategy", "puzzle"],
+        "ignore": ["sandbox", "ntr"],
+    }
+
+
+def test_taste_import_into_an_untouched_library():
+    assert _import_taste(json.dumps(TASTE_INCOMING)) == TASTE_INCOMING
+
+
+def test_taste_import_stops_at_the_limit():
+    local = {"boost": [f"local {i}" for i in range(199)], "ignore": []}
+    update_setting("discover_taste", json.dumps(local))
+    incoming = {"boost": [f"file {i}" for i in range(5)], "ignore": ["ntr"]}
+    merged = _import_taste(json.dumps(incoming))
+    assert merged == {"boost": [*local["boost"], "file 0"], "ignore": ["ntr"]}
+
+
+def test_taste_mirror_matches_the_file_and_can_empty_the_lists():
+    update_setting("discover_taste", json.dumps(TASTE_LOCAL))
+    assert _import_taste(json.dumps(TASTE_INCOMING), mirror=True) == TASTE_INCOMING
+    empty = json.dumps({"boost": [], "ignore": []})
+    assert _import_taste(empty) == TASTE_INCOMING
+    assert _import_taste(empty, mirror=True) == {"boost": [], "ignore": []}
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize(
+    "incoming", ["", None, "not json", "[]", "{}", '{"boost": [1]}', 7, True]
+)
+def test_unreadable_taste_keeps_the_local_choices(mirror, incoming):
+    update_setting("discover_taste", json.dumps(TASTE_LOCAL))
+    assert _import_taste(incoming, mirror=mirror) == TASTE_LOCAL
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_file_without_taste_keeps_the_local_choices(mirror):
+    update_setting("discover_taste", json.dumps(TASTE_LOCAL))
+    payload = base_backup([])
+    payload["settings"] = {"general": {"enable_logging": "true"}, "paths": {}}
+    _ = apply_library_backup(
+        payload, {"sections": ["settings_general"]}, mirror=mirror, sync=mirror
+    )
+    assert json.loads(get_setting("discover_taste")) == TASTE_LOCAL
+
+
+def test_taste_round_trip(tmp_path):
+    update_setting("discover_taste", json.dumps(TASTE_LOCAL))
+    path = str(tmp_path / "taste.json")
+    sections = {"sections": ["settings_general"]}
+    assert Api().export_library_backup(sections, path)["success"]
+    update_setting("discover_taste", "")
+    assert Api().import_library_backup(path, sections)["success"]
+    assert json.loads(get_setting("discover_taste")) == TASTE_LOCAL
+
+
+def test_the_data_folder_never_leaves_the_device():
+    from core.data_folder_paths import ROOT_SETTING
+
+    init_db()
+    update_setting(ROOT_SETTING, "/mnt/data-folder-SECRET/wLib")
+    options = {"sections": [SECTION_SETTINGS_GENERAL, SECTION_SETTINGS_PATHS]}
+    backup = build_library_backup(options)
+    sync = build_sync_backup("2026-01-01T00:00:00Z", "device")
+    text = json.dumps(backup) + json.dumps(sync)
+    assert ROOT_SETTING not in text and "data-folder-SECRET" not in text
+
+    # A file from elsewhere cannot set it either.
+    for section in ("settings_general", "settings_paths"):
+        backup.setdefault(section, {})[ROOT_SETTING] = "/other"
+    apply_library_backup(backup, options)
+    assert get_setting(ROOT_SETTING) == "/mnt/data-folder-SECRET/wLib"
+
+
+def test_close_and_download_settings_defaults_validation_export_and_sync():
+    from core.api import Api
+    from core.api_mixins.base import (
+        SOURCE_TAGS_MERGED_ONCE_SETTING,
+        SOURCES_RESOLVED_ONCE_SETTING,
+    )
+    from core.database import get_setting, update_setting
+    from core.library_backup import (
+        SECTION_SETTINGS_GENERAL,
+        SECTION_SETTINGS_PATHS,
+        SYNC_SECTIONS,
+        apply_library_backup,
+        build_library_backup,
+        build_sync_backup,
+    )
+
+    update_setting(SOURCES_RESOLVED_ONCE_SETTING, "1")
+    update_setting(SOURCE_TAGS_MERGED_ONCE_SETTING, "1")
+    api = Api()
+    sections = {"sections": [SECTION_SETTINGS_GENERAL, SECTION_SETTINGS_PATHS]}
+
+    def shown() -> tuple[object, ...]:
+        settings = api.get_settings()
+        return (
+            settings["close_behavior"],
+            settings["keep_awake_downloads"],
+            settings["download_notifications"],
+        )
+
+    def general(payload: object) -> dict[str, object]:
+        settings = cast(dict[str, object], cast(dict[str, object], payload)["settings"])
+        return cast(dict[str, object], settings["general"])
+
+    assert shown() == ("ask", False, True)
+    assert api.get_settings()["tray_available"] is False  # no window, no tray
+    blank = build_library_backup(sections)
+    assert general(blank)["download_notifications"] == ""
+
+    for key, bad in (
+        ("close_behavior", "minimize"),
+        ("close_behavior", None),
+        ("close_behavior", ["ask"]),
+        ("keep_awake_downloads", "true"),
+        ("download_notifications", 0),
+    ):
+        result = api.save_settings({key: bad})
+        assert (result["success"], result["field"]) == (False, key), bad
+    assert shown() == ("ask", False, True)
+    # A value from a newer wLib.
+    update_setting("close_behavior", "sleep")
+    assert shown()[0] == "ask"
+
+    for choice in ("finish", "tray", "quit", "ask", "tray"):
+        assert api.save_settings({"close_behavior": choice})["success"] is True
+        assert shown()[0] == choice
+    assert api.save_settings({"keep_awake_downloads": True})["success"] is True
+    assert api.save_settings({"download_notifications": False})["success"] is True
+    assert shown() == ("tray", True, False)
+    api.stop_close_control()
+
+    # A blank value in a backup keeps the value of this device.
+    _ = apply_library_backup(blank, sections)
+    assert shown() == ("tray", True, False)
+    exported = build_library_backup(sections)
+    synced = build_sync_backup("2026-12-23T00:00:00Z", "dev-a")
+    for payload in (exported, synced):
+        assert general(payload)["download_notifications"] == "off"
+        text = json.dumps(payload)
+        assert "close_behavior" not in text and "keep_awake_downloads" not in text
+
+    update_setting("download_notifications", "on")
+    _ = apply_library_backup(exported, sections)
+    assert get_setting("download_notifications") == "off"
+    # A blank mirrored value means "never set": on, not off.
+    general(synced)["download_notifications"] = ""
+    _ = apply_library_backup(
+        synced, {"sections": SYNC_SECTIONS}, mirror=True, sync=True
+    )
+    assert shown() == ("tray", True, True)
+    # A boolean from another tool.
+    general(synced)["download_notifications"] = False
+    _ = apply_library_backup(synced, {"sections": SYNC_SECTIONS}, sync=True)
+    assert shown()[2] is False
+
+
+def _game_with_older_default_part(root: str):
+    from core.database import add_game_part
+
+    url = "https://f95zone.to/threads/projekt.119199/"
+    game_id = add_game("Projekt", f"{root}/s3/game.sh", f95_url=url, version="S3 v0.19")
+    assert game_id is not None
+    update_game(game_id, {"default_target_label": "Season 3"})
+    _ = add_game_part(
+        game_id,
+        label="Season 1",
+        exe_path=f"{root}/s1/game.sh",
+        version="0.7",
+        make_default=True,
+        default_root=f"{root}/s3",
+    )
+    return game_id
+
+
+def _parts_state(game_id: int):
+    game = next(g for g in get_all_games() if g["id"] == game_id)
+    return (
+        game["default_target_label"],
+        game["version"],
+        game["default_target_version"],
+        [(t["label"], t["version"], t["version_kind"]) for t in game["launch_targets"]],
+    )
+
+
+def test_game_parts_round_trip_in_a_backup(tmp_path):
+    from core.library_backup import SECTION_EXECUTABLE_PATHS
+
+    game_id = _game_with_older_default_part(str(tmp_path))
+    want = ("Season 1", "S3 v0.19", "0.7", [("Season 3", "S3 v0.19", "part")])
+    assert _parts_state(game_id) == want
+    backup = build_library_backup({"sections": list(SUPPORTED_IMPORT_SECTIONS)})
+    assert backup["games"][0]["default_part_version"] == "0.7"
+
+    # Another computer: no game yet.
+    delete_game(game_id)
+    apply_library_backup(backup, {"sections": list(SUPPORTED_IMPORT_SECTIONS)})
+    new_id = int(get_all_games()[0]["id"])
+    assert _parts_state(new_id) == want
+
+    # Without executable paths the key is ignored.
+    delete_game(new_id)
+    sections = [s for s in SUPPORTED_IMPORT_SECTIONS if s != SECTION_EXECUTABLE_PATHS]
+    apply_library_backup(backup, {"sections": sections})
+    assert get_all_games()[0]["default_part"] in ("", None)
+
+
+def test_backup_without_an_older_default_part_has_no_key(tmp_path):
+    game_id = add_game("Plain", str(tmp_path / "game.sh"), version="1.0")
+    assert game_id is not None
+    backup = build_library_backup({"sections": list(SUPPORTED_IMPORT_SECTIONS)})
+    assert "default_part_version" not in backup["games"][0]
+    # A backup without the key imports as before.
+    apply_library_backup(backup, {"sections": list(SUPPORTED_IMPORT_SECTIONS)})
+    assert _parts_state(game_id)[1:3] == ("1.0", "1.0")
+
+
+def test_sync_files_hold_no_parts(tmp_path):
+    _ = _game_with_older_default_part(str(tmp_path))
+    text = json.dumps(build_library_backup({"sections": SYNC_SECTIONS}))
+    assert "S3 v0.19" in text
+    assert "launch_targets" not in text
+    assert "default_part" not in text
+
+
+SEEN_EARLIER, SEEN, SEEN_LATER = (
+    f"2026-12-{day}T06:00:22Z" for day in ("10", "15", "20")
+)
+
+
+def _import_seen(incoming: object, **options: object) -> str | None:
+    payload = base_backup([])
+    payload["settings"] = {"general": {"discover_seen_until": incoming}, "paths": {}}
+    mirror = options.pop("mirror", False) is True
+    _ = apply_library_backup(
+        payload,
+        {"sections": ["settings_general"], **options},
+        mirror=mirror,
+        sync=mirror,
+    )
+    return get_setting("discover_seen_until")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"merge_mode": "overwrite"}, {"merge_mode": "fill_missing"}, {"mirror": True}],
+)
+def test_the_later_seen_date_wins(options):
+    assert _import_seen(SEEN, **options) == SEEN
+    assert _import_seen(SEEN_EARLIER, **options) == SEEN
+    assert _import_seen(SEEN_LATER, **options) == SEEN_LATER
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize(
+    "incoming",
+    ["", None, "soon", "2026-12-20", 7, True, [], {}, "2999-01-01T00:00:00Z"],
+)
+def test_an_unusable_seen_date_keeps_the_local_one(mirror, incoming):
+    assert _import_seen(incoming, mirror=mirror) in (None, "")
+    update_setting("discover_seen_until", SEEN)
+    assert _import_seen(incoming, mirror=mirror) == SEEN
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_file_without_a_seen_date_keeps_the_local_one(mirror):
+    update_setting("discover_seen_until", SEEN)
+    payload = base_backup([])
+    payload["settings"] = {"general": {"enable_logging": "true"}, "paths": {}}
+    _ = apply_library_backup(
+        payload, {"sections": ["settings_general"]}, mirror=mirror, sync=mirror
+    )
+    assert get_setting("discover_seen_until") == SEEN
+
+
+def test_seen_date_round_trip_without_the_start_date(tmp_path):
+    update_setting("discover_seen_until", SEEN)
+    update_setting("discover_seen_start", SEEN_EARLIER)
+    path = str(tmp_path / "seen.json")
+    sections = {"sections": ["settings_general", "settings_paths"]}
+    assert Api().export_library_backup(sections, path)["success"]
+    text = Path(path).read_text(encoding="utf-8")
+    assert SEEN in text
+    assert "discover_seen_start" not in text and SEEN_EARLIER not in text
+    update_setting("discover_seen_until", "")
+    assert Api().import_library_backup(path, sections)["success"]
+    assert get_setting("discover_seen_until") == SEEN
+    assert get_setting("discover_seen_start") == SEEN_EARLIER
+
+
+# ── A target's own launch mode ──
+
+MODES_URL = "https://f95zone.to/threads/modes.322/"
+
+
+def _modes_library(default_mode="", target_mode="", other_mode="") -> int:
+    game_id = add_game("Modes", "/g/0.9/game.sh", f95_url=MODES_URL)
+    assert game_id is not None
+    update_game(game_id, {"default_launch_mode": default_mode})
+    for label, mode in (("v0.8", target_mode), ("Config", other_mode)):
+        database.add_game_launch_target(
+            game_id, label, f"/g/{label}/game.exe", launch_mode=mode
+        )
+    return game_id
+
+
+def _own_modes() -> tuple[object, dict[str, str]]:
+    game = get_all_games()[0]
+    return game["default_launch_mode"], {
+        t["label"]: t["launch_mode"]
+        for t in database.list_game_launch_targets(int(str(game["id"])))
+    }
+
+
+def _modes_backup(default_mode, target_mode) -> dict[str, object]:
+    target: dict[str, object] = {"label": "v0.8", "exe_path": "/g/v0.8/game.exe"}
+    game: dict[str, object] = {
+        "metadata": {"title": "Modes", "f95_url": MODES_URL},
+        SECTION_LAUNCH_TARGETS: [target],
+    }
+    if default_mode != "absent":
+        game["default_launch_mode"] = default_mode
+    if target_mode != "absent":
+        target["launch_mode"] = target_mode
+    return base_backup([game])
+
+
+def test_own_launch_modes_round_trip_in_a_backup_and_never_sync():
+    game_id = _modes_library("wine_proton", "native", "")
+    update_game(game_id, {"launch_mode": "rpgmaker_linux"})
+    sections = {"sections": [SECTION_METADATA, SECTION_LAUNCH_TARGETS]}
+    backup = json.loads(json.dumps(build_library_backup(sections)))
+    assert backup["format_version"] == 1
+    sync = json.dumps(build_sync_backup("2026-01-01T00:00:00Z", "device")["games"])
+    assert "launch_mode" not in sync
+    without = build_library_backup({"sections": [SECTION_METADATA]})
+    assert "launch_mode" not in json.dumps(without)
+
+    # On this computer, and on another one.
+    expected = ("wine_proton", {"v0.8": "native", "Config": ""})
+    update_game(game_id, {"default_launch_mode": "auto"})
+    for target in database.list_game_launch_targets(game_id):
+        database.update_game_launch_target(target["id"], {"launch_mode": "auto"})
+    apply_library_backup(backup, sections)
+    assert _own_modes() == expected
+    with database.get_connection() as conn:
+        conn.execute("DELETE FROM game_launch_targets")
+        conn.execute("DELETE FROM games")
+        conn.commit()
+    apply_library_backup(backup, sections)
+    assert _own_modes() == expected
+    assert get_all_games()[0]["launch_mode"] == "auto"
+
+
+@pytest.mark.parametrize("merge_mode", ["overwrite", "fill_missing"])
+def test_a_backup_without_own_launch_modes_keeps_the_local_ones(merge_mode):
+    _modes_library("wine_proton", "native", "auto")
+    apply_library_backup(_modes_backup("absent", "absent"), merge_mode=merge_mode)
+    default, targets = _own_modes()
+    assert (default, targets["v0.8"]) == ("wine_proton", "native")
+
+
+def test_fill_missing_keeps_and_fills_own_launch_modes():
+    game_id = _modes_library("wine_proton", "", "")
+    apply_library_backup(_modes_backup("auto", "native"), merge_mode="fill_missing")
+    # Local targets stay as they are, like their other fields.
+    assert _own_modes() == ("wine_proton", {"v0.8": "", "Config": ""})
+    update_game(game_id, {"default_launch_mode": ""})
+    apply_library_backup(_modes_backup("auto", "native"), merge_mode="fill_missing")
+    assert _own_modes()[0] == "auto"
+
+
+@pytest.mark.parametrize("bad", ["custom", "future", 5, True, ["native"], {}])
+def test_a_bad_own_launch_mode_in_a_backup_counts_as_none(bad):
+    _modes_library("wine_proton", "native", "")
+    apply_library_backup(_modes_backup(bad, bad))
+    assert _own_modes() == ("", {"v0.8": ""})
+
+
+def _game_with_own_screenshots(links: list[str], count: int) -> tuple[int, list[str]]:
+    from core.user_screenshots import add_images
+
+    init_db()
+    game_id = add_game("Own", "/own.exe", f95_url="https://f95zone.to/threads/own.77/")
+    assert game_id is not None
+    _ = update_game(game_id, {"user_screenshots": links})
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+    added = add_images(game_id, [(str(index), png) for index in range(count)]).added
+    return game_id, [item.removeprefix("file:") for item in added]
+
+
+def test_added_screenshot_files_leave_no_trace_in_backups_and_sync_files():
+    links = ["https://img.example/b.png", "https://img.example/a.png"]
+    _game, names = _game_with_own_screenshots(links, 2)
+    exports = [
+        build_library_backup({"sections": base_backup([])["selected_sections"]}),
+        build_sync_backup("2026-12-16T10:00:00Z", "device-a"),
+    ]
+    for payload in exports:
+        assert payload["games"][0]["metadata"]["user_screenshots"] == links
+        text = json.dumps(payload)
+        assert "user_screenshot_files" not in text
+        assert not any(name in text for name in names)
+
+
+def test_an_import_keeps_added_files_and_takes_the_order_of_the_links():
+    from core.database import get_own_screenshots
+    from core.user_screenshots import list_files, own_items
+
+    a, b = "https://img.example/a.png", "https://img.example/b.png"
+    game_id, [name] = _game_with_own_screenshots([a, b], 1)
+    payload = build_sync_backup("2026-12-16T10:00:00Z", "device-b")
+    payload["games"][0]["metadata"]["user_screenshots"] = [b, a]
+    # A file can never name places or files of this device.
+    payload["games"][0]["metadata"]["user_screenshot_files"] = []
+    for options in ({"mirror": True, "sync": True}, {}):
+        result = apply_library_backup(payload, {"sections": SYNC_SECTIONS}, **options)
+        assert result["updated"] == 1
+        stored = get_own_screenshots(game_id)
+        assert stored is not None
+        assert [item.value for item in own_items(game_id, *stored)] == [b, a, name]
+        assert list_files(game_id) == [name]

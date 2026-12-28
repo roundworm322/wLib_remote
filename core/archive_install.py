@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Install games from downloaded archives (.zip/.7z/.rar and tar archives)."""
+"""Install games from downloaded archives (.zip/.7z/.rar and tar archives) or one game file."""
 
 from __future__ import annotations
 
 import contextlib
 import copy
-import ctypes
 import errno
 import importlib
 import io
@@ -18,6 +17,7 @@ import re
 import secrets
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -32,18 +32,29 @@ from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from dataclasses import fields as dataclass_fields
-from typing import TYPE_CHECKING, ClassVar, Self, cast, override
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, Self, cast, override
 
-from core import unpack_memory
-from core.archive_formats import ARCHIVE_SUFFIXES, TAR_COMPRESSION_MODULES
+from core import filesystems, unpack_memory
+from core.archive_formats import (
+    APPIMAGE_SUFFIX,
+    ARCHIVE_SUFFIXES,
+    TAR_COMPRESSION_MODULES,
+    accepted_single_files,
+    any_single_file_suffix,
+    single_file_suffix,
+    split_download_name,
+)
 from core.archive_formats import archive_family as _archive_family
+from core.archive_formats import JUNK_NAMES as _JUNK_NAMES
 from core.archive_formats import archive_suffix as archive_suffix
-from core.archive_formats import split_archive_name as _split_archive_name
+from core.archive_formats import fixed_junk_path as _fixed_junk_path
+from core.archive_formats import junk_paths as junk_paths
 from core.archive_volumes import RAR_OLD_RE as _RAR_OLD_RE
 from core.archive_volumes import RAR_PART_RE as _RAR_PART_RE
 from core.archive_volumes import SPLIT_RE as _SPLIT_RE
 from core.archive_volumes import ZIP_SPAN_RE as _ZIP_SPAN_RE
 from core.archive_volumes import VolumeSet as VolumeSet
+from core.archive_volumes import archive_stem as archive_stem
 from core.archive_volumes import volume_set as volume_set
 from core.database import DEFAULT_LIBRARY_FOLDER_PATTERN
 from core.drive_names import (
@@ -57,8 +68,16 @@ from core.game_saves import (
     INFOLDER_SAVE_DIRS as INFOLDER_SAVE_DIRS,
     LOOSE_SAVE_PATTERNS as LOOSE_SAVE_PATTERNS,
     copy_folder_contents,
+    infolder_save_relpaths as infolder_save_relpaths,
     is_within,
-    loose_save_files,
+)
+from core.filesystems import NETWORK_FS_TYPES as NETWORK_FS_TYPES
+from core.install_prefixes import (
+    PREFIX_IN_FOLDER,
+    PREFIX_SETTINGS,
+    InstallPrefixes,
+    holds_prefix,
+    own_wine_prefixes,
 )
 from core.host_platform import (
     host_command,
@@ -71,17 +90,21 @@ from core.remote import hooks as remote_hooks
 from core.versions import compare_versions, has_update
 
 if TYPE_CHECKING:
+    from core.database import LaunchTarget
+    from core.added_files import ReplacedInstall
     from core.game_mods import UpdateCarry
     from core.downloads.queue import QueueJob
 
 _INVALID_SEGMENT_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-_JUNK_NAMES = (".ds_store", "thumbs.db", "desktop.ini", "__macosx")
 
 ARCHIVE_EXTENSIONS = ARCHIVE_SUFFIXES
-UNSUPPORTED_FORMAT_MESSAGE = (
-    "Unsupported archive format. Choose a .zip, .7z, .rar, .tar, .tar.gz, "
-    ".tgz, .tar.bz2, .tbz2, .tbz, .tar.xz or .txz file."
+_ARCHIVE_TYPES = (
+    ".zip, .7z, .rar, .tar, .tar.gz, .tgz, .tar.bz2, .tbz2, .tbz, .tar.xz or .txz"
 )
+UNSUPPORTED_FORMAT_MESSAGE = (
+    f"Unsupported archive format. Choose a {_ARCHIVE_TYPES} file."
+)
+APPIMAGE_LINUX_MESSAGE = "An .AppImage file runs only on Linux."
 STAGING_PREFIX = ".wlib-staging-"
 # A live install touches `<staging>.alive` every STAGING_BEAT_SECONDS; cleanup
 # leaves a staging folder whose file was touched within STAGING_LIVE_SECONDS,
@@ -111,26 +134,6 @@ BUNDLED_7ZZ = "/app/bin/7zz"
 # commit) for every file create, close and attribute change. Installs into a
 # library on one of these extract in parallel, stage 7z/rar output on local
 # disk first, and remove the old version in the background.
-NETWORK_FS_TYPES = frozenset(
-    {
-        "nfs",
-        "nfs4",
-        "cifs",
-        "smb3",
-        "smbfs",
-        "9p",
-        "afs",
-        "ceph",
-        "glusterfs",
-        "fuse.glusterfs",
-        "fuse.sshfs",
-        "fuse.rclone",
-        "fuse.davfs2",
-        "fuse.gvfsd-fuse",
-        "fuse.smbnetfs",
-        "davfs",
-    }
-)
 NETWORK_IO_WORKERS = 16
 # Zip members inflate in zlib, which releases the GIL, so local installs scale
 # with cores too. The cap keeps huge machines from opening dozens of handles.
@@ -441,24 +444,44 @@ def archive_format(archive_path: str) -> str:
     return family
 
 
-_PART_SUFFIX_RE = re.compile(r"\.part\d+$", re.IGNORECASE)
+def single_file_problem(path: str, platform: str | None = None) -> str:
+    """Why the install dialog cannot install `path`, or "" for a single game file.
 
-
-def archive_stem(archive_path: str) -> str:
-    """File name without the archive extension or multi-part suffix.
-
-    `Game-1.0.part1.rar` is the first part of `Game-1.0.rar` and
-    `Game-1.0.7z.001` the first of `Game-1.0.7z`; the part number is not part
-    of the game's name or version.
+    Only for a file that is not an archive. The user chose it, so its name
+    decides and its content is not checked. `platform` is the system that the
+    game will run on, when that is not this one.
     """
-    name = os.path.basename(str(archive_path or ""))
-    split = _SPLIT_RE.match(name.lower())
-    if split:
-        name = name[: len(split.group("base"))]
-    stem, suffix = _split_archive_name(name)
-    if not suffix:
-        stem = os.path.splitext(name)[0]
-    return _PART_SUFFIX_RE.sub("", stem)
+    if single_file_suffix(path, by_hand=True, platform=platform):
+        return ""
+    if any_single_file_suffix(path) == APPIMAGE_SUFFIX:
+        return APPIMAGE_LINUX_MESSAGE
+    *types, last = accepted_single_files(platform=platform)
+    return (
+        f"wLib cannot install this file type. Choose an archive ({_ARCHIVE_TYPES}) "
+        + f"or a single game file ({', '.join(types)} or {last})."
+    )
+
+
+# What wLib adds to a finished download's name: `-<job id>` when the name was
+# taken (a DLsite file adds its number), and `<job id>-` before a DLsite file.
+_JOB_ID_PREFIX_RE = re.compile(r"^[0-9a-f]{32}-(?=.)")
+_JOB_ID_SUFFIX_RE = re.compile(r"(?<=.)-[0-9a-f]{32}(?:-\d+)?$")
+
+
+def single_file_name(path: str) -> str:
+    """The name a single game file is installed under.
+
+    Only names of files in wLib's own download folders lose the job id that
+    wLib added; a user's file keeps its name.
+    """
+    from core.downloads import roots
+
+    name = os.path.basename(path)
+    if not roots.is_inside_known_area(path, "staging"):
+        return name
+    stem, suffix = split_download_name(name)
+    stem = _JOB_ID_SUFFIX_RE.sub("", _JOB_ID_PREFIX_RE.sub("", stem, count=1))
+    return f"{stem}{suffix}"
 
 
 def _is_windows(platform: str | None = None) -> bool:
@@ -511,10 +534,9 @@ def detect_archive_tool(
 
     `.zip` and tar archives need no tool → (None, None). Flatpak prefers its bundled 7zz
     when the archive and destination are accessible in the sandbox. Otherwise search
-    `7zz`/`7z`/`7za`, then `bsdtar`, plus the Windows `Program Files\\7-Zip` paths.
-    For `.rar` a 7-Zip counts only when it has the RAR codec (`seven_zip_reads_rar`);
-    `unrar` comes next, and a 7-Zip without the codec is the last resort, as it
-    still reads archives stored without compression. Uses `host_which` and
+    `7zz`/`7z`/`7za`, then `unrar` (rar only), then `bsdtar`, plus the
+    Windows `Program Files\\7-Zip` paths. For `.rar`, a 7-Zip without RAR
+    support comes last. Uses `host_which` and
     `os.path.isfile` so tests can monkeypatch them.
     """
     fmt = archive_format(archive_path)
@@ -531,13 +553,13 @@ def detect_archive_tool(
     ):
         return BUNDLED_7ZZ, None
 
-    seven_zips = _seven_zips()
-    if fmt == "7z" and seven_zips:
-        return seven_zips[0], None
+    without_rar: str | None = None
+    for candidate in ("7zz", "7z", "7za"):
+        found = host_which(candidate)
+        if found and (fmt == "7z" or _seven_zip_unpacks_rar(found)):
+            return found, None
+        without_rar = without_rar or found
     if fmt == "rar":
-        for found in seven_zips:
-            if seven_zip_reads_rar(found):
-                return found, None
         found = _unrar()
         if found:
             return found, None
@@ -551,15 +573,9 @@ def detect_archive_tool(
         found = _windows_7zip()
         if found:
             return found, None
-    if seven_zips:
-        _log.warning(
-            (
-                "%s has no RAR codec and unrar is not installed: only RAR "
-                "archives stored without compression extract"
-            ),
-            seven_zips[0],
-        )
-        return seven_zips[0], None
+    if without_rar:
+        # It still unpacks RAR archives stored without compression.
+        return without_rar, None
     if _is_windows(platform):
         return None, "Install 7-Zip to extract .7z/.rar archives."
     if password and bsdtar:
@@ -577,60 +593,65 @@ def detect_archive_tool(
     return None, "Install 7-Zip (7z) or bsdtar to extract .7z archives."
 
 
-# 7-Zip builds without the RAR codec (Debian's 7zip without 7zip-rar, p7zip
-# without p7zip-rar, standalone 7zz builds of some distros) list RAR in their
-# formats but fail every compressed member with "Unsupported Method".
-_RAR_CODEC_CACHE: dict[str, bool] = {}
-_RAR_CODEC_LOCK = threading.Lock()
+# The RAR decoder in the "Codecs:" list of `7z i`. A 7-Zip without it (Debian's
+# 7zip without 7zip-rar) still lists RAR as a format, but fails every
+# compressed file with "Unsupported Method".
+_SEVEN_ZIP_RAR_CODEC_RE = re.compile(r"\b40305\s+Rar5\s*$", re.M)
+# RAR in the "Formats:" list. Fedora's 7zip leaves it out too, so it cannot
+# even list a RAR archive.
+_SEVEN_ZIP_RAR_FORMAT_RE = re.compile(r"\bRar5?\s+rar\b")
 
 
-def _codecs_list_rar5(info: str) -> bool:
-    """True when the "Codecs:" section of `7z i` output names Rar5."""
-    in_codecs = False
-    for line in info.splitlines():
-        stripped = line.strip()
-        if stripped == "Codecs:":
-            in_codecs = True
-            continue
-        if in_codecs:
-            if not stripped or stripped.endswith(":"):
-                return False
-            if stripped.split()[-1] == "Rar5":
-                return True
-    return False
+def _seven_zip_info(tool: str) -> str:
+    try:
+        completed = _run_tool(tool, ["i"], build_host_open_env())
+    except OSError:
+        return ""
+    return completed.stdout or ""
+
+
+def _seven_zip_unpacks_rar(tool: str) -> bool:
+    return bool(_SEVEN_ZIP_RAR_CODEC_RE.search(_seven_zip_info(tool)))
+
+
+def _no_rar_format_failure(
+    tool: str, archive_path: str, what: str, password: str
+) -> ArchiveInstallError | None:
+    """A better error than 7-Zip's "Cannot open the file as archive" when the
+    cause is a 7-Zip without the RAR format, not a damaged archive."""
+    if archive_format(archive_path) != "rar":
+        return None
+    info = _seven_zip_info(tool)
+    if not info or _SEVEN_ZIP_RAR_FORMAT_RE.search(info):
+        return None
+    # bsdtar reads neither (see detect_archive_tool).
+    needs_unrar = bool(password) or volume_set(archive_path) is not None
+    return ArchiveInstallError(
+        f"{what}: this 7-Zip has no RAR support. Install unrar "
+        + "(on Fedora, the one from RPM Fusion)"
+        + ("." if needs_unrar else " or bsdtar.")
+    )
 
 
 def _unrar() -> str | None:
-    """RARLAB's unrar. Debian's unrar-free uses the name too; it lists archives
-    in another format and reads few of them."""
+    """RARLAB's unrar. Debian's unrar-free takes the same name, but its listing
+    has another format and it reads few archives."""
     found = host_which("unrar")
     if found and os.path.basename(os.path.realpath(found)) == "unrar-free":
         return None
     return found
 
 
-def seven_zip_reads_rar(tool: str) -> bool:
-    """True when this 7-Zip can decompress RAR: `7z i` lists the Rar5 codec.
+# The answers of seven_zip_reads_rar(), by tool path.
+_RAR_CODEC_CACHE: dict[str, bool] = {}
 
-    The bundled 7zz and the official Windows 7-Zip always have it. The answer
-    is kept for each tool path.
-    """
-    if tool == BUNDLED_7ZZ:
-        return True
-    with _RAR_CODEC_LOCK:
-        known = _RAR_CODEC_CACHE.get(tool)
-    if known is not None:
-        return known
-    try:
-        completed = _run_tool(tool, ["i"], build_host_open_env())
-        reads = completed.returncode == 0 and _codecs_list_rar5(completed.stdout or "")
-    except OSError:
-        reads = False
-    if not reads:
-        _log.info("%s has no RAR codec; RAR archives use unrar when it is there", tool)
-    with _RAR_CODEC_LOCK:
-        _RAR_CODEC_CACHE[tool] = reads
-    return reads
+
+def seven_zip_reads_rar(tool: str) -> bool:
+    """_seven_zip_unpacks_rar(), run once for each tool: the remote worker
+    reports its tools with every hello."""
+    if tool not in _RAR_CODEC_CACHE:
+        _RAR_CODEC_CACHE[tool] = _seven_zip_unpacks_rar(tool)
+    return _RAR_CODEC_CACHE[tool]
 
 
 def _seven_zips() -> list[str]:
@@ -749,82 +770,13 @@ def build_host_open_env() -> dict[str, str]:
     return host_open_env()
 
 
-def _unescape_mountinfo(field: str) -> str:
-    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
-
-
 def filesystem_type(path: str, *, mountinfo: str = "/proc/self/mountinfo") -> str:
-    """Filesystem type of the mount holding `path` ("" when unknown).
-
-    Uses the deepest mount point containing the nearest existing ancestor, so
-    a library folder that does not exist yet still resolves to its drive.
-    """
-    if _is_windows():
-        return ""
-    probe = os.path.abspath(os.path.expanduser(path or ""))
-    while probe and not os.path.exists(probe):
-        parent = os.path.dirname(probe)
-        if parent == probe:
-            break
-        probe = parent
-    probe = os.path.realpath(probe)
-    best, best_type = "", ""
-    try:
-        with open(mountinfo, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                pre, sep, post = line.partition(" - ")
-                fields = pre.split()
-                if not sep or len(fields) < 5 or not post.split():
-                    continue
-                mount_point = _unescape_mountinfo(fields[4])
-                if mount_point != "/" and not (
-                    probe == mount_point
-                    or probe.startswith(mount_point.rstrip("/") + "/")
-                ):
-                    continue
-                # Later lines are mounted over earlier ones at the same point.
-                if len(mount_point) >= len(best):
-                    best, best_type = mount_point, post.split()[0]
-    except OSError:
-        return ""
-    return best_type
+    """Filesystem type of the mount holding `path` ("" when unknown)."""
+    return "" if _is_windows() else filesystems.filesystem_type(path, mountinfo)
 
 
 def is_network_filesystem(path: str) -> bool:
-    if _is_windows():
-        return _windows_network_filesystem(path)
-    return filesystem_type(path).lower() in NETWORK_FS_TYPES
-
-
-def _windows_network_filesystem(path: str) -> bool:
-    probe = path.replace("/", "\\")
-    if probe[:8].casefold() == "\\\\?\\unc\\":
-        probe = "\\\\" + probe[8:]
-    else:
-        probe = probe.removeprefix("\\\\?\\")
-    if probe.startswith("\\\\"):
-        return not probe.startswith("\\\\.\\")
-    try:
-        probe = ntpath.abspath(probe)
-        while not os.path.isdir(probe):
-            parent = ntpath.dirname(probe)
-            if parent == probe:
-                return False
-            probe = parent
-        load_dll = cast(type[ctypes.CDLL], getattr(ctypes, "WinDLL"))
-        kernel = load_dll("kernel32")
-        volume_path = kernel.GetVolumePathNameW
-        volume_path.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32)
-        volume_path.restype = ctypes.c_int
-        drive_type = kernel.GetDriveTypeW
-        drive_type.argtypes = (ctypes.c_wchar_p,)
-        drive_type.restype = ctypes.c_uint32
-        root = ctypes.create_unicode_buffer(32768)
-        if not volume_path(probe, root, len(root)):
-            return False
-        return cast(int, drive_type(ctypes.wstring_at(root))) == 4  # DRIVE_REMOTE
-    except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
-        return False
+    return filesystems.is_network_filesystem(path, windows=_is_windows())
 
 
 def usable_cpu_count() -> int:
@@ -936,27 +888,6 @@ def _run_parallel[T](func: Callable[[T], None], items: list[T], workers: int) ->
             exc = fut.exception()
             if exc is not None:
                 raise exc
-
-
-def _fixed_junk_path(path: str) -> bool:
-    return any(part in _JUNK_NAMES for part in path.casefold().split("/"))
-
-
-def junk_paths(paths: Sequence[str]) -> set[str]:
-    """Find junk among relative POSIX names. Directory names end in `/`."""
-    entries = [(path, posixpath.normpath(path).casefold()) for path in paths]
-    names = {name for _, name in entries}
-    junk: set[str] = set()
-    for path, name in entries:
-        parent, basename = posixpath.split(name)
-        if _fixed_junk_path(name) or (
-            not path.endswith("/")
-            and basename.startswith("._")
-            and basename[2:]
-            and posixpath.join(parent, basename[2:]) in names
-        ):
-            junk.add(path)
-    return junk
 
 
 def copy_tree_parallel(
@@ -1979,6 +1910,10 @@ def _password_failure(password: str) -> ArchiveInstallError:
     return ArchivePasswordRequired()
 
 
+# The archive type in 7-Zip's output.
+_RAR_TYPE_RE = re.compile(r"^Type = Rar5?\s*$", re.M)
+
+
 def _tool_failure(
     completed: subprocess.CompletedProcess[str],
     what: str,
@@ -1992,15 +1927,13 @@ def _tool_failure(
     )
     if _PASSWORD_ERROR_RE.search(raw_detail):
         return _password_failure(password)
-    unsupported = _unsupported_method_count(raw_detail)
-    if unsupported and _RAR_TYPE_RE.search(completed.stdout or ""):
-        files = "1 file" if unsupported == 1 else f"{unsupported} files"
-        message = (
-            f"{what}: this 7-Zip has no RAR codec, so it could not unpack "
-            f"{files}. Install unrar, or the RAR codec for 7-Zip "
-            "(Debian and Ubuntu: 7zip-rar)."
+    if "Unsupported Method" in raw_detail and _RAR_TYPE_RE.search(
+        completed.stdout or ""
+    ):
+        return ArchiveInstallError(
+            f"{what}: this 7-Zip cannot unpack this RAR archive. Install unrar, "
+            + "or RAR support for 7-Zip (7zip-rar on Debian and Ubuntu)."
         )
-        return ArchiveInstallError(message)
     detail = _sanitize_error_detail(_short_tool_detail(raw_detail), password)
     return ArchiveInstallError(f"{what} ({detail})")
 
@@ -2051,17 +1984,7 @@ def _killed_failure(
 
 # 7-Zip prints one "ERROR: <reason> : <member>" line for each failed member.
 _MEMBER_ERROR_RE = re.compile(r"^ERROR:\s*(?P<reason>[^:]+?)\s+:\s+(?P<member>.+)$")
-_RAR_TYPE_RE = re.compile(r"^Type = Rar5?$", re.M)
 _TOOL_DETAIL_LINES = 4
-
-
-def _unsupported_method_count(detail: str) -> int:
-    return sum(
-        1
-        for line in detail.splitlines()
-        if (match := _MEMBER_ERROR_RE.match(line.strip()))
-        and match["reason"].casefold() == "unsupported method"
-    )
 
 
 def _short_tool_detail(detail: str) -> str:
@@ -2277,9 +2200,10 @@ def list_tool_entries(
     # 7z/7zz/7za (also a raw 7z.exe path on Windows).
     completed = _run_tool(tool, ["l", "-slt", f"-p{password}", archive_path], env)
     if completed.returncode != 0:
-        raise _tool_failure(
-            completed, "Could not list archive contents", password=password
-        )
+        what = "Could not list archive contents"
+        raise _no_rar_format_failure(
+            tool, archive_path, what, password
+        ) or _tool_failure(completed, what, password=password)
     if listing is not None:
         listing.append(completed.stdout or "")
     entries = []
@@ -3434,17 +3358,6 @@ def uncompressed_size(
     return None
 
 
-def infolder_save_relpaths(root: str) -> list[str]:
-    """Relative in-folder save paths under root (dirs + loose save files)."""
-    found: list[str] = []
-    for rel in INFOLDER_SAVE_DIRS:
-        if os.path.isdir(os.path.join(root, rel)):
-            found.append(rel)
-    for path in loose_save_files(root):
-        found.append(os.path.relpath(path, root))
-    return found
-
-
 def copy_infolder_saves(
     old_root: str,
     new_root: str,
@@ -3578,8 +3491,12 @@ def can_remove_old_folder(
     downloads_folder: str = "",
     other_paths: list[str] | tuple[str, ...] | None = None,
     old_exe: str = "",
+    own_prefixes: Sequence[str] = (),
 ) -> dict[str, object]:
     """Guard for deleting the previous install folder.
+
+    `own_prefixes` are the Wine prefixes that the game goes on using. An
+    in-place update moves them into the new version, so there they do not count.
 
     Returns {"removable": bool, "reason": str}; reason is "" when removable.
     """
@@ -3660,6 +3577,9 @@ def can_remove_old_folder(
                 "removable": False,
                 "reason": "The folder contains another library game.",
             }
+    in_place = bool(new_destination) and cand_real == _real(new_destination)
+    if not in_place and holds_prefix(cand_real, own_prefixes):
+        return {"removable": False, "reason": PREFIX_IN_FOLDER}
     # Last: off Linux this walks the tree. A mount inside the folder (a bind
     # mount of a shared folder) would be emptied by the delete.
     nested = mount_points_within(cand_real)
@@ -3712,6 +3632,31 @@ def relocate_launch_targets(
             updated.append(dict(target))
             unmoved.append(dict(target))
     return updated, unmoved
+
+
+def _relocate_targets_of_install(
+    exe_folders: tuple[str, str],
+    install_folders: tuple[str, str],
+    targets: list[dict[str, object]],
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """relocate_launch_targets() for an update: (old, new) folders of the
+    executable first, then of the whole install for the targets still unmoved.
+
+    A target can be beside the executable's folder (`Extras/Viewer.exe` of a
+    game that starts `Game/Game.exe`).
+    """
+    updated, unmoved = relocate_launch_targets(*exe_folders, targets)
+    by_install, still_unmoved = relocate_launch_targets(*install_folders, targets)
+    result: list[dict[str, object]] = []
+    missing: list[dict[str, object]] = []
+    for before, near, inside in zip(targets, updated, by_install, strict=True):
+        moved = near if near["exe_path"] != before["exe_path"] else inside
+        result.append(moved)
+        if moved["exe_path"] == before["exe_path"] and (
+            before in unmoved or before in still_unmoved
+        ):
+            missing.append(dict(before))
+    return result, missing
 
 
 def _point_missing_at_backup(
@@ -3875,6 +3820,117 @@ def other_game_paths(exclude_id: int | None = None) -> list[str]:
     return paths
 
 
+def _library_game(
+    game_id: int, context: InstallContext | None
+) -> Mapping[str, object] | None:
+    """The game's row: from `context` where there is no library database."""
+    if context is not None:
+        return context.game
+    from core.database import get_game
+
+    return get_game(game_id)
+
+
+def _library_targets(
+    game_id: int | None, context: InstallContext | None
+) -> list[LaunchTarget]:
+    """The game's launch targets: from `context` where there is no database."""
+    if context is not None:
+        return cast("list[LaunchTarget]", cast(object, context.targets))
+    if game_id is None:
+        return []
+    from core.database import list_game_launch_targets
+
+    return list_game_launch_targets(game_id)
+
+
+def _configured_folders(context: InstallContext | None) -> list[str]:
+    if context is not None:
+        return list(context.library_folders)
+    from core.database import get_library_folders
+
+    return list(get_library_folders()[0])
+
+
+def _part_install(
+    old_exe: str,
+    old_game: Mapping[str, object],
+    game_id: int | None,
+    context: InstallContext | None = None,
+) -> tuple[str, str, list[str]]:
+    """(version, part folder name, executables of the other parts) of an install.
+
+    The version is the default target's own when `old_exe` is the default.
+    """
+    from core.database import (
+        default_target_version,
+        has_parts,
+        is_version_launch_target,
+    )
+
+    version = default_target_version(old_game)
+    if game_id is None:
+        return version, "", []
+    targets = _library_targets(game_id, context)
+    default = _library_game(game_id, context) or old_game
+    if not has_parts(targets):
+        # The first part of a game can be alone, in a folder named after it.
+        return version, default_part_folder(default, targets), []
+    exe_real = _real(old_exe)
+    name = ""
+    others: list[str] = []
+    for exe, label, own_folder in [
+        (
+            str(default.get("exe_path") or ""),
+            str(default.get("default_target_label") or ""),
+            True,
+        ),
+        *((t["exe_path"], t["label"], is_version_launch_target(t)) for t in targets),
+    ]:
+        absolute = _absolute_game_path(exe)
+        path = _real(absolute) if absolute else ""
+        if path == exe_real:
+            name = name or sanitize_path_segment(label)
+        elif path and own_folder:
+            others.append(path)
+    return version, name, others
+
+
+def part_destination_forms(
+    library_folder: str,
+    pattern: str,
+    creator: str,
+    title: str,
+    version: str,
+    engine: str,
+    part_folder: str,
+) -> list[str]:
+    """`destination_forms()` plus the folders that `part_destination()` can give."""
+    forms = destination_forms(library_folder, pattern, creator, title, version, engine)
+    if not part_folder:
+        return forms
+    return [
+        *forms,
+        *(f"{form} ({part_folder})" for form in forms),
+        *destination_forms(
+            library_folder, pattern, creator, title, part_folder, engine
+        ),
+    ]
+
+
+def default_part_folder(
+    game: Mapping[str, object], targets: Sequence[Mapping[str, object]]
+) -> str:
+    """The folder name of a default target that is a part, or ""."""
+    from core.database import has_parts
+    from core.game_parts import has_part_number
+
+    label = str(game.get("default_target_label") or "")
+    if has_parts(targets) or has_part_number(label):
+        return sanitize_path_segment(label)
+    return ""
+
+
 def old_install_root(
     old_exe: str,
     old_game: Mapping[str, object],
@@ -3884,7 +3940,7 @@ def old_install_root(
     engine: str,
     game_id: int | None,
     *,
-    others: Sequence[str] | None = None,
+    context: InstallContext | None = None,
 ) -> str:
     """Find the folder the previous version was installed into.
 
@@ -3892,20 +3948,24 @@ def old_install_root(
     level below the install folder, so its own folder is not the install
     root. Rebuild the old destination from the stored version and use it
     when it holds the executable and no other game; otherwise fall back to
-    the executable's folder. `others` is other_game_paths(game_id) when the
-    caller already has it.
+    the executable's folder. `context` holds what this needs from the library
+    where there is no database.
     """
     exe_dir = os.path.dirname(os.path.abspath(old_exe))
     exe_real = _real(old_exe)
     library_reals = {_real(folder) for folder in library_folders if folder}
-    old_version = str(old_game.get("version") or "")
+    old_version, part_folder, part_exes = _part_install(
+        old_exe, old_game, game_id, context
+    )
     candidates = [
         *names,
         (str(old_game.get("developer") or ""), str(old_game.get("title") or "")),
     ]
-    others_real = [
+    others = [
         _real(path)
-        for path in (other_game_paths(game_id) if others is None else others)
+        for path in (
+            other_game_paths(game_id) if context is None else context.other_paths
+        )
     ]
     best = best_real = ""
     for folder in library_folders:
@@ -3914,15 +3974,17 @@ def old_install_root(
         for creator, title in candidates:
             if not title.strip():
                 continue
-            for root in destination_forms(
-                folder, pattern, creator, title, old_version, engine
+            for root in part_destination_forms(
+                folder, pattern, creator, title, old_version, engine, part_folder
             ):
                 root_real = _real(root)
                 if (
                     root_real in library_reals
                     or _is_root(root_real)
                     or not _is_within(exe_real, root_real)
-                    or any(_is_within(other, root_real) for other in others_real)
+                    or any(_is_within(other, root_real) for other in others)
+                    # The folder of all seasons is not the folder of one.
+                    or any(_is_within(other, root_real) for other in part_exes)
                 ):
                     continue
                 if len(root_real) > len(best_real):
@@ -3944,32 +4006,32 @@ def version_destination(
     context: InstallContext | None = None,
 ) -> str:
     """Resolve the same version roots for preview and extraction, including missing folders."""
-    context = context or gather_install_context(
-        game_id, None, mode="version", version_name=name.strip() or "version"
-    )
-    game = context.game or {}
-    folders = list(context.library_folders)
+    from core.database import default_target_version, is_version_launch_target
+
+    game = _library_game(game_id, context)
+    if not game or not absolute_game_path(game.get("exe_path")):
+        raise ArchiveInstallError("Install the game before adding another version.")
+    folders = _configured_folders(context)
     if library_folder not in folders:
         folders.append(library_folder)
 
     def root(exe: object, version: object) -> str:
         return old_install_root(
             absolute_game_path(exe),
-            {**game, "version": version},
+            {**game, "exe_path": exe, "version": version},
             folders,
             pattern,
             [(creator, title)],
             str(game.get("engine") or engine),
             game_id,
-            others=context.other_paths,
+            context=context,
         )
 
-    roots = [root(game.get("exe_path"), game.get("version"))]
-    for target in context.targets:
-        if target.get("version_kind"):
+    roots = [root(game["exe_path"], default_target_version(game))]
+    for target in _library_targets(game_id, context):
+        if is_version_launch_target(target):
             roots.append(
-                str(target.get("install_root") or "")
-                or root(target.get("exe_path"), target.get("version"))
+                target["install_root"] or root(target["exe_path"], target["version"])
             )
     occupied = {os.path.normcase(real_path(path)) for path in roots}
     dest_key = os.path.normcase(real_path(destination))
@@ -3989,6 +4051,453 @@ def version_destination(
     return candidate
 
 
+def part_destination(
+    destination: str,
+    game_id: int,
+    name: str,
+    library_folder: str,
+    pattern: str,
+    creator: str,
+    title: str,
+    engine: str,
+    *,
+    replacing: str = "",
+    context: InstallContext | None = None,
+) -> str:
+    """The folder for a part, for preview and install: never inside or around
+    the folder of another target, so removing one part cannot remove another.
+
+    `replacing` is the executable an update replaces; its own folder is free.
+    """
+    from core.database import default_target_version
+
+    game = _library_game(game_id, context)
+    if not game:
+        return destination
+    folders = _configured_folders(context)
+    if library_folder not in folders:
+        folders.append(library_folder)
+
+    def root(exe: str, version: str, stored: str = "") -> str:
+        absolute = _absolute_game_path(exe)
+        if not absolute:
+            return ""
+        if stored and _is_within(_real(absolute), _real(stored)):
+            return stored
+        return _old_install_root(
+            absolute,
+            {**game, "exe_path": exe, "version": version},
+            folders,
+            pattern,
+            [(creator, title)],
+            str(game.get("engine") or engine),
+            game_id,
+            context=context,
+        )
+
+    entries = [
+        (str(game.get("exe_path") or ""), default_target_version(game), "", True),
+        *(
+            (t["exe_path"], t["version"], t["install_root"], bool(t["version_kind"]))
+            for t in _library_targets(game_id, context)
+        ),
+    ]
+    replaced_real = _real(replacing) if replacing else ""
+    own_root = ""
+    others: list[tuple[str, bool]] = []
+    for exe, version, stored, own_folder in entries:
+        found = root(exe, version, stored)
+        if not found:
+            continue
+        if replaced_real and _real(_absolute_game_path(exe)) == replaced_real:
+            own_root = own_root or _real(found)
+        else:
+            others.append((_real(found), own_folder))
+    library_real = _real(os.path.expanduser(library_folder))
+    roots = [
+        found
+        for found, own_folder in others
+        # A game file loose in the library folder is not a folder to avoid.
+        if not _is_within(library_real, found)
+        # A tool of the replaced part moves with it.
+        and not (not own_folder and own_root and _is_within(found, own_root))
+    ]
+
+    def inside(path: str) -> bool:
+        real = _real(path)
+        return any(_is_within(real, found) for found in roots)
+
+    def free(path: str) -> bool:
+        real = _real(path)
+        if inside(path) or any(_is_within(found, real) for found in roots):
+            return False
+        return not os.path.lexists(path) or (bool(own_root) and real == own_root)
+
+    if free(destination):
+        return destination
+    # Another name inside another part's folder would still be inside it, so
+    # the new folder goes beside the outermost folder that belongs to a part.
+    base = destination
+    path = destination
+    while (parent := os.path.dirname(path)) != path:
+        path = parent
+        if inside(path):
+            base = path
+    base = f"{base} ({sanitize_path_segment(name) or 'part'})"
+    candidate = base
+    number = 2
+    while not free(candidate):
+        candidate = f"{base} {number}"
+        number += 1
+    return candidate
+
+
+def _latest_version(game: Mapping[str, object]) -> str:
+    from core.sources.tracking import effective_game
+
+    tracked = effective_game(int(str(game.get("id")))) or game
+    return str(tracked.get("latest_version") or "")
+
+
+def is_latest_version(game: Mapping[str, object], version: str) -> bool:
+    """Whether files of this version are the thread's latest known release."""
+    from core.versions import same_version
+
+    latest = _latest_version(game)
+    return bool(version.strip() and latest.strip()) and same_version(version, latest)
+
+
+def _target_to_update(game_id: int, target_id: int) -> LaunchTarget:
+    """The part or ordinary target that an update replaces."""
+    from core.database import (
+        is_part_target,
+        is_version_launch_target,
+        list_game_launch_targets,
+    )
+
+    for target in list_game_launch_targets(game_id):
+        if target["id"] == target_id:
+            if is_version_launch_target(target) and not is_part_target(target):
+                raise ArchiveInstallError(
+                    "Version targets cannot be replaced by an update."
+                )
+            return target
+    raise ArchiveInstallError("The launch target does not belong to this game.")
+
+
+def pattern_destination(
+    library_folder: str,
+    pattern: str,
+    creator: str,
+    title: str,
+    version: str,
+    engine: str,
+    *,
+    game_id: int | None = None,
+    mode: str = "",
+    name: str = "",
+    part: str = "",
+    replacing: str = "",
+    context: InstallContext | None = None,
+) -> str:
+    """The folder an install uses, for the preview and the install itself.
+
+    `name` is the version's or the part's name, `part` the part of the files,
+    and `replacing` the executable that an update replaces.
+    """
+    from core.database import has_parts
+
+    destination = build_destination(
+        library_folder,
+        pattern,
+        creator,
+        title,
+        # A part without a version gets its name in place of the version.
+        version if version.strip() else part,
+        engine,
+    )
+    if game_id is None:
+        return destination
+    if mode == "version":
+        return version_destination(
+            destination,
+            game_id,
+            name,
+            library_folder,
+            pattern,
+            creator,
+            title,
+            engine,
+            context,
+        )
+    if mode == "part" or (
+        has_parts(_library_targets(game_id, context))
+        and str((_library_game(game_id, context) or {}).get("exe_path") or "").strip()
+    ):
+        return part_destination(
+            destination,
+            game_id,
+            name,
+            library_folder,
+            pattern,
+            creator,
+            title,
+            engine,
+            replacing=replacing,
+            context=context,
+        )
+    return destination
+
+
+def replaced_install_root(
+    target: LaunchTarget | None,
+    old_exe: str,
+    game: Mapping[str, object],
+    library_folders: Sequence[str],
+    pattern: str,
+    names: Sequence[tuple[str, str]],
+    engine: str,
+    game_id: int | None,
+    context: InstallContext | None = None,
+) -> str:
+    """The install folder that an update replaces; a part knows its own."""
+    from core.database import is_part_target
+
+    if target is not None and is_part_target(target):
+        stored = target["install_root"]
+        if stored and _is_within(_real(old_exe), _real(stored)):
+            return stored
+        game = {**game, "exe_path": target["exe_path"], "version": target["version"]}
+    return _old_install_root(
+        old_exe,
+        game,
+        library_folders,
+        pattern,
+        names,
+        engine,
+        game_id,
+        context=context,
+    )
+
+
+def _part_in_folder(
+    game_id: int | None, target_id: int | None, folder: str, context: InstallContext
+) -> str:
+    """The name of another part of the game inside `folder`, or ""."""
+    from core.database import is_part_target
+
+    for target in _library_targets(game_id, context):
+        if (
+            target["id"] != target_id
+            and is_part_target(target)
+            and _is_within(_real(_absolute_game_path(target["exe_path"])), folder)
+        ):
+            return target["label"]
+    return ""
+
+
+def _add_part_row(
+    game: Mapping[str, object],
+    part: str,
+    version: str,
+    exe_path: str,
+    destination: str,
+    *,
+    make_default: bool,
+    is_release: bool,
+    installed_part: str,
+    default_root: str,
+    last_installed_at: str,
+) -> LaunchTarget | None:
+    """Store a new part. Returns its target, or None when it is the default now."""
+    from core.database import add_game_part
+
+    row = add_game_part(
+        int(str(game.get("id"))),
+        label=part,
+        exe_path=exe_path,
+        version=version.strip(),
+        install_root=destination,
+        make_default=make_default,
+        is_release=is_release,
+        default_label=str(game.get("default_target_label") or "").strip()
+        or installed_part.strip(),
+        default_root=default_root,
+        last_installed_at=last_installed_at,
+    )
+    if row is None:
+        raise ArchiveInstallError("The game to update was not found.")
+    return None if make_default else row
+
+
+def _repoint_default(game_id: int, exe_path: str) -> None:
+    """Move the default target with a replaced folder; it keeps its own version."""
+    from core.database import (
+        default_part_version,
+        encode_default_part,
+        get_game,
+        update_game,
+    )
+
+    own = default_part_version(get_game(game_id) or {})
+    _ = update_game(
+        game_id,
+        {"exe_path": exe_path},
+        default_part=None if own is None else encode_default_part(exe_path, own),
+    )
+
+
+class _UpdateWrites(NamedTuple):
+    """What an update writes: game fields, `games.default_part`, the target."""
+
+    fields: dict[str, object]
+    default_part: str | None
+    target_update: tuple[int, dict[str, object]] | None
+
+
+def _update_writes(
+    game: Mapping[str, object],
+    target: LaunchTarget | None,
+    part: str,
+    version: str,
+    exe_path: str,
+    destination: str,
+    *,
+    part_current: bool,
+    installed: bool,
+) -> _UpdateWrites:
+    """The library changes of an update of the default (`target` None) or a target.
+
+    `games.version` changes only for the thread's current release and for the
+    target that holds the installed release; another part keeps its version to
+    itself. The target with the new files follows the game's launch mode again.
+    """
+    from core.database import (
+        LAUNCH_TARGET_PART_KIND,
+        default_part_version,
+        default_target_version,
+        encode_default_part,
+        is_part_target,
+    )
+    from core.game_parts import has_part_number, installed_part_name, same_part
+    from core.versions import same_version
+
+    version = version.strip()
+    default_name = str(game.get("default_target_label") or "").strip()
+    name = target["label"] if target is not None else default_name
+    known_name = name or installed_part_name(game, default_target_version(game))
+    new_name = name
+    if part and not installed and target is None:
+        new_name = part
+    elif (
+        part and (not name or has_part_number(name)) and not same_part(known_name, part)
+    ):
+        new_name = part
+    own_version = default_part_version(game)
+    is_current = part_current or is_latest_version(game, version)
+    default_part: str | None = None
+    if target is None:
+        fields: dict[str, object] = {"exe_path": exe_path, "default_launch_mode": ""}
+        if new_name != name:
+            fields["default_target_label"] = new_name
+        # A first install of a part leaves the installed version alone: other
+        # synced computers can have it.
+        release = is_current or (own_version is None and (installed or not part))
+        default_part = "" if release else encode_default_part(exe_path, version)
+        if release:
+            fields["version"] = version
+        return _UpdateWrites(fields, default_part, None)
+    target_fields: dict[str, object] = {"exe_path": exe_path, "launch_mode": ""}
+    if new_name != name:
+        target_fields["label"] = new_name
+    if not (is_part_target(target) or same_part(new_name, part)):
+        return _UpdateWrites({"version": version}, None, (target["id"], target_fields))
+    target_fields.update(
+        version=version,
+        install_root=destination,
+        version_kind=LAUNCH_TARGET_PART_KIND,
+    )
+    if not is_current and (
+        own_version is None or not same_version(target["version"], game.get("version"))
+    ):
+        return _UpdateWrites({}, None, (target["id"], target_fields))
+    if own_version is None:
+        default_part = encode_default_part(game.get("exe_path"), game.get("version"))
+    return _UpdateWrites(
+        {"version": version}, default_part, (target["id"], target_fields)
+    )
+
+
+def part_names_problem(
+    game: Mapping[str, object],
+    targets: Sequence[Mapping[str, object]],
+    name: str,
+    installed_name: str,
+) -> str:
+    """Why a new part cannot have this name, or ""."""
+    from core.game_parts import same_part
+
+    if not name.strip():
+        return "Enter a name for the new part."
+    default_name = (
+        str(game.get("default_target_label") or "").strip() or installed_name.strip()
+    )
+    if not default_name:
+        return "Enter the name of the installed part."
+    taken = [
+        default_name,
+        *(str(t["label"]) for t in targets if t["version_kind"] == "part"),
+    ]
+    if any(same_part(name, other) for other in taken):
+        return f"The game already has the part {name.strip()}."
+    if any(same_part(default_name, other) for other in taken[1:]):
+        return f"The game already has the part {default_name}."
+    return ""
+
+
+# How many folders above an executable a previous path is looked for.
+_MAX_PREVIOUS_FOLDERS = 3
+
+
+def _previous_exe_relpaths(old_exe: str, old_root: str) -> list[str]:
+    """Where a new version can hold the previous launch file, best first.
+
+    The same path inside the install folder comes first. Shorter ends of it
+    follow, for an archive that lost an outer folder. When the executable is
+    directly in `old_root`, that can be a folder below the game's real one (a
+    game that was added by hand), so longer ends of its path follow too.
+    """
+    rel = _relative_inside(old_exe, old_root) if old_exe and old_root else ""
+    if not rel:
+        return []
+    inside = rel.split(os.sep)
+    relpaths = [os.path.join(*inside[start:]) for start in range(len(inside))]
+    if len(inside) == 1:
+        above = _real(old_exe).split(os.sep)[1:]
+        longest = min(len(above), _MAX_PREVIOUS_FOLDERS + 1)
+        relpaths += [os.path.join(*above[-count:]) for count in range(longest, 1, -1)]
+    return relpaths
+
+
+def _in_one_subfolder(folder: str, rel: str) -> str:
+    """`rel` in a direct subfolder of `folder`, or "" unless exactly one has it.
+
+    An outer folder often has the version in its name (`Title-1.0/bin/x.exe`),
+    so the next version has the same path in a folder with another name.
+    """
+    try:
+        with os.scandir(folder) as entries:
+            found = [
+                path
+                for entry in entries
+                if entry.is_dir(follow_symlinks=False)
+                and os.path.isfile(path := os.path.join(entry.path, rel))
+            ]
+    except OSError:
+        return ""
+    return found[0] if len(found) == 1 else ""
+
+
 def _pick_exe(
     destination: str,
     old_exe: str = "",
@@ -3996,14 +4505,24 @@ def _pick_exe(
     preferred_title: str = "",
     platform: str | None = None,
 ) -> str:
+    """The launch file of a new version: the previous one, or wLib's own choice.
+
+    `old_root` is the folder the previous version was installed into.
+    """
     from core.game_scan import find_launcher
 
-    if old_exe and old_root:
-        rel = _relative_inside(old_exe, old_root)
-        if rel:
-            candidate = os.path.join(destination, rel)
-            if os.path.isfile(candidate):
-                return candidate
+    relpaths = _previous_exe_relpaths(old_exe, old_root)
+    for rel in relpaths:
+        candidate = os.path.join(destination, rel)
+        if os.path.isfile(candidate):
+            return candidate
+        if os.path.dirname(rel) and (found := _in_one_subfolder(destination, rel)):
+            return found
+    # The name alone says the least, so its subfolders come after every path.
+    if relpaths and (
+        found := _in_one_subfolder(destination, os.path.basename(relpaths[0]))
+    ):
+        return found
     # Archives often nest the game a few single folders deep (Game/Game v1/...).
     return find_launcher(
         destination, depth=4, preferred_title=preferred_title, platform=platform
@@ -4119,6 +4638,93 @@ def _place_folder(
     progress("copying")
     _ = copy_tree_parallel(source, staging, workers, cancel)
     return ""
+
+
+def _checked_source_file(
+    path: str, platform: str | None = None
+) -> tuple[str, VolumeSet | None, str]:
+    """The file to install from, its multi-part set and its format.
+
+    The format is "zip", "7z", "rar", "tar", or "file" for a single game file.
+    """
+    if not path or not os.path.isfile(path):
+        raise ArchiveInstallError("Archive file was not found.")
+    volumes = volume_set(path)
+    if volumes is not None:
+        check_volume_set(volumes)
+        # Any part may be chosen; extraction always starts from the first.
+        path = volumes.first
+    fmt = archive_format(path)
+    if fmt not in ("zip", "7z", "rar", "tar"):
+        problem = single_file_problem(path, platform)
+        if problem:
+            raise ArchiveInstallError(problem)
+        fmt = "file"
+    codec_error = _tar_codec_error(path) if fmt == "tar" else ""
+    if codec_error:
+        raise ArchiveInstallError(codec_error)
+    return path, volumes, fmt
+
+
+def _file_bytes(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError as exc:
+        raise ArchiveInstallError(
+            f"Could not read the file: {exc.strerror or exc}"
+        ) from exc
+
+
+def _place_file(
+    source: str,
+    staging: str,
+    *,
+    limit_names: bool,
+    cancel: threading.Event | None,
+    bytes_cb: Callable[[int, int], None] | None = None,
+) -> str:
+    """Copy one game file into `staging` in blocks; returns its name there.
+
+    That file is the launch file, whatever its name is: `Updater.exe` is the
+    game here, so the automatic pick must not see it.
+    """
+    name = single_file_name(source)
+    if limit_names:
+        name = NameMapper().map(name)
+    target = os.path.join(staging, name)
+    try:
+        with open(source, "rb") as reader:
+            info = os.fstat(reader.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ArchiveInstallError("The chosen file is not a regular file.")
+            done = 0
+            reported = time.monotonic()
+            with open(target, "xb") as writer:
+                while chunk := reader.read(_COPY_CHUNK):
+                    _check_cancel(cancel)
+                    _ = writer.write(chunk)
+                    done += len(chunk)
+                    now = time.monotonic()
+                    if bytes_cb is not None and now - reported >= 1:
+                        reported = now
+                        bytes_cb(min(done, info.st_size), info.st_size)
+        if done != info.st_size:
+            raise ArchiveInstallError(
+                "The file changed while wLib copied it. Nothing was changed. Try again."
+            )
+        with contextlib.suppress(OSError):
+            os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+    except OSError as exc:
+        if _disk_full(exc):
+            raise ArchiveInstallError(
+                "Not enough free space: the library drive filled up while the file was copied."
+            ) from exc
+        raise ArchiveInstallError(
+            f"Could not copy the file: {exc.strerror or exc}"
+        ) from exc
+    with contextlib.suppress(OSError):
+        _ = apply_execute_bits(staging)
+    return name
 
 
 _SAVE_UNDO_PREFIX = ".wlib-undo-"
@@ -4353,7 +4959,7 @@ def extract_archive(
     _remove_staging_junk(staging)
 
 
-OLD_VERSION_CHOICES = frozenset({"remove", "keep", "leave"})
+OLD_VERSION_CHOICES = frozenset({"remove", "try", "keep", "leave"})
 
 
 def resolve_old_version_choice(
@@ -4364,7 +4970,7 @@ def resolve_old_version_choice(
         choice = str(old_version).strip().lower()
         if choice not in OLD_VERSION_CHOICES:
             raise ArchiveInstallError(
-                "Invalid old version choice. Use 'remove', 'keep', or 'leave'."
+                "Invalid old version choice. Use 'remove', 'try', 'keep', or 'leave'."
             )
         return choice
     return "remove" if remove_old else "leave"
@@ -4397,7 +5003,9 @@ def preview_update_mismatched_mods(
     if game_id is None:
         return []
     from core.database import (
+        F95_FULL_VERSION_COLUMN,
         get_game,
+        is_part_target,
         is_version_launch_target,
         list_game_launch_targets,
     )
@@ -4409,21 +5017,79 @@ def preview_update_mismatched_mods(
     default_exe = _absolute_game_path(game.get("exe_path"))
     if not default_exe:
         return []
+    own_folder = False
     if target_id is not None:
         targets = list_game_launch_targets(game_id)
         chosen = next((t for t in targets if t["id"] == target_id), None)
-        if chosen is None or is_version_launch_target(chosen):
+        if chosen is None or (
+            is_version_launch_target(chosen) and not is_part_target(chosen)
+        ):
             return []
         old_exe = _absolute_game_path(chosen.get("exe_path"))
+        own_folder = is_part_target(chosen)
     else:
         old_exe = default_exe
     if not old_exe:
         return []
     old_root = os.path.dirname(os.path.abspath(old_exe))
     default_root = os.path.dirname(os.path.abspath(default_exe))
-    if not os.path.isdir(old_root) or _real(old_root) != _real(default_root):
+    if not os.path.isdir(old_root) or not (
+        own_folder or _real(old_root) == _real(default_root)
+    ):
         return []
-    return mismatched_enabled_mods(old_root, new_version)
+    return mismatched_enabled_mods(
+        old_root, new_version, game.get(F95_FULL_VERSION_COLUMN)
+    )
+
+
+def find_replaced_install(
+    game_id: int, target_id: int | None
+) -> ReplacedInstall | None:
+    """What `install_archive()` replaces, or None when nothing is installed.
+
+    Raises ArchiveInstallError when an update cannot replace the target.
+    """
+    from core.added_files import ReplacedInstall
+    from core.database import get_game, get_library_folders, get_setting, is_part_target
+
+    game = get_game(game_id)
+    if game is None:
+        raise ArchiveInstallError("The game to update was not found.")
+    default_exe = _absolute_game_path(game.get("exe_path"))
+    target = _target_to_update(game_id, target_id) if target_id is not None else None
+    exe = _absolute_game_path(target["exe_path"]) if target else default_exe
+    exe_dir = os.path.dirname(exe) if exe else ""
+    if not exe_dir or not os.path.isdir(exe_dir):
+        return None
+    root = replaced_install_root(
+        target,
+        exe,
+        game,
+        get_library_folders()[0],
+        str(get_setting("library_folder_pattern") or DEFAULT_LIBRARY_FOLDER_PATTERN),
+        [(str(game.get("developer") or ""), str(game.get("title") or ""))],
+        str(game.get("engine") or ""),
+        game_id,
+    )
+    is_part = target is not None and is_part_target(target)
+    return ReplacedInstall(
+        exe_dir,
+        root,
+        bool(_replaced_mods_folder(exe_dir, default_exe, is_part)),
+        _absolute_game_path(game.get("save_path_override")),
+        tuple(own_wine_prefixes(game)),
+    )
+
+
+def _replaced_mods_folder(old_root: str, default_exe: str, is_part: bool) -> str:
+    """The replaced executable's folder when it has a Mods tab, or "".
+
+    Only the default target and a part have one.
+    """
+    if not old_root or not default_exe or not os.path.isdir(old_root):
+        return ""
+    default_root = os.path.dirname(os.path.abspath(default_exe))
+    return old_root if is_part or _real(default_root) == _real(old_root) else ""
 
 
 def _undo_mod_carry(carry: UpdateCarry | None, root: str) -> str:
@@ -4440,9 +5106,92 @@ def _undo_mod_carry(carry: UpdateCarry | None, root: str) -> str:
         return str(exc) or "Could not restore mods"
 
 
+def save_added_rpgm_plugins(context: InstallContext, target_id: int | None) -> None:
+    """Save the entries of added RPG Maker plugins from the folder in use now.
+
+    Call this before place_files() turns the mods off or replaces the folder.
+    """
+    if not context.game or context.game.get("id") is None:
+        return
+    exe = context.game.get("exe_path")
+    if not context.adding_version and target_id is not None:
+        exe = next(
+            (t.get("exe_path") for t in context.targets if t.get("id") == target_id),
+            "",
+        )
+    path = _absolute_game_path(exe)
+    folder = os.path.dirname(os.path.abspath(path)) if path else ""
+    if folder and os.path.isdir(folder):
+        # A plain import would close an import cycle (rpgm_plugins -> game_tools
+        # -> unity_tools -> archive_install).
+        plugins_mod = importlib.import_module("core.rpgm_plugins")
+        save_fn = cast(
+            Callable[[str, str], int],
+            getattr(plugins_mod, "save_added_entries"),
+        )
+        _ = save_fn(str(context.game.get("sync_uid") or ""), folder)
+
+
+def _remove_old_install(
+    folder: str, library_folders: Sequence[str]
+) -> tuple[bool, str]:
+    """Delete the previous install. Returns (removed, why it was kept)."""
+    trash = _trash_root_for(folder, library_folders)
+    if _is_windows() and trash and os.path.isdir(folder):
+        # Windows refuses the rename while a program has a file open in the
+        # folder, often a game that wLib did not start. Deleting in place would
+        # remove only the files it is not using, so the folder is kept instead.
+        if defer_remove_tree(folder, trash):
+            return True, ""
+        return False, (
+            f"{folder} could not be moved to the trash, so it "
+            + "was kept. A program may still use it: close it, "
+            + "then delete the folder."
+        )
+    # On a network share deleting thousands of files takes as long as
+    # extracting them; move the old version aside (instant) and delete it in
+    # the background.
+    if is_network_filesystem(folder) and defer_remove_tree(folder, trash):
+        return True, ""
+    errors = remove_tree_collect(folder)
+    if errors:
+        return False, f"Could not fully remove {folder}: {errors[0]}"
+    return True, ""
+
+
+def _holds_target_beside_exe(
+    old_install: str,
+    old_root: str,
+    default_exe: str,
+    target_id: int | None,
+    context: InstallContext,
+) -> bool:
+    """True when the previous-install root is ambiguous: it is a parent of the
+    executable's folder and also holds another target of this game."""
+    if not old_install or not old_root or _real(old_install) == _real(old_root):
+        return False
+    own_paths: list[str] = []
+    if target_id is not None and default_exe:
+        own_paths.append(default_exe)
+    own_paths.extend(
+        _absolute_game_path(t.get("exe_path"))
+        for t in context.targets
+        if t.get("id") != target_id
+    )
+    install_real = _real(old_install)
+    exe_dir_real = _real(old_root)
+    return any(
+        path
+        and _is_within(_real(path), install_real)
+        and not _is_within(_real(path), exe_dir_real)
+        for path in own_paths
+    )
+
+
 # Fields of the updated game's library row that an install reads.
 _UPDATE_GAME_FIELDS = (
     "id",
+    "sync_uid",
     "title",
     "developer",
     "version",
@@ -4520,12 +5269,22 @@ class InstallContext(_JsonData):
     # other_game_paths() for the updated game.
     other_paths: list[str] = dataclass_field(default_factory=list)
     # The new folder becomes another version of the game, next to the default.
+    # A part does the same (`mode` "part", named `part`).
     adding_version: bool = False
+    mode: str = ""
     version_name: str = ""
+    # The part (season, episode) that the files are, or "".
+    part: str = ""
     # The folder the user was shown for it; another one stops the install.
     expected_destination: str = ""
     # Keep the replaced version as a launch target, where that can be done.
     keep_old: bool = False
+    # Copy the files the user added to the replaced folder (core/added_files.py).
+    keep_added_files: bool = True
+    # The game's own Wine prefixes, and the one its custom_prefix names
+    # (core/install_prefixes.py).
+    wine_prefixes: list[str] = dataclass_field(default_factory=list)
+    custom_prefix: str = ""
 
     @property
     def exe_paths(self) -> list[str]:
@@ -4542,63 +5301,64 @@ def gather_install_context(
     mode: str | None = None,
     version_name: str = "",
     expected_destination: str = "",
+    part: str = "",
+    installed_part: str = "",
     keep_old: bool = False,
+    keep_added_files: bool = True,
 ) -> InstallContext:
     """Read what place_files() needs from the library database.
 
-    `mode` is "new", "update" or "version" (another version of the game, in
-    its own folder); None picks one of the first two. Raises
-    ArchiveInstallError when the game or the launch target to update is not in
-    the library, or cannot be used that way.
+    `mode` is "new", "update", "version" (another version of the game, in its
+    own folder) or "part" (another part of it); None picks one of the first
+    two. Raises ArchiveInstallError when the game or the launch target to
+    update is not in the library, or cannot be used that way.
     """
     from core.database import (
+        default_target_version,
         get_all_games,
         get_library_folders,
         get_setting,
-        is_version_launch_target,
         list_game_launch_targets,
     )
 
     if mode is None:
         mode = "new" if game_id is None else "update"
-    if mode not in ("new", "update", "version") or (mode == "new") != (game_id is None):
+    if mode not in ("new", "update", "version", "part") or (mode == "new") != (
+        game_id is None
+    ):
         raise ArchiveInstallError("Invalid install mode for this game.")
-    adding_version = mode == "version"
-    if adding_version and not version_name.strip():
+    part = part.strip()
+    # Both add files beside the installed ones and replace nothing.
+    adding_version = mode in ("version", "part")
+    if mode == "version" and not version_name.strip():
         raise ArchiveInstallError("Enter a version name.")
     if adding_version and target_id is not None:
-        raise ArchiveInstallError("Adding a version cannot replace a launch target.")
+        raise ArchiveInstallError(f"Adding a {mode} cannot replace a launch target.")
     game: dict[str, object] | None = None
     targets: list[dict[str, object]] = []
     other_paths: list[str] = []
+    prefixes: list[str] = []
+    custom_prefix = ""
     if game_id is not None:
-        for row in get_all_games():
-            try:
-                if int(str(row.get("id"))) == int(game_id):
-                    game = {key: row.get(key) for key in _UPDATE_GAME_FIELDS}
-                    break
-            except (TypeError, ValueError):
-                continue
-        if game is None:
+        stored = next(
+            (g for g in get_all_games() if str(g.get("id")) == str(game_id)), None
+        )
+        if stored is None:
             raise ArchiveInstallError("The game to update was not found.")
+        game = {key: stored.get(key) for key in _UPDATE_GAME_FIELDS}
+        # games.version can be the version of another part.
+        game["version"] = default_target_version(stored)
         if adding_version and not _absolute_game_path(game.get("exe_path")):
-            raise ArchiveInstallError("Install the game before adding another version.")
+            raise ArchiveInstallError(f"Install the game before adding another {mode}.")
+        rows = list_game_launch_targets(int(game_id))
+        if mode == "part":
+            problem = part_names_problem(stored, rows, part, installed_part)
+            if problem:
+                raise ArchiveInstallError(problem)
         if target_id is not None:
-            rows = list_game_launch_targets(game_id)
-            chosen = next((t for t in rows if t["id"] == target_id), None)
-            if chosen is None:
-                raise ArchiveInstallError(
-                    "The launch target does not belong to this game."
-                )
-            if is_version_launch_target(chosen):
-                raise ArchiveInstallError(
-                    "Version targets cannot be replaced by an update."
-                )
-        else:
-            try:
-                rows = list_game_launch_targets(int(str(game_id)))
-            except (OSError, TypeError, ValueError):
-                rows = []
+            _ = _target_to_update(game_id, target_id)
+        own = InstallPrefixes(stored)
+        prefixes, custom_prefix = own.paths, own.custom
         targets = [{key: t.get(key) for key in _TARGET_FIELDS} for t in rows]
         other_paths = other_game_paths(game_id)
     elif target_id is not None:
@@ -4615,9 +5375,14 @@ def gather_install_context(
         targets=targets,
         other_paths=other_paths,
         adding_version=adding_version,
+        mode=mode,
         version_name=version_name.strip(),
+        part=part,
         expected_destination=expected_destination,
         keep_old=keep_old and not adding_version,
+        keep_added_files=keep_added_files,
+        wine_prefixes=prefixes,
+        custom_prefix=custom_prefix,
     )
 
 
@@ -4627,31 +5392,18 @@ def _checked_install_source(
     source_kind: str,
     library_folder: str,
     library_folders: Sequence[str],
+    platform: str | None = None,
 ) -> tuple[str, VolumeSet | None, str]:
-    """Check the archive (or torrent folder) to install.
+    """Check the archive, single game file or torrent folder to install.
 
-    Returns the path to extract from, its volume set and its format.
+    Returns the path to install from, its volume set and its format.
     """
     archive_path = os.path.expanduser(str(archive_path or "").strip())
     if source_kind == "folder":
         # An earlier failed install can still hold this download in staging.
         _ = recover_moved_download(archive_path, [library_folder, *library_folders])
         return _checked_torrent_folder(archive_path), None, "folder"
-    if not archive_path or not os.path.isfile(archive_path):
-        raise ArchiveInstallError("Archive file was not found.")
-    volumes = volume_set(archive_path)
-    if volumes is not None:
-        check_volume_set(volumes)
-        # Any part may be chosen; extraction always starts from the first.
-        archive_path = volumes.first
-    fmt = archive_format(archive_path)
-    if fmt not in ("zip", "7z", "rar", "tar"):
-        raise ArchiveInstallError(UNSUPPORTED_FORMAT_MESSAGE)
-    if fmt == "tar":
-        codec_error = _tar_codec_error(archive_path)
-        if codec_error:
-            raise ArchiveInstallError(codec_error)
-    return archive_path, volumes, fmt
+    return _checked_source_file(archive_path, platform)
 
 
 def _check_install_names(title: str, library_folder: str) -> None:
@@ -4689,6 +5441,7 @@ class PlacedInstall(_JsonData):
     source_left: bool = False
     library_folder: str = ""
     library_folders: list[str] = dataclass_field(default_factory=list)
+    pattern: str = ""
     game_id: int | None = None
     target_id: int | None = None
     title: str = ""
@@ -4706,11 +5459,10 @@ class PlacedInstall(_JsonData):
     detected_engine: str = ""
     # The game row's executable before the update.
     default_exe: str = ""
-    # The chosen target's stored path, as stored, for a rollback.
-    old_target_exe: str = ""
     old_root: str = ""
     old_install: str = ""
     old_override: str = ""
+    # The version of the replaced default target or part.
     old_version: str = ""
     default_target_label: str = ""
     # An in-place update's previous folder, renamed to .wlib-old-<ts>.
@@ -4718,9 +5470,14 @@ class PlacedInstall(_JsonData):
     old_root_for_targets: str = ""
     override_rel: str | None = None
     override_from_install: bool = False
-    # The new folder is another version of the game, under this name.
+    # The new folder is another version of the game, under this name, or
+    # another part of it, named `part`.
     adding_version: bool = False
+    mode: str = ""
     version_name: str = ""
+    part: str = ""
+    # The replaced target is a part, which has its own mods.
+    replacing_part: bool = False
     # The replaced version stays, as a launch target.
     keeping_old: bool = False
     # can_remove_old_folder() as the file work left it.
@@ -4736,6 +5493,11 @@ class PlacedInstall(_JsonData):
     mods_turned_off: int = 0
     # Why the kept previous version could not get its mods back.
     kept_mods_error: str = ""
+    # InstallPrefixes.to_json(): the Wine prefixes an in-place update renamed
+    # aside, to move back into the new version.
+    prefixes: dict[str, object] = dataclass_field(default_factory=dict)
+    # InstallFiles.to_json(): the files the user added to the replaced version.
+    added_files: dict[str, object] = dataclass_field(default_factory=dict)
 
 
 @dataclass
@@ -4746,7 +5508,7 @@ class RecordedInstall(_JsonData):
     exe_path: str = ""
     unmoved_targets: list[dict[str, object]] = dataclass_field(default_factory=list)
     guard: dict[str, object] = dataclass_field(default_factory=dict)
-    # The game row's executable after the update, where the mods go.
+    # The updated game's (or part's) executable now, where the mods go.
     new_default_exe: str = ""
     # Why the row could not be read back (None when it was).
     new_default_error: str | None = None
@@ -4808,6 +5570,8 @@ def place_files(
     device that asked. `owner` starts the staging folder's random name, so that a
     worker started again knows which one its install left.
     """
+    from core.added_files import InstallFiles
+    from core.database import is_part_target
     from core.game_mods import (
         ModError,
         changed_mod_files,
@@ -4824,13 +5588,13 @@ def place_files(
         source_kind=source_kind,
         library_folder=library_folder,
         library_folders=context.library_folders,
+        platform=platform,
     )
+    file_source = fmt == "file"
     _check_install_names(title, library_folder)
 
     default_exe = ""
     old_exe = ""
-    # The chosen target's stored path, as stored, for a rollback.
-    old_target_exe = ""
     old_root = ""
     # The folder the previous version was installed into. It differs from
     # old_root (the executable's folder) when the archive wrapped the game in
@@ -4838,6 +5602,7 @@ def place_files(
     old_install = ""
     old_override = ""
     old_game: dict[str, object] = {}
+    chosen_target: LaunchTarget | None = None
     if game_id is not None:
         if context.game is None:
             raise ArchiveInstallError("The game to update was not found.")
@@ -4849,16 +5614,19 @@ def place_files(
             engine = str(old_game.get("engine") or "")
         default_exe = old_exe
         if target_id is not None:
-            chosen = next(
-                (t for t in context.targets if t.get("id") == target_id),
+            chosen_target = next(
+                (
+                    t
+                    for t in _library_targets(game_id, context)
+                    if t.get("id") == target_id
+                ),
                 None,
             )
-            if chosen is None:
+            if chosen_target is None:
                 raise ArchiveInstallError(
                     "The launch target does not belong to this game."
                 )
-            old_exe = _absolute_game_path(chosen.get("exe_path"))
-            old_target_exe = str(chosen.get("exe_path") or "")
+            old_exe = _absolute_game_path(chosen_target.get("exe_path"))
     elif target_id is not None:
         raise ArchiveInstallError("A game is required when choosing a launch target.")
 
@@ -4868,7 +5636,8 @@ def place_files(
     others = list(context.other_paths)
     if old_exe and not adding_version:
         old_root = os.path.dirname(os.path.abspath(old_exe))
-        old_install = _old_install_root(
+        old_install = replaced_install_root(
+            chosen_target,
             old_exe,
             old_game,
             library_folders,
@@ -4876,52 +5645,46 @@ def place_files(
             [(creator, title)],
             engine,
             game_id,
-            others=others,
+            context,
         )
-    # The previous-install root is ambiguous when it is a parent of the
-    # executable's folder and also holds another target of this game.
-    root_ambiguous = False
-    if old_install and old_root and _real(old_install) != _real(old_root):
-        own_paths: list[str] = []
-        if target_id is not None and default_exe:
-            own_paths.append(default_exe)
-        own_paths.extend(
-            _absolute_game_path(t.get("exe_path"))
-            for t in context.targets
-            if t.get("id") != target_id
-        )
-        install_real = _real(old_install)
-        exe_dir_real = _real(old_root)
-        root_ambiguous = any(
-            path
-            and _is_within(_real(path), install_real)
-            and not _is_within(_real(path), exe_dir_real)
-            for path in own_paths
-        )
+    root_ambiguous = _holds_target_beside_exe(
+        old_install, old_root, default_exe, target_id, context
+    )
+    own_prefixes = InstallPrefixes(
+        {"custom_prefix": context.custom_prefix}, context.wine_prefixes
+    )
+    # A part has its own mods; another target's mods are the default's.
+    replacing_part = chosen_target is not None and is_part_target(chosen_target)
+    replaced_name = (
+        chosen_target["label"]
+        if chosen_target is not None
+        else str(old_game.get("default_target_label") or "").strip()
+    )
     downloads_folder = context.downloads_folder
 
     def _resolve_destination(
         resolved_engine: str,
     ) -> tuple[str, str, dict[str, object]]:
-        destination = build_destination(
-            library_folder, pattern, creator, title, version, resolved_engine
+        destination = pattern_destination(
+            library_folder,
+            pattern,
+            creator,
+            title,
+            version,
+            resolved_engine,
+            game_id=game_id,
+            mode=context.mode,
+            name=context.version_name
+            if context.mode == "version"
+            else context.part or replaced_name,
+            part=context.part,
+            replacing=old_exe if old_root else "",
+            context=context,
         )
-        if adding_version and game_id is not None:
-            destination = version_destination(
-                destination,
-                game_id,
-                context.version_name,
-                library_folder,
-                pattern,
-                creator,
-                title,
-                resolved_engine,
-                context,
+        if adding_version and context.expected_destination not in ("", destination):
+            raise ArchiveInstallError(
+                "The destination changed. Review the new folder and install again."
             )
-            if context.expected_destination not in ("", destination):
-                raise ArchiveInstallError(
-                    "The destination changed. Review the new folder and install again."
-                )
         dest_real = _real(destination)
         if os.path.lexists(destination) and dest_real != old_real:
             raise destination_exists(destination)
@@ -4933,6 +5696,11 @@ def place_files(
                     raise ArchiveInstallError(
                         f"{destination} also contains another library game. Change the destination pattern so the update goes to a new folder."
                     )
+            blocked = _part_in_folder(game_id, target_id, dest_real, context)
+            if blocked:
+                raise ArchiveInstallError(
+                    f"{destination} also contains {blocked}. Change the version so the update goes to a new folder."
+                )
         guard: dict[str, object] = (
             can_remove_old_folder(
                 old_install,
@@ -4941,6 +5709,7 @@ def place_files(
                 downloads_folder,
                 others,
                 old_exe,
+                own_prefixes.paths,
             )
             if old_root
             else {"removable": False, "reason": ""}
@@ -4964,6 +5733,8 @@ def place_files(
     if folder_source:
         required_bytes: int | None = _tree_bytes(archive_path)
         seeding = _torrent_seeding(archive_path)
+    elif file_source:
+        required_bytes = _file_bytes(archive_path)
     else:
         tool, tool_error = detect_archive_tool(
             archive_path, library_folder=library_folder, password=password
@@ -5009,13 +5780,28 @@ def place_files(
     # Where old_root is inside old_install, to find the mods in an in-place
     # update's .wlib-old-* backup.
     mods_rel = ""
+    # The new version's file list, and the files the user added to the old one.
+    install_files = InstallFiles(
+        lambda: _check_cancel(cancel), context.keep_added_files
+    )
     try:
         if not folder_source:
-            _progress("extracting")
+            _progress("copying" if file_source else "extracting")
         limit_names = False if folder_source else drive_limits_names(staging)
-        # tar reports progress itself, as the part of the archive read so far.
-        with _ExtractMeter(staging, required_bytes, None if fmt == "tar" else bytes_cb):
-            if folder_source:
+        # tar reports progress itself, as the part of the archive read so far,
+        # and so does the copy of a single file.
+        with _ExtractMeter(
+            staging, required_bytes, None if fmt in ("tar", "file") else bytes_cb
+        ):
+            if file_source:
+                chosen_relpath = _place_file(
+                    archive_path,
+                    staging,
+                    limit_names=limit_names,
+                    cancel=cancel,
+                    bytes_cb=bytes_cb,
+                )
+            elif folder_source:
                 moved_from = _place_folder(
                     archive_path,
                     staging,
@@ -5163,6 +5949,8 @@ def place_files(
         # what relative symlinks resolve to (staging/Game/link -> ../x means
         # something different at staging/link). Re-check after the move.
         check_symlinks_inside_staging(staging)
+        # Before saves and mods are carried in: those did not come with the game.
+        install_files.scan_new_version(staging)
 
         # The archive root is not always the game folder: an archive can keep
         # the game one level down (e.g. readme.txt + Game/). Saves must land in
@@ -5177,13 +5965,15 @@ def place_files(
                 or not os.path.isfile(chosen_path)
             ):
                 raise ArchiveInstallError(
-                    "The chosen launch file is not in the archive."
+                    "The copied file is gone. A virus scanner may have removed it."
+                    if file_source
+                    else "The chosen launch file is not in the archive."
                 )
             picked_exe = chosen_path
         elif (
             adding_version or old_root or ("{engine}" in pattern and not engine.strip())
         ):
-            picked_exe = _pick_exe(staging, old_exe, old_root, title, platform)
+            picked_exe = _pick_exe(staging, old_exe, old_install, title, platform)
         if (adding_version or old_root) and not picked_exe:
             # An update never changes the library or the old folder without a
             # launch file: list what the archive holds so the user can choose.
@@ -5229,14 +6019,8 @@ def place_files(
                 engine = detect_engine(os.path.dirname(picked_exe), picked_exe)
             destination, dest_real, guard = _resolve_destination(engine)
 
-        if (
-            game_id is not None
-            and old_root
-            and default_exe
-            and os.path.isdir(old_root)
-            and _real(os.path.dirname(os.path.abspath(default_exe))) == _real(old_root)
-            and has_mod_state(old_root)
-        ):
+        mods_folder = _replaced_mods_folder(old_root, default_exe, replacing_part)
+        if mods_folder and game_id is not None and has_mod_state(mods_folder):
             # The update replaces the mods' folder: turn them off first, so
             # save carry-over and the file comparison read the game's own files.
             _check_cancel(cancel)
@@ -5254,6 +6038,15 @@ def place_files(
                 raise ArchiveInstallError(
                     f"Could not turn the game's mods off: {exc} Nothing was changed."
                 ) from exc
+
+        install_files.find_added(
+            mods_folder,
+            old_install,
+            library_folders,
+            old_override,
+            _progress,
+            prefixes=own_prefixes.paths,
+        )
 
         override_rel: str | None = None
         # Whether override_rel is relative to the install folder (the archive
@@ -5292,6 +6085,7 @@ def place_files(
                 _ = copy_infolder_saves(
                     old_install, staging, skipped=skipped_saves, copy_function=save_copy
                 )
+            old_override = own_prefixes.saves_to_carry(old_override, old_install)
             override_rel = override_relpath(old_override, old_root)
             if override_rel is None and wraps_exe:
                 override_rel = override_relpath(old_override, old_install)
@@ -5347,6 +6141,7 @@ def place_files(
             # Pattern without {version}: swap via .wlib-old-<ts>. When the old
             # folder was deleted or moved away there is nothing to swap, and
             # the new version simply moves into the empty destination below.
+            own_prefixes.note_places(destination)
             old_backup = f"{destination}.wlib-old-{int(time.time())}"
             try:
                 os.rename(destination, old_backup)
@@ -5416,6 +6211,7 @@ def place_files(
     finally:
         heartbeat.stop()
 
+    install_files.save_list(destination)
     placed = PlacedInstall(
         archive_path=archive_path,
         archive_parts=list(volumes.parts) if volumes is not None else [archive_path],
@@ -5423,6 +6219,7 @@ def place_files(
         source_left=not moved_from,
         library_folder=library_folder,
         library_folders=library_folders,
+        pattern=pattern,
         game_id=game_id,
         target_id=target_id,
         title=title,
@@ -5432,18 +6229,24 @@ def place_files(
         destination=destination,
         dest_real=dest_real,
         default_exe=default_exe,
-        old_target_exe=old_target_exe,
         old_root=old_root,
         old_install=old_install,
         old_override=old_override,
-        old_version=str(old_game.get("version") or ""),
+        old_version=str(
+            chosen_target["version"]
+            if chosen_target is not None and replacing_part
+            else old_game.get("version") or ""
+        ),
         default_target_label=str(old_game.get("default_target_label") or ""),
         old_backup=old_backup,
         old_root_for_targets=old_root_for_targets,
         override_rel=override_rel,
         override_from_install=override_from_install,
         adding_version=adding_version,
+        mode=context.mode,
         version_name=context.version_name,
+        part=context.part,
+        replacing_part=replacing_part,
         keeping_old=context.keep_old
         and game_id is not None
         and bool(old_exe)
@@ -5452,6 +6255,8 @@ def place_files(
         carries_mods=mod_carry is not None,
         mods_rel=mods_rel,
         mod_carry=mod_carry,
+        prefixes=own_prefixes.to_json(),
+        added_files=install_files.to_json(),
     )
     try:
         _progress("updating library")
@@ -5466,7 +6271,7 @@ def place_files(
             if os.path.isfile(candidate):
                 exe_path = candidate
         if not exe_path:
-            exe_path = _pick_exe(destination, old_exe, old_root, title, platform)
+            exe_path = _pick_exe(destination, old_exe, old_install, title, platform)
         # A new game is still added with the details the user entered; the
         # dialog then asks for the executable inside the extracted folder.
         # The same goes for any game without a configured executable.
@@ -5519,10 +6324,13 @@ def undo_placement(
     folder the new version was kept in ("" when nothing was renamed).
     Raises OSError when the previous folder could not go back.
 
-    After the library changed it points at the new version, so the mods
-    follow it there (to `new_default_exe`'s folder) and nothing raises.
+    After the library changed it points at the new version, so the Wine prefix
+    and the mods follow it there (to `new_default_exe`'s folder) and nothing
+    raises.
     """
     if library_updated:
+        with contextlib.suppress(Exception):
+            _ = _move_prefixes_back(placed)
         with contextlib.suppress(Exception):
             _ = _carry_mods(placed, new_default_exe, new_default_error, None)
         return ""
@@ -5545,12 +6353,51 @@ def undo_placement(
     return kept_new
 
 
-def _new_default_exe(game_id: int | None) -> tuple[str, str | None]:
-    """The game row's executable after the update, or why it could not be read."""
-    from core.database import get_game
+def _move_prefixes_back(placed: PlacedInstall) -> str:
+    """Move the game's Wine prefixes from an in-place update's renamed folder
+    into the new version. Returns why that folder must stay, or "".
 
+    `placed.prefixes` then holds what save_prefix_settings() has to write.
+    """
+    prefixes = InstallPrefixes.from_json(placed.prefixes)
     try:
-        row = get_game(int(str(game_id))) or {}
+        return prefixes.move_back(placed.old_backup, placed.destination)
+    finally:
+        placed.prefixes = prefixes.to_json()
+
+
+def save_prefix_settings(game_id: int | None, settings: object) -> None:
+    """Save where a Wine prefix is that could not be moved back (the
+    "prefix_settings" of finish_install())."""
+    from core.database import update_game
+
+    if game_id is None or not isinstance(settings, dict) or not settings:
+        return
+    given = cast(dict[str, object], settings)
+    fields: dict[str, object] = {
+        key: str(given[key]) for key in PREFIX_SETTINGS if given.get(key)
+    }
+    if not fields:
+        return
+    try:
+        _ = update_game(game_id, fields)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        _log.error("Could not save the new place of the Wine prefix: %s", exc)
+
+
+def _new_mods_exe(placed: PlacedInstall, game_id: int | None) -> tuple[str, str | None]:
+    """The updated game's (or part's) executable now, or why it could not be
+    read. Only for an install that carries mods or added files."""
+    from core.database import get_game, get_game_launch_target
+
+    if not placed.carries_mods and not placed.added_files.get("keep"):
+        return "", None
+    try:
+        row: Mapping[str, object] = (
+            get_game_launch_target(placed.target_id)
+            if placed.replacing_part and placed.target_id is not None
+            else get_game(int(str(game_id)))
+        ) or {}
         return _absolute_game_path(row.get("exe_path")), None
     except Exception as exc:
         return "", str(exc)
@@ -5647,12 +6494,17 @@ def record_install(
     *,
     cover_image: str = "",
     tags: str | list[str] = "",
+    site_tags: Sequence[str] = (),
     rating: str = "",
     lc_url: str = "",
     lc_dismissed: str = "",
     ownership: str = "",
     collections: Sequence[str] | None = None,
     screenshots: Sequence[str] = (),
+    part_current: bool = False,
+    make_default: bool = False,
+    installed_part: str = "",
+    try_old: bool = False,
     undo: UndoPlacement | None = None,
 ) -> RecordedInstall:
     """The database half of install_archive(): add or update the library row.
@@ -5665,10 +6517,11 @@ def record_install(
     `undo(library_updated, new_default_exe, new_default_error)` (default:
     undo_placement() in this process), which returns the folder the new
     version was kept in, then raises.
+
+    `part_current`, `make_default` and `installed_part`: see install_archive().
+    `try_old`: the kept old version is on trial (old version choice "try").
     """
     from core.database import (
-        LaunchTarget,
-        get_all_games,
         is_version_launch_target,
         list_game_launch_targets,
         update_game_launch_target,
@@ -5700,7 +6553,6 @@ def record_install(
     guard: dict[str, object] = dict(placed.guard)
     unmoved: list[dict[str, object]] = []
     library_updated = False
-    target_rewritten = False
     installed_target: LaunchTarget | None = None
     kept_target: LaunchTarget | None = None
     try:
@@ -5718,6 +6570,23 @@ def record_install(
             )
 
         last_installed_at = _db.local_now_iso()
+        old_game: Mapping[str, object] = {}
+        chosen_target: LaunchTarget | None = None
+        if game_id is not None:
+            # Read now: an install on the worker can be recorded days later.
+            found_game = _db.get_game(int(game_id))
+            if found_game is None:
+                raise ArchiveInstallError("The game to update was not found.")
+            old_game = found_game
+            if target_id is not None:
+                chosen_target = _target_to_update(int(game_id), target_id)
+            if part_current:
+                from core.game_parts import part_is_outdated
+
+                # An old finished download must not set the installed version back.
+                part_current = not part_is_outdated(
+                    placed.part, _latest_version(old_game)
+                )
         if game_id is None:
             new_id = _db.add_game(
                 placed.title.strip(),
@@ -5727,6 +6596,7 @@ def record_install(
                 engine=engine.strip() or detected_engine,
                 cover_image=cover_image,
                 tags=tags,
+                site_tags=site_tags,
                 rating=rating,
                 lc_url=lc_url,
                 lc_dismissed=lc_dismissed,
@@ -5741,6 +6611,39 @@ def record_install(
                 _ = _db.record_version_event(
                     game_id, placed.version.strip(), "installed", at=last_installed_at
                 )
+        elif placed.mode == "part":
+            installed_target = _version_target(exe_path)
+            if installed_target is None and _real(
+                _absolute_game_path(old_game.get("exe_path"))
+            ) != _real(exe_path):
+                installed_target = _add_part_row(
+                    old_game,
+                    placed.part,
+                    placed.version,
+                    exe_path,
+                    destination,
+                    make_default=make_default,
+                    is_release=part_current
+                    or is_latest_version(old_game, placed.version),
+                    installed_part=installed_part,
+                    default_root=_old_install_root(
+                        default_exe,
+                        old_game,
+                        placed.library_folders,
+                        placed.pattern,
+                        [(placed.creator, placed.title)],
+                        str(old_game.get("engine") or engine),
+                        game_id,
+                    ),
+                    last_installed_at=last_installed_at,
+                )
+            library_updated = True
+            _ = _db.record_version_event(
+                int(game_id),
+                placed.version.strip() or placed.part,
+                "added",
+                at=last_installed_at,
+            )
         elif placed.adding_version:
             installed_target = _version_target(exe_path) or _db.add_game_launch_target(
                 game_id,
@@ -5755,28 +6658,23 @@ def record_install(
                 int(game_id), placed.version.strip(), "added", at=last_installed_at
             )
         else:
-            fields: dict[str, object] = {
-                "version": placed.version.strip(),
-                "last_installed_at": last_installed_at,
-            }
-            if target_id is None:
-                fields["exe_path"] = exe_path
-            else:
-                _ = update_game_launch_target(target_id, {"exe_path": exe_path})
-                # Written before the game row; a failed row update puts it back.
-                target_rewritten = True
+            fields: dict[str, object] = {"last_installed_at": last_installed_at}
+            writes = _update_writes(
+                old_game,
+                chosen_target,
+                placed.part,
+                placed.version,
+                exe_path,
+                destination,
+                part_current=part_current,
+                installed=bool(default_exe),
+            )
+            fields.update(writes.fields)
             if engine.strip():
                 fields["engine"] = engine.strip()
-            elif detected_engine:
+            elif detected_engine and not str(old_game.get("engine") or "").strip():
                 # Only fill engine when the row has none (don't clobber manual edits).
-                for game in get_all_games():
-                    try:
-                        if int(str(game.get("id"))) == int(game_id):
-                            if not str(game.get("engine") or "").strip():
-                                fields["engine"] = detected_engine
-                            break
-                    except (TypeError, ValueError):
-                        continue
+                fields["engine"] = detected_engine
             if placed.override_rel is not None:
                 new_override = os.path.normpath(
                     os.path.join(
@@ -5799,7 +6697,18 @@ def record_install(
                     "version": old_version,
                     "install_root": old_install,
                     "version_kind": "kept",
+                    "trial_root": destination if try_old else "",
+                    "trial_seconds": 0,
                 }
+            update_trial_action: dict[str, object] | None = None
+            if target_id is None and kept_target is None:
+                if placed.keeping_old:
+                    update_trial_action = {"mode": "clear"}
+                else:
+                    update_trial_action = {
+                        "mode": "follow",
+                        "trial_root": destination,
+                    }
             kept_targets_created: list[LaunchTarget] = []
             _ = _db.update_game(
                 int(game_id),
@@ -5807,6 +6716,9 @@ def record_install(
                 respect_locks=True,
                 kept_version_target=kept_target_spec,
                 kept_target_out=kept_targets_created,
+                update_trial_action=update_trial_action,
+                default_part=writes.default_part,
+                target_update=writes.target_update,
             )
             if kept_targets_created:
                 kept_target = kept_targets_created[0]
@@ -5820,7 +6732,7 @@ def record_install(
                 )
             _ = _db.record_version_event(
                 int(game_id),
-                placed.version.strip(),
+                placed.version.strip() or placed.part,
                 "installed",
                 at=last_installed_at,
             )
@@ -5849,8 +6761,10 @@ def record_install(
                             "exe_path": default_exe,
                         }
                     )
-                updated_targets, unmoved = relocate_launch_targets(
-                    old_root, new_install_dir, target_dicts
+                updated_targets, unmoved = _relocate_targets_of_install(
+                    (old_root, new_install_dir),
+                    (old_install, destination),
+                    target_dicts,
                 )
                 if old_backup:
                     updated_targets, unmoved = _point_missing_at_backup(
@@ -5860,9 +6774,7 @@ def record_install(
                     if before["exe_path"] != after["exe_path"]:
                         try:
                             if before["id"] is None:
-                                _ = _db.update_game(
-                                    int(game_id), {"exe_path": str(after["exe_path"])}
-                                )
+                                _repoint_default(int(game_id), str(after["exe_path"]))
                             else:
                                 _ = update_game_launch_target(
                                     int(str(before["id"])),
@@ -5902,43 +6814,21 @@ def record_install(
                         "removable": False,
                         "reason": f'The folder still contains this game\'s "{inside["label"]}" target.',
                     }
-        new_default, new_default_error = (
-            _new_default_exe(game_id) if placed.carries_mods else ("", None)
-        )
+        new_default, new_default_error = _new_mods_exe(placed, game_id)
     except Exception as exc:
         # The previous install was renamed aside for an in-place update and
         # the library still points into it. Restore it so the game stays
         # usable, and keep the extracted tree beside it for the
         # manual-executable flow the message offers.
-        def _restore_target() -> None:
-            # The target was pointed at the new version before the game row
-            # failed; the previous version is what stays installed.
-            if not (
-                target_rewritten and target_id is not None and placed.old_target_exe
-            ):
-                return
-            try:
-                _ = update_game_launch_target(
-                    target_id, {"exe_path": placed.old_target_exe}
-                )
-            except Exception as target_exc:
-                _log.error(
-                    "Could not restore launch target %s to %s: %s",
-                    target_id,
-                    placed.old_target_exe,
-                    target_exc,
-                )
-
         if library_updated:
-            # The library points at the new version: the mods go with it.
-            exe, error = (
-                _new_default_exe(game_id) if placed.carries_mods else ("", None)
-            )
+            # The library points at the new version: the prefix and the mods go
+            # with it.
+            exe, error = _new_mods_exe(placed, game_id)
             with contextlib.suppress(Exception):
                 _ = undo(True, exe, error)
+                save_prefix_settings(game_id, placed.prefixes.get("moved"))
             raise
         kept_new = undo(False, "", None)
-        _restore_target()
         if kept_new:
             raise ArchiveInstallError(
                 f"{str(exc) or 'The update could not be completed.'} The extracted folder was kept at {kept_new} and the previous version was restored."
@@ -5966,14 +6856,19 @@ def finish_install(
 ) -> dict[str, object]:
     """The file work after record_install(): mods, the old version, the archive.
 
-    Moves the mods into the new version, removes the previous version when
+    Moves the Wine prefix and the mods into the new version, keeps the files
+    the user added as a mod there, removes the previous version when
     `remove_old` and the checks allow it, and deletes the archive when
     `delete_archive` (the caller rules out torrent downloads). Failures here
     are reported, not raised: the library already points at the new version.
 
     Returns {"kept_old_folder_reason", "removed_old", "mods_moved",
-    "mods_turned_off", "kept_mods_restore_error"}.
+    "mods_turned_off", "kept_mods_restore_error", "added_files_kept",
+    "added_files_mod", "added_files_error", "prefix_settings"}; the caller
+    passes the last one to save_prefix_settings().
     """
+    from core.added_files import InstallFiles
+
     _progress = _quiet_progress(progress_cb)
     game_id = recorded.game_id
     old_root = placed.old_root
@@ -5987,13 +6882,25 @@ def finish_install(
         guard = dict(placed.guard)
     kept_reason = ""
 
-    mods_reason: str = _carry_mods(
+    prefix_reason = _move_prefixes_back(placed)
+    mods_reason = _carry_mods(
         placed, recorded.new_default_exe, recorded.new_default_error, _progress
     )
-    if mods_reason:
-        guard = {"removable": False, "reason": mods_reason}
+    stay_reason = " ".join(filter(None, (prefix_reason, mods_reason)))
+    if stay_reason:
+        guard = {"removable": False, "reason": stay_reason}
         if not remove_old:
-            kept_reason = mods_reason
+            kept_reason = stay_reason
+    install_files = InstallFiles.from_json(placed.added_files)
+    install_files.keep_added(
+        old_backup or old_install,
+        recorded.new_default_exe,
+        recorded.new_default_error,
+        from_version=placed.old_version,
+        to_version=placed.version.strip(),
+        progress=_progress,
+    )
+    guard = install_files.guard_old_folder(guard, old_backup or old_install)
 
     _progress("cleaning up")
     removed_old = False
@@ -6001,36 +6908,9 @@ def finish_install(
         if guard.get("removable"):
             cleanup_root = old_backup or old_install
             if _real(cleanup_root) != placed.dest_real:
-                cleanup_trash = _trash_root_for(cleanup_root, library_folders)
-                if _is_windows() and cleanup_trash and os.path.isdir(cleanup_root):
-                    # Windows refuses the rename while a program has a file
-                    # open in the folder, often a game that wLib did not
-                    # start. Deleting in place would remove only the files
-                    # it is not using, so the folder is kept instead.
-                    if defer_remove_tree(cleanup_root, cleanup_trash):
-                        removed_old = True
-                    else:
-                        kept_reason = (
-                            f"{cleanup_root} could not be moved to the trash, so it "
-                            + "was kept. A program may still use it: close it, "
-                            + "then delete the folder."
-                        )
-                else:
-                    errors: list[str] = []
-                    # On a network share deleting thousands of files takes
-                    # as long as extracting them; move the old version
-                    # aside (instant) and delete it in the background.
-                    if not (
-                        is_network_filesystem(cleanup_root)
-                        and defer_remove_tree(cleanup_root, cleanup_trash)
-                    ):
-                        errors = remove_tree_collect(cleanup_root)
-                    if errors:
-                        kept_reason = (
-                            f"Could not fully remove {cleanup_root}: {errors[0]}"
-                        )
-                    else:
-                        removed_old = True
+                removed_old, kept_reason = _remove_old_install(
+                    cleanup_root, library_folders
+                )
             else:
                 kept_reason = "The old and new folders are the same."
         else:
@@ -6039,15 +6919,15 @@ def finish_install(
         # Same-folder update with remove unticked: the old contents were
         # already replaced, so report where the renamed backup was kept.
         kept_reason = f"Previous contents kept at {old_backup}."
-        if mods_reason:
-            kept_reason = f"{mods_reason} {kept_reason}"
+        if stay_reason:
+            kept_reason = f"{stay_reason} {kept_reason}"
 
     # Archive deletion is always last and only on success.
     if delete_archive and placed.source_kind != "folder":
         try:
             # Every part of a multi-part set goes, not only the first.
-            for part in placed.archive_parts or [placed.archive_path]:
-                os.remove(part)
+            for volume in placed.archive_parts or [placed.archive_path]:
+                os.remove(volume)
         except OSError as exc:
             kept_reason = (
                 f"{kept_reason}; could not delete archive: {exc}"
@@ -6061,6 +6941,10 @@ def finish_install(
         "mods_moved": placed.mods_moved,
         "mods_turned_off": placed.mods_turned_off,
         "kept_mods_restore_error": placed.kept_mods_error,
+        "added_files_kept": install_files.kept,
+        "added_files_mod": install_files.mod_name,
+        "added_files_error": install_files.error,
+        "prefix_settings": placed.prefixes.get("moved") or {},
     }
 
 
@@ -6096,6 +6980,7 @@ def install_result(
     finish_install()'s result (or what the remote worker reported of it)."""
     mods_moved = finished.get("mods_moved")
     mods_turned_off = finished.get("mods_turned_off")
+    added_files_kept = finished.get("added_files_kept")
     return {
         "success": True,
         "game_id": recorded.game_id,
@@ -6113,6 +6998,11 @@ def install_result(
         "needs_executable": placed.needs_executable,
         "mods_moved": mods_moved if isinstance(mods_moved, int) else 0,
         "mods_turned_off": mods_turned_off if isinstance(mods_turned_off, int) else 0,
+        "added_files_kept": added_files_kept
+        if isinstance(added_files_kept, int)
+        else 0,
+        "added_files_mod": str(finished.get("added_files_mod") or ""),
+        "added_files_error": str(finished.get("added_files_error") or ""),
     }
 
 
@@ -6127,6 +7017,7 @@ def install_archive(
     engine: str = "",
     cover_image: str = "",
     tags: str | list[str] = "",
+    site_tags: Sequence[str] = (),
     rating: str = "",
     lc_url: str = "",
     lc_dismissed: str = "",
@@ -6138,6 +7029,10 @@ def install_archive(
     mode: str | None = None,
     version_name: str = "",
     expected_destination: str = "",
+    part: str = "",
+    part_current: bool = False,
+    make_default: bool = False,
+    installed_part: str = "",
     remove_old: bool = True,
     old_version: str | None = None,
     delete_archive: bool = False,
@@ -6147,11 +7042,14 @@ def install_archive(
     source_kind: str = "archive",
     exe_relpath: str = "",
     password: str = "",
+    keep_added_files: bool = True,
 ) -> dict[str, object]:
     """Full install orchestration per design §7 (filesystem + DB).
 
     `source_kind="folder"` installs a folder downloaded by wLib's torrent
     downloads (refused anywhere else) instead of extracting an archive.
+    A single game file (core/archive_formats.py) is copied and becomes the
+    launch file. The path decides between these two, not `source_kind`.
 
     `bytes_cb(done, total)` reports extracted bytes about once a second
     (total 0 when the archive does not say). Setting `cancel` stops the
@@ -6160,14 +7058,23 @@ def install_archive(
 
     `collections` applies to a new game only (see `database.add_game`).
 
+    `part` is the part (season, episode) that the files are. Mode `part` adds
+    it as another part under that name; `make_default` starts it with Play and
+    `installed_part` names a default target that has no name yet. An update
+    names or marks the replaced target after it. `part_current` says that it is
+    the thread's current part, whose version is the game's installed version.
+
     `exe_relpath` is the launch file inside the extracted archive that an
     update uses when the automatic pick found none (see NoLauncherChosenError).
+
+    `keep_added_files` copies the files that the user added to the replaced
+    folder into the new version, as a mod that is off (core/added_files.py).
 
     Runs gather_install_context(), place_files(), record_install() and
     finish_install() in turn; a remote worker runs the file steps elsewhere.
 
     Returns {"game_id", "exe_path", "destination", "unmoved_targets",
-    "kept_old_folder_reason", "removed_old", "old_folder"}.
+    "kept_old_folder_reason", "removed_old", "old_folder", ...}.
     Raises ArchiveInstallError on failure; staging is always cleaned and the
     previous install is untouched until the new tree is in place.
     """
@@ -6178,8 +7085,12 @@ def install_archive(
         mode=mode,
         version_name=version_name,
         expected_destination=expected_destination,
-        keep_old=choice == "keep",
+        part=part,
+        installed_part=installed_part,
+        keep_old=choice in ("keep", "try"),
+        keep_added_files=keep_added_files,
     )
+    save_added_rpgm_plugins(context, target_id)
     placed = place_files(
         archive_path,
         context=context,
@@ -6202,12 +7113,17 @@ def install_archive(
         placed,
         cover_image=cover_image,
         tags=tags,
+        site_tags=site_tags,
         rating=rating,
         lc_url=lc_url,
         lc_dismissed=lc_dismissed,
         ownership=ownership,
         collections=collections,
         screenshots=screenshots,
+        part_current=part_current,
+        make_default=make_default,
+        installed_part=installed_part,
+        try_old=choice == "try",
     )
     # A torrent's files go with the torrent (see TorrentSupervisor), never here.
     finished = finish_install(
@@ -6217,6 +7133,7 @@ def install_archive(
         delete_archive=delete_archive and not in_torrent_area(placed.archive_path),
         progress_cb=progress_cb,
     )
+    save_prefix_settings(recorded.game_id, finished.get("prefix_settings"))
     return install_result(placed, recorded, {**finished, **prune_versions(recorded)})
 
 
@@ -6300,6 +7217,22 @@ def _same_set(candidate: str, part_name: str) -> bool:
     return False
 
 
+def _more_parts_expected(name: str, in_progress: set[str]) -> bool:
+    """Whether a lowercase archive name without other parts is only a first part.
+
+    `.part1.rar` and `.7z.001` say so. A `.rar` or `.zip` does not, but its
+    `.r00` or `.z01` still downloads when it is one.
+    """
+    if _SPLIT_RE.match(name) or _RAR_PART_RE.match(name):
+        return True
+    base, suffix = os.path.splitext(name)
+    pattern = {".rar": _RAR_OLD_RE, ".zip": _ZIP_SPAN_RE}.get(suffix)
+    if pattern is None:
+        return False
+    loading = (pattern.match(candidate) for candidate in in_progress)
+    return any(match and match.group("base") == base for match in loading)
+
+
 @dataclass(frozen=True)
 class DownloadArchive:
     name: str
@@ -6319,6 +7252,8 @@ class DownloadFolderReading:
     now: float
     archives: tuple[DownloadArchive, ...] = ()
     in_progress: frozenset[str] = frozenset()
+    # Single game files, apart from the archives: only a name match uses them.
+    programs: tuple[DownloadArchive, ...] = ()
 
 
 def read_download_archive(path: str) -> DownloadArchive | None:
@@ -6332,8 +7267,29 @@ def read_download_archive(path: str) -> DownloadArchive | None:
     return DownloadArchive(os.path.basename(path), path, info.st_size, info.st_mtime)
 
 
+def _without_launch_files(
+    programs: Sequence[DownloadArchive],
+) -> tuple[DownloadArchive, ...]:
+    """Leave out files that a library game starts, so wLib never offers them."""
+    if not programs:
+        return ()
+    # Resolve only paths with the same file name: a library can hold thousands
+    # of games, some on slow drives, and this runs at every folder check.
+    names = {program.name.casefold() for program in programs}
+    started = {
+        os.path.normcase(real_path(path))
+        for path in other_game_paths()
+        if os.path.basename(path).casefold() in names
+    }
+    return tuple(
+        program
+        for program in programs
+        if os.path.normcase(real_path(program.path)) not in started
+    )
+
+
 def read_download_folder(*, now: float | None = None) -> DownloadFolderReading:
-    """Read the browser download folder once for both archive matchers."""
+    """Read the browser download folder once for both matchers."""
     from core.database import get_setting
 
     current = time.time() if now is None else now
@@ -6356,11 +7312,17 @@ def read_download_folder(*, now: float | None = None) -> DownloadFolderReading:
         if temporary_suffix.search(name.lower())
     }
     archives: list[DownloadArchive] = []
+    programs: list[DownloadArchive] = []
     for name in names:
         lower = name.lower()
+        path = os.path.join(folder, name)
+        if single_file_suffix(lower):
+            program = read_download_archive(path)
+            if program is not None and current - program.mtime >= 15:
+                programs.append(program)
+            continue
         if not (archive_suffix(lower) or _SPLIT_RE.match(lower)):
             continue
-        path = os.path.join(folder, name)
         volumes = volume_set(path, siblings=names)
         if volumes is not None and (
             os.path.normcase(volumes.first) != os.path.normcase(os.path.abspath(path))
@@ -6380,20 +7342,29 @@ def read_download_folder(*, now: float | None = None) -> DownloadFolderReading:
                     info.st_size,
                     info.st_mtime,
                     incomplete_parts=volumes is None
-                    and bool(_SPLIT_RE.match(lower) or _RAR_PART_RE.match(lower)),
+                    and _more_parts_expected(lower, in_progress),
                 )
             )
-    return DownloadFolderReading(True, current, tuple(archives), frozenset(in_progress))
+    return DownloadFolderReading(
+        True,
+        current,
+        tuple(archives),
+        frozenset(in_progress),
+        _without_launch_files(programs),
+    )
 
 
 def match_download_offers(
     reading: DownloadFolderReading, owned_paths: set[str] | None = None
 ) -> list[dict[str, object]]:
-    """Match the scan to installed games with pending updates."""
+    """Match the scan to installed games with pending updates.
+
+    A single game file is offered only for a game that no archive matches.
+    """
     from core.database import get_all_games, updates_muted
     from core.game_scan import guess_title_and_version
 
-    if not reading.archives:
+    if not reading.archives and not reading.programs:
         return []
     dismissals = set(_load_dismissals())
     owned = {os.path.normcase(os.path.abspath(path)) for path in (owned_paths or ())}
@@ -6444,16 +7415,20 @@ def match_download_offers(
         by_key.setdefault(str(game["key"]), []).append(game)
 
     offers: list[dict[str, object]] = []
-    for archive in reading.archives:
+    # Games with a new archive in the folder, also a dismissed or claimed one.
+    with_archive: set[object] = set()
+    archive_count = len(reading.archives)
+    for index, archive in enumerate((*reading.archives, *reading.programs)):
+        is_program = index >= archive_count
         # Firefox keeps an empty file under the final name while the
         # `.part` file next to it still downloads.
         placeholder = archive.size == 0 and archive.name.lower() in reading.in_progress
-        if (
+        hidden = (
             archive.key in dismissals
             or placeholder
+            or archive.incomplete_parts
             or os.path.normcase(os.path.abspath(archive.path)) in owned
-        ):
-            continue
+        )
         stem = archive_stem(archive.name)
         guessed_title, guessed_version = guess_title_and_version(stem)
         squashed = _squash_key(guessed_title)
@@ -6468,6 +7443,12 @@ def match_download_offers(
             if guessed_version and compare_versions(
                 guessed_version, game["version"]
             ) in (0, -1):
+                continue
+            if not is_program:
+                with_archive.add(game["id"])
+            elif game["id"] in with_archive:
+                continue
+            if hidden:
                 continue
             offers.append(
                 {
@@ -6485,7 +7466,7 @@ def match_download_offers(
 
 
 def find_download_offers(*, now: float | None = None) -> list[dict[str, object]]:
-    """Scan the Downloads folder for archives matching pending updates."""
+    """Scan the Downloads folder for files matching pending updates."""
     return match_download_offers(read_download_folder(now=now))
 
 
@@ -6565,14 +7546,28 @@ def _row_matches(row: QueueJob, name: str) -> bool:
 def match_browser_downloads(
     reading: DownloadFolderReading, rows: Sequence[QueueJob]
 ) -> dict[str, dict[str, object]]:
-    """Choose archives from one scan, keeping each path with at most one row."""
-    from core.downloads.queue import is_mod_job
+    """Choose files from one scan, keeping each path with at most one row.
+
+    A game row without a part and without a matching archive can take a single
+    game file that is named like the game. No row asks about another one.
+
+    A row for a part (season, episode) never takes a file that names another
+    part. When several parts of one game wait, a file must name its part to be
+    a clear match; the oldest of these rows asks about a file that names none.
+    """
+    from core.downloads.queue import is_mod_job, job_part
+    from core.game_parts import part_in_file_name, same_part
 
     candidates = [
         archive
         for archive in reading.archives
         if archive.name.lower() not in reading.in_progress
         and not archive.incomplete_parts
+    ]
+    programs = [
+        program
+        for program in reading.programs
+        if program.name.lower() not in reading.in_progress
     ]
 
     def path_key(path: str) -> str:
@@ -6585,9 +7580,21 @@ def match_browser_downloads(
         for row in rows
         if isinstance(path := row.source.get("found_path"), str) and path
     }
+    part_names: dict[int, list[str]] = {}
+    for row in rows:
+        if not is_mod_job(row) and (name := job_part(row.source)):
+            part_names.setdefault(row.game_id, []).append(name)
+
+    def file_part(row: QueueJob, name: str) -> str:
+        """The part that a file for a part row names, or ""."""
+        if is_mod_job(row) or not job_part(row.source):
+            return ""
+        return part_in_file_name(name, row.title, part_names[row.game_id])
+
     results: dict[str, dict[str, object]] = {}
     # Rows that still look for a file: (row, updated source, opened_at, eligible).
     looking: list[tuple[QueueJob, dict[str, object], float, list[DownloadArchive]]] = []
+    named_programs: dict[str, list[DownloadArchive]] = {}
     for row in rows:
         source = row.source
         if source.get("expired"):
@@ -6618,14 +7625,47 @@ def match_browser_downloads(
             if isinstance(raw_rejected, list)
             else set()
         )
+
+        new_files, new_programs = (
+            [
+                found
+                for found in files
+                if found.mtime >= opened_at - 60
+                and found.key not in rejected
+                and owned.get(path_key(found.path), row.id) == row.id
+            ]
+            for files in (candidates, programs)
+        )
+        if not is_mod_job(row) and not job_part(row.source):
+            named_programs[row.id] = [
+                program
+                for program in new_programs
+                if _names_game(row.title, program.name)
+            ]
         eligible = [
             archive
-            for archive in candidates
-            if archive.mtime >= opened_at - 60
-            and archive.key not in rejected
-            and owned.get(path_key(archive.path), row.id) == row.id
+            for archive in new_files
+            if (
+                not (named := file_part(row, archive.name))
+                or same_part(named, job_part(row.source))
+            )
         ]
         looking.append((row, updated, float(opened_at), eligible))
+    waiting_parts: dict[int, list[int]] = {}
+    for index, (row, *_rest) in enumerate(looking):
+        if not is_mod_job(row) and job_part(row.source):
+            waiting_parts.setdefault(row.game_id, []).append(index)
+    several_parts: set[str] = set()
+    for places in waiting_parts.values():
+        if len(places) < 2:
+            continue
+        # The oldest row asks first, wherever the user moved it in the list.
+        oldest_first = sorted(
+            (looking[index] for index in places), key=lambda item: item[0].created_at
+        )
+        for index, item in zip(places, oldest_first, strict=True):
+            looking[index] = item
+            several_parts.add(item[0].id)
 
     def free(archive: DownloadArchive, row: QueueJob) -> bool:
         return owned.get(path_key(archive.path), row.id) == row.id
@@ -6636,7 +7676,9 @@ def match_browser_downloads(
         strong = [
             archive
             for archive in eligible
-            if free(archive, row) and _row_matches(row, archive.name)
+            if free(archive, row)
+            and _row_matches(row, archive.name)
+            and (row.id not in several_parts or file_part(row, archive.name))
         ]
         if not strong:
             continue
@@ -6646,6 +7688,34 @@ def match_browser_downloads(
         )
         owned[path_key(selected.path)] = row.id
         chosen.add(row.id)
+    # A file of the game that names no part can be any of the waiting parts.
+    for row, updated, _opened_at, eligible in looking:
+        if row.id in chosen or row.id not in several_parts:
+            continue
+        unnamed = [
+            archive
+            for archive in eligible
+            if free(archive, row) and _row_matches(row, archive.name)
+        ]
+        if unnamed:
+            selected = max(unnamed, key=lambda archive: archive.mtime)
+            results[row.id] = browser_archive_source(updated, selected, ask=True)
+            owned[path_key(selected.path)] = row.id
+            chosen.add(row.id)
+    # A single game file counts only for a row that no archive matches.
+    for row, updated, _opened_at, _eligible in looking:
+        if row.id in chosen:
+            continue
+        named = [
+            program for program in named_programs.get(row.id, ()) if free(program, row)
+        ]
+        if named:
+            selected = max(named, key=lambda program: program.mtime)
+            results[row.id] = browser_archive_source(
+                updated, selected, ask=len(named) != 1
+            )
+            owned[path_key(selected.path)] = row.id
+            chosen.add(row.id)
     # Pass 2: a row with no clear match asks about its only free new archive.
     for row, updated, opened_at, eligible in looking:
         if row.id in chosen:

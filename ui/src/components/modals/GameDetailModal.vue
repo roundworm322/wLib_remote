@@ -21,7 +21,7 @@ import GameDownloadSources from "../GameDownloadSources.vue";
 import GameMetadataLocks from "../GameMetadataLocks.vue";
 import FieldLockMark from "../FieldLockMark.vue";
 import GameCoverPicker from "../GameCoverPicker.vue";
-import { contentLabel } from "../../utils/galleryChoice";
+import GameScreenshots from "../GameScreenshots.vue";
 import CoverBackdrop, { type LoadedCover } from "../CoverBackdrop.vue";
 import CoverPlaceholder from "../CoverPlaceholder.vue";
 import { ref, shallowRef, useTemplateRef, watch, computed, nextTick, onMounted, onBeforeUnmount, type Component, type Ref } from "vue";
@@ -40,6 +40,9 @@ import type {
 } from "../../services/api";
 import GameCompanionTools from "../GameCompanionTools.vue";
 import TagColorPicker from "../TagColorPicker.vue";
+import ContextMenu from "../ContextMenu.vue";
+import { useFilterLinkMenu } from "../../composables/useFilterLinkMenu";
+import { filterLinkHint, filterLinkName, type FilterLink, type FilterTarget } from "../../utils/filterLinks";
 import { colorForTag, loadTagColors } from "../../utils/tagColors";
 import { INSTANT_FIELDS, TEXT_FIELDS, closePromptMessage, isDetailField, isSaveShortcut, isTextField, unsavedFieldsMessage, type InstantField, type PendingField, type TextField, type UnsavedField } from "../../utils/gameDetailPending";
 import FieldSaveFeedback from "../FieldSaveFeedback.vue";
@@ -54,6 +57,7 @@ import {
   IconChevronDown,
   IconChevronUp,
   IconExternalLinkFilled,
+  IconFileText,
   IconFileZip,
   IconFlameFilled,
   IconFolderOpenFilled,
@@ -72,6 +76,8 @@ import {
   IconDeviceGamepad2Filled,
 } from "@tabler/icons-vue";
 import { gamePage, storeLabel, type GamePage } from "../../utils/storeLinks";
+import { changelogTarget } from "../../utils/gameChangelog";
+import ChangelogDialog from "../ChangelogDialog.vue";
 import { downloadSites, latestSiteLabel, normalizeLcThreadUrl, showLcFields } from "../../utils/lewdcorner";
 import { api, onWebviewReady, type BookmarkCandidate, type PersonalBookmark, type StoreLink } from "../../services/api";
 import {
@@ -97,9 +103,11 @@ import FindLinksReviewDialog, {
 } from "../FindLinksReviewDialog.vue";
 import GameSeriesFields from "../library/GameSeriesFields.vue";
 import GameLaunchCommands from "../library/GameLaunchCommands.vue";
+import GameRunnerOptions from "../GameRunnerOptions.vue";
 import GameSeriesList from "../library/GameSeriesList.vue";
 import { useVersionDefault } from "../../composables/useVersionDefault";
 import { gamesStore } from "../../composables/useGamesStore";
+import { rollbackSkipCandidate, updateTrialCardText } from "../../utils/updateTrial";
 import { seriesFilterOptions, NO_SERIES_FILTER } from "../../utils/series";
 import { copyLink } from "../../utils/copyLink";
 import { footerAction, INSTALL_UPDATE_LABEL, initialMoreMenuItem, isUpdateShortcut, moreMenuItems, updateKind, type FooterAction, type MoreMenuItem, type UpdateKind } from "../../utils/detailActions";
@@ -132,6 +140,7 @@ import {
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { getSafeNotesLinkUrl, noteLinkUrl, noteLinkLabel, noteLinkHost, hasNoteLink } from "../../utils/notesLinks";
+import { offerGamePart } from "../../utils/gamePartOffer";
 import { openInstallArchive } from "../../utils/installArchive";
 import MenuButton, { type MenuButtonItem } from "../MenuButton.vue";
 import VersionText from "../VersionText.vue";
@@ -140,11 +149,11 @@ import { awaitsSeedAnswer, gameDownloadStatus, isUnfinished, jobHasVersion } fro
 import { gameCheckLine, updateKeepsText, updateModsNote } from "../../utils/gameUpdateStatus";
 const updateDownloads = useUpdateDownloads();
 import { modalStack, rovingIndex, useModalKeyboard } from "../../utils/modalKeyboard";
-import { focusAfterRemoval } from "../../utils/removalFocus";
+import { focusAfterRemoval, focusIfLost } from "../../utils/removalFocus";
 import ScreenshotLightbox from "../ScreenshotLightbox.vue";
-import { displayScreenshots, type ScreenshotUrls } from "../../utils/screenshots";
+import { useOwnScreenshots } from "../../composables/useOwnScreenshots";
 import type { GameScreenshot, GameScreenshotsResponse } from "../../services/api";
-import { defaultTargetLabel, formatVersionTargetLabel, gameFolder, gameOwnership, hasAvailableUpdate, isArchived, isInstalled, isUpdateSkipped, isVersionLaunchTarget, forgetTargetText, launchTargetDisplayLabel, launchTargetVersionBadge, normalizeVersion, OWNERSHIP_LABELS, OWNERSHIP_VALUES, splitLaunchTargets, type GameOwnership } from "../../utils/libraryGames";
+import { defaultTargetLabel, formatVersionTargetLabel, gameFolder, gameOwnership, hasAvailableUpdate, isArchived, isInstalled, isUpdateSkipped, isPartLaunchTarget, isVersionLaunchTarget, partVersionText, forgetTargetText, launchTargetDisplayLabel, launchTargetVersionBadge, normalizeVersion, OWNERSHIP_LABELS, OWNERSHIP_VALUES, splitLaunchTargets, type GameOwnership } from "../../utils/libraryGames";
 import { LANGUAGE_TAG_PREFIX, languageNames, linkLabel, linkLinesError, parseAliasLines, parseLinkLines } from "../../utils/threadDetails";
 import {
   DEVELOPMENT_STATUS_LABELS,
@@ -173,6 +182,7 @@ import {
   type LockableField,
 } from "../../utils/metadataLocks";
 import { easyrpgReasonText, normalizeEasyrpgMode, type EasyRpgMode } from "../../utils/easyrpg";
+import { normalizeNwjsVersion, normalizeRunnerScripts } from "../../utils/runnerOptions";
 import type {
   AutoLaunchRuntime,
   EasyRpgStatus,
@@ -196,13 +206,17 @@ import type {
 } from "../../services/api";
 import { CONSERVATIVE_PLATFORM_CAPABILITIES } from "../../services/api";
 import {
+  effectiveLaunchMode,
   getAutoWineControlsVisibility,
   getLaunchModeOptions,
+  getTargetLaunchModeOptions,
+  launchModeLabel,
   normalizeLaunchMode,
+  normalizeTargetLaunchMode,
   resolveLaunchRuntimeOverrides,
   usesWineProtonControls,
 } from "../../utils/launchMode";
-import type { LaunchMode } from "../../utils/launchMode";
+import type { LaunchMode, TargetLaunchMode } from "../../utils/launchMode";
 import { performanceToolName, performanceToolState } from "../../utils/performanceTools";
 import { FILTER_OPTIONS, SCALER_OPTIONS, argsError, gamescopeEnabledForGame, normalizeResolution, resolutionError } from "../../utils/gamescope";
 import { displayServerChip, gameDisplayServerOptions, normalizeDisplayServer, normalizeGameDisplayServer } from "../../utils/displayServer";
@@ -261,6 +275,8 @@ const props = defineProps<{
   backingUpSaves?: boolean;
   /** The game is moving or waits in the move queue: its file fields are read-only. */
   moving?: boolean;
+  /** That job copies the game and keeps its original folder. */
+  copying?: boolean;
   /**
    * The tab shown when the dialog opens. "Launch commands" opens Launch with
    * Integrations expanded (a launch refused for command review).
@@ -278,6 +294,8 @@ const emit = defineEmits<{
   stop: [gameId: number];
   /** Another game of the series was chosen in "In this series". */
   "open-game": [gameId: number];
+  /** A tag, the developer or the engine was chosen: show the games that share it. */
+  filter: [link: FilterLink];
 }>();
 
 const libraryGames = gamesStore.games;
@@ -622,7 +640,7 @@ const changeLocalCover = async (remove = false) => {
 const onCoverError = (event: Event) => {
   coverImageFailed.value = !gameCoverError(event, coverGame.value);
 };
-// A cover image dropped on this game: a preview only until "Use this cover".
+// One image dropped on this game: a preview only until "Use this cover" or "Add to screenshots".
 const droppedCover = ref<{ stageId: string; previewUrl: string; name: string; gameId: number } | null>(null);
 const droppedCoverError = ref("");
 const droppedCoverUse = useTemplateRef<HTMLButtonElement>("droppedCoverUse");
@@ -680,6 +698,21 @@ const applyDroppedCover = async () => {
   } finally {
     coverBusy.value = false;
   }
+};
+const addDroppedToScreenshots = () => {
+  const image = droppedCover.value;
+  // While another add runs the image stays here: the stage works only once.
+  if (!image || coverBusy.value || screenshotsBusy.value) return;
+  if (props.game?.id !== image.gameId) {
+    cancelDroppedCover();
+    return;
+  }
+  // The stage is spent either way.
+  const hadFocus = modalRef.value?.contains(document.activeElement) === true;
+  droppedCover.value = null;
+  droppedCoverError.value = "";
+  if (hadFocus) void nextTick(() => modalRef.value?.focus());
+  void ownScreenshots.addDropped(image.gameId, image.stageId);
 };
 const playStatus = ref<PlayStatus>(DEFAULT_PLAY_STATUS);
 const ownership = ref<GameOwnership>("owned");
@@ -741,18 +774,15 @@ const removingAttachment = ref<string | null>(null);
 let attachmentsRequestId = 0;
 const coverImageFailed = ref(false);
 const lightboxIndex = ref<number | null>(null);
-const failedScreenshots = ref<Set<string>>(new Set());
 const loadedScreenshots = ref<GameScreenshot[] | null>(null);
 // The whole last gallery answer: choice, sources, hidden count.
 const galleryResponse = ref<GameScreenshotsResponse | null>(null);
 const inCatalog = ref(false);
 // "unavailable": a store listing has screenshots only in optional catalog data.
 const optionalGalleryMissing = ref(false);
-const fullFallbacks = ref<Set<string>>(new Set());
 let screenshotsRequest = 0;
 // Only the bridge response has applied provider preferences and resolved
 // authenticated media. Never bind raw record URLs while waiting or on error.
-const gameScreenshots = computed(() => displayScreenshots(loadedScreenshots.value ?? []));
 const loadScreenshots = async () => {
   const id = props.game?.id;
   const request = ++screenshotsRequest;
@@ -760,8 +790,6 @@ const loadScreenshots = async () => {
   galleryResponse.value = null;
   inCatalog.value = false;
   optionalGalleryMissing.value = false;
-  fullFallbacks.value = new Set();
-  failedScreenshots.value = new Set();
   if (!isOpen.value || typeof id !== "number") return;
   try {
     const result = await api.getGameScreenshots(id);
@@ -781,14 +809,19 @@ const applyGallery = (result: GameScreenshotsResponse) => {
 const onGalleryChanged = (result: GameScreenshotsResponse) => {
   screenshotsRequest++;
   lightboxIndex.value = null;
-  failedScreenshots.value = new Set();
-  fullFallbacks.value = new Set();
   applyGallery(result);
 };
-const screenshotLabel = (image: GameScreenshot, index: number): string => {
-  const label = contentLabel(image.content);
-  return label ? `View screenshot ${index + 1} (${label.toLowerCase()})` : `View screenshot ${index + 1}`;
-};
+// The user's own files and links: a change shows at once, and the open strip stays as it is.
+const ownScreenshots = useOwnScreenshots({
+  gameId: () => props.game?.id,
+  isOpen: () => isOpen.value,
+  loaded: loadedScreenshots,
+  apply: (gallery) => {
+    screenshotsRequest++;
+    applyGallery(gallery);
+  },
+});
+const { shown: gameScreenshots, adding: addingScreenshots, busy: screenshotsBusy } = ownScreenshots;
 // Discard the previous listing's images when the source or package changes,
 // including while an image is open in the lightbox.
 const refreshGallery = () => {
@@ -880,6 +913,8 @@ const summaryCatalogMissing = computed(() => sourceSummary.value?.catalog === "m
 // about the game's sources. What needs the user stays visible either way.
 const sourcesOpen = ref(false);
 const sourceListingsOpen = ref(false);
+// Declared here because the immediate game watcher below resets it.
+const changelogOpen = ref(false);
 // The control that opened the listings, so Escape returns focus to it.
 let listingsOpener: HTMLElement | null = null;
 const openerOf = (event?: Event): HTMLElement | null =>
@@ -1220,6 +1255,7 @@ watch(
       clearSourceReview();
       sourceLoadFailed.value = false;
       migrateReviewOpen.value = false;
+      changelogOpen.value = false;
       sourcesOpen.value = false;
       sourceListingsOpen.value = false;
       listingsOpener = null;
@@ -1513,11 +1549,6 @@ const openLightboxAt = (index: number) => {
 const closeLightbox = () => {
   lightboxIndex.value = null;
 };
-const markScreenshotFailed = (image: ScreenshotUrls) => {
-  if (image.thumb !== image.full && !fullFallbacks.value.has(image.full))
-    fullFallbacks.value = new Set([...fullFallbacks.value, image.full]);
-  else failedScreenshots.value = new Set([...failedScreenshots.value, image.full]);
-};
 const runJapaneseLocale = ref(false);
 const runWayland = ref(false);
 const displayServer = ref<GameDisplayServer>("default");
@@ -1533,21 +1564,40 @@ const launchMode = ref<LaunchMode>("auto");
 // EasyRPG Player for RPG Maker 2000/2003 games: "" host default, "on", "off".
 const easyrpgMode = ref<EasyRpgMode>("");
 const easyrpgStatus = ref<EasyRpgStatus | null>(null);
+// RPG Maker Linux runner: scripts at start and the NW.js version, both "" for the default.
+const runnerScripts = ref("");
+const nwjsVersion = ref("");
+// The default target's own mode. On Linux each target can have one; without it, it follows Runtime mode.
+const defaultLaunchMode = ref<TargetLaunchMode>("");
+const targetMode = (ownMode: unknown): LaunchMode =>
+  effectiveLaunchMode(launchMode.value, ownMode, platformCapabilities.value.platform);
+const defaultMode = computed(() => targetMode(defaultLaunchMode.value));
+// Every executable of the game with the mode it starts with, the default first.
+const modeTargets = computed(() => [
+  { path: exePath.value, launchMode: defaultMode.value },
+  ...launchTargets.value.map((target) => ({ path: target.exe_path, launchMode: targetMode(target.launch_mode) })),
+]);
 // Which player the default target opens in, as the launcher will resolve it.
 const resolvedPlayer = computed(() =>
-  resolveWebPlayer(exePath.value, launchMode.value, htmlPlayer.value, htmlBuiltinDefault.value, platformCapabilities.value.platform),
+  resolveWebPlayer(exePath.value, defaultMode.value, htmlPlayer.value, htmlBuiltinDefault.value, platformCapabilities.value.platform),
 );
 // "Opens in" applies to any HTML launch target, default or additional.
-const htmlTargetPath = computed(() =>
-  [exePath.value, ...launchTargets.value.map((target) => target.exe_path)].find(isHtmlTarget) ?? "",
-);
+const htmlTarget = computed(() => modeTargets.value.find((target) => isHtmlTarget(target.path)));
 const resolvedHtmlPlayer = computed(() =>
-  resolveWebPlayer(htmlTargetPath.value, launchMode.value, htmlPlayer.value, htmlBuiltinDefault.value, platformCapabilities.value.platform),
+  resolveWebPlayer(htmlTarget.value?.path ?? "", htmlTarget.value?.launchMode, htmlPlayer.value, htmlBuiltinDefault.value, platformCapabilities.value.platform),
 );
 const platformCapabilities = ref<PlatformCapabilities>({
   ...CONSERVATIVE_PLATFORM_CAPABILITIES,
 });
 const useCustomPrefix = ref(false);
+// What the RPG Maker Linux runner can do for this game depends on how each target starts.
+const runnerOptionsRequest = computed(() => ({
+  targets: modeTargets.value.map((target) => ({ exe_path: target.path, launch_mode: target.launchMode })),
+  auto_inject_ce: autoInjectCe.value,
+  custom_prefix: useCustomPrefix.value ? customPrefix.value : "",
+  proton_version: protonVersion.value,
+  sandboxed: sandboxEnabled.value,
+}));
 const availableRunners = ref<RunnerInfo[]>([]);
 const loadingRunners = ref(false);
 const runnersLoaded = ref(false);
@@ -1581,6 +1631,8 @@ const editingTargetId = ref<number | null>(null);
 const editTargetLabel = ref("");
 const editTargetPath = ref("");
 const editTargetVersion = ref("");
+const editTargetLaunchMode = ref<TargetLaunchMode>("");
+const defaultLaunchModeDraft = ref<TargetLaunchMode>("");
 const editTargetDetectedRoot = ref("");
 const loadingLaunchTargets = ref(false);
 const savingTargetId = ref<number | null>(null);
@@ -1591,14 +1643,23 @@ let newRootDetectSeq = 0;
 let editRootDetectSeq = 0;
 
 const groupedLaunchTargets = computed(() => splitLaunchTargets(launchTargets.value));
+// Parts and versions have folders of their own; the user cannot order them.
+const installedLaunchTargets = computed(() => [...groupedLaunchTargets.value.parts, ...groupedLaunchTargets.value.versions]);
+const holdsParts = computed(() => groupedLaunchTargets.value.parts.length > 0);
+// The default can be an older part: then the installed version belongs to another one.
+const defaultTargetVersion = computed(() => {
+  const own = props.game?.default_target_version;
+  return own === undefined || own === (props.game?.version ?? "").trim() ? version.value : own;
+});
+const defaultPartVersion = computed(() => holdsParts.value ? partVersionText(defaultLabel.value, defaultTargetVersion.value) : "");
 const orderedLaunchTargets = computed(() => [
-  ...groupedLaunchTargets.value.versions,
+  ...installedLaunchTargets.value,
   ...groupedLaunchTargets.value.ordinary,
 ]);
 const defaultTargetDisplayLabel = computed(() =>
   defaultTargetLabel({
     default_target_label: defaultLabel.value,
-    version: version.value,
+    version: defaultTargetVersion.value,
     launch_targets: launchTargets.value,
   }),
 );
@@ -1690,6 +1751,7 @@ const moreItems = computed<MoreMenuItem[]>(() => moreMenuItems({
   folder: props.game ? gameFolder(props.game.exe_path || "") : "",
   deleting: deleting.value,
   moving: !!props.moving,
+  copying: !!props.copying,
 }));
 const runMoreItem = (item: MoreMenuItem) => {
   if (item.disabled) return;
@@ -1733,24 +1795,20 @@ const statuses = computed(() => getPlayStatusOptions([...customStatuses.value, p
 const runnerOptions = computed(() => protonVersion.value && !availableRunners.value.some((runner) => runner.path === protonVersion.value)
   ? [...availableRunners.value, { path: protonVersion.value, name: `${protonVersion.value} (custom)` }]
   : availableRunners.value);
-const isNativeLaunchMode = computed(
-  () => !usesWineProtonControls(launchMode.value),
-);
 const isRm2kGame = computed(() => autoLaunchRuntime.value?.engine === "rm2k");
 const easyrpgReasonNote = computed(() =>
   easyrpgReasonText(autoLaunchRuntime.value?.engine, autoLaunchRuntime.value?.reason),
 );
 const autoResolvedToRpgmakerLinux = computed(
   () =>
-    launchMode.value === "auto" &&
+    defaultMode.value === "auto" &&
     autoLaunchRuntime.value?.runtime === "rpgmaker_linux",
 );
-// Visibility only: saved prefix/runner/CE values are untouched (see isNativeLaunchMode).
+// Visibility only: saved prefix/runner/CE values are untouched (see buildLaunchPayload).
 const wineControlsVisibility = computed(() =>
   getAutoWineControlsVisibility({
     wineProtonSupported: platformCapabilities.value.wine_proton,
-    launchMode: launchMode.value,
-    targets: [exePath.value, ...launchTargets.value.map((t) => t.exe_path)],
+    targets: modeTargets.value,
     resolvedToRpgmakerLinux: autoResolvedToRpgmakerLinux.value,
     // The picker shows an engine it does not list as "Others": read the stored name then.
     rpgMaker: isRpgMakerEngine(
@@ -1766,7 +1824,7 @@ const hideWineControlsForAuto = computed(
   () => !wineControlsVisibility.value.showWineControls,
 );
 const showCheatEngineRow = computed(
-  () => platformCapabilities.value.cheat_engine_injection && !isNativeLaunchMode.value && !hideWineControlsForAuto.value,
+  () => platformCapabilities.value.cheat_engine_injection && !hideWineControlsForAuto.value,
 );
 // Help for the selected runtime mode only; the warnings below the select stay as they are.
 const runtimeModeHint = computed(() => {
@@ -1851,9 +1909,17 @@ const launchModeOptions = computed(() =>
     platformCapabilities.value,
     rpgmakerLinuxRunnerAvailable.value,
     launchMode.value,
-    autoResolvedToRpgmakerLinux.value,
+    launchMode.value === "auto" && autoResolvedToRpgmakerLinux.value,
   ),
 );
+const ownModesSupported = computed(() => platformCapabilities.value.platform === "linux");
+const targetModeOptions = (ownMode: unknown) =>
+  getTargetLaunchModeOptions(platformCapabilities.value, rpgmakerLinuxRunnerAvailable.value, launchMode.value, ownMode);
+/** The badge of a target with its own mode, or "". */
+const ownModeBadge = (ownMode: unknown): string => {
+  const mode = ownModesSupported.value ? normalizeTargetLaunchMode(ownMode) : "";
+  return mode ? launchModeLabel(mode) : "";
+};
 const rpgmakerLinuxModeUnavailable = computed(
   () =>
     launchMode.value === "rpgmaker_linux" &&
@@ -2260,6 +2326,8 @@ const formFields = (): Record<PendingField, unknown> => ({
     proton_version: protonVersion.value,
     launch_mode: launchMode.value,
     easyrpg_mode: easyrpgMode.value,
+    runner_scripts: runnerScripts.value,
+    nwjs_version: nwjsVersion.value,
     collections: collectionMembership.value,
     progress: notes.value,
     note_links: noteLinks.value,
@@ -2390,6 +2458,8 @@ const gameFormValues = (g: GameRecord): Record<PendingField, unknown> => ({
   proton_version: g.proton_version || "",
   launch_mode: normalizeLaunchMode(g.launch_mode),
   easyrpg_mode: normalizeEasyrpgMode(g.easyrpg_mode),
+  runner_scripts: normalizeRunnerScripts(g.runner_scripts),
+  nwjs_version: normalizeNwjsVersion(g.nwjs_version),
   collections: [...(g.collections || [])],
   progress: g.progress || "",
   note_links: (g.note_links || []).map(link => ({ ...link })),
@@ -2437,6 +2507,8 @@ const formSetters: Record<PendingField, (value: unknown) => void> = {
   proton_version: (v) => { protonVersion.value = String(v); },
   launch_mode: (v) => { launchMode.value = v as LaunchMode; },
   easyrpg_mode: (v) => { easyrpgMode.value = normalizeEasyrpgMode(v); },
+  runner_scripts: (v) => { runnerScripts.value = normalizeRunnerScripts(v); },
+  nwjs_version: (v) => { nwjsVersion.value = normalizeNwjsVersion(v); },
   collections: (v) => { collectionMembership.value = [...(v as string[])]; },
   progress: (v) => { notes.value = String(v); },
   note_links: (v) => { noteLinks.value = (v as NoteLink[]).map(link => ({ ...link })); },
@@ -2465,6 +2537,8 @@ const quickSetters: Record<string, (value: unknown) => void> = {
 };
 
 class FieldSaveError extends Error {}
+/** The library game that already has the thread the user entered here. */
+const threadOwner = ref<{ field: "f95_url" | "lc_url"; gameId: number; title: string } | null>(null);
 const persistField = async (gameId: number, key: PendingField, value: unknown): Promise<UpdateGameResponse | undefined> => {
   if (key === "collections") {
     const result = await api.setGameCollections(gameId, value as string[]);
@@ -2486,6 +2560,12 @@ const persistField = async (gameId: number, key: PendingField, value: unknown): 
     fields.ownership = "owned";
   }
   const result = await api.updateGame(gameId, fields);
+  if (key === "f95_url" || key === "lc_url") {
+    // Another library game has this thread: this file can become a part of it.
+    threadOwner.value = result?.success === false && result.same_thread && typeof result.existing_game_id === "number" && exePath.value.trim() && isCurrentGame(gameId)
+      ? { field: key, gameId: result.existing_game_id, title: result.existing_title || "that game" }
+      : null;
+  }
   if (!result || result.success === false) throw new FieldSaveError(result?.error || "Could not save");
   if (autoOwnFromWish && isCurrentGame(gameId)) {
     ownership.value = "owned";
@@ -2573,6 +2653,22 @@ function setBaseline(key: PendingField, value: unknown) {
 
 const commitText = (key: TextField) => { void textSavers[key].commit(); };
 
+const addToThreadOwner = async () => {
+  const owner = threadOwner.value;
+  const ownId = props.game?.id;
+  if (!owner || typeof ownId !== "number") return;
+  const ownTitle = title.value;
+  const name = await offerGamePart({ gameId: owner.gameId, title: owner.title, exePath: exePath.value.trim(), version: version.value });
+  if (name === null) return;
+  if (isCurrentGame(ownId)) {
+    // This game keeps no link: the thread belongs to the other one.
+    threadOwner.value = null;
+    TEXT_RULES[owner.field].value.value = String(savedFields[owner.field] ?? "");
+    commitText(owner.field);
+  }
+  notify(`${name} is now a part of ${owner.title}. You can now remove “${ownTitle}” from the library; its files stay in use.`, "success");
+};
+
 const LIST_FIELDS: ReadonlySet<InstantField> = new Set(["links", "personal_bookmarks", "collections", "note_links"]);
 /**
  * Save a switch, select or list at once. Resolves false when the save failed:
@@ -2613,6 +2709,7 @@ const invalidAttr = (key: PendingField): "true" | undefined => (hasError(key) ? 
 
 // A new game: its loaded values are the saved ones, and no old state shows.
 const resetFieldSaves = () => {
+  threadOwner.value = null;
   savedFields = copyValue(formFields());
   for (const key of TEXT_FIELDS) {
     const saver = textSavers[key];
@@ -2674,6 +2771,7 @@ watch(
         title.value = g.title || "";
         exePath.value = g.exe_path || "";
         defaultLabel.value = g.default_target_label || "";
+        defaultLaunchMode.value = normalizeTargetLaunchMode(g.default_launch_mode);
         editingDefaultLabel.value = false;
         f95Url.value = g.f95_url || "";
         lcUrl.value = g.lc_url || "";
@@ -2733,6 +2831,8 @@ watch(
         protonVersion.value = g.proton_version || "";
         launchMode.value = normalizeLaunchMode(g.launch_mode);
         easyrpgMode.value = normalizeEasyrpgMode(g.easyrpg_mode);
+        runnerScripts.value = normalizeRunnerScripts(g.runner_scripts);
+        nwjsVersion.value = normalizeNwjsVersion(g.nwjs_version);
         useCustomPrefix.value = !!g.custom_prefix;
         activeTab.value = props.initialTab === "Launch commands" ? "Launch" : props.initialTab ?? "Overview";
         integrationsOpen.value = props.initialTab === "Launch commands" || launchCommandsUnderReview.value;
@@ -2780,7 +2880,6 @@ watch(
         resetFieldSaves();
         savedQuickFields.value = quickFields();
         lightboxIndex.value = null;
-        failedScreenshots.value = new Set();
       } else {
         refreshUntouchedFields(g);
       }
@@ -2870,6 +2969,14 @@ watch(
       collectionError.value = "";
       resetLaunchTargetForms();
     }
+  },
+);
+
+// An update that installs new files makes the default follow the game again.
+watch(
+  () => props.game?.default_launch_mode,
+  (mode) => {
+    if (isOpen.value) defaultLaunchMode.value = normalizeTargetLaunchMode(mode);
   },
 );
 
@@ -2969,7 +3076,7 @@ const scheduleAutoLaunchRuntimeCheck = (immediate = false) => {
   }
   autoLaunchRuntimeRequestId++;
   // Windows asks too: the answer says if the game is RPG Maker 2000/2003.
-  if (!isOpen.value || launchMode.value !== "auto") {
+  if (!isOpen.value || defaultMode.value !== "auto") {
     autoLaunchRuntime.value = null;
     return;
   }
@@ -3016,7 +3123,7 @@ const scheduleAutoLaunchRuntimeCheck = (immediate = false) => {
 };
 
 watch(
-  [isOpen, () => platformCapabilities.value.rpgmaker_linux, launchMode, rpgmakerLinuxRunnerAvailable],
+  [isOpen, () => platformCapabilities.value.rpgmaker_linux, defaultMode, rpgmakerLinuxRunnerAvailable],
   () => {
     scheduleAutoLaunchRuntimeCheck(true);
   },
@@ -3130,13 +3237,15 @@ const openSeriesGame = async (gameId: number) => {
 // Every close that the user starts (X, backdrop, Esc, controller Back, another
 // game) saves the open fields first. `force` closes without a question, after
 // an action that ends work on this game (Remove, a confirmed Uninstall).
+// `beforeClose` runs once the fields are saved; false keeps the dialog open.
 let closing = false;
-const requestClose = async (options: { force?: boolean } = {}): Promise<boolean> => {
+const requestClose = async (options: { force?: boolean; beforeClose?: () => Promise<boolean> } = {}): Promise<boolean> => {
   if (deleting.value || closing) return false;
   closing = true;
   try {
     if (options.force) await saveOpenFields();
     else if (!(await settleFields())) return false;
+    if (options.beforeClose && !(await options.beforeClose())) return false;
   } finally {
     closing = false;
   }
@@ -3176,6 +3285,8 @@ const closeAndNavigate = async (hash: string) => {
 };
 // This game's in-app download, as a status that opens the Downloads page.
 const downloadJob = computed(() => (props.game ? updateDownloads.jobFor(props.game.id) : undefined));
+// The download that the update button follows; an older part is not the update.
+const updateJob = computed(() => (props.game ? updateDownloads.updateJobFor(props.game.id) : undefined));
 const downloadStatusText = computed(() => gameDownloadStatus(downloadJob.value));
 
 const modalRef = useTemplateRef<HTMLElement>("modalRef");
@@ -3197,6 +3308,7 @@ const detailControllerHandlers: ControllerHandlers = {
     { button: "X", label: footerMain.value.label },
     { button: "Y", label: updateReady.value ? "Update and more" : "More" },
     { button: "LB/RB", label: "Tabs" },
+    ...(document.activeElement?.closest("[data-filter-link]") ? [{ button: "Menu", label: "Options" }] : []),
   ],
 };
 useControllerActions(modalRef, detailControllerHandlers);
@@ -3228,10 +3340,29 @@ function cycleControllerTab(step: number) {
   void nextTick(() => modalRef.value?.querySelector<HTMLButtonElement>(`#game-detail-tab-${tab}`)?.focus());
 }
 const tagColorPicker = ref<{ tag: string; anchor: HTMLElement } | null>(null);
-function openTagColorPicker(event: MouseEvent | KeyboardEvent, tag: string) {
-  event.preventDefault();
-  const target = event.currentTarget as HTMLElement;
-  tagColorPicker.value = { tag, anchor: target.querySelector<HTMLButtonElement>(".tag-name-button") || target };
+
+// The developer, the engine badge and the tags lead to the games that share
+// them. Their menu also offers Discover, and a tag's color.
+const { menu: linkMenu, items: linkMenuItems, open: openLinkMenu, onKeydown: onLinkKeydown, linkOf, close: closeLinkMenu } = useFilterLinkMenu("library");
+watch(() => (isOpen.value ? props.game?.id : undefined), closeLinkMenu);
+const developerTarget = computed<FilterTarget>(() => ({ kind: "developer", value: developer.value.trim() }));
+// The stored engine: the picker shows an engine it does not list as "Others".
+const engineTarget = computed<FilterTarget>(() => ({ kind: "engine", value: (props.game?.engine ?? "").trim() }));
+const tagTarget = (tag: string): FilterTarget => ({ kind: "tag", value: tag });
+const TAG_MENU_ITEMS = [{ id: "set-color", label: "Set color…" }];
+const followTarget = (target: FilterTarget) => emit("filter", { page: "library", target, values: [target.value] });
+/** While the tags are edited, a click on a name does nothing. */
+const followTag = (tag: string) => { if (!tagsEditing.value) followTarget(tagTarget(tag)); };
+const tagNameButton = (event: Event) => {
+  const pill = event.currentTarget as HTMLElement;
+  return pill.querySelector<HTMLElement>(".tag-name-button") ?? pill;
+};
+function chooseLinkMenuItem(id: string): void {
+  const open = linkMenu.value;
+  if (!open) return;
+  if (id === "set-color") { tagColorPicker.value = { tag: open.target.value, anchor: open.trigger }; return; }
+  const link = linkOf(id);
+  if (link) emit("filter", link);
 }
 // A record without a library id has no Saves tab: show Overview instead of an empty panel.
 watch(detailTabs, (tabs) => {
@@ -3429,7 +3560,7 @@ const setPlayStatus = (value: PlayStatus) => {
 };
 
 const creditLine = computed(() => [
-  developer.value ? `by ${developer.value}` : "",
+  developerTarget.value.value ? `by ${developerTarget.value.value}` : "",
   publisher.value ? `Published by ${publisher.value}` : "",
 ].filter(Boolean).join(" · "));
 
@@ -3447,7 +3578,7 @@ const canDownloadUpdate = computed(() => !!props.game && downloadSites(props.gam
   lc_plus: lcPlus.value,
   sites_off: sitesOff.value,
 }).length > 0);
-const hasUnfinishedDownload = computed(() => !!downloadJob.value && isUnfinished(downloadJob.value));
+const hasUnfinishedDownload = computed(() => !!updateJob.value && isUnfinished(updateJob.value));
 // "Get mod from thread" on the Mods tab: the build picker lists only mods and extras.
 const getModFromThread = () => {
   if (props.game && canDownloadUpdate.value) updateDownloads.open(props.game, null, "", "mod");
@@ -3457,9 +3588,9 @@ const downloadBlockedReason = computed(() =>
   hasUnfinishedDownload.value ? downloadStatusText.value : props.isRunning ? "Stop the game to update" : "");
 // A finished download that waits for the install. A torrent can still wait for
 // the answer about seeding, which the Downloads page asks.
-const needsSeedAnswer = computed(() => !!downloadJob.value && awaitsSeedAnswer(downloadJob.value));
+const needsSeedAnswer = computed(() => !!updateJob.value && awaitsSeedAnswer(updateJob.value));
 const readyJob = computed(() =>
-  downloadJob.value?.state === "ready" && !needsSeedAnswer.value ? downloadJob.value : undefined);
+  updateJob.value?.state === "ready" && !needsSeedAnswer.value ? updateJob.value : undefined);
 // The new version itself is downloaded: the update button installs it. An older one does not count.
 const updateAction = computed<UpdateKind>(() => updateKind({
   canDownload: canDownloadUpdate.value,
@@ -3484,7 +3615,9 @@ const updateMainTitle = computed(() => {
   }[updateAction.value];
   return [action, updateModsNote(enabledMods.value), "(Alt+U)"].filter(Boolean).join(" ");
 });
+const gameChangelogTarget = computed(() => (props.game ? changelogTarget(props.game) : null));
 const updateMenuItems = computed<MenuButtonItem[]>(() => [
+  ...(gameChangelogTarget.value ? [{ id: "changelog", label: "Changelog", icon: IconFileText }] : []),
   ...(updateAction.value === "install-ready" && canDownloadUpdate.value ? [{ id: "download", label: "Download again", icon: IconDownload }] : []),
   ...(updateAction.value === "install" ? [] : [{ id: "install", label: INSTALL_UPDATE_LABEL, icon: IconFileZip }]),
   { id: "skip", label: `Skip version ${latestVersion.value}`, disabled: savingSkip.value },
@@ -3503,9 +3636,13 @@ const openUpdate = async () => {
   await nextTick();
   runUpdateMain();
 };
-const chooseUpdateMenuItem = (id: string) => {
+const chooseUpdateMenuItem = async (id: string) => {
   if (!props.game) return;
-  if (id === "install") runFooterAction("archive");
+  if (id === "changelog") {
+    await nextTick();
+    updateMenu.value?.focus();
+    changelogOpen.value = true;
+  } else if (id === "install") runFooterAction("archive");
   else if (id === "download") runFooterAction("download");
   else if (id === "skip") void toggleSkippedVersion();
 };
@@ -3628,37 +3765,43 @@ const browseEditTargetPath = async () => {
 
 const defaultLabelInput = useTemplateRef<HTMLInputElement>("defaultLabelInput");
 
-const startRenameDefaultTarget = () => {
+const startEditDefaultTarget = () => {
   defaultLabelDraft.value = defaultLabel.value;
+  defaultLaunchModeDraft.value = defaultLaunchMode.value;
   editingDefaultLabel.value = true;
   void nextTick(() => defaultLabelInput.value?.focus());
 };
 
-const cancelRenameDefaultTarget = () => {
+const cancelEditDefaultTarget = () => {
   editingDefaultLabel.value = false;
   defaultLabelDraft.value = "";
 };
 
-const saveDefaultTargetLabel = async () => {
+const saveDefaultTarget = async () => {
   if (savingDefaultLabel.value) return;
   if (!props.game || typeof props.game.id !== "number") return;
   const gameId = props.game.id;
   const label = defaultLabelDraft.value.trim();
+  const mode = defaultLaunchModeDraft.value;
   savingDefaultLabel.value = true;
   try {
-    const res = await api.updateGame(gameId, { default_target_label: label });
+    const res = await api.updateGame(gameId, {
+      default_target_label: label,
+      ...(ownModesSupported.value ? { default_launch_mode: mode } : {}),
+    });
     if (res && res.success === false) {
-      notifyError("Failed to rename the default target: " + (res.error || "Unknown error"));
+      notifyError("Failed to save the default target: " + (res.error || "Unknown error"));
       return;
     }
     if (isCurrentGame(gameId)) {
       defaultLabel.value = label;
-      cancelRenameDefaultTarget();
+      if (ownModesSupported.value) defaultLaunchMode.value = mode;
+      cancelEditDefaultTarget();
     }
     emit("targets-changed");
   } catch (e) {
-    console.error("Failed to rename the default target", e);
-    notifyError("Error renaming the default target: " + String(e));
+    console.error("Failed to save the default target", e);
+    notifyError("Error saving the default target: " + String(e));
   } finally {
     savingDefaultLabel.value = false;
   }
@@ -3747,6 +3890,7 @@ const startEditLaunchTarget = (target: LaunchTarget) => {
   editTargetLabel.value = target.label;
   editTargetPath.value = target.exe_path;
   editTargetVersion.value = target.version ?? "";
+  editTargetLaunchMode.value = normalizeTargetLaunchMode(target.launch_mode);
   editTargetDetectedRoot.value = target.install_root ?? "";
 };
 
@@ -3803,7 +3947,7 @@ const saveLaunchTarget = async (target: LaunchTarget) => {
   const targetVersion = editTargetVersion.value.trim();
   const label =
     editTargetLabel.value.trim() ||
-    (targetVersion || isVersionLaunchTarget(target) ? formatVersionTargetLabel(targetVersion) : "");
+    (!isPartLaunchTarget(target) && (targetVersion || isVersionLaunchTarget(target)) ? formatVersionTargetLabel(targetVersion) : "");
   const path = editTargetPath.value.trim();
   if (!label || !path) {
     notifyError("Launch target label and executable path are required.");
@@ -3817,6 +3961,7 @@ const saveLaunchTarget = async (target: LaunchTarget) => {
       exe_path: path,
       sort_order: target.sort_order,
       version: targetVersion,
+      ...(ownModesSupported.value ? { launch_mode: editTargetLaunchMode.value } : {}),
     });
     if (res && res.success === false) {
       notifyError("Failed to save launch target: " + (res.error || "Unknown error"));
@@ -3837,13 +3982,18 @@ const saveLaunchTarget = async (target: LaunchTarget) => {
   }
 };
 
-const unmarkLaunchTargetVersion = async (target: LaunchTarget) => {
+// Marks a season or episode added earlier as a part, with the name in the form.
+const markLaunchTargetPart = (target: LaunchTarget) => {
+  const label = editTargetLabel.value.trim() || launchTargetDisplayLabel(target);
+  void changeTargetKind(target, { version_kind: "part", label });
+};
+const changeTargetKind = async (target: LaunchTarget, fields: Parameters<typeof api.updateLaunchTarget>[1]) => {
   if (savingTargetId.value !== null) return;
   if (!props.game || typeof props.game.id !== "number") return;
   const gameId = props.game.id;
   savingTargetId.value = target.id;
   try {
-    const res = await api.updateLaunchTarget(target.id, { not_a_version: true });
+    const res = await api.updateLaunchTarget(target.id, fields);
     if (res && res.success === false) {
       notifyError("Failed to update launch target: " + (res.error || "Unknown error"));
       return;
@@ -3856,7 +4006,7 @@ const unmarkLaunchTargetVersion = async (target: LaunchTarget) => {
     }
     emit("targets-changed");
   } catch (e) {
-    console.error("Failed to unmark version target", e);
+    console.error("Failed to change the kind of a launch target", e);
     notifyError("Error updating launch target: " + String(e));
   } finally {
     savingTargetId.value = null;
@@ -3883,6 +4033,7 @@ const applyVersionDefaultResult = (
     if (typeof nextDefaultLabel === "string") {
       defaultLabel.value = nextDefaultLabel;
     }
+    if (res.game) defaultLaunchMode.value = normalizeTargetLaunchMode(res.game.default_launch_mode);
     launchTargets.value = nextTargets;
     cancelEditLaunchTarget();
     emit("targets-changed");
@@ -3890,6 +4041,106 @@ const applyVersionDefaultResult = (
 };
 
 const { makingDefaultTargetId, makeVersionTargetDefault } = useVersionDefault(applyVersionDefaultResult);
+
+const closingUpdateTrial = ref(false);
+const activeUpdateTrial = computed(() => {
+  const id = props.game?.id;
+  if (typeof id !== "number") return null;
+  const fromStore = gamesStore.games.value.find((item) => item.id === id);
+  return fromStore ? (fromStore.update_trial ?? null) : (props.game?.update_trial ?? null);
+});
+const updateTrialText = computed(() =>
+  activeUpdateTrial.value ? updateTrialCardText(activeUpdateTrial.value) : null,
+);
+const updateTrialBusy = computed(
+  () => closingUpdateTrial.value || makingDefaultTargetId.value !== null,
+);
+
+// An answer removes the card with its button: focus stays in the window. A refused answer keeps the button.
+const focusAfterTrialAnswer = (testId: string) =>
+  void focusIfLost(() => inDialog(`[data-testid="${testId}"]`) ?? inDialog("#game-detail-panel-Overview"));
+
+const removeTrialOldVersion = () => {
+  const trial = activeUpdateTrial.value;
+  if (!trial || updateTrialBusy.value) return;
+  fileAction("uninstall", trial.target_id);
+};
+
+const skipBrokenVersionAfterRollback = async (gameId: number, versionToSkip: string) => {
+  try {
+    const res = await api.updateGame(gameId, { skipped_version: versionToSkip });
+    if (res && res.success === false) {
+      notifyError(res.error || "Could not skip this version.");
+      return;
+    }
+    gamesStore.patch(gameId, { skipped_version: versionToSkip });
+    if (isCurrentGame(gameId)) {
+      skippedVersion.value = versionToSkip;
+    }
+    notify(`Skipping version ${versionToSkip}.`, "success", "", undefined, { key: `skip-version:${gameId}` });
+  } catch (error) {
+    notifyError("Could not skip this version: " + String(error));
+  }
+};
+
+const rollbackTrialVersion = async () => {
+  const trial = activeUpdateTrial.value;
+  const currentGame = props.game;
+  if (!trial || !currentGame || typeof currentGame.id !== "number" || updateTrialBusy.value) return;
+  const gameId = currentGame.id;
+  const fromStore = gamesStore.games.value.find((item) => item.id === gameId);
+  const target =
+    launchTargets.value.find((item) => item.id === trial.target_id) ||
+    fromStore?.launch_targets?.find((item) => item.id === trial.target_id) ||
+    currentGame.launch_targets?.find((item) => item.id === trial.target_id);
+  if (!target) {
+    notifyError("Could not find the previous version target.");
+    return;
+  }
+  const latestGame = fromStore ?? currentGame;
+  const skipOffer = rollbackSkipCandidate(
+    {
+      latest_version: latestGame.latest_version,
+      skipped_version: isCurrentGame(gameId) ? skippedVersion.value : latestGame.skipped_version,
+      update_checks_off: latestGame.update_checks_off,
+    },
+    trial.version || version.value,
+  );
+  await makeVersionTargetDefault(
+    target,
+    null,
+    skipOffer
+      ? {
+          action: {
+            label: skipOffer.label,
+            run: () => void skipBrokenVersionAfterRollback(gameId, skipOffer.version),
+          },
+        }
+      : undefined,
+  );
+  if (isCurrentGame(gameId)) focusAfterTrialAnswer("update-trial-rollback");
+};
+
+const keepBothTrialVersions = async () => {
+  const trial = activeUpdateTrial.value;
+  const currentGame = props.game;
+  if (!trial || !currentGame || typeof currentGame.id !== "number" || updateTrialBusy.value) return;
+  const gameId = currentGame.id;
+  closingUpdateTrial.value = true;
+  try {
+    const res = await api.closeUpdateTrial(gameId, trial.target_id);
+    if (!res?.success) {
+      notifyError(res?.error || "Could not keep both versions.");
+      return;
+    }
+    gamesStore.patch(gameId, { update_trial: null });
+  } catch (error) {
+    notifyError("Could not keep both versions: " + String(error));
+  } finally {
+    closingUpdateTrial.value = false;
+    if (isCurrentGame(gameId)) focusAfterTrialAnswer("update-trial-keep-both");
+  }
+};
 
 const deleteLaunchTarget = async (target: LaunchTarget) => {
   if (deletingTargetId.value !== null) return;
@@ -3939,7 +4190,7 @@ const moveOrdinaryLaunchTarget = async (ordinaryIndex: number, direction: -1 | 1
   const [target] = ordinary.splice(ordinaryIndex, 1);
   if (!target) return;
   ordinary.splice(nextIndex, 0, target);
-  const fullOrder = [...groupedLaunchTargets.value.versions, ...ordinary];
+  const fullOrder = [...installedLaunchTargets.value, ...ordinary];
   launchTargets.value = fullOrder.map((item, sortOrder) => ({
     ...item,
     sort_order: sortOrder,
@@ -4088,11 +4339,13 @@ const fileAction = (kind: "uninstall" | "move", targetId?: number) => {
   else emit("move", game);
 };
 
-const buildLaunchPayload = (targetPath: string): GameRecord | null => {
+// `launch_mode` stays the game's: the backend knows which target has its own.
+const buildLaunchPayload = (targetPath: string, mode: LaunchMode): GameRecord | null => {
   if (props.game) {
+    const usesWine = usesWineProtonControls(mode);
     const runtimeOverrides = resolveLaunchRuntimeOverrides({
       wineProtonSupported: platformCapabilities.value.wine_proton,
-      usesWineProtonRuntime: !isNativeLaunchMode.value,
+      usesWineProtonRuntime: usesWine,
       useCustomPrefix: useCustomPrefix.value,
       customPrefix: customPrefix.value,
       protonVersion: protonVersion.value,
@@ -4119,7 +4372,7 @@ const buildLaunchPayload = (targetPath: string): GameRecord | null => {
         : !!props.game.run_wayland,
       ...(platformCapabilities.value.wayland ? { display_server: displayServer.value } : {}),
       auto_inject_ce: platformCapabilities.value.cheat_engine_injection
-        ? !isNativeLaunchMode.value && !!autoInjectCe.value
+        ? usesWine && !!autoInjectCe.value
         : !!props.game.auto_inject_ce,
       custom_prefix: runtimeOverrides.custom_prefix,
       proton_version: runtimeOverrides.proton_version,
@@ -4131,7 +4384,7 @@ const buildLaunchPayload = (targetPath: string): GameRecord | null => {
 
 const launchGame = () => {
   if (props.isRunning || props.backingUpSaves) return;
-  const payload = buildLaunchPayload(exePath.value);
+  const payload = buildLaunchPayload(exePath.value, defaultMode.value);
   if (payload) emit("launch", payload);
 };
 
@@ -4192,7 +4445,7 @@ watch([footerMain, updateReady], () => { void nextTick(refreshControllerHints); 
 
 const launchTarget = (target: LaunchTarget) => {
   if (props.isRunning || props.backingUpSaves) return;
-  const payload = buildLaunchPayload(target.exe_path);
+  const payload = buildLaunchPayload(target.exe_path, targetMode(target.launch_mode));
   if (payload) emit("launch", payload);
 };
 
@@ -4679,10 +4932,25 @@ const removeAttachment = async (name: string) => {
                 <h2 id="game-detail-title" class="game-title flex-1 min-w-0" :title="title || game.title">{{ title || game.title || 'Untitled game' }}</h2>
               </div>
               <!-- One line at every size; the title has it all. -->
-              <p v-if="creditLine" class="game-developer" :title="creditLine">{{ creditLine }}</p>
+              <p v-if="creditLine" class="game-developer" :title="creditLine">
+                <template v-if="developerTarget.value">
+                  <span class="credit-text">by&nbsp;</span>
+                  <button
+                    type="button"
+                    class="credit-link"
+                    data-filter-link="developer"
+                    :aria-label="filterLinkName(developerTarget)"
+                    @click="followTarget(developerTarget)"
+                    @contextmenu="openLinkMenu($event, developerTarget)"
+                    @keydown="onLinkKeydown($event, developerTarget)"
+                  >{{ developerTarget.value }}</button>
+                  <span v-if="publisher" class="credit-text">&nbsp;·&nbsp;</span>
+                </template>
+                <span v-if="publisher" class="credit-publisher">Published by {{ publisher }}</span>
+              </p>
             </div>
-            <div v-if="droppedCover" class="dropped-cover-bar" role="group" aria-label="Dropped cover" data-testid="detail-dropped-cover-bar">
-              <span class="min-w-0 truncate">New cover: {{ droppedCover.name }}</span>
+            <div v-if="droppedCover" class="dropped-cover-bar" role="group" aria-label="Dropped image" data-testid="detail-dropped-cover-bar">
+              <span class="min-w-0 truncate">Dropped image: {{ droppedCover.name }}</span>
               <button
                 ref="droppedCoverUse"
                 type="button"
@@ -4691,11 +4959,24 @@ const removeAttachment = async (name: string) => {
                 :disabled="coverBusy"
                 @click="applyDroppedCover"
               >Use this cover</button>
+              <button type="button" class="ui-card-btn" data-testid="detail-dropped-cover-screenshot" :disabled="coverBusy || screenshotsBusy" @click="addDroppedToScreenshots">Add to screenshots</button>
               <button type="button" class="ui-card-btn" data-testid="detail-dropped-cover-cancel" @click="cancelDroppedCover">Cancel</button>
             </div>
             <p v-else-if="droppedCoverError" role="alert" class="dropped-cover-bar" style="color: var(--danger-text)" data-testid="detail-dropped-cover-error">{{ droppedCoverError }}</p>
             <div class="game-badges">
-              <span class="identity-badge" :style="selectedEngineStyle">{{ engine }}</span>
+              <button
+                v-if="engineTarget.value"
+                type="button"
+                class="identity-badge engine-link"
+                :style="selectedEngineStyle"
+                data-filter-link="engine"
+                :aria-label="filterLinkName({ kind: 'engine', value: engine })"
+                :title="filterLinkHint('engine')"
+                @click="followTarget(engineTarget)"
+                @contextmenu="openLinkMenu($event, engineTarget)"
+                @keydown="onLinkKeydown($event, engineTarget)"
+              >{{ engine }}</button>
+              <span v-else class="identity-badge" :style="selectedEngineStyle">{{ engine }}</span>
               <!-- Plain text, not a chip: it is no button. The button is in the footer. -->
               <span v-if="hasUpdate" class="version-change" data-testid="detail-version-change" :title="version ? `${version} → ${latestVersion}` : latestVersion">
                 <span class="sr-only">Update available: {{ version ? `version ${version} is installed, version ${latestVersion} is new` : `version ${latestVersion} is new, the installed version is not known` }}</span>
@@ -4837,7 +5118,7 @@ const removeAttachment = async (name: string) => {
           :aria-selected="activeTab === tab"
           :aria-controls="`game-detail-panel-${tab}`"
           :tabindex="activeTab === tab ? 0 : -1"
-          class="detail-tab"
+          class="ui-tab detail-tab"
           @click="selectTab(tab)"
           @keydown="onTabKeydown($event, index)"
         >{{ tabLabel(tab) }}<span v-if="tab === 'Mods' && modsBadge" class="detail-tab-dot detail-tab-dot--mods" data-mods-badge aria-label="Mods were turned off by an update"></span></button>
@@ -4845,6 +5126,40 @@ const removeAttachment = async (name: string) => {
 
       <div class="detail-panels p-6">
         <section v-show="activeTab === 'Overview'" id="game-detail-panel-Overview" role="tabpanel" aria-labelledby="game-detail-tab-Overview" tabindex="0" class="detail-overview space-y-6">
+          <section
+            v-if="activeUpdateTrial && updateTrialText"
+            class="update-trial-card"
+            aria-labelledby="update-trial-heading"
+            data-testid="update-trial-card"
+          >
+            <h3 id="update-trial-heading" class="update-trial-heading">{{ updateTrialText.heading }}</h3>
+            <p class="update-trial-body">{{ updateTrialText.body }}</p>
+            <p class="update-trial-note">{{ updateTrialText.savesNote }}</p>
+            <div class="update-trial-actions">
+              <button
+                type="button"
+                class="ui-card-btn detail-target"
+                data-testid="update-trial-remove"
+                :disabled="updateTrialBusy"
+                @click="removeTrialOldVersion"
+              >{{ updateTrialText.removeLabel }}</button>
+              <button
+                type="button"
+                class="ui-card-btn detail-target"
+                data-testid="update-trial-rollback"
+                :disabled="updateTrialBusy"
+                @click="rollbackTrialVersion"
+              >{{ updateTrialText.rollbackLabel }}</button>
+              <button
+                type="button"
+                class="ui-card-btn detail-target"
+                data-testid="update-trial-keep-both"
+                :disabled="updateTrialBusy"
+                @click="keepBothTrialVersions"
+              >{{ updateTrialText.keepBothLabel }}</button>
+            </div>
+          </section>
+
           <!-- One line of facts; in a wide dialog they stand in a column on the right. -->
           <dl v-if="facts.length" class="detail-facts" data-testid="detail-facts">
             <div v-for="fact in facts" :key="fact.id" class="detail-fact" :class="{ 'detail-fact--wide-only': fact.wideOnly }" :data-fact="fact.id">
@@ -4879,55 +5194,43 @@ const removeAttachment = async (name: string) => {
             >{{ synopsisExpanded ? "Show less" : "Show more" }}</button>
           </section>
 
-          <!-- LC-only games have no F95 thread to load from, so they show the strip only when it has images. -->
-          <div v-if="game.f95_url || gameScreenshots.length || optionalGalleryMissing" data-testid="overview-screenshots">
-            <div class="overview-heading">
-              <h3 class="detail-group-heading">Screenshots</h3>
+          <!-- Every game can hold own screenshots; only thread games can load some. -->
+          <GameScreenshots
+            :images="gameScreenshots"
+            :loaded="loadedScreenshots !== null"
+            :adding="addingScreenshots"
+            @open="openLightboxAt($event + (hasCoverImage ? 1 : 0))"
+            @add="ownScreenshots.choose"
+            @move="ownScreenshots.move"
+            @remove="ownScreenshots.remove"
+          >
+            <template #heading>
               <FieldLockMark field="screenshots" :state="lockStateOf('screenshots')" data-info-path="locks" @show="showLocks" />
+            </template>
+            <template #link>
               <button type="button" class="overview-heading-link" data-info-path="gallery" @click="openInfoPath('gallery', $event)">Where screenshots come from</button>
-            </div>
-            <div v-if="gameScreenshots.length" class="screenshot-strip" role="group" aria-label="Game screenshots">
-              <button
-                v-for="(image, index) in gameScreenshots"
-                v-show="!failedScreenshots.has(image.full)"
-                :key="`${image.full}-${index}`"
-                type="button"
-                class="screenshot-thumb-button"
-                :aria-label="screenshotLabel(image, index)"
-                :data-content="image.content || undefined"
-                @click="openLightboxAt(index + (hasCoverImage ? 1 : 0))"
-              >
-                <img
-                  :src="fullFallbacks.has(image.full) ? image.full : image.thumb"
-                  :alt="`Screenshot ${index + 1}`"
-                  loading="lazy"
-                  class="screenshot-thumb"
-                  @error="markScreenshotFailed(image)"
-                />
-                <span v-if="contentLabel(image.content)" class="screenshot-content-badge" aria-hidden="true">
-                  {{ contentLabel(image.content) }}
-                </span>
-              </button>
-            </div>
-            <div v-else class="screenshot-empty">
-              <p v-if="galleryResponse?.restricted" class="text-xs" style="color: var(--text-muted)" data-gallery-restricted>
-                The screenshots of this game are hidden by the artwork content settings of this device (Settings → Sources).
-              </p>
-              <p v-else-if="optionalGalleryMissing && !inCatalog" class="text-xs" style="color: var(--text-muted)" data-optional-gallery-missing>
-                Store screenshots (itch.io, Steam, DLsite, VNDB) come with optional catalog data. Turn it on in Settings, Game catalog.
-              </p>
-              <p v-else class="text-xs" style="color: var(--text-muted)">{{ inCatalog ? "This thread has no screenshots." : "Screenshots load from the F95 thread." }}</p>
-              <button
-                v-if="!inCatalog && !optionalGalleryMissing && !galleryResponse?.restricted"
-                type="button"
-                class="ui-card-btn"
-                :disabled="updateCheckState.running"
-                @click="requestUpdateCheck"
-              >
-                {{ updateCheckState.running ? "Checking…" : "Check thread now" }}
-              </button>
-            </div>
-          </div>
+            </template>
+            <template #empty>
+              <div v-if="game.f95_url || optionalGalleryMissing" class="screenshot-empty">
+                <p v-if="galleryResponse?.restricted" class="text-xs" style="color: var(--text-muted)" data-gallery-restricted>
+                  The screenshots of this game are hidden by the artwork content settings of this device (Settings → Sources).
+                </p>
+                <p v-else-if="optionalGalleryMissing && !inCatalog" class="text-xs" style="color: var(--text-muted)" data-optional-gallery-missing>
+                  Store screenshots (itch.io, Steam, DLsite, VNDB) come with optional catalog data. Turn it on in Settings, Game catalog.
+                </p>
+                <p v-else class="text-xs" style="color: var(--text-muted)">{{ inCatalog ? "This thread has no screenshots." : "Screenshots load from the F95 thread." }}</p>
+                <button
+                  v-if="!inCatalog && !optionalGalleryMissing && !galleryResponse?.restricted"
+                  type="button"
+                  class="ui-card-btn"
+                  :disabled="updateCheckState.running"
+                  @click="requestUpdateCheck"
+                >
+                  {{ updateCheckState.running ? "Checking…" : "Check thread now" }}
+                </button>
+              </div>
+            </template>
+          </GameScreenshots>
 
           <div class="lock-scope" :class="{ 'lock-scope--editing': tagsEditing }" data-testid="overview-tags">
             <div class="overview-heading">
@@ -4947,9 +5250,10 @@ const removeAttachment = async (name: string) => {
               <span
                 v-for="tag in tags"
                 :key="tag"
-                class="tag-pill detail-tag-pill text-xs rounded-full flex items-center"
+                class="tag-pill detail-tag-pill text-xs rounded-(--radius-full) flex items-center"
                 :class="{ 'detail-tag-pill--editing': tagsEditing }"
-                @contextmenu="openTagColorPicker($event, tag)"
+                @contextmenu="openLinkMenu($event, tagTarget(tag), TAG_MENU_ITEMS, tagNameButton($event))"
+                @keydown="onLinkKeydown($event, tagTarget(tag), TAG_MENU_ITEMS, tagNameButton($event))"
                 :data-tag-color="colorForTag(tag)"
                 :style="colorForTag(tag) ? undefined : { background: 'var(--bg-raised)', border: '1px solid var(--border)', color: 'var(--text-secondary)' }"
               >
@@ -4958,10 +5262,11 @@ const removeAttachment = async (name: string) => {
                   class="tag-name-button"
                   :data-tag-key="`name:${tag}`"
                   :tabindex="tagTabIndex(`name:${tag}`)"
-                  :aria-label="`Set color for ${tag}`"
-                  title="Set color"
-                  @click="openTagColorPicker($event, tag)"
-                  @keydown.shift.f10.prevent="openTagColorPicker($event, tag)"
+                  data-filter-link="tag"
+                  :aria-label="filterLinkName(tagTarget(tag))"
+                  :aria-disabled="tagsEditing ? 'true' : undefined"
+                  :title="tagsEditing ? undefined : filterLinkHint('tag')"
+                  @click="followTag(tag)"
                 >{{ tag }}</button>
                 <button
                   v-if="tagsEditing"
@@ -5181,7 +5486,7 @@ const removeAttachment = async (name: string) => {
                   "From catalog" means the wLib game catalog found the link: Ignore removes a wrong match.
                   Turn off stops wLib from using one of your own threads or links for this game; it stays saved.
                 </p>
-                <SettingsHelpLink page="Getting-Started" anchor="sources-and-fields" topic="Sources" />
+                <SettingsHelpLink page="Sources-and-Metadata" anchor="sources-of-a-game" topic="Sources" />
               </div>
               <p v-if="summaryCatalogMissing && sourceRows.length" class="detail-help-text" role="note" data-testid="sources-catalog-missing">
                 The game catalog is not available. Only this game's own links show.
@@ -5550,7 +5855,7 @@ const removeAttachment = async (name: string) => {
               </div>
               <FieldSaveFeedback v-if="hasError('exe_path')" v-bind="feedbackOf('exe_path')" class="mt-1" />
               <PathStatus :path="exePath" kind="file" />
-              <p v-if="moving" id="detail-moving-note" class="text-xs mt-1" style="color: var(--text-muted)">This game is being moved. Its file paths change when the move ends.</p>
+              <p v-if="moving" id="detail-moving-note" class="text-xs mt-1" style="color: var(--text-muted)">This game is being {{ copying ? "copied" : "moved" }}. Its file paths change when the {{ copying ? "copy" : "move" }} ends.</p>
             </div>
 
             <div>
@@ -5567,22 +5872,33 @@ const removeAttachment = async (name: string) => {
                           type="text"
                           class="settings-input w-full"
                           placeholder="Default"
-                          @keydown.enter.prevent="saveDefaultTargetLabel"
-                          @keydown.esc.stop.prevent="cancelRenameDefaultTarget"
+                          @keydown.enter.prevent="saveDefaultTarget"
+                          @keydown.esc.stop.prevent="cancelEditDefaultTarget"
                         />
                       </label>
+                      <label v-if="ownModesSupported" class="launch-target-field">
+                        <span class="launch-target-field-label">Runtime mode</span>
+                        <select v-model="defaultLaunchModeDraft" class="settings-input w-full" data-testid="default-target-mode" @keydown.esc.stop.prevent="cancelEditDefaultTarget">
+                          <option v-for="option in targetModeOptions(defaultLaunchMode)" :key="option.value" :value="option.value">{{ option.label }}</option>
+                        </select>
+                      </label>
                       <div class="launch-target-form-actions">
-                        <button @click="cancelRenameDefaultTarget" class="ui-card-btn">Cancel</button>
+                        <button @click="cancelEditDefaultTarget" class="ui-card-btn">Cancel</button>
                         <button
-                          @click="saveDefaultTargetLabel"
+                          @click="saveDefaultTarget"
                           :disabled="savingDefaultLabel"
                           class="ui-card-btn"
                         >
-                          {{ savingDefaultLabel ? "Saving…" : "Save name" }}
+                          {{ savingDefaultLabel ? "Saving…" : "Save target" }}
                         </button>
                       </div>
                     </div>
-                    <div v-else class="launch-target-name" data-testid="default-target-label"><VersionText :text="defaultTargetDisplayLabel" :versions="[formatVersionTargetLabel(version)]" /></div>
+                    <div v-else class="launch-target-name-row">
+                      <div class="launch-target-name" data-testid="default-target-label"><VersionText :text="defaultTargetDisplayLabel" :versions="[formatVersionTargetLabel(defaultTargetVersion)]" />
+                      <span v-if="defaultPartVersion" class="launch-target-version-badge ml-2" data-testid="default-part-version">{{ defaultPartVersion }}</span>
+                      </div>
+                      <span v-if="ownModeBadge(defaultLaunchMode)" class="launch-target-version-badge launch-target-mode-badge" title="Runtime mode of this target" data-testid="target-mode-badge">{{ ownModeBadge(defaultLaunchMode) }}</span>
+                    </div>
                     <div class="launch-target-path" :title="exePath">
                       {{ exePath || "No executable selected" }}
                     </div>
@@ -5592,8 +5908,8 @@ const removeAttachment = async (name: string) => {
                     <IconPlayerPlayFilled v-else class="ui-action-icon" />
                     {{ backingUpSaves ? "Backing up saves…" : "Play" }}
                   </button>
-                  <button v-if="game && !editingDefaultLabel" @click="startRenameDefaultTarget" class="launch-target-action">
-                    Rename
+                  <button v-if="game && !editingDefaultLabel" @click="startEditDefaultTarget" class="launch-target-action" aria-label="Edit default target" data-testid="edit-default-target">
+                    Edit
                   </button>
                 </div>
 
@@ -5607,8 +5923,8 @@ const removeAttachment = async (name: string) => {
                 >
                   <div
                     v-if="
-                      groupedLaunchTargets.versions.length > 0 &&
-                      index === groupedLaunchTargets.versions.length
+                      installedLaunchTargets.length > 0 &&
+                      index === installedLaunchTargets.length
                     "
                     class="launch-target-separator"
                     role="separator"
@@ -5625,7 +5941,7 @@ const removeAttachment = async (name: string) => {
                           v-model="editTargetLabel"
                           type="text"
                           class="settings-input w-full"
-                          :placeholder="editTargetVersion.trim() ? formatVersionTargetLabel(editTargetVersion) : 'Part 2'"
+                          :placeholder="editTargetVersion.trim() && !isPartLaunchTarget(target) ? formatVersionTargetLabel(editTargetVersion) : 'Part 2'"
                         />
                       </label>
                       <div class="launch-target-field launch-target-field-path">
@@ -5653,6 +5969,12 @@ const removeAttachment = async (name: string) => {
                           data-testid="edit-target-version"
                         />
                       </label>
+                      <label v-if="ownModesSupported" class="launch-target-field">
+                        <span class="launch-target-field-label">Runtime mode</span>
+                        <select v-model="editTargetLaunchMode" class="settings-input w-full" data-testid="edit-target-mode">
+                          <option v-for="option in targetModeOptions(target.launch_mode)" :key="option.value" :value="option.value">{{ option.label }}</option>
+                        </select>
+                      </label>
                       <div
                         v-if="showEditDetectedFolder"
                         class="launch-target-field launch-target-detected-root"
@@ -5667,12 +5989,24 @@ const removeAttachment = async (name: string) => {
                         <button
                           v-if="isVersionLaunchTarget(target)"
                           type="button"
-                          @click="unmarkLaunchTargetVersion(target)"
+                          @click="changeTargetKind(target, { not_a_version: true })"
                           :disabled="savingTargetId === target.id"
                           class="ui-card-btn mr-auto"
                           data-testid="not-a-version-btn"
                         >
-                          Not a version
+                          {{ isPartLaunchTarget(target) ? "Not a part" : "Not a version" }}
+                        </button>
+                        <button
+                          v-if="!isPartLaunchTarget(target)"
+                          type="button"
+                          @click="markLaunchTargetPart(target)"
+                          :disabled="savingTargetId === target.id"
+                          class="ui-card-btn"
+                          :class="{ 'mr-auto': !isVersionLaunchTarget(target) }"
+                          title="A season, episode or chapter of this game with its own folder"
+                          data-testid="mark-part-btn"
+                        >
+                          Mark as part
                         </button>
                         <button @click="cancelEditLaunchTarget" class="ui-card-btn">
                           Cancel
@@ -5692,6 +6026,7 @@ const removeAttachment = async (name: string) => {
                         <div class="launch-target-name-row">
                           <span class="launch-target-name"><VersionText :text="launchTargetDisplayLabel(target)" :versions="[target.version, formatVersionTargetLabel(target.version)]" /></span>
                           <span v-if="launchTargetVersionBadge(target)" class="launch-target-version-badge">{{ launchTargetVersionBadge(target) }}</span>
+                          <span v-if="ownModeBadge(target.launch_mode)" class="launch-target-version-badge launch-target-mode-badge" title="Runtime mode of this target" data-testid="target-mode-badge">{{ ownModeBadge(target.launch_mode) }}</span>
                         </div>
                         <div class="launch-target-path" :title="target.exe_path">
                           {{ target.exe_path }}
@@ -5703,8 +6038,8 @@ const removeAttachment = async (name: string) => {
                           class="launch-target-order-actions"
                         >
                           <button
-                            @click="moveOrdinaryLaunchTarget(index - groupedLaunchTargets.versions.length, -1)"
-                            :disabled="index === groupedLaunchTargets.versions.length || reorderingLaunchTargets"
+                            @click="moveOrdinaryLaunchTarget(index - installedLaunchTargets.length, -1)"
+                            :disabled="index === installedLaunchTargets.length || reorderingLaunchTargets"
                             class="launch-target-order-btn"
                             :aria-label="`Move ${target.label} up`"
                             title="Move up"
@@ -5712,7 +6047,7 @@ const removeAttachment = async (name: string) => {
                             <IconChevronUp class="ui-action-icon" />
                           </button>
                           <button
-                            @click="moveOrdinaryLaunchTarget(index - groupedLaunchTargets.versions.length, 1)"
+                            @click="moveOrdinaryLaunchTarget(index - installedLaunchTargets.length, 1)"
                             :disabled="index === orderedLaunchTargets.length - 1 || reorderingLaunchTargets"
                             class="launch-target-order-btn"
                             :aria-label="`Move ${target.label} down`"
@@ -5749,7 +6084,7 @@ const removeAttachment = async (name: string) => {
                         </button>
                         <template v-if="isVersionLaunchTarget(target)">
                           <span v-if="versionWarnings[target.id]" class="text-xs">{{ versionWarnings[target.id] }}</span>
-                          <button v-else class="launch-target-action launch-target-action--danger" @click="fileAction('uninstall', target.id)">Uninstall this version…</button>
+                          <button v-else class="launch-target-action launch-target-action--danger" @click="fileAction('uninstall', target.id)">Uninstall this {{ isPartLaunchTarget(target) ? "part" : "version" }}…</button>
                         </template>
                       </div>
                     </div>
@@ -5854,7 +6189,7 @@ const removeAttachment = async (name: string) => {
               <p v-if="launchMode === 'custom'" class="text-xs mt-2" style="color: var(--text-muted)">Use %command% for the target path, or run a command as written in the game folder.</p>
             </div>
 
-            <div v-if="htmlTargetPath">
+            <div v-if="htmlTarget">
               <div class="field-label-row">
                 <label for="detail-html-player" class="settings-field-label">Opens in</label>
                 <FieldSaveFeedback v-bind="statusOf('html_player')" />
@@ -5971,6 +6306,9 @@ const removeAttachment = async (name: string) => {
                 style="color: var(--text-secondary)"
               >
                 Auto detect → Wine / Proton (Wine/Proton settings are active on this game).
+              </p>
+              <p v-if="ownModeBadge(defaultLaunchMode)" data-testid="default-target-mode-note" class="text-xs mt-2" style="color: var(--text-secondary)">
+                Play uses {{ ownModeBadge(defaultLaunchMode) }}. It is set on the default target in Launch.
               </p>
               <p v-if="runtimeModeHint" class="text-xs mt-2" style="color: var(--text-muted)">{{ runtimeModeHint }}</p>
               <p
@@ -6095,6 +6433,11 @@ const removeAttachment = async (name: string) => {
             </template>
           </section>
 
+          <GameRunnerOptions v-if="isOpen && game && platformCapabilities.rpgmaker_linux" :key="game.id" v-model:scripts="runnerScripts" v-model:version="nwjsVersion"
+            class="launch-group" :game-id="game.id" :request="runnerOptionsRequest" :launch-arguments="commandLineArgs"
+            :scripts-feedback="feedbackOf('runner_scripts')" :version-feedback="feedbackOf('nwjs_version')"
+            @save-scripts="saveInstantField('runner_scripts')" @save-version="saveInstantField('nwjs_version')" @settings="closeAndNavigate('/settings#tools')" />
+
           <section class="launch-group space-y-4" aria-labelledby="launch-group-isolation">
             <div class="detail-heading-row">
               <h3 id="launch-group-isolation" class="detail-group-heading">Isolation</h3>
@@ -6115,10 +6458,10 @@ const removeAttachment = async (name: string) => {
               <label class="flex items-center justify-between gap-2 text-sm">
                 <span>No internet</span>
                 <FieldSaveFeedback v-bind="statusOf('block_network')" class="ml-auto" />
-                <input v-model="blockNetwork" type="checkbox" role="switch" class="sandbox-switch" aria-describedby="detail-network-note" :disabled="networkSwitchState(resolvedPlayer, platformCapabilities.platform, sandboxEnabled).disabled" @change="saveInstantField('block_network')" />
+                <input v-model="blockNetwork" type="checkbox" role="switch" class="sandbox-switch" aria-describedby="detail-network-note" :disabled="networkSwitchState(resolvedPlayer, platformCapabilities.platform, sandboxEnabled, blockNetwork).disabled" @change="saveInstantField('block_network')" />
               </label>
               <FieldSaveFeedback v-if="hasError('block_network')" v-bind="feedbackOf('block_network')" />
-              <p id="detail-network-note" class="text-xs" style="color:var(--text-secondary)">{{ networkSwitchState(resolvedPlayer, platformCapabilities.platform, sandboxEnabled).note }}</p>
+              <p id="detail-network-note" class="text-xs" style="color:var(--text-secondary)">{{ networkSwitchState(resolvedPlayer, platformCapabilities.platform, sandboxEnabled, blockNetwork).note }}</p>
             </div>
           </section>
 
@@ -6282,7 +6625,7 @@ const removeAttachment = async (name: string) => {
                   <span
                     v-if="!ceInstalled"
                     id="detail-ce-missing"
-                    class="text-xs px-1.5 py-0.5 rounded font-semibold"
+                    class="text-xs px-1.5 py-0.5 rounded-sm font-semibold"
                     style="background: var(--bg-overlay); color: var(--text-secondary); border: 1px solid var(--border)"
                   >
                     Not installed
@@ -6721,6 +7064,7 @@ const removeAttachment = async (name: string) => {
                 @keydown.enter.prevent="commitText('f95_url')"
               />
               <FieldSaveFeedback v-if="hasError('f95_url')" v-bind="feedbackOf('f95_url')" class="mt-1" />
+              <button v-if="hasError('f95_url') && threadOwner?.field === 'f95_url'" type="button" class="ui-card-btn mt-2" data-testid="offer-part" @click="addToThreadOwner">Add this game's file to {{ threadOwner.title }} as a part…</button>
             </div>
 
             <template v-if="showLc">
@@ -6741,6 +7085,7 @@ const removeAttachment = async (name: string) => {
                   @keydown.enter.prevent="commitText('lc_url')"
                 />
                 <FieldSaveFeedback v-if="hasError('lc_url')" v-bind="feedbackOf('lc_url')" class="mt-1" />
+              <button v-if="hasError('lc_url') && threadOwner?.field === 'lc_url'" type="button" class="ui-card-btn mt-2" data-testid="offer-part" @click="addToThreadOwner">Add this game's file to {{ threadOwner.title }} as a part…</button>
               </div>
             </template>
 
@@ -7122,9 +7467,10 @@ const removeAttachment = async (name: string) => {
           tabindex="0"
         >
           <GameModsTab
-            :versions="groupedLaunchTargets.versions"
+            :versions="installedLaunchTargets"
             :game-id="game.id"
-            :game-version="game.version || ''"
+            :game-version="defaultTargetVersion"
+            :default-label="defaultLabel"
             :open="isOpen"
             :active="isOpen && activeTab === 'Mods'"
             :is-running="!!isRunning"
@@ -7234,6 +7580,17 @@ const removeAttachment = async (name: string) => {
       :start-index="lightboxIndex"
       @close="closeLightbox"
     />
+    <ContextMenu
+      v-if="linkMenu"
+      :key="`${linkMenu.target.kind}:${linkMenu.target.value}`"
+      :title="linkMenu.target.value"
+      :items="linkMenuItems"
+      :x="linkMenu.x"
+      :y="linkMenu.y"
+      :trigger="linkMenu.trigger"
+      @select="chooseLinkMenuItem"
+      @close="closeLinkMenu"
+    />
     <TagColorPicker v-if="tagColorPicker" :key="tagColorPicker.tag" :tag="tagColorPicker.tag" :anchor="tagColorPicker.anchor" @close="tagColorPicker = null" />
     <FindLinksReviewDialog
       v-model="migrateReviewOpen"
@@ -7242,6 +7599,10 @@ const removeAttachment = async (name: string) => {
       submit-label="Apply"
       @apply="applySingleMigrate"
     />
+    <ChangelogDialog
+      :game="changelogOpen ? (props.game ?? null) : null"
+      @close="changelogOpen = false"
+    />
   </div>
 </template>
 
@@ -7249,17 +7610,17 @@ const removeAttachment = async (name: string) => {
 .favorite-toggle { display: inline-flex; align-items: center; justify-content: center; min-width: 2.375rem; padding-inline: .5rem; color: var(--text-muted); }
 .favorite-toggle--on { color: var(--favorite); background: color-mix(in srgb, var(--favorite) 14%, var(--bg-surface)); }
 /* The tint lies on a solid fill: the menu stands on the cover backdrop. */
-.play-status-menu :deep(.menu-button-toggle) { border-color: var(--ui-status-border, var(--border)); background: linear-gradient(var(--ui-status-bg, transparent), var(--ui-status-bg, transparent)), var(--bg-surface); color: var(--ui-status-text, var(--text-secondary)); font-weight: 600; }
+.play-status-menu :deep(.menu-button-toggle) { --button-hover-text: var(--ui-status-text, var(--text-secondary)); border-color: var(--ui-status-border, var(--border)); background: linear-gradient(var(--ui-status-bg, transparent), var(--ui-status-bg, transparent)), var(--bg-surface); color: var(--ui-status-text, var(--text-secondary)); font-weight: 600; }
 .play-status-menu :deep(.menu-button-toggle:hover:not(:disabled)) { border-color: var(--ui-status-text, var(--border-hover)); background: linear-gradient(var(--ui-status-bg, transparent), var(--ui-status-bg, transparent)), var(--bg-raised); }
 .header-popover-anchor { position: relative; }
-.header-popover { position: absolute; z-index: 30; top: calc(100% + .3rem); padding: .5rem; min-width: 14rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--bg-surface); box-shadow: 0 6px 20px #0003; }
+.header-popover { position: absolute; z-index: 30; top: calc(100% + .3rem); padding: .5rem; min-width: 14rem; border: var(--popup-border-width, 1px) solid var(--popup-border, var(--border)); border-radius: var(--radius-lg); background: var(--bg-surface); box-shadow: 0 6px 20px #0003; }
 .actions-popover { right: 0; }
 .header-popover--up { top: auto; bottom: calc(100% + .3rem); }
 /* A popover that opens upward covers the corner toolbar, not the other way round. */
 .detail-scroller--over { position: relative; z-index: 21; }
 .collection-popover { left: 0; display: flex; flex-direction: column; width: 17rem; }
 .collection-popover-list { min-height: 0; max-height: 13rem; overflow-y: auto; }
-.popover-item { display: block; width: 100%; text-align: left; padding: .5rem; border-radius: 0.25rem; color: var(--text-primary); }
+.popover-item { display: block; width: 100%; text-align: left; padding: .5rem; border-radius: var(--radius-sm); color: var(--text-primary); }
 .popover-item:hover, .popover-item:focus-visible { background: var(--bg-overlay); }
 .popover-item[aria-disabled="true"] { color: var(--text-muted); cursor: not-allowed; }
 .popover-item[aria-disabled="true"]:hover { background: transparent; }
@@ -7278,7 +7639,7 @@ const removeAttachment = async (name: string) => {
   min-height: var(--detail-target);
   padding: 0.25rem 0.625rem;
   border: 1px solid var(--border);
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   background: var(--bg-surface);
   font-size: 0.75rem;
   color: var(--text-secondary);
@@ -7350,7 +7711,7 @@ const removeAttachment = async (name: string) => {
   display: inline-flex;
   align-items: center;
   padding: 0.15rem 0.55rem;
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   font-size: 0.75rem;
   font-weight: 600;
   line-height: 1.25;
@@ -7402,7 +7763,7 @@ const removeAttachment = async (name: string) => {
 .detail-toolbar :is(.modal-toolbar-action, .modal-close-btn),
 .game-actions .modal-toolbar-action,
 .game-actions button.collection-chip {
-  border: 1px solid var(--header-edge);
+  border: var(--button-border-width) solid var(--header-edge);
   background-color: var(--bg-raised);
 }
 .detail-toolbar :is(.modal-toolbar-action, .modal-close-btn):hover,
@@ -7411,7 +7772,7 @@ const removeAttachment = async (name: string) => {
   background-color: var(--bg-overlay);
 }
 .detail-toolbar .modal-close-btn { color: var(--text-secondary); }
-.game-actions .ownership-menu :deep(.menu-button-trigger) { border-color: var(--header-edge); }
+.game-actions .ownership-menu :deep(.menu-button-trigger) { --button-border: var(--header-edge); }
 .game-actions .play-status-menu :deep(.menu-button-toggle) { border-color: color-mix(in srgb, var(--ui-status-text, var(--header-edge)) 80%, var(--text-primary)); }
 .game-badges .header-collection { background: linear-gradient(var(--brand-glow), var(--brand-glow)), var(--bg-surface); }
 
@@ -7524,7 +7885,7 @@ const removeAttachment = async (name: string) => {
   min-width: 0;
   min-height: var(--detail-target);
   padding: 0.25rem 0.5rem 0.25rem 0.25rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   color: var(--text-primary);
   text-align: left;
 }
@@ -7542,7 +7903,7 @@ const removeAttachment = async (name: string) => {
   height: 2.25rem;
   overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   background: var(--bg-inset);
 }
 .compact-cover img {
@@ -7619,13 +7980,53 @@ const removeAttachment = async (name: string) => {
   padding-right: calc(3 * var(--detail-btn) + 1rem + 0.75rem);
 }
 
+/* One line: a long developer or publisher is cut on its own, so the
+   developer's focus ring is not. */
 .game-developer {
+  display: flex;
   margin-top: 0.125rem;
-  overflow: hidden;
   font-size: 0.875rem;
   color: var(--text-secondary);
-  text-overflow: ellipsis;
   white-space: nowrap;
+}
+.credit-text {
+  flex: none;
+}
+.credit-link,
+.credit-publisher {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.credit-link {
+  /* A taller target without a taller line. */
+  margin-block: -0.125rem;
+  padding-block: 0.125rem;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--border-control);
+  text-underline-offset: 0.2em;
+}
+.detail-tag-pill:not(.detail-tag-pill--editing) .tag-name-button:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+.credit-link:hover {
+  color: var(--text-primary);
+  text-decoration-color: currentColor;
+}
+.credit-link:focus-visible,
+.engine-link:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
+}
+.engine-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+.tag-name-button[aria-disabled="true"] {
+  cursor: default;
 }
 .collection-label-dense {
   display: none;
@@ -7668,7 +8069,7 @@ const removeAttachment = async (name: string) => {
   aspect-ratio: 16 / 9;
   overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
   background: var(--bg-inset);
   color: var(--text-muted);
 }
@@ -7685,7 +8086,8 @@ const removeAttachment = async (name: string) => {
   /* Centers the first line on the 2.375rem favorite and actions buttons. */
   padding-top: 0.25rem;
   font-size: 1.5rem;
-  font-weight: 700;
+  font-weight: var(--dialog-title-weight);
+  letter-spacing: var(--dialog-title-tracking);
   line-height: 1.25;
   color: var(--text-primary);
   overflow-wrap: anywhere;
@@ -7822,7 +8224,7 @@ const removeAttachment = async (name: string) => {
 /* Red text needs a solid fill on the cover backdrop. */
 p.dropped-cover-bar {
   padding: 0.375rem 0.625rem;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   background: var(--bg-surface);
 }
 
@@ -7845,7 +8247,7 @@ p.dropped-cover-bar {
   overflow-wrap: anywhere;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-data);
 }
 .version-change-new {
   font-weight: 600;
@@ -7872,7 +8274,7 @@ p.dropped-cover-bar {
   justify-content: center;
   width: 1.625rem;
   height: 1.625rem;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   color: var(--text-secondary);
 }
 /* The full target size without a taller badge row. */
@@ -7911,6 +8313,8 @@ p.dropped-cover-bar {
   color: var(--text-secondary);
 }
 .update-menu--primary :deep(.menu-button-trigger:not(:disabled, [aria-disabled="true"])) {
+  --button-hover-border: var(--play);
+  --button-hover-text: var(--on-play);
   background: var(--play);
   border-color: var(--play);
   color: var(--on-play);
@@ -7954,7 +8358,7 @@ p.dropped-cover-bar {
   top: var(--detail-bar-h);
   z-index: 5;
   display: flex;
-  gap: 1.5rem;
+  gap: var(--tab-gap);
   overflow-x: auto;
   scrollbar-width: thin;
   background: var(--bg-surface);
@@ -7962,10 +8366,10 @@ p.dropped-cover-bar {
 
 .detail-tab {
   flex-shrink: 0;
-  padding: 0.875rem 0.25rem;
+  padding: 0.875rem var(--tab-indent);
   border-bottom: 2px solid transparent;
   font-size: 0.875rem;
-  font-weight: 600;
+  font-weight: var(--tab-weight, 600);
   color: var(--text-muted);
 }
 
@@ -7986,7 +8390,7 @@ p.dropped-cover-bar {
   width: 0.4375rem;
   height: 0.4375rem;
   margin-left: 0.375rem;
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   background: var(--warning-text);
   vertical-align: 0.125rem;
 }
@@ -8015,7 +8419,7 @@ p.dropped-cover-bar {
   gap: 0.25rem 0.5rem;
   cursor: pointer;
   list-style: none;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
 }
 
 .launch-advanced-summary::-webkit-details-marker {
@@ -8067,8 +8471,8 @@ p.dropped-cover-bar {
 }
 
 .detail-tab[aria-selected="true"] {
-  border-bottom-color: var(--brand-mark);
-  color: var(--brand-text);
+  border-bottom-color: var(--tab-active-line, var(--brand-mark));
+  color: var(--tab-active-text, var(--brand-text));
 }
 
 .launch-target-order-btn:focus-visible {
@@ -8079,27 +8483,27 @@ p.dropped-cover-bar {
 .detail-tab:focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: -2px;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
 }
 /* Controller focus (thicker ring) also stays inside the tab; TV mode gives the label room for it. */
 html[data-input="controller"] .detail-tab:focus {
   outline-offset: -4px;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   box-shadow: none !important;
 }
 /* Controller focus outside TV mode: the 3px ring needs room beside the label too.
    A smaller gap keeps the labels where they were (1rem + 2 x 0.5rem = the 2rem of 1.5rem + 2 x 0.25rem). */
 html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tab {
-  padding-inline: 0.5rem;
+  padding-inline: max(var(--tab-indent), 0.5rem);
 }
 html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs {
-  gap: 1rem;
+  gap: min(var(--tab-gap), 1rem);
 }
 .detail-modal--tv .detail-tab {
-  padding-inline: 0.625rem;
+  padding-inline: max(var(--tab-indent), 0.625rem);
 }
 .detail-modal--tv .detail-tabs {
-  gap: 0.75rem;
+  gap: min(var(--tab-gap), 0.75rem);
 }
 
 /* Small controls with a 36px target (44px on coarse pointers and in TV mode). */
@@ -8119,7 +8523,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   justify-content: center;
   width: var(--detail-target);
   height: var(--detail-target);
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
 }
 .rating-star-icon {
   width: 1.25rem;
@@ -8155,11 +8559,11 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
 .detail-tag-pill .tag-name-button {
   min-height: var(--detail-target);
   padding: 0 0.75rem;
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
 }
 .detail-tag-pill--editing .tag-name-button {
   padding-right: 0.125rem;
-  border-radius: 9999px 0 0 9999px;
+  border-radius: var(--radius-full) 0 0 var(--radius-full);
 }
 .tag-remove-button {
   display: inline-flex;
@@ -8167,7 +8571,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   justify-content: center;
   width: var(--detail-target);
   min-height: var(--detail-target);
-  border-radius: 0 9999px 9999px 0;
+  border-radius: 0 var(--radius-full) var(--radius-full) 0;
   color: inherit;
   transition: color var(--motion-fast) ease, background-color var(--motion-fast) ease;
 }
@@ -8207,63 +8611,13 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   outline-offset: 2px;
 }
 
-.screenshot-strip {
-  display: flex;
-  gap: 0.5rem;
-  height: 6rem;
-  overflow-x: auto;
-  overflow-y: hidden;
-  padding-bottom: 0.25rem;
-}
-
-.screenshot-thumb-button {
-  position: relative;
-  flex: 0 0 auto;
-  height: 6rem;
-  border-radius: 0.5rem;
-  overflow: hidden;
-  border: 1px solid var(--border);
-  background: var(--bg-inset);
-  padding: 0;
-  cursor: pointer;
-}
-
-.screenshot-content-badge {
-  position: absolute;
-  inset-inline-start: 0.25rem;
-  bottom: 0.25rem;
-  border-radius: 9999px;
-  padding: 0 0.375rem;
-  background: rgb(0 0 0 / 0.7);
-  color: #fff;
-  font-size: 0.75rem;
-  line-height: 1.125rem;
-  pointer-events: none;
-}
-
-.screenshot-thumb-button:hover {
-  border-color: var(--brand);
-}
-
-.screenshot-thumb-button:focus-visible {
-  outline: 2px solid var(--brand);
-  outline-offset: 2px;
-}
-
-.screenshot-thumb {
-  height: 6rem;
-  width: auto;
-  display: block;
-  object-fit: cover;
-}
-
 .screenshot-empty {
   display: flex;
   align-items: center;
   gap: 0.75rem;
   height: 6rem;
   padding: 0.75rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   border: 1px dashed var(--border);
   background: var(--bg-inset);
 }
@@ -8278,7 +8632,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   /* The size is fixed, so the header can also follow the height. */
   container: game-detail / size;
   background: var(--bg-surface);
-  border: 1px solid var(--border);
+  border: var(--popup-border-width, 1px) solid var(--popup-border, var(--border));
   box-shadow: var(--shadow-modal);
   contain: layout paint;
   will-change: transform, opacity;
@@ -8295,13 +8649,13 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   gap: 0.4rem;
   padding: 0.5rem;
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   background: var(--bg-surface);
 }
 
 .launch-target-card {
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   background: var(--bg-raised);
 }
 
@@ -8318,7 +8672,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   justify-content: space-between;
   gap: 0.5rem 0.75rem;
   padding: 0.5rem 0.75rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   border: 1px solid var(--border);
   background: var(--bg-raised);
 }
@@ -8358,7 +8712,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
 #detail-sources-manage:focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: 4px;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
 }
 
 .source-observations {
@@ -8378,7 +8732,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   height: 3.25rem;
   flex-shrink: 0;
   object-fit: cover;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border);
 }
 
@@ -8394,7 +8748,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   display: inline-flex;
   align-items: center;
   padding: 0.15rem 0.5rem;
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   font-size: 0.75rem;
   font-weight: 600;
   letter-spacing: 0.01em;
@@ -8410,9 +8764,9 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   max-width: 14rem;
   min-height: var(--detail-target);
   padding: 0.25rem 0.5rem;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   font-size: 0.75rem;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-data);
   color: var(--brand-text);
   background: transparent;
   border: 1px solid transparent;
@@ -8445,7 +8799,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   font-size: 0.75rem;
   font-weight: 500;
   padding: 0.1rem 0.45rem;
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   background: var(--bg-surface);
   border: 1px solid var(--border);
   color: var(--text-muted);
@@ -8464,7 +8818,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   display: inline-flex;
   align-items: center;
   padding: 0.2rem 0.55rem;
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   font-size: 0.75rem;
   font-weight: 600;
   color: var(--text-primary);
@@ -8477,17 +8831,19 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   align-items: center;
   min-height: var(--detail-target);
   padding: 0.25rem 0.75rem;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   font-size: 0.75rem;
-  font-weight: 500;
-  color: var(--text-primary);
-  background: var(--bg-overlay);
-  border: 1px solid var(--border-hover);
+  font-weight: var(--button-weight, 500);
+  color: var(--button-text);
+  background: var(--button-bg);
+  border: var(--button-border-width) solid var(--button-border);
   transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
 .source-action-btn:hover:not(:disabled) {
-  background: var(--border-hover);
+  background: var(--button-hover-bg);
+  border-color: var(--button-hover-border, var(--button-border));
+  color: var(--button-hover-text, var(--button-text));
 }
 
 .source-action-subtle {
@@ -8507,7 +8863,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
 }
 
 .ignored-sources-disclosure {
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   border: 1px dashed var(--border);
   padding: 0.45rem 0.65rem;
   background: var(--bg-inset, var(--bg-surface));
@@ -8523,7 +8879,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
 }
 
 .ignored-sources-summary::-webkit-details-marker {
@@ -8555,7 +8911,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   gap: 0.25rem;
   min-height: var(--detail-target);
   padding: 0.25rem 0.625rem;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   font-size: 0.75rem;
   font-weight: 500;
   color: var(--text-secondary);
@@ -8639,13 +8995,17 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
 .launch-target-version-badge {
   flex-shrink: 0;
   padding: 0.1rem 0.4rem;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--bg-surface);
   color: var(--text-secondary);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-data);
   font-size: 0.75rem;
   line-height: 1.3;
+}
+
+.launch-target-mode-badge {
+  font-family: inherit;
 }
 
 .launch-target-separator {
@@ -8663,7 +9023,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: monospace;
+  font-family: var(--font-data);
   font-size: 0.75rem;
   color: var(--text-muted);
 }
@@ -8682,12 +9042,12 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
 .launch-target-action,
 .launch-target-order-btn,
 .launch-target-add-button {
-  background: var(--bg-overlay);
-  border: 1px solid var(--border-hover);
-  color: var(--text-primary);
-  border-radius: 0.5rem;
+  background: var(--button-bg);
+  border: var(--button-border-width) solid var(--button-border);
+  color: var(--button-text);
+  border-radius: var(--radius-lg);
   font-size: 0.75rem;
-  font-weight: 500;
+  font-weight: var(--button-weight, 500);
   transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
@@ -8724,12 +9084,15 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
 .launch-target-action:hover:not(:disabled),
 .launch-target-order-btn:hover:not(:disabled),
 .launch-target-add-button:hover:not(:disabled) {
-  background: var(--border-hover);
-  color: var(--text-primary);
+  background: var(--button-hover-bg);
+  border-color: var(--button-hover-border, var(--button-border));
+  color: var(--button-hover-text, var(--button-text));
 }
 
 /* Deletes a folder: the danger look of the shared buttons. */
 .launch-target-action--danger {
+  --button-hover-border: var(--danger-border);
+  --button-hover-text: var(--danger-text);
   background: transparent;
   border-color: var(--danger-border);
   color: var(--danger-text);
@@ -8764,6 +9127,39 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   .launch-target-form-actions {
     justify-content: flex-start;
   }
+}
+
+/* The open question about a new version, first in Overview. */
+.update-trial-card {
+  padding: 1rem 1.125rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--bg-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+}
+.update-trial-heading {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin: 0;
+}
+.update-trial-body {
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+  margin: 0;
+}
+.update-trial-note {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  margin: 0;
+}
+.update-trial-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
 }
 
 /* The facts at the top of Overview: label and value on one line, only what is known. */
@@ -8840,7 +9236,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
 .overview-heading-link {
   min-height: var(--detail-target);
   padding-inline: 0.25rem;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   font-size: 0.75rem;
   color: var(--text-secondary);
   text-decoration: underline;
@@ -8927,7 +9323,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
     margin-block: 0;
     padding: 0.375rem 1rem;
     border: 1px solid var(--border);
-    border-radius: 0.75rem;
+    border-radius: var(--radius-xl);
     background: var(--bg-raised);
   }
   .detail-facts > .detail-fact,
@@ -9035,7 +9431,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   min-height: 1.75rem;
   line-height: 1;
   gap: 0.35rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   padding: 0.3rem 0.55rem;
   font-size: 0.75rem;
   font-weight: 600;
@@ -9064,7 +9460,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
 .footer-action {
   background: var(--bg-raised);
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   min-height: 2.375rem;
   padding: 0.5rem 0.75rem;
   font-size: 0.75rem;
@@ -9089,14 +9485,14 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   justify-content: center;
   width: 2.375rem;
   height: 2.375rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
 }
 
 .launch-btn {
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   min-height: 2.375rem;
   padding: 0.5rem 1rem;
   font-size: 0.875rem;
@@ -9124,7 +9520,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   color: var(--text-primary);
   background: var(--bg-raised);
   border: 1px solid var(--border);
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
   padding: 1rem 1.25rem;
   max-height: 24rem;
   overflow-y: auto;
@@ -9190,8 +9586,8 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   background: var(--bg-overlay);
   border: 1px solid var(--border);
   padding: 0.1rem 0.3rem;
-  border-radius: 0.25rem;
-  font-family: monospace;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-data);
   font-size: 0.85em;
   color: var(--text-primary);
 }
@@ -9200,7 +9596,7 @@ html[data-input="controller"] .detail-modal:not(.detail-modal--tv) .detail-tabs 
   background: var(--bg-inset);
   border: 1px solid var(--border);
   padding: 1rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   overflow-x: auto;
   margin: 0.75rem 0;
 }

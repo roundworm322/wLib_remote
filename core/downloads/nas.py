@@ -279,7 +279,7 @@ class NasWorker:
 
     def _host_body(self, job: QueueJob) -> dict[str, object]:
         link = self._manager.handoff(job.id)
-        self._manager.forget(job.id)
+        _ = self._manager.forget(job.id)
         if link is None:
             raise RuntimeError("Download link is unavailable; reload the picker")
         return {**link, **_account(_text(job.source.get("host")))}
@@ -365,7 +365,7 @@ class NasWorker:
             # and snapshot() may not have marked a new one as sent yet.
             tried = self._sending.pop(job.id, "") or job.id in self._items
             self._resolving.discard(job.id)
-        self._manager.forget(job.id)
+        _ = self._manager.forget(job.id)
         if job.source.get("sent") or tried:
             _ = self._act(job.id, "remove", keep_partial=keep_partial)
 

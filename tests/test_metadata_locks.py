@@ -596,11 +596,16 @@ class TestTagScreenshotsAndThreadResets:
                     100,
                     "new title\nnew dev",
                     "new title",
+                    "",
+                    "",
                 ),
             )
-            _ = idx.execute(
+            _ = idx.executemany(
                 "INSERT INTO meta (key, value) VALUES (?, ?)",
-                (catalog_discover.META_BUILT_AT, "2026-12-01T00:00:00Z"),
+                [
+                    (catalog_discover.META_FORMAT, str(catalog_discover.INDEX_FORMAT)),
+                    (catalog_discover.META_BUILT_AT, "2026-12-01T00:00:00Z"),
+                ],
             )
             idx.commit()
         try:

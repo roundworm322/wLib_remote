@@ -3,6 +3,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildTagFilterOptions,
+  NO_TAGS_FILTER,
+  countUntaggedGames,
   formatCardRating,
   formatLastPlayed,
   formatLibrarySummary,
@@ -13,6 +15,7 @@ import {
   launchTargetVersionBadge,
   getEffectiveLaunchTargets,
   getOrdinaryLaunchTargets,
+  getUpdatableLaunchTargets,
   hasAdditionalLaunchTargets,
   isVersionLaunchTarget,
   compareLibraryGames,
@@ -248,7 +251,7 @@ test("versions normalize the same way the Python mirror does, including non-stri
 
   assert.equal(hasAvailableUpdate({ version: 1 as unknown as string, latest_version: "2.0" }), true);
   assert.equal(
-    hasAvailableUpdate({ version: "1.0", latest_version: 1 as unknown as string }),
+    hasAvailableUpdate({ version: "1.0", latest_version: 2 as unknown as string }),
     true,
   );
   assert.equal(
@@ -313,6 +316,14 @@ test("table sorts versions naturally, statuses through normalization, and recent
       compareLibraryGames({ ...a, title: "Z" }, a, "engine", direction) > 0,
     );
   }
+});
+
+test("sorting by status follows the names on screen", () => {
+  const games = ["Playing", "Completed", "Dropped", "Archived"].map((play_status, id): GameRecord => ({ id, title: play_status, exe_path: "", play_status }));
+  const order = (direction: "asc" | "desc") => [...games].sort((a, b) => compareLibraryGames(a, b, "play_status", direction)).map((game) => game.play_status);
+  // "Completed" is shown as "Finished", so the custom "Dropped" comes before it.
+  assert.deepEqual(order("asc"), ["Archived", "Dropped", "Completed", "Playing"]);
+  assert.deepEqual(order("desc"), ["Playing", "Completed", "Dropped", "Archived"]);
 });
 
 test("natural compare keeps the localeCompare order with numeric collation", () => {
@@ -399,6 +410,13 @@ test("unplayed updates require an installed game and two different known version
   assert.equal(hasUnplayedUpdate({ ...base, last_played_version: "" }), false);
   assert.equal(hasUnplayedUpdate({ ...base, version: "" }), false);
   assert.equal(hasUnplayedUpdate({ ...base, exe_path: "  " }), false);
+  // Played on another computer, where 0.8 is installed; the files here are 0.7.
+  const behind = { exe_path: "/g/game.sh", version: "0.7", last_played_version: "v0.8", synced_version: "0.8" };
+  assert.equal(hasUnplayedUpdate(behind), false);
+  assert.equal(hasUnplayedUpdate({ ...behind, last_played_version: "0.6" }), true);
+  assert.equal(hasUnplayedUpdate({ ...behind, synced_version: null }), true);
+  assert.equal(hasNewSinceFinished({ version: "0.7", finished_version: "0.8", synced_version: "v0.8" }), false);
+  assert.equal(hasNewSinceFinished({ version: "0.7", finished_version: "0.6", synced_version: "0.8" }), true);
 });
 
 test("skipping hides exactly one normalized release", () => {
@@ -1020,4 +1038,52 @@ test("matchesSourceFilter supports Any of (default) and All of, including No sit
   // "All of" with only "No site" still matches local games.
   assert.equal(matchesSourceFilter(local, ["none"], [], "all"), true);
   assert.equal(matchesSourceFilter(f95Only, ["none"], [], "all"), false);
+});
+
+const partTargets = [
+  { id: 1, game_id: 9, label: "Config", exe_path: "/g/config", sort_order: 0 },
+  { id: 2, game_id: 9, label: "Season 2", exe_path: "/g/s2/a", sort_order: 1, version_kind: "part", version: "" },
+  { id: 3, game_id: 9, label: "v0.18", exe_path: "/g/old/a", sort_order: 2, version_kind: "kept", version: "0.18" },
+  { id: 4, game_id: 9, label: "Kollege Days", exe_path: "/g/kd/a", sort_order: 3, version_kind: "part", version: "" },
+  { id: 5, game_id: 9, label: "Season 1", exe_path: "/g/s1/a", sort_order: 4, version_kind: "part", version: "0.7" },
+];
+
+test("the launch selector lists parts before versions and ordinary targets", () => {
+  const targets = getEffectiveLaunchTargets({
+    id: 9, exe_path: "/g/s3/a", version: "S3 v0.19", default_target_label: "Season 3", launch_targets: partTargets,
+  } as never);
+  assert.deepEqual(targets.map((t) => t.label), ["Season 3", "Season 1", "Season 2", "Kollege Days", "v0.18", "Config"]);
+  assert.deepEqual(targets.map((t) => !!t.separatorBefore), [false, false, false, false, false, true]);
+  assert.deepEqual(getUpdatableLaunchTargets(partTargets as never).map((t) => t.label), ["Season 1", "Season 2", "Kollege Days", "Config"]);
+});
+
+test("a part shows its own version, and its texts say part", () => {
+  const badge = (version: string) => launchTargetVersionBadge({ label: "Season 1", version, version_kind: "part" });
+  assert.equal(badge(""), "");
+  assert.equal(badge("0.7"), "v0.7");
+  assert.equal(badge("S1 v0.7"), "S1 v0.7");
+  const text = forgetTargetText(partTargets[1] as never, { fileFound: true, canUninstall: true });
+  assert.match(text.message, /forgets this part\./);
+  assert.match(text.message, /Uninstall this part…/);
+});
+
+test("the default of a game with an older default part shows its own version", () => {
+  assert.equal(defaultTargetLabel({ version: "S3 v0.19", default_target_version: "0.7", launch_targets: partTargets } as never), "v0.7 (default)");
+});
+
+test("No tags counts only own tags and combines with ordinary and automatic filters", () => {
+  const empty = { tags: "" };
+  const studio = { tags: " , ", developer: "Studio X", language: "Japanese" };
+  const sandbox = { tags: "Sandbox", developer: "Studio X" };
+  const literal = { tags: "No tags" };
+  const games = [empty, studio, sandbox, literal];
+  const matching = (include: string[], exclude: string[] = [], mode: "any" | "all" = "all") =>
+    games.filter((game) => matchesTagFilter(game, include, exclude, mode));
+  assert.equal(countUntaggedGames(games), 2);
+  assert.deepEqual(matching([NO_TAGS_FILTER]), [empty, studio]);
+  assert.deepEqual(matching(["No tags"]), [literal]);
+  assert.deepEqual(matching([], [NO_TAGS_FILTER]), [sandbox, literal]);
+  assert.deepEqual(matching([NO_TAGS_FILTER, "sandbox"], [], "any"), [empty, studio, sandbox]);
+  assert.deepEqual(matching([NO_TAGS_FILTER, "sandbox"], [], "all"), []);
+  assert.deepEqual(matching([NO_TAGS_FILTER, "Developer: Studio X"]), [studio]);
 });

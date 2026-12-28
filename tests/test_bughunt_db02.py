@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import UTC, datetime, timedelta, timezone
 
@@ -94,6 +95,26 @@ def test_local_edit_after_offset_pull_advances_sync_timestamp():
     assert database.update_game(current_game_id, {"progress": "second edit"})
     after_second = database.get_setting("sync_local_modified_at") or ""
     assert timestamp(after_second) > timestamp(after_first)
+
+
+def test_local_edit_is_newer_than_every_stored_millisecond():
+    # SQLite 3.37 (in the Linux build) reads some fractions one millisecond low.
+    game_id = database.add_game("Offset Game", "/games/offset.exe")
+    with closing(database.get_connection()) as conn:
+        for ms in range(1000):
+            stored = f"2099-02-28T23:59:59.{ms:03}{'-08:00' if ms % 2 else 'Z'}"
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('sync_local_modified_at', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (stored,),
+            )
+            conn.execute(
+                "UPDATE games SET progress = ? WHERE id = ?", (str(ms), game_id)
+            )
+            (after,) = conn.execute(
+                "SELECT value FROM settings WHERE key = 'sync_local_modified_at'"
+            ).fetchone()
+            assert timestamp(after) > timestamp(stored), stored
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +436,24 @@ def test_init_db_restores_wal_on_current_schema_database(monkeypatch):
     database.init_db()
     assert calls == []
     assert not any("journal_mode=wal" in s.lower() for s in statements)
+
+
+def test_init_db_waits_for_a_writer_before_it_switches_to_wal():
+    with closing(database.get_connection()) as conn:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    writer = sqlite3.connect(
+        database.DB_PATH, isolation_level=None, check_same_thread=False
+    )
+    with closing(writer):
+        _ = writer.execute("BEGIN IMMEDIATE")
+        release = threading.Timer(0.5, lambda: writer.execute("COMMIT"))
+        release.start()
+        try:
+            database.init_db()
+        finally:
+            release.join()
+    with closing(database.get_connection()) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
 
 def test_page_read_does_not_hide_a_later_feed_completed_for_the_same_release(

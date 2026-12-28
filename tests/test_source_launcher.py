@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -126,7 +127,10 @@ def test_wlib_sh_installs_the_pyproject_dependencies(tmp_path):
     assert result.returncode != 0, result.stdout + result.stderr
     assert "Failed to install Python dependencies" in result.stdout
     seen = (project / "seen-requirements.txt").read_text(encoding="utf-8").splitlines()
-    assert "PyQt6==6.11.0" in seen
+    wanted = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))
+    pins = [r for r in wanted["project"]["dependencies"] if r.startswith("PyQt6==")]
+    assert len(pins) == 1
+    assert pins[0] in seen
     assert "Pillow>=10.0.0; sys_platform == 'win32'" in seen
     assert not any(line.startswith(("basedpyright", "pytest", "ruff")) for line in seen)
 
@@ -289,3 +293,179 @@ def test_packaged_launcher_keeps_an_old_guard_for_wlib(tmp_path):
 
     assert result.returncode == 0
     assert (data_dir / ".gpu_crash_guard").read_text(encoding="utf-8") == "1234\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or BASH is None, reason="bash launcher")
+@pytest.mark.parametrize("inherited", ["other-wlib", "user"])
+def test_packaged_launcher_ignores_the_ca_bundle_of_another_wlib(tmp_path, inherited):
+    app_dir = tmp_path / "new"
+    own = app_dir / "_internal" / "certifi" / "cacert.pem"
+    old = tmp_path / ".mount_old" / "_internal" / "certifi" / "cacert.pem"
+    user = tmp_path / "corporate-ca.pem"
+    for path in (own, old, user):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("certificate", encoding="utf-8")
+    shutil.copy2(REPOSITORY_ROOT / "packaging" / "wlib-launcher", app_dir / "wlib")
+    fake_binary = app_dir / "wlib-bin"
+    fake_binary.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$SSL_CERT_FILE" "$REQUESTS_CA_BUNDLE" "$CURL_CA_BUNDLE"'
+        " > seen-ca\n",
+        encoding="utf-8",
+    )
+    fake_binary.chmod(0o755)
+    value = str(old if inherited == "other-wlib" else user)
+
+    result = subprocess.run(
+        [str(app_dir / "wlib")],
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(tmp_path),
+            "WLIB_DATA_DIR": str(tmp_path / "data"),
+            "SSL_CERT_FILE": value,
+            "REQUESTS_CA_BUNDLE": value,
+            "CURL_CA_BUNDLE": value,
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    expected = str(own if inherited == "other-wlib" else user)
+    seen = (app_dir / "seen-ca").read_text(encoding="utf-8").splitlines()
+    assert seen == [expected] * 3
+
+
+# ── Default folder and the user's own folder ─────────────────────────────
+
+SHOW_ENV = (
+    "#!/bin/sh\n"
+    'printf "%s|%s" "${WLIB_DEFAULT_DATA_DIR-unset}" "${WLIB_DATA_DIR-unset}"'
+    ' > "$SEEN"\n'
+)
+
+
+def _run_launcher(
+    kind: str, tmp_path: Path, extra: dict[str, str]
+) -> tuple[Path, list[str]]:
+    """Run a real launcher with a stub app; returns HOME and what the app saw."""
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    app = tmp_path / "app"
+    app.mkdir()
+    seen = tmp_path / "seen"
+    if kind == "source":
+        shutil.copy2(REPOSITORY_ROOT / "wlib.sh", app / "wlib.sh")
+        _ = (app / "main.py").write_text("", encoding="utf-8")
+        (app / "ui" / "dist").mkdir(parents=True)
+        _ = (app / "ui" / "dist" / "index.html").write_text("x", encoding="utf-8")
+        # A finished environment, so the script installs nothing.
+        python = app / "venv" / "bin" / "python"
+        python.parent.mkdir(parents=True)
+        _ = (python.parent / "activate").write_text(
+            f'PATH="{python.parent}:$PATH"\n', encoding="utf-8"
+        )
+        (app / "venv" / ".deps_installed").touch()
+        _ = python.write_text(SHOW_ENV, encoding="utf-8")
+        python.chmod(0o755)
+        command = [str(BASH), str(app / "wlib.sh")]
+    else:
+        shutil.copy2(REPOSITORY_ROOT / "packaging" / "wlib-launcher", app / "wlib")
+        binary = app / "wlib-bin"
+        _ = binary.write_text(SHOW_ENV, encoding="utf-8")
+        binary.chmod(0o755)
+        command = [str(app / "wlib")]
+    result = subprocess.run(
+        command,
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(home),
+            "SEEN": str(seen),
+            "WLIB_LAUNCHER_NAME": "test",
+            **extra,
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert seen.is_file(), result.stdout + result.stderr
+    return home, seen.read_text(encoding="utf-8").split("|")
+
+
+launchers = pytest.mark.parametrize("kind", ["packaged", "source"])
+bash_only = pytest.mark.skipif(
+    sys.platform == "win32" or BASH is None, reason="bash launcher"
+)
+
+
+@bash_only
+@launchers
+@pytest.mark.parametrize("folder", ["home", "xdg", "legacy"])
+def test_launcher_names_the_default_folder_and_sets_no_override(
+    tmp_path: Path, kind: str, folder: str
+) -> None:
+    home, xdg = tmp_path / "home", tmp_path / "xdg"
+    legacy = home / ".local" / "share" / "wLib"
+    if folder == "legacy":
+        legacy.mkdir(parents=True)
+    extra = {} if folder == "home" else {"XDG_DATA_HOME": str(xdg)}
+    _, seen = _run_launcher(kind, tmp_path, extra)
+    assert seen == [str(xdg / "wLib" if folder == "xdg" else legacy), "unset"]
+
+
+@bash_only
+@launchers
+@pytest.mark.parametrize("value", ["~/mine", "relative/mine", "/absolute"])
+def test_launcher_passes_the_users_own_folder(
+    tmp_path: Path, kind: str, value: str
+) -> None:
+    if value == "/absolute":
+        value = str(tmp_path / "absolute")
+    home, seen = _run_launcher(kind, tmp_path, {"WLIB_DATA_DIR": value})
+    expected = {
+        "~/mine": str(home / "mine"),
+        # The source launcher leaves this to get_data_dir(), as before.
+        "relative/mine": value
+        if kind == "source"
+        else str(tmp_path / "relative" / "mine"),
+    }.get(value, value)
+    assert seen == [str(home / ".local/share/wLib"), expected]
+
+
+@bash_only
+@launchers
+def test_launcher_with_the_value_of_an_old_launcher(tmp_path: Path, kind: str) -> None:
+    """A wLib before the data folder setting exported the default folder. The
+    new one gets it when the old one starts it, for example after an update."""
+    from core import data_folder as df
+    from core import host_platform as hp
+
+    default = tmp_path / "home" / ".local" / "share" / "wLib"
+    _, seen = _run_launcher(kind, tmp_path, {"WLIB_DATA_DIR": str(default)})
+    assert seen == [str(default), str(default)]
+    chosen = tmp_path / "drive"
+    chosen.mkdir()
+    (chosen / "wlib.db").touch()
+    df.forget_choices()
+    df.write_choice(str(default), str(chosen))
+    environ = {"WLIB_DEFAULT_DATA_DIR": seen[0], "WLIB_DATA_DIR": seen[1]}
+    assert hp.get_data_dir(environ=environ) == str(chosen)
+    df.forget_choices()
+
+
+@bash_only
+@launchers
+def test_launcher_makes_nothing_in_a_chosen_folder(tmp_path: Path, kind: str) -> None:
+    default = tmp_path / "home" / ".local" / "share" / "wLib"
+    default.mkdir(parents=True)
+    missing = tmp_path / "drive" / "wLib"
+    _ = (default / "data-location.json").write_text(
+        f'{{"version": 1, "path": "{missing}"}}', encoding="utf-8"
+    )
+    _, seen = _run_launcher(kind, tmp_path, {})
+    assert seen == [str(default), "unset"]
+    assert not missing.parent.exists()

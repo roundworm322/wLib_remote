@@ -28,6 +28,7 @@ from typing import IO, Protocol, cast, override
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request
 
+from core.data_folder import make_data_folder
 from core.network_policy import open_game_request as urlopen
 
 from core.network_policy import explicit_network_scope
@@ -544,13 +545,14 @@ REPLACE_RETRY_SECONDS = 5.0
 _ON_WINDOWS: bool = os.name == "nt"
 
 
-def _replace_retrying(
+def replace_retrying(
     source: str, target: str, *, before_attempt: Callable[[], None] | None = None
 ) -> None:
     """os.replace that waits out a reader holding the target open.
 
     Windows refuses to replace a file another handle has open, and a game
-    lookup keeps catalog.db open for the length of a query.
+    lookup keeps catalog.db (or the Discover index) open for the length of a
+    query.
     """
     deadline = time.monotonic() + REPLACE_RETRY_SECONDS
     while True:
@@ -633,6 +635,8 @@ class CatalogClient:
         self._network_allowed: Callable[[], bool] = network_allowed
         self._opener: Opener = opener
         self._clock: Callable[[], float] = clock
+        # The last check of this run that asked the server.
+        self._tried_at: float | None = None
         self._lock: threading.Lock = threading.Lock()
         # Serializes the last enabled check and the sidecar write with
         # remove(). Never held across network or decompression work.
@@ -720,7 +724,7 @@ class CatalogClient:
         return cast(dict[str, object], data) if isinstance(data, dict) else {}
 
     def _write_sidecar(self, data: Mapping[str, object]) -> None:
-        os.makedirs(self.data_dir, exist_ok=True)
+        make_data_folder(self.data_dir)
         fd, tmp = tempfile.mkstemp(
             dir=self.data_dir, prefix=".catalog-", suffix=".json"
         )
@@ -729,7 +733,7 @@ class CatalogClient:
                 json.dump(dict(data), handle, indent=2)
                 handle.flush()
                 os.fsync(handle.fileno())
-            _replace_retrying(tmp, self.sidecar_path)
+            replace_retrying(tmp, self.sidecar_path)
             self._sync_dir()
         except BaseException:
             _remove(tmp)
@@ -809,9 +813,14 @@ class CatalogClient:
         }
 
     def start_background(
-        self, *, force: bool = False, allow_network_once: bool = False
+        self,
+        *,
+        force: bool = False,
+        allow_network_once: bool = False,
+        check: bool = True,
     ) -> bool:
-        """Start a check on a daemon thread; False if one is already running."""
+        """Start a check on a daemon thread; False if one is already running.
+        Without `check` it only reports an installed snapshot, once per start."""
         with self._lock:
             if self._checking:
                 return False
@@ -819,7 +828,7 @@ class CatalogClient:
         try:
             threading.Thread(
                 target=self._run_check,
-                args=(force, allow_network_once),
+                args=(force, allow_network_once, check),
                 daemon=True,
             ).start()
         except Exception as exc:
@@ -835,7 +844,9 @@ class CatalogClient:
         if self._startup_ready is not None:
             _ = self._startup_ready.wait(timeout=3.0)
 
-    def _run_check(self, force: bool, allow_network_once: bool = False) -> None:
+    def _run_check(
+        self, force: bool, allow_network_once: bool = False, check: bool = True
+    ) -> None:
         if not self._startup_callback_done:
             # Once per start, the callback also sees a snapshot that an
             # earlier run installed; the callback decides if it has work.
@@ -850,6 +861,10 @@ class CatalogClient:
             except Exception as exc:
                 # Continue into check(), which releases the checking flag.
                 print(f"[wLib] Catalog startup failed: {exc}")
+        if not check:
+            with self._lock:
+                self._checking = False
+            return
         try:
             _ = self.check(
                 force=force,
@@ -886,6 +901,9 @@ class CatalogClient:
         try:
             previous = active_package_path(self.data_dir, PACKAGE_KIND_GALLERY)
             result = self._check(force, allow_network_once=allow_network_once)
+            if result.get("skipped") == "local_only":
+                # Stopped by the switch: it may check at once when it is off.
+                self._tried_at = None
             if result.get("updated") or previous != active_package_path(
                 self.data_dir, PACKAGE_KIND_GALLERY
             ):
@@ -921,8 +939,17 @@ class CatalogClient:
             if sidecar.get("last_error")
             else CHECK_INTERVAL_SECONDS
         )
-        if not force and last is not None and self._clock() - last < interval:
+        now = self._clock()
+        # A time in the future says that the clock was set back: check then,
+        # or the check would wait until the clock gets there.
+        recent = last is not None and 0 <= now - last < interval
+        # The sidecar may not be writable, and wLib asks every minute.
+        tried = self._tried_at
+        if tried is not None and 0 <= now - tried < FAILED_CHECK_RETRY_SECONDS:
+            recent = True
+        if not force and recent:
             return {"success": True, "skipped": "recent"}
+        self._tried_at = now
         sidecar["last_check"] = _utc_now(self._clock)
         manifest: dict[str, object] | None = None
         try:
@@ -1085,7 +1112,7 @@ class CatalogClient:
 
         candidate = {**sidecar, "manifest": manifest, "last_error": None}
         expanded = limit if isinstance(limit, int) else None
-        os.makedirs(self.data_dir, exist_ok=True)
+        make_data_folder(self.data_dir)
         patch = self._usable_patch(manifest, started, digest, size, limit)
         patch_error = ""
         if patch is not None:
@@ -1332,19 +1359,19 @@ class CatalogClient:
                             open(previous, "xb") as backup,
                         ):
                             shutil.copyfileobj(source, backup, _CHUNK)
-                _replace_retrying(db_tmp, self.catalog_path, before_attempt=guard)
+                replace_retrying(db_tmp, self.catalog_path, before_attempt=guard)
                 self._sync_dir()
                 with self._files_lock:
                     if not self._enabled():
-                        _remove_retrying(self.catalog_path)
+                        remove_retrying(self.catalog_path)
                         return False
                     try:
                         self._write_sidecar(candidate)
                     except OSError:
                         if had_core:
-                            _replace_retrying(previous, self.catalog_path)
+                            replace_retrying(previous, self.catalog_path)
                         else:
-                            _remove_retrying(self.catalog_path)
+                            remove_retrying(self.catalog_path)
                         self._sync_dir()
                         raise
                 return True
@@ -1448,8 +1475,8 @@ class CatalogClient:
         setting is turned off."""
         with self._files_lock:
             self._remove_packages_locked()
-            _remove_retrying(self.catalog_path)
-            _remove_retrying(self.sidecar_path)
+            remove_retrying(self.catalog_path)
+            remove_retrying(self.sidecar_path)
         self._gallery_changed()
 
     # Optional packages -------------------------------------------------
@@ -1468,7 +1495,7 @@ class CatalogClient:
         _remove(self.packages_sidecar_path)
         for path in package_data_files(self.data_dir):
             try:
-                _remove_retrying(path)
+                remove_retrying(path)
             except OSError:
                 pass
         try:
@@ -1488,7 +1515,7 @@ class CatalogClient:
                 json.dump(dict(data), handle, indent=2)
                 handle.flush()
                 os.fsync(handle.fileno())
-            _replace_retrying(tmp, self.packages_sidecar_path)
+            replace_retrying(tmp, self.packages_sidecar_path)
         except BaseException:
             _remove(tmp)
             raise
@@ -1654,7 +1681,7 @@ class CatalogClient:
                 # readers can keep the previous database open.
                 old = package_file(self.data_dir, wanted.kind)
                 target = _package_path(self.data_dir, wanted.kind, wanted.sha256)
-                _replace_retrying(db_tmp, target)
+                replace_retrying(db_tmp, target)
                 try:
                     self._record_package_locked(
                         wanted.kind,
@@ -1674,7 +1701,7 @@ class CatalogClient:
                     raise
                 if target != old:
                     try:
-                        _remove_retrying(old)
+                        remove_retrying(old)
                     except OSError:
                         pass  # Stale files are retried at startup.
         finally:
@@ -1728,13 +1755,13 @@ class CatalogClient:
         path = package_file(self.data_dir, kind)
         self._drop_entry_locked(kind)
         try:
-            _remove_retrying(path)
+            remove_retrying(path)
         except OSError:
             pass  # unread without its entry; the next start deletes it
 
 
-def _remove_retrying(path: str) -> None:
-    """Delete a file, waiting out a reader on Windows (see _replace_retrying)."""
+def remove_retrying(path: str) -> None:
+    """Delete a file, waiting out a reader on Windows (see replace_retrying)."""
     deadline = time.monotonic() + REPLACE_RETRY_SECONDS
     while True:
         try:

@@ -3283,6 +3283,57 @@ def test_offers_wait_for_every_part(tmp_path, monkeypatch):
     assert [o["archive_path"] for o in offers] == [str(first)]
 
 
+@pytest.mark.parametrize(
+    ("first", "loading", "rest"),
+    [
+        ("Eternum-0.8.part1.rar", "", ["Eternum-0.8.part2.rar"]),
+        ("Eternum-0.8.part1.rar", "Eternum-0.8.part2.rar", ["Eternum-0.8.part2.rar"]),
+        ("Eternum-0.8.7z.001", "", ["Eternum-0.8.7z.002"]),
+        ("Eternum-0.8.7z.001", "Eternum-0.8.7z.002", ["Eternum-0.8.7z.002"]),
+        ("Eternum-0.8.rar", "Eternum-0.8.r00", ["Eternum-0.8.r00"]),
+        ("Eternum-0.8.zip", "Eternum-0.8.z01", ["Eternum-0.8.z01"]),
+        # Another archive that still loads says nothing about these.
+        ("Eternum-0.8.zip", "Other-1.0.z01", None),
+        ("Eternum-0.8.rar", "Eternum-0.7.r00", None),
+    ],
+)
+def test_first_part_is_offered_when_the_rest_is_there(
+    tmp_path, monkeypatch, first, loading, rest
+):
+    from core.archive_install import find_download_offers
+
+    db = _isolated_db(tmp_path, monkeypatch)
+    downloads = tmp_path / "dl"
+    downloads.mkdir()
+    db.update_setting("downloads_folder", str(downloads))
+    db.update_setting("download_detection_enabled", "true")
+    game_id = db.add_game("Eternum", "/games/Eternum/0.7/Eternum.exe", version="0.7")
+    db.update_game(int(game_id), {"latest_version": "0.8"})
+
+    def put(name, size):
+        path = downloads / name
+        path.write_bytes(b"x" * size)
+        old = time.time() - 60
+        os.utime(path, (old, old))
+        return path
+
+    archive = put(first, 100)
+    # Single game files wait for the archive that is on its way.
+    put("Eternum-0.8.exe", 100)
+    if loading:
+        put(f"{loading}.crdownload", 10)
+
+    offers = find_download_offers()
+    assert [o["archive_path"] for o in offers] == ([] if rest else [str(archive)])
+
+    if loading:
+        (downloads / f"{loading}.crdownload").unlink()
+    for name in rest or []:
+        put(name, 40)
+    offers = find_download_offers()
+    assert [o["archive_path"] for o in offers] == [str(archive)]
+
+
 SPLIT_7Z_LISTING = """
 7-Zip 26.05 (x64)
 
@@ -5101,3 +5152,688 @@ def test_install_puts_only_a_new_game_in_collections(tmp_path, monkeypatch):
     # An update leaves the collections alone.
     assert install("Default", "2.0", game_id=default, collections=["Best of"])
     assert members(default) == ["Inbox"]
+
+
+def test_update_with_try_keeps_version_mods_events_and_limit_like_keep(
+    tmp_path, monkeypatch
+):
+    from core import game_mods, game_mods_staging
+    from core.api import Api
+    from core.api_mixins.base import (
+        SOURCE_TAGS_MERGED_ONCE_SETTING,
+        SOURCES_RESOLVED_ONCE_SETTING,
+    )
+
+    db = _isolated_db(tmp_path, monkeypatch)
+    db.update_setting(SOURCES_RESOLVED_ONCE_SETTING, "1")
+    db.update_setting(SOURCE_TAGS_MERGED_ONCE_SETTING, "1")
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    db.update_setting("library_folders", json.dumps([str(lib)]))
+    db.update_setting("library_folder", str(lib))
+    db.update_setting("library_folder_pattern", "{title}/{version}")
+    db.update_setting("previous_versions_keep", "1")
+
+    # Existing kept v0.7 and current v0.8 with an enabled mod.
+    v07_root = lib / "TryGame" / "0.7"
+    v07_root.mkdir(parents=True)
+    (v07_root / "Game.exe").write_bytes(b"0.7")
+    v08_root = lib / "TryGame" / "0.8"
+    v08_root.mkdir(parents=True)
+    (v08_root / "Game.exe").write_bytes(b"0.8")
+    (v08_root / "data.txt").write_text("orig", encoding="utf-8")
+
+    gid = db.add_game("TryGame", str(v08_root / "Game.exe"), version="0.8")
+    assert gid is not None
+
+    mod_src = tmp_path / "mod_src"
+    mod_src.mkdir()
+    (mod_src / "data.txt").write_text("modded", encoding="utf-8")
+    staged = game_mods_staging.stage_folder(str(v08_root), str(mod_src))
+    _ = game_mods.add_staged_mod(
+        str(v08_root),
+        gid,
+        staged,
+        mod_root="",
+        target="",
+        name="PatchMod",
+        made_for="0.8",
+        source="PatchMod",
+        added_at="2026-12-01T10:00:00",
+        enable=True,
+    )
+    assert (v08_root / "data.txt").read_text(encoding="utf-8") == "modded"
+    v07_target = db.add_game_launch_target(
+        gid,
+        "v0.7",
+        str(v07_root / "Game.exe"),
+        version="0.7",
+        install_root=str(v07_root),
+        version_kind="kept",
+    )
+
+    v09_zip = tmp_path / "TryGame-0.9.zip"
+    _make_zip(v09_zip, {"Game.exe": b"0.9", "data.txt": b"new-orig"})
+
+    api = Api()
+    res = api.install_archive(
+        {
+            "archive_path": str(v09_zip),
+            "game_id": gid,
+            "title": "TryGame",
+            "version": "0.9",
+            "library_folder": str(lib),
+            "old_version": "try",
+        }
+    )
+    assert res["success"] is True, res
+    kept = res["kept_version_target"]
+    assert kept is not None
+    assert kept["version"] == "0.8"
+    assert kept["version_kind"] == "kept"
+    assert kept["trial_root"] == str(lib / "TryGame" / "0.9")
+    assert kept["trial_seconds"] == 0
+
+    # Limit 1 pruned v0.7 just like keep does.
+    pruned = cast(list[dict[str, object]], res["pruned_versions"])
+    assert [p["id"] for p in pruned] == [v07_target["id"]]
+    assert not v07_root.exists()
+
+    # Mods copied to 0.9 (disabled) and restored in kept 0.8.
+    assert (v08_root / "data.txt").read_text(encoding="utf-8") == "modded"
+    assert game_mods.has_mod_state(str(lib / "TryGame" / "0.9"))
+    assert (lib / "TryGame" / "0.9" / "data.txt").read_text(
+        encoding="utf-8"
+    ) == "new-orig"
+
+    # History events recorded kept + installed.
+    events = [(e["kind"], e["version"]) for e in db.get_version_events(gid)]
+    assert ("kept", "0.8") in events
+    assert ("installed", "0.9") in events
+
+    # Game record exposes open update_trial.
+    game_rec = db.get_games_by_ids([gid])[0]
+    assert game_rec["update_trial"] == {
+        "target_id": kept["id"],
+        "version": "0.9",
+        "old_version": "0.8",
+        "old_label": "v0.8",
+    }
+
+
+@pytest.mark.parametrize("choice", ["try", "keep", "remove", "leave", "same_folder"])
+@pytest.mark.parametrize("prior", ["none", "open", "paused"])
+def test_update_trial_transition_matrix(tmp_path, monkeypatch, choice, prior):
+    from core.archive_install import install_archive
+
+    db = _isolated_db(tmp_path, monkeypatch)
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    db.update_setting("library_folders", json.dumps([str(lib)]))
+    db.update_setting("library_folder", str(lib))
+    db.update_setting("previous_versions_keep", "all")
+
+    v08_root = lib / "Matrix" / "0.8"
+    v09_root = lib / "Matrix" / "0.9"
+    other_root = lib / "Matrix" / "other"
+    for root, label in ((v08_root, b"0.8"), (v09_root, b"0.9"), (other_root, b"o")):
+        root.mkdir(parents=True)
+        (root / "Game.exe").write_bytes(label)
+
+    gid = db.add_game("Matrix", str(v09_root / "Game.exe"), version="0.9")
+    assert gid is not None
+
+    prior_target = None
+    if prior != "none":
+        prior_target = db.add_game_launch_target(
+            gid,
+            "v0.8",
+            str(v08_root / "Game.exe"),
+            version="0.8",
+            install_root=str(v08_root),
+            version_kind="kept",
+            trial_root=str(v09_root if prior == "open" else other_root),
+            trial_seconds=250,
+        )
+
+    v10_zip = tmp_path / "Matrix-1.0.zip"
+    _make_zip(v10_zip, {"Game.exe": b"1.0"})
+
+    if choice == "same_folder":
+        pattern = "{title}/0.9"
+        old_version_arg = "remove"
+        expected_dest = str(v09_root)
+    else:
+        pattern = "{title}/{version}"
+        old_version_arg = choice
+        expected_dest = str(lib / "Matrix" / "1.0")
+
+    res = install_archive(
+        str(v10_zip),
+        library_folder=str(lib),
+        pattern=pattern,
+        title="Matrix",
+        version="1.0",
+        game_id=gid,
+        old_version=old_version_arg,
+    )
+    assert res["success"] is True, res
+    targets = db.list_game_launch_targets(gid)
+    game_rec = db.get_games_by_ids([gid])[0]
+
+    if choice == "try":
+        # Older open/paused cleared; new kept row has trial_root = dest, trial_seconds = 0.
+        if prior_target is not None:
+            old_row = db.get_game_launch_target(prior_target["id"])
+            assert old_row is not None
+            assert old_row["trial_root"] == ""
+            assert old_row["trial_seconds"] == 0
+        kept = res["kept_version_target"]
+        assert kept is not None
+        assert kept["trial_root"] == expected_dest
+        assert kept["trial_seconds"] == 0
+        assert game_rec["update_trial"] == {
+            "target_id": kept["id"],
+            "version": "1.0",
+            "old_version": "0.9",
+            "old_label": "v0.9",
+        }
+    elif choice == "keep":
+        # Older open/paused cleared; new kept row has no question.
+        assert all(t["trial_root"] == "" and t["trial_seconds"] == 0 for t in targets)
+        assert game_rec["update_trial"] is None
+    else:
+        # remove, leave, same_folder: open follows to new destination with trial_seconds = 0; paused cleared.
+        if prior == "open":
+            assert prior_target is not None
+            refreshed = db.get_game_launch_target(prior_target["id"])
+            assert refreshed is not None
+            assert refreshed["trial_root"] == expected_dest
+            assert refreshed["trial_seconds"] == 0
+            assert game_rec["update_trial"] == {
+                "target_id": prior_target["id"],
+                "version": "1.0",
+                "old_version": "0.8",
+                "old_label": "v0.8",
+            }
+        else:
+            assert all(
+                t["trial_root"] == "" and t["trial_seconds"] == 0 for t in targets
+            )
+            assert game_rec["update_trial"] is None
+
+
+def test_failed_library_write_leaves_update_trial_unchanged(tmp_path, monkeypatch):
+    import sqlite3
+    from core.archive_install import install_archive
+
+    db = _isolated_db(tmp_path, monkeypatch)
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    db.update_setting("library_folders", json.dumps([str(lib)]))
+    db.update_setting("library_folder", str(lib))
+
+    v08_root = lib / "FailTrial" / "0.8"
+    v09_root = lib / "FailTrial" / "0.9"
+    for root, b in ((v08_root, b"0.8"), (v09_root, b"0.9")):
+        root.mkdir(parents=True)
+        (root / "Game.exe").write_bytes(b)
+
+    gid = db.add_game("FailTrial", str(v09_root / "Game.exe"), version="0.9")
+    assert gid is not None
+    kept = db.add_game_launch_target(
+        gid,
+        "v0.8",
+        str(v08_root / "Game.exe"),
+        version="0.8",
+        install_root=str(v08_root),
+        version_kind="kept",
+        trial_root=str(v09_root),
+        trial_seconds=180,
+    )
+
+    # Make the insert inside update_game fail so the transaction rolls back.
+    def boom(*_args, **_kwargs):
+        raise sqlite3.OperationalError("simulated failure")
+
+    monkeypatch.setattr(db, "_insert_game_launch_target", boom)
+    v10_zip = tmp_path / "FailTrial-1.0.zip"
+    _make_zip(v10_zip, {"Game.exe": b"1.0"})
+
+    with pytest.raises(sqlite3.OperationalError):
+        install_archive(
+            str(v10_zip),
+            library_folder=str(lib),
+            pattern="{title}/{version}",
+            title="FailTrial",
+            version="1.0",
+            game_id=gid,
+            old_version="try",
+        )
+
+    after = db.get_game_launch_target(kept["id"])
+    assert after is not None
+    assert after["trial_root"] == str(v09_root)
+    assert after["trial_seconds"] == 180
+    assert db.get_games_by_ids([gid])[0]["update_trial"] is not None
+
+
+def test_inspect_archive_returns_old_version_default_and_marks_open_trial_in_prune(
+    tmp_path, monkeypatch
+):
+    from core.api import Api
+    from core.api_mixins.base import (
+        SOURCE_TAGS_MERGED_ONCE_SETTING,
+        SOURCES_RESOLVED_ONCE_SETTING,
+    )
+
+    db = _isolated_db(tmp_path, monkeypatch)
+    db.update_setting(SOURCES_RESOLVED_ONCE_SETTING, "1")
+    db.update_setting(SOURCE_TAGS_MERGED_ONCE_SETTING, "1")
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    db.update_setting("library_folders", json.dumps([str(lib)]))
+    db.update_setting("library_folder", str(lib))
+    db.update_setting("library_folder_pattern", "{title}/{version}")
+
+    v08_root = lib / "TrialInspect" / "0.8"
+    v09_root = lib / "TrialInspect" / "0.9"
+    for root, b in ((v08_root, b"0.8"), (v09_root, b"0.9")):
+        root.mkdir(parents=True)
+        (root / "Game.exe").write_bytes(b)
+
+    gid = db.add_game("TrialInspect", str(v09_root / "Game.exe"), version="0.9")
+    assert gid is not None
+    v08 = db.add_game_launch_target(
+        gid,
+        "v0.8",
+        str(v08_root / "Game.exe"),
+        version="0.8",
+        install_root=str(v08_root),
+        version_kind="kept",
+        trial_root=str(v09_root),
+        trial_seconds=60,
+    )
+
+    v091_zip = tmp_path / "TrialInspect-0.9.1.zip"
+    _make_zip(v091_zip, {"Game.exe": b"0.9.1"})
+    api = Api()
+
+    # Default setting is remove; changing setting updates old_version_default.
+    db.update_setting("previous_versions_keep", "1")
+    info_1 = api.inspect_archive(str(v091_zip), gid)
+    assert info_1["success"] is True
+    assert info_1["old_version_default"] == "remove"
+    pruned_1 = cast(list[dict[str, object]], info_1["prune_versions"])
+    assert len(pruned_1) == 1
+    assert pruned_1[0]["id"] == v08["id"]
+    assert pruned_1[0]["is_update_trial"] is True
+
+    # Limit 3 -> nothing pruned, and old_version_default reflects updated setting.
+    db.update_setting("previous_versions_keep", "3")
+    db.update_setting("update_old_version", "try")
+    info_3 = api.inspect_archive(str(v091_zip), gid)
+    assert info_3["old_version_default"] == "try"
+    assert info_3["prune_versions"] == []
+
+
+def _make_rpgm_folder(folder: Path, plugins_entries: list[dict[str, object]]) -> None:
+    (folder / "data").mkdir(parents=True, exist_ok=True)
+    (folder / "data" / "System.json").write_text("{}", encoding="utf-8")
+    (folder / "js" / "plugins").mkdir(parents=True, exist_ok=True)
+    (folder / "js" / "rmmz_managers.js").write_text(
+        "Utils.extractFileName(plugin.name);\n", encoding="utf-8"
+    )
+    rows = [
+        json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+        for item in plugins_entries
+    ]
+    (folder / "js" / "plugins.js").write_text(
+        "var $plugins =\n[\n" + ",\n".join(rows) + "\n];\n", encoding="utf-8"
+    )
+    (folder / "Game.exe").write_bytes(b"mz")
+
+
+def test_update_saves_added_rpgm_plugin_entries_and_never_fails(
+    tmp_path, monkeypatch, caplog
+):
+    from core import host_platform, rpgm_plugin_shelf, rpgm_plugins
+    from core.archive_install import install_archive
+
+    db = _isolated_db(tmp_path, monkeypatch)
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    db.update_setting("library_folders", json.dumps([str(lib)]))
+    db.update_setting("library_folder", str(lib))
+    db.update_setting("library_folder_pattern", "{title}/{version}")
+
+    # 1. Hand-changed setting + off state saved on update
+    v1 = lib / "RpgmGame" / "1.0"
+    _make_rpgm_folder(
+        v1, [{"name": "Base", "status": True, "description": "", "parameters": {}}]
+    )
+    (v1 / "js" / "plugins" / "Base.js").write_text("// base\n", encoding="utf-8")
+    gid = db.add_game("RpgmGame", str(v1 / "Game.exe"), version="1.0")
+    assert gid is not None
+    game = db.get_game(gid)
+    assert game is not None
+    uid = str(game["sync_uid"])
+
+    src = tmp_path / "FpsLimit.js"
+    src.write_text(
+        "/*:\n * @target MZ\n * @plugindesc FPS\n * @param Limit\n * @default 60\n */\n",
+        encoding="utf-8",
+    )
+    prev = rpgm_plugins.inspect_plugin(str(v1), {"path": str(src)})
+    _ = rpgm_plugins.add_plugin(
+        str(v1),
+        {"path": str(src)},
+        name="FpsLimit",
+        sha256=str(prev["sha256"]),
+        revision=str(prev["revision"]),
+        sync_uid=uid,
+    )
+    # User edits Limit to 30 and sets status false by hand in js/plugins.js
+    list_path = v1 / "js" / "plugins.js"
+    list_path.write_text(
+        list_path.read_text(encoding="utf-8")
+        .replace('"Limit":"60"', '"Limit":"30"')
+        .replace('"name":"FpsLimit","status":true', '"name":"FpsLimit","status":false'),
+        encoding="utf-8",
+    )
+
+    upd_zip = tmp_path / "RpgmGame-2.0.zip"
+    _make_zip(
+        upd_zip,
+        {
+            "Game.exe": b"mz2",
+            "data/System.json": b"{}",
+            "js/rmmz_managers.js": b"Utils.extractFileName(plugin.name);\n",
+            "js/plugins.js": b'var $plugins = [\n{"name":"Base","status":true,"description":"","parameters":{}}\n];\n',
+            "js/plugins/Base.js": b"// base v2\n",
+        },
+    )
+    res = install_archive(
+        str(upd_zip),
+        library_folder=str(lib),
+        pattern="{title}/{version}",
+        title="RpgmGame",
+        version="2.0",
+        game_id=gid,
+    )
+    assert res["game_id"] == gid
+    recs = rpgm_plugin_shelf.get_game_records(uid)
+    assert len(recs) == 1
+    assert recs[0].entry["status"] is False
+    assert recs[0].entry["parameters"] == {"Limit": "30"}
+
+    # 2. Unreadable list on next update: update still succeeds and keeps saved entry
+    v2 = lib / "RpgmGame" / "2.0"
+    (v2 / "js" / "plugins.js").write_text("var $plugins = [broken", encoding="utf-8")
+    upd3_zip = tmp_path / "RpgmGame-3.0.zip"
+    _make_zip(
+        upd3_zip,
+        {
+            "Game.exe": b"mz3",
+            "data/System.json": b"{}",
+            "js/rmmz_managers.js": b"Utils.extractFileName(plugin.name);\n",
+            "js/plugins.js": b'var $plugins = [\n{"name":"Base","status":true,"description":"","parameters":{}}\n];\n',
+        },
+    )
+    res3 = install_archive(
+        str(upd3_zip),
+        library_folder=str(lib),
+        pattern="{title}/{version}",
+        title="RpgmGame",
+        version="3.0",
+        game_id=gid,
+    )
+    assert res3["game_id"] == gid
+    recs_after = rpgm_plugin_shelf.get_game_records(uid)
+    assert recs_after[0].entry["parameters"] == {"Limit": "30"}
+
+    # 3. Failing shelf write logs warning and never stops update
+    v3 = lib / "RpgmGame" / "3.0"
+    state3 = rpgm_plugins.load_plugins(str(v3), sync_uid=uid)
+    _ = rpgm_plugins.add_plugins_again(str(v3), str(state3["revision"]), sync_uid=uid)
+    with monkeypatch.context() as mp:
+
+        def boom(*_a: object, **_k: object) -> int:
+            raise OSError(28, "No space left")
+
+        mp.setattr(rpgm_plugin_shelf, "update_game_entries", boom)
+        upd4_zip = tmp_path / "RpgmGame-4.0.zip"
+        _make_zip(
+            upd4_zip,
+            {
+                "Game.exe": b"mz4",
+                "data/System.json": b"{}",
+                "js/rmmz_managers.js": b"Utils.extractFileName(plugin.name);\n",
+                "js/plugins.js": b'var $plugins = [\n{"name":"Base","status":true,"description":"","parameters":{}}\n];\n',
+            },
+        )
+        with caplog.at_level("WARNING", logger="wlib.rpgm_plugins"):
+            res4 = install_archive(
+                str(upd4_zip),
+                library_folder=str(lib),
+                pattern="{title}/{version}",
+                title="RpgmGame",
+                version="4.0",
+                game_id=gid,
+            )
+        assert res4["game_id"] == gid
+        assert any(
+            "Could not save RPG Maker plugin entries" in r.message
+            for r in caplog.records
+        )
+
+    # 4. Adding another version (mode="version") reads from default version's folder
+    v4 = lib / "RpgmGame" / "4.0"
+    state4 = rpgm_plugins.load_plugins(str(v4), sync_uid=uid)
+    _ = rpgm_plugins.add_plugins_again(str(v4), str(state4["revision"]), sync_uid=uid)
+    v4_list = v4 / "js" / "plugins.js"
+    v4_list.write_text(
+        v4_list.read_text(encoding="utf-8").replace('"Limit":"30"', '"Limit":"45"'),
+        encoding="utf-8",
+    )
+    alt_zip = tmp_path / "RpgmGame-alt.zip"
+    _make_zip(
+        alt_zip,
+        {
+            "Game.exe": b"mz-alt",
+            "data/System.json": b"{}",
+            "js/rmmz_managers.js": b"Utils.extractFileName(plugin.name);\n",
+            "js/plugins.js": b"var $plugins = [];\n",
+        },
+    )
+    res_ver = install_archive(
+        str(alt_zip),
+        library_folder=str(lib),
+        pattern="{title}/{version}",
+        title="RpgmGame",
+        version="4.1",
+        game_id=gid,
+        mode="version",
+        version_name="Alt",
+    )
+    assert res_ver["installed_target"] is not None
+    assert rpgm_plugin_shelf.get_game_records(uid)[0].entry["parameters"] == {
+        "Limit": "45"
+    }
+
+    # 5. Game without records saves no plugin entry (and does not touch shelf.json)
+    shelf_path = Path(host_platform.get_rpgm_plugins_dir()) / "shelf.json"
+    shelf_before = shelf_path.read_bytes()
+    plain_v1 = lib / "PlainRpgm" / "1.0"
+    _make_rpgm_folder(
+        plain_v1,
+        [{"name": "Base", "status": True, "description": "", "parameters": {}}],
+    )
+    plain_gid = db.add_game("PlainRpgm", str(plain_v1 / "Game.exe"), version="1.0")
+    assert plain_gid is not None
+    plain_zip = tmp_path / "PlainRpgm-2.0.zip"
+    _make_zip(
+        plain_zip,
+        {
+            "Game.exe": b"mz2",
+            "data/System.json": b"{}",
+            "js/plugins.js": b"var $plugins = [];\n",
+        },
+    )
+    _ = install_archive(
+        str(plain_zip),
+        library_folder=str(lib),
+        pattern="{title}/{version}",
+        title="PlainRpgm",
+        version="2.0",
+        game_id=plain_gid,
+    )
+    assert shelf_path.read_bytes() == shelf_before
+
+
+# --- The list of installed files (core/added_files.py) ---
+
+
+_LISTED = {"Game.exe": b"exe", "game/script.rpy": b"s"}
+
+
+@pytest.fixture
+def listed_library(tmp_path):
+    import core.database as db
+
+    db.init_db()
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    db.update_setting("library_folder", str(lib))
+    return lib
+
+
+def _listed_archive(tmp_path, kind, monkeypatch):
+    import tarfile
+
+    import core.archive_install as ai
+
+    if kind == "tar":
+        path = tmp_path / "Game.tar"
+        with tarfile.open(path, "w") as archive:
+            for rel, data in _LISTED.items():
+                source = tmp_path / "source" / rel
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(data)
+                archive.add(source, f"Wrapper/{rel}")
+        return path
+    if kind == "zip":
+        path = tmp_path / "Game.zip"
+        _make_zip(path, {f"Wrapper/{rel}": data for rel, data in _LISTED.items()})
+        return path
+    path = tmp_path / "Game.7z"
+    path.write_bytes(b"7z\xbc\xaf\x27\x1c")
+
+    def extract(_tool, _archive, staging, *_args, **_kwargs):
+        for rel, data in _LISTED.items():
+            target = Path(staging, "Wrapper", rel)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        return []
+
+    monkeypatch.setattr(ai, "detect_archive_tool", lambda *_a, **_k: ("7z", None))
+    monkeypatch.setattr(ai, "uncompressed_size", lambda *_a, **_k: None)
+    monkeypatch.setattr(ai, "extract_with_tool", extract)
+    return path
+
+
+def _list_matches(folder, names):
+    from core import added_files
+
+    listed = added_files.read_list(str(folder))
+    on_disk = added_files.scan_files(str(folder)).files
+    assert listed is not None and sorted(listed) == sorted(names)
+    assert {name: on_disk[name] for name in listed} == listed
+
+
+@pytest.mark.parametrize("kind", ["zip", "tar", "7z"])
+def test_install_saves_a_list_of_the_files(tmp_path, listed_library, monkeypatch, kind):
+    from core.archive_install import install_archive
+
+    result = install_archive(
+        str(_listed_archive(tmp_path, kind, monkeypatch)),
+        library_folder=str(listed_library),
+        pattern="{title}/{version}",
+        title="Game",
+        version="1.0",
+    )
+    _list_matches(result["destination"], _LISTED)
+
+
+@pytest.mark.parametrize("pattern", ["{title}/{version}", "{title}"])
+def test_update_list_has_no_carried_saves(tmp_path, listed_library, pattern):
+    from core.archive_install import install_archive
+
+    archive = tmp_path / "Game.zip"
+    _make_zip(archive, _LISTED)
+    options = {
+        "library_folder": str(listed_library),
+        "pattern": pattern,
+        "title": "Game",
+    }
+    first = install_archive(str(archive), version="1.0", **options)
+    save = Path(str(first["destination"]), "game", "saves", "1-1-LT1.save")
+    save.parent.mkdir()
+    save.write_bytes(b"save")
+    second = install_archive(
+        str(archive), version="2.0", game_id=int(str(first["game_id"])), **options
+    )
+    folder = Path(str(second["destination"]))
+    assert (folder / "game" / "saves" / "1-1-LT1.save").is_file()
+    _list_matches(folder, _LISTED)
+    assert second["added_files_kept"] == 0 and second["added_files_error"] == ""
+
+
+@pytest.mark.parametrize("mode", ["version", "part"])
+def test_another_version_and_a_part_get_their_own_list(tmp_path, listed_library, mode):
+    from core.archive_install import install_archive
+
+    archive = tmp_path / "Game.zip"
+    _make_zip(archive, _LISTED)
+    options = {
+        "library_folder": str(listed_library),
+        "pattern": "{title}/{version}",
+        "title": "Game",
+    }
+    first = install_archive(str(archive), version="1.0", **options)
+    second = install_archive(
+        str(archive),
+        version="2.0",
+        game_id=int(str(first["game_id"])),
+        mode=mode,
+        version_name="Alt",
+        part="Season 2" if mode == "part" else "",
+        installed_part="Season 1" if mode == "part" else "",
+        **options,
+    )
+    assert first["destination"] != second["destination"]
+    _list_matches(first["destination"], _LISTED)
+    _list_matches(second["destination"], _LISTED)
+
+
+def test_install_succeeds_when_the_list_cannot_be_written(
+    tmp_path, listed_library, monkeypatch
+):
+    from core import added_files
+    from core.archive_install import install_archive
+
+    def refuse(*_args):
+        raise OSError(30, "Read-only file system")
+
+    monkeypatch.setattr(added_files, "write_list", refuse)
+    archive = tmp_path / "Game.zip"
+    _make_zip(archive, _LISTED)
+    result = install_archive(
+        str(archive),
+        library_folder=str(listed_library),
+        pattern="{title}",
+        title="Game",
+        version="1.0",
+    )
+    assert result["success"] is True
+    assert not os.path.exists(os.path.join(result["destination"], ".wlib-files.json"))

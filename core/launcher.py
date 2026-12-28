@@ -3,6 +3,7 @@ import ntpath
 import os
 import posixpath
 import re
+import select
 import shlex
 import subprocess
 import sys
@@ -14,8 +15,8 @@ import shutil
 import threading
 import time
 from urllib.parse import quote
-from contextlib import nullcontext
-from collections.abc import Callable, Sequence
+from contextlib import nullcontext, suppress
+from collections.abc import Callable, Collection, Sequence
 from _thread import LockType, start_new_thread
 from dataclasses import dataclass
 from typing import IO, Protocol, TypedDict, cast, final
@@ -28,8 +29,15 @@ from .database import (
     split_companion_arguments,
     web_player_devtools_enabled,
 )
-from . import display_info, game_sandbox, locale_emulator, rpgmaker_runner
+from . import (
+    display_info,
+    game_sandbox,
+    locale_emulator,
+    nwjs_versions,
+    rpgmaker_runner,
+)
 from . import gamescope as gamescope_mod
+from . import runner_scripts as runner_scripts_mod
 from .gamescope import GamescopeOptions
 from .display_server import (
     DisplayMode,
@@ -58,6 +66,36 @@ from .wine_process_names import WINE_BACKGROUND_NAMES
 # Consecutive failed sandbox process-list reads (one per second) before the
 # playtime tracker treats the game as ended.
 SANDBOX_LIST_FAILURE_LIMIT = 60
+
+# The real class, also while a test replaces subprocess.Popen: only a child
+# process of wLib has a pid that wait_for_exit() may open.
+_POPEN = subprocess.Popen
+
+
+def wait_for_exit(
+    process: "subprocess.Popen[bytes] | _ElevatedProcess", timeout: float
+) -> int:
+    """`process.wait(timeout)` that sleeps until the process ends.
+
+    With a timeout, `Popen.wait()` on Linux looks 20 times a second. That woke
+    wLib during the whole time of a game.
+    """
+    pidfd_open = cast(Callable[[int], int] | None, getattr(os, "pidfd_open", None))
+    if pidfd_open is not None and isinstance(process, _POPEN):
+        try:
+            descriptor = pidfd_open(process.pid)
+        except OSError:
+            pass  # An old kernel, a sandbox that forbids it, or it has ended.
+        else:
+            try:
+                # Readable once the process ends.
+                ended = select.poll()
+                ended.register(descriptor, select.POLLIN)
+                if not ended.poll(timeout * 1000):
+                    raise subprocess.TimeoutExpired(process.args, timeout)
+            finally:
+                os.close(descriptor)
+    return process.wait(timeout=timeout)
 
 
 def wrap_performance_tools(
@@ -403,6 +441,9 @@ class _ElevatedProcess:
         except subprocess.TimeoutExpired:
             return None
 
+
+# How long Stop waits for a game to end before it kills it.
+STOP_GRACE_SECONDS = 5.0
 
 _CREATE_SUSPENDED = 0x00000004
 # The real host, unlike is_windows(), which tests replace.
@@ -755,6 +796,88 @@ def web_player_command() -> list[str]:
     return self_command("--play-web")
 
 
+def _web_player_pids(pgid: int, profile: str = "") -> list[int]:
+    """The built-in player's own process in a process group, from /proc.
+
+    Not gamescope or bubblewrap around it, and not Chromium's helpers. A player
+    in a Flatpak instance of its own is in no group of this one, so it is found
+    by its storage folder (`profile`). Empty when it cannot be seen here (no
+    /proc, another PID namespace).
+    """
+    command = [os.fsencode(part) for part in web_player_command()]
+    storage = [b"--profile", os.fsencode(profile)]
+    getpgid = cast(Callable[[int], int], getattr(os, "getpgid"))
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    found: list[int] = []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            in_group = getpgid(int(name)) == pgid
+            if not in_group and not profile:
+                continue
+            with open(f"/proc/{name}/cmdline", "rb") as cmdline:
+                argv = cmdline.read().split(b"\0")
+        except OSError:
+            continue
+        if argv[: len(command)] == command and (
+            in_group or storage in (argv[i : i + 2] for i in range(len(argv)))
+        ):
+            found.append(int(name))
+    return found
+
+
+def _close_windows(pids: Collection[int]) -> bool:
+    """Ask the visible windows of these processes to close, as their X does.
+
+    Windows only. True when at least one window got the request.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    load_dll = cast(type[ctypes.CDLL], getattr(ctypes, "WinDLL"))
+    user32 = load_dll("user32", use_last_error=True)
+    make_callback = cast(
+        Callable[..., Callable[[Callable[[int, int], bool]], object]],
+        getattr(ctypes, "WINFUNCTYPE"),
+    )
+    enum_callback = make_callback(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    enum_windows = user32.EnumWindows
+    # A callback type, which the Linux type stubs do not know.
+    enum_windows.argtypes = [enum_callback, wintypes.LPARAM]  # pyright: ignore[reportAttributeAccessIssue]
+    enum_windows.restype = wintypes.BOOL
+    window_process = user32.GetWindowThreadProcessId
+    window_process.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    window_process.restype = wintypes.DWORD
+    is_visible = user32.IsWindowVisible
+    is_visible.argtypes = [wintypes.HWND]
+    is_visible.restype = wintypes.BOOL
+    post_message = user32.PostMessageW
+    post_message.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    post_message.restype = wintypes.BOOL
+    asked = False
+
+    def visit(window: int, _data: int) -> bool:
+        nonlocal asked
+        owner = wintypes.DWORD()
+        _ = cast(int, window_process(window, ctypes.byref(owner)))
+        if owner.value in pids and is_visible(window):
+            # 0x0010 = WM_CLOSE
+            asked = bool(cast(int, post_message(window, 0x0010, 0, 0))) or asked
+        return True
+
+    _ = cast(int, enum_windows(enum_callback(visit), 0))
+    return asked
+
+
 def web_player_runtime_paths() -> tuple[str, ...]:
     """Read-only folders the player needs inside a sandbox: wLib's own files and Python."""
     if getattr(sys, "frozen", False):
@@ -950,6 +1073,10 @@ class RunningGame:
     network_bwrap: str = ""
     # Windows: the job that holds the game and the processes it starts.
     job: _WindowsJob | None = None
+    # The built-in player: Stop closes its window first, so it writes its saves.
+    web_player: bool = False
+    # Its storage folder, when it runs in a Flatpak instance of its own.
+    player_profile: str = ""
     # Steam runner reservations: which runner invocation made it (see release_external).
     launch_token: str = ""
 
@@ -1424,28 +1551,10 @@ class Launcher:
             self._close_tool_processes(tools)
             pid = proc.pid
             try:
-                if running.sandbox_box:
-                    game_sandbox.terminate_box(
-                        running.sandbox_tool, running.sandbox_box
-                    )
-                elif (
-                    is_windows() and running.job is not None and running.job.stop_game()
-                ):
-                    # Also ends what a launcher that already exited started.
-                    pass
-                elif is_windows():
-                    result = subprocess.run(
-                        ["taskkill", "/T", "/F", "/PID", str(pid)],
-                        capture_output=True,
-                        timeout=5,
-                        check=False,
-                        creationflags=no_console_window(),
-                    )
-                    if result.returncode:
-                        return {
-                            "success": False,
-                            "error": "Could not stop the game. It may require administrator rights; close the game itself.",
-                        }
+                if is_windows() or running.sandbox_box:
+                    if running.web_player and self._close_player(game_id, running):
+                        return {"success": True}
+                    return self._end_windows_game(running, pid)
                 else:
                     if running.kill_info and not prefix_shared:
                         wineserver, env = running.kill_info
@@ -1481,14 +1590,43 @@ class Launcher:
                             except ProcessLookupError:
                                 pass
 
+                    # The player writes its storage when it closes. Only it gets
+                    # the first signal: gamescope would take the display away.
+                    def find_players() -> list[int]:
+                        return _web_player_pids(pid, running.player_profile)
+
+                    players = set(find_players() if running.web_player else [])
                     try:
-                        signal_game(signal.SIGTERM)
+                        if players:
+                            for player in players:
+                                with suppress(ProcessLookupError):
+                                    os.kill(player, signal.SIGTERM)
+                        else:
+                            signal_game(signal.SIGTERM)
                     except ProcessLookupError:
                         # The tracking thread removes the entry and flushes final playtime.
                         return {"success": True}
 
                     def force_stop() -> None:
-                        time.sleep(5)
+                        deadline = time.monotonic() + STOP_GRACE_SECONDS
+                        try:
+                            while players and time.monotonic() < deadline:
+                                if players.isdisjoint(find_players()):
+                                    # End what the player left in its group.
+                                    signal_game(signal.SIGTERM)
+                                    break
+                                time.sleep(0.1)
+                        except ProcessLookupError:
+                            return
+                        except OSError as exc:
+                            print(f"Could not stop game {game_id}: {exc}")
+                        time.sleep(max(0.0, deadline - time.monotonic()))
+                        if running.player_profile:
+                            # No signal to flatpak-spawn reaches the player. Only
+                            # the ones from above: the game can run again by now.
+                            for player in players.intersection(find_players()):
+                                with suppress(OSError):
+                                    os.kill(player, signal.SIGKILL)
                         try:
                             # Check the group even if its original parent already exited.
                             killpg(pid, 0)
@@ -1506,6 +1644,82 @@ class Launcher:
             if kill_prefix:
                 with self._running_lock:
                     self._killing_prefixes.discard(kill_prefix)
+
+    def _end_windows_game(self, running: RunningGame, pid: int) -> dict[str, object]:
+        """End a game's processes on Windows. They get no chance to react."""
+        if running.sandbox_box:
+            game_sandbox.terminate_box(running.sandbox_tool, running.sandbox_box)
+        elif running.job is not None and running.job.stop_game():
+            # Also ends what a launcher that already exited started.
+            pass
+        else:
+            result = subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                capture_output=True,
+                timeout=5,
+                check=False,
+                creationflags=no_console_window(),
+            )
+            if result.returncode:
+                return {
+                    "success": False,
+                    "error": "Could not stop the game. It may require administrator rights; close the game itself.",
+                }
+        return {"success": True}
+
+    def _close_player(self, game_id: int, running: RunningGame) -> bool:
+        """Close the built-in player's window on Windows, so it writes its saves.
+
+        False when it shows no window. A player that does not end in time is
+        ended by force.
+        """
+
+        def ask() -> bool:
+            try:
+                if running.sandbox_box:
+                    pids = game_sandbox.list_box_pids(
+                        running.sandbox_tool, running.sandbox_box
+                    )
+                elif running.job is not None:
+                    pids = running.job.process_ids() or []
+                else:
+                    pids = [running.proc.pid] if running.proc is not None else []
+                return bool(pids) and _close_windows(pids)
+            except (
+                AttributeError,
+                OSError,
+                RuntimeError,
+                subprocess.TimeoutExpired,
+            ) as exc:
+                print(f"Could not close the web player's window: {exc}")
+                return False
+
+        def is_running() -> bool:
+            with self._running_lock:
+                return self._running.get(game_id) is running
+
+        if not ask():
+            return False
+
+        def force_stop() -> None:
+            deadline = time.monotonic() + STOP_GRACE_SECONDS
+            while time.monotonic() < deadline:
+                time.sleep(0.5)
+                if not is_running():
+                    return
+                # Again, because an open file dialog blocks the window behind it.
+                _ = ask()
+            if not is_running() or running.proc is None:
+                return
+            try:
+                result = self._end_windows_game(running, running.proc.pid)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                result = {"error": str(exc)}
+            if result.get("error"):
+                print(f"Could not force-stop game {game_id}: {result['error']}")
+
+        threading.Thread(target=force_stop, daemon=True).start()
+        return True
 
     def _resolve_runner_candidate_path(self, raw_path: str) -> str:
         path_module = _host_path_module()
@@ -1673,6 +1887,8 @@ class Launcher:
         display_mode: DisplayMode = "auto",
         display_mode_skip: str = "",
         easyrpg_mode: str = "",
+        runner_scripts: str = "",
+        nwjs_version: str = "",
     ) -> dict[str, object]:
         """
         Launches the given executable natively if it's a Linux binary, .sh, or .jar.
@@ -1957,6 +2173,7 @@ class Launcher:
             umu_run: bool = False,
             writable_paths: tuple[str, ...] = (),
             early_exit_seconds: float = 0.0,
+            player_profile: str = "",
         ) -> dict[str, object]:
             cmd = wrap_performance_tools(cmd, performance_tools, args)
 
@@ -2028,6 +2245,8 @@ class Launcher:
                 network_bwrap=network_status["path"]
                 if network_status is not None and not sandboxed
                 else "",
+                web_player=web_kind == "builtin",
+                player_profile=player_profile,
             )
             # Serialize the prefix-tool check and running-game reservation.
             # Prefix tools take these locks in the same order.
@@ -2420,7 +2639,7 @@ class Launcher:
                                 time.sleep(1)
                             elif game_proc.poll() is None:
                                 try:
-                                    _ = game_proc.wait(timeout=60)
+                                    _ = wait_for_exit(game_proc, 60)
                                 except subprocess.TimeoutExpired:
                                     pass
                                 else:
@@ -2597,6 +2816,44 @@ class Launcher:
                 # does not exist there. Run the target instead.
                 runner_path = os.path.realpath(runner_path)
             base_cmd = [runner_path, "--gamepath", runner_game_dir]
+            runner_env = build_host_tool_env("runner")
+            loader_paths: tuple[str, ...] = ()
+            engine = rpgmaker_runner.runner_engine(runner_game_dir)
+            # mkxp-z runs XP, VX and VX Ace games without NW.js.
+            if engine != "mkxpz":
+                files_dir = rpgmaker_runner.runner_files_dir()
+                # The game window shows both choices only for MV and MZ games.
+                has_options = engine in runner_scripts_mod.SCRIPT_ENGINES
+                try:
+                    version_args, version_env = nwjs_versions.launch_options(
+                        files_dir,
+                        nwjs_version if has_options else "",
+                        args,
+                        runner_env,
+                    )
+                except nwjs_versions.MissingVersionError as exc:
+                    return {
+                        "success": False,
+                        "code": nwjs_versions.MISSING_CODE,
+                        "error": str(exc),
+                    }
+                script_args, script_env, note = runner_scripts_mod.launch_options(
+                    files_dir,
+                    runner_scripts_mod.scripts_for(
+                        runner_scripts,
+                        get_setting(runner_scripts_mod.SETTING),
+                        engine,
+                    ),
+                    args,
+                    runner_env,
+                )
+                if note:
+                    performance_notes.append(note)
+                    print(note)
+                base_cmd += [*version_args, *script_args]
+                runner_env.update({**version_env, **script_env})
+                if script_args:
+                    loader_paths = (runner_scripts_mod.loader_folder(),)
 
             command = build_command(base_cmd, args)
             if sandboxed and _uses_cicpoffs_mount(command):
@@ -2609,7 +2866,7 @@ class Launcher:
                         "the launch arguments, or turn off Run in sandbox for this game."
                     ),
                 }
-            if sandboxed and rpgmaker_runner.runner_engine(runner_game_dir) == "mkxpz":
+            if sandboxed and engine == "mkxpz":
                 bwrap_path = (
                     sandbox_status["path"] if sandbox_status is not None else ""
                 )
@@ -2627,8 +2884,9 @@ class Launcher:
             print(f"Executing via RPG Maker Linux runner: {' '.join(command)}")
             return execute_process(
                 command,
-                build_host_tool_env("runner"),
+                runner_env,
                 cwd_override=runner_game_dir,
+                runtime_paths=loader_paths,
                 runner_root=game_sandbox.runtime_folder(runner_path)
                 if sandboxed
                 else "",
@@ -2741,6 +2999,7 @@ class Launcher:
                         network_blocked=block,
                         environment=player_env,
                         sandbox=sandboxed,
+                        expose_pids=game_sandbox.flatpak_shows_player_pids(),
                     )
             elif sandboxed:
                 runtime_paths = web_player_runtime_paths()
@@ -2751,6 +3010,7 @@ class Launcher:
                 runtime_paths=runtime_paths,
                 writable_paths=(profile,) if sandboxed and not flatpak_player else (),
                 early_exit_seconds=2.0 if flatpak_spawned else 0.0,
+                player_profile=profile if flatpak_spawned else "",
             )
             if (
                 result.get("success")

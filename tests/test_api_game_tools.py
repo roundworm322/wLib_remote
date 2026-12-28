@@ -769,13 +769,340 @@ def test_launch_refused_during_plugin_write(tmp_path, monkeypatch):
     seen: list[str | None] = []
     real = rpgm_plugins.set_plugin_enabled
 
-    def spy(*args):
+    def spy(*args, **kwargs):
         with api._status_lock:
             seen.append(api._game_busy_reason(game_id))
-        return real(*args)
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(rpgm_plugins, "set_plugin_enabled", spy)
     assert api.set_rpgm_plugin_enabled(game_id, 0, False, revision)["success"] is True
     assert seen and "mod tool" in str(seen[0])
     with api._status_lock:
         assert api._game_busy_reason(game_id) is None
+
+
+def test_rpgm_plugin_install_bridge_validation_running_stale_target_and_damaged_shelf(
+    tmp_path, monkeypatch
+):
+    import os
+
+    from core import database as db
+    from core import host_platform
+
+    api = Api()
+    root, game_id = plugin_game(tmp_path / "main")
+    state = api.get_rpgm_plugins(game_id)
+    assert state["success"] is True
+    assert state["shelf"]["available"] is True
+    assert state["add_again"] == []
+    assert all(e["added"] is False for e in state["entries"])
+
+    src = tmp_path / "FpsLimit.js"
+    src.write_text(
+        "/*:\n * @target MZ\n * @plugindesc Limit FPS\n * @param Limit\n * @default 60\n */\n",
+        encoding="utf-8",
+    )
+
+    # Wrong argument types on every new bridge method
+    assert api.inspect_rpgm_plugin(game_id, "not-a-dict")["success"] is False
+    assert api.inspect_rpgm_plugin(game_id, {"path": str(src)}, 123)["success"] is False
+    assert api.add_rpgm_plugin(game_id, "bad", {})["success"] is False
+    assert api.add_rpgm_plugin(game_id, {"path": str(src)}, "bad")["success"] is False
+    assert (
+        api.add_rpgm_plugin(
+            game_id,
+            {"path": str(src)},
+            {"name": 1, "sha256": "x", "revision": "r"},
+        )["success"]
+        is False
+    )
+    assert (
+        api.add_rpgm_plugin(
+            game_id,
+            {"path": str(src)},
+            {
+                "name": "FpsLimit",
+                "sha256": "x",
+                "revision": "r",
+                "replace_shelf": "yes",
+            },
+        )["success"]
+        is False
+    )
+    assert api.add_rpgm_plugins_again(game_id, 123)["success"] is False
+    assert api.remove_rpgm_plugin(game_id, True, "rev")["success"] is False
+    assert api.remove_rpgm_plugin(game_id, 0, 123)["success"] is False
+    assert api.delete_shelf_rpgm_plugin(123)["success"] is False
+    assert api.delete_shelf_rpgm_plugin("   ")["success"] is False
+
+    # Inspect and add
+    preview = api.inspect_rpgm_plugin(game_id, {"path": str(src)})
+    assert preview["success"] is True
+    assert preview["can_add"] is True
+
+    # Running game refuses add, add_again, remove, dismiss
+    with monkeypatch.context() as mp:
+        mp.setattr(api, "get_running_games", lambda: [game_id])
+        for res in (
+            api.add_rpgm_plugin(
+                game_id,
+                {"path": str(src)},
+                {
+                    "name": "FpsLimit",
+                    "sha256": preview["sha256"],
+                    "revision": preview["revision"],
+                },
+            ),
+            api.add_rpgm_plugins_again(game_id, preview["revision"]),
+            api.remove_rpgm_plugin(game_id, 0, preview["revision"]),
+            api.dismiss_rpgm_plugins(game_id),
+        ):
+            assert res["success"] is False
+            assert "Close the game" in str(res["error"])
+
+    # Stale revision returns code == "stale"
+    stale_add = api.add_rpgm_plugin(
+        game_id,
+        {"path": str(src)},
+        {
+            "name": "FpsLimit",
+            "sha256": preview["sha256"],
+            "revision": "0" * 64,
+        },
+    )
+    assert stale_add["success"] is False
+    assert stale_add["code"] == "stale"
+
+    # Real add succeeds
+    added = api.add_rpgm_plugin(
+        game_id,
+        {"path": str(src)},
+        {
+            "name": "FpsLimit",
+            "sha256": preview["sha256"],
+            "revision": preview["revision"],
+        },
+    )
+    assert added["success"] is True
+    assert any(e["name"] == "FpsLimit" and e["added"] is True for e in added["entries"])
+    assert len(added["shelf"]["plugins"]) == 1
+
+    # Shelf conflict requires replace_shelf=True
+    alt_root, alt_game_id = plugin_game(tmp_path / "alt")
+    src2 = tmp_path / "FpsLimit_v2.js"
+    src2.write_text("/*:\n * @target MZ\n */\n// v2\n", encoding="utf-8")
+    p2 = api.inspect_rpgm_plugin(alt_game_id, {"path": str(src2)}, "FpsLimit")
+    assert p2["shelf_conflict"] is not None
+    conflict = api.add_rpgm_plugin(
+        alt_game_id,
+        {"path": str(src2)},
+        {"name": "FpsLimit", "sha256": p2["sha256"], "revision": p2["revision"]},
+    )
+    assert conflict["success"] is False
+    assert conflict["code"] == "shelf_conflict"
+    replaced = api.add_rpgm_plugin(
+        alt_game_id,
+        {"path": str(src2)},
+        {
+            "name": "FpsLimit",
+            "sha256": p2["sha256"],
+            "revision": p2["revision"],
+            "replace_shelf": True,
+        },
+    )
+    assert replaced["success"] is True
+
+    # target_id works for an alternate version of the same game
+    from test_rpgm_plugins import entry, make_game
+
+    v2_root = make_game(tmp_path / "v2", [entry("Base")], engine="mz")
+    v2_exe = v2_root / "Game.exe"
+    v2_exe.write_bytes(b"")
+    v2_target = db.add_game_launch_target(
+        game_id, "v2", str(v2_exe), version_kind="installed", version="2.0"
+    )
+    assert v2_target is not None
+    v2_target_id = v2_target["id"]
+    v2_state = api.get_rpgm_plugins(game_id, target_id=v2_target_id)
+    assert v2_state["success"] is True
+    assert [a["name"] for a in v2_state["add_again"]] == ["FpsLimit"]
+    v2_again = api.add_rpgm_plugins_again(
+        game_id, v2_state["revision"], target_id=v2_target_id
+    )
+    assert v2_again["success"] is True
+    assert any(
+        e["name"] == "FpsLimit" and e["added"] is True for e in v2_again["entries"]
+    )
+
+    # Remove (with target_id and on default version) and delete shelf plugin
+    v2_fps_idx = next(
+        e["index"] for e in v2_again["entries"] if e["name"] == "FpsLimit"
+    )
+    v2_removed = api.remove_rpgm_plugin(
+        game_id, v2_fps_idx, v2_again["revision"], target_id=v2_target_id
+    )
+    assert v2_removed["success"] is True
+    assert all(e["name"] != "FpsLimit" for e in v2_removed["entries"])
+
+    alt_fps_idx = next(
+        e["index"] for e in replaced["entries"] if e["name"] == "FpsLimit"
+    )
+    removed = api.remove_rpgm_plugin(alt_game_id, alt_fps_idx, replaced["revision"])
+    assert removed["success"] is True
+    assert all(e["name"] != "FpsLimit" for e in removed["entries"])
+    deleted = api.delete_shelf_rpgm_plugin("FpsLimit")
+    assert deleted["success"] is True
+    assert deleted["deleted"] is True
+    assert deleted["shelf"]["plugins"] == []
+
+    # Damaged shelf leaves listing, switching and restoring working
+    shelf_dir = host_platform.get_rpgm_plugins_dir()
+    os.makedirs(shelf_dir, exist_ok=True)
+    shelf_file = os.path.join(shelf_dir, "shelf.json")
+    with open(shelf_file, "w", encoding="utf-8") as handle:
+        handle.write("{damaged")
+    dmg_state = api.get_rpgm_plugins(game_id)
+    assert dmg_state["success"] is True
+    assert dmg_state["readable"] is True
+    assert dmg_state["shelf"]["available"] is False
+    toggled = api.set_rpgm_plugin_enabled(game_id, 0, False, dmg_state["revision"])
+    assert toggled["success"] is True
+    assert toggled["shelf"]["available"] is False
+    restored = api.restore_rpgm_plugins(game_id, toggled["revision"], True)
+    assert restored["success"] is True
+    assert restored["shelf"]["available"] is False
+    assert (root / "js" / "plugins.js").exists()
+    assert (alt_root / "js" / "plugins.js").exists()
+
+
+# ── Files that tools write are not the user's (core/added_files.py) ──
+
+# Every method that runs a tool action in a game folder, and what the list of
+# installed files needs around it: "scan" the folder, look at a few "known"
+# files, or "nothing" because the action writes no game file. Other code that
+# writes to a game folder needs no entry: the install writes the list itself,
+# and saves, mods and `.wlib-*` files never count as added.
+TOOL_WRITERS = {
+    "install_bepinex": "scan",
+    "uninstall_bepinex": "scan",
+    "restore_bepinex": "scan",
+    "scan_unity_decensor": "nothing",
+    "install_unity_decensor": "scan",
+    "next_unity_decensor_option": "scan",
+    "remove_unity_decensor": "scan",
+    "set_renpy_console": "scan",
+    "extract_renpy_archives": "scan",
+    "decrypt_rpgm_assets": "scan",
+    "set_rpgm_use_decrypted": "scan",
+    "extract_rgss_archives": "scan",
+    "set_rgss_use_extracted": "scan",
+    "set_rpgm_plugin_enabled": "known",
+    "restore_rpgm_plugins": "known",
+    "add_rpgm_plugin": "scan",
+    "add_rpgm_plugins_again": "scan",
+    "remove_rpgm_plugin": "scan",
+    "dismiss_rpgm_plugins": "nothing",
+    "set_urm_installed": "known",
+    "_run_web_media_job": "scan",
+}
+
+
+def test_every_tool_action_handles_the_list_of_installed_files():
+    import ast
+
+    import core.api_mixins
+
+    runners = ("_run_game_tool", "_run_plugin_write", "tool_writes")
+    # The shared helpers pass the choice of their callers on.
+    helpers = ("_run_game_tool", "_run_plugin_write")
+    found: dict[str, str] = {}
+    for path in Path(core.api_mixins.__path__[0]).glob("*.py"):
+        for function in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(function, ast.FunctionDef) or function.name in helpers:
+                continue
+            for call in ast.walk(function):
+                if not isinstance(call, ast.Call):
+                    continue
+                name = getattr(call.func, "attr", getattr(call.func, "id", ""))
+                if name not in runners:
+                    continue
+                chosen = next(
+                    (k.value for k in call.keywords if k.arg in ("writes", "only")),
+                    None,
+                )
+                if chosen is None:
+                    kind = "scan"
+                elif isinstance(chosen, ast.Lambda):
+                    assert ast.unparse(chosen.body) == "()"
+                    kind = "nothing"
+                else:
+                    kind = "known"
+                found[function.name] = kind
+    assert found == TOOL_WRITERS
+
+
+def _listed(tmp_path, folder: Path):
+    from core import added_files
+    from core.database import update_setting
+
+    update_setting("library_folders", json.dumps([str(tmp_path)]))
+    scan = added_files.scan_files(str(folder))
+    assert added_files.save_installed_list(str(folder), scan)
+
+
+def _added(tmp_path, folder: Path) -> tuple[list[str], list[str]]:
+    from core import added_files
+
+    found = added_files.find_added_files(str(folder), str(folder), [str(tmp_path)])
+    assert found is not None
+    return [f.path for f in found.keep], [f.path for f in found.changed]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_extracted_files_are_not_added_by_hand(tmp_path, monkeypatch, cancel):
+    folder, game_id = renpy_game(tmp_path)
+    build_rpa(
+        folder / "game" / "images.rpa",
+        {"a.png": b"a", "b.png": b"b", "c.png": b"c"},
+    )
+    _listed(tmp_path, folder)
+    (folder / "game" / "walkthrough.rpy").write_text("mine")
+    api = Api()
+    if cancel:
+        asked = 0
+
+        def cancelled():
+            nonlocal asked
+            asked += 1
+            return asked > 2
+
+        monkeypatch.setattr(api, "_tool_cancelled", lambda _gid: cancelled)
+    result = api.extract_renpy_archives(game_id, {"mode": "in_place"})
+    assert result["success"] is True and result["cancelled"] is cancel, result
+    written = [p.name for p in (folder / "game").glob("[abc].png")]
+    assert (0 < len(written) < 3) if cancel else len(written) == 3
+    assert _added(tmp_path, folder) == (["game/walkthrough.rpy"], [])
+
+
+def test_urm_and_a_plugin_switch_do_not_scan_the_folder(tmp_path, monkeypatch):
+    from core import added_files
+    from core.database import update_setting
+
+    renpy, renpy_id = renpy_game(tmp_path)
+    source = tmp_path / "urm.rpa"
+    source.write_bytes(b"urm")
+    update_setting("urm_rpa_path", str(source))
+    mv, mv_id = plugin_game(tmp_path, "mv")
+    for folder in (renpy, mv):
+        _listed(tmp_path, folder)
+    api = Api()
+    revision = api.get_rpgm_plugins(mv_id)["revision"]
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            added_files, "scan_files", lambda *_a, **_k: pytest.fail("scanned")
+        )
+        assert api.set_urm_installed(renpy_id, True)["success"] is True
+        switched = api.set_rpgm_plugin_enabled(mv_id, 0, False, revision)
+        assert switched["success"] is True, switched
+    assert _added(tmp_path, renpy) == ([], [])
+    assert _added(tmp_path, mv) == ([], [])

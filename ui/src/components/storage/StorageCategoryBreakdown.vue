@@ -45,6 +45,7 @@ const CATEGORY_FAMILY: Record<string, ChartFamily> = {
   web_player: "game-data",
   sandboxes: "game-data",
   removed_game_data: "game-data",
+  user_files: "game-data",
   cover_cache: "app-data",
   other_caches: "app-data",
   catalog: "app-data",
@@ -55,6 +56,8 @@ const CATEGORY_FAMILY: Record<string, ChartFamily> = {
 // The largest categories get their own row and bar segment; small and empty
 // ones fold into one "Other" row so the bar and the list stay readable.
 const grouped = computed(() => groupStorageCategories(props.categories));
+// The row can be folded into "Other", so a line above the list says it too.
+const unavailable = computed(() => props.categories.filter((cat) => cat.unavailable));
 const OTHER_ID = "other";
 const otherOpen = ref(false);
 const otherListId = useId();
@@ -151,7 +154,7 @@ const barColor = (id: string): string => {
         role="tooltip"
       >
         <span
-          class="inline-block w-2 h-2 rounded-full mr-1.5 align-middle"
+          class="inline-block w-2 h-2 rounded-(--radius-full) mr-1.5 align-middle"
           :style="{ backgroundColor: barColor(hoveredSegment.id) }"
         ></span>
         <span style="color: var(--text-primary)">{{ hoveredSegment.label }}</span>
@@ -161,7 +164,7 @@ const barColor = (id: string): string => {
       </div>
       <div
         ref="barEl"
-        class="storage-bar flex h-3 w-full overflow-hidden rounded-full"
+        class="storage-bar flex h-3 w-full overflow-hidden rounded-(--radius-full)"
         aria-hidden="true"
         @mouseleave="clearSegment"
       >
@@ -182,6 +185,10 @@ const barColor = (id: string): string => {
         ></div>
       </div>
     </div>
+
+    <p v-for="cat in unavailable" :key="cat.id" class="text-xs mb-3" style="color: var(--warning-text)" data-category-unavailable>
+      {{ cat.label }}: the folder was not available during the scan, so its size is not known. Connect its drive and scan again.
+    </p>
 
     <!-- A report where nothing was counted has no parts worth listing. -->
     <p v-if="totalBytes <= 0" class="text-sm" style="color: var(--text-muted)" data-categories-empty>
@@ -211,10 +218,10 @@ const barColor = (id: string): string => {
             {{ cat.label }}
           </span>
           <span class="storage-percent tabular-nums text-xs">
-            {{ cat.percent.toFixed(1) }}%
+            {{ cat.unavailable ? "" : `${cat.percent.toFixed(1)}%` }}
           </span>
           <span class="storage-size tabular-nums font-semibold text-right shrink-0">
-            {{ formatStorageBytes(cat.bytes) }}
+            {{ cat.unavailable ? "Not available" : formatStorageBytes(cat.bytes) }}
           </span>
         </span>
         <button
@@ -281,10 +288,10 @@ const barColor = (id: string): string => {
                 {{ cat.label }}
               </span>
               <span class="storage-percent tabular-nums text-xs">
-                {{ cat.percent.toFixed(1) }}%
+                {{ cat.unavailable ? "" : `${cat.percent.toFixed(1)}%` }}
               </span>
               <span class="storage-size tabular-nums text-right shrink-0" style="font-weight: 500">
-                {{ formatStorageBytes(cat.bytes) }}
+                {{ cat.unavailable ? "Not available" : formatStorageBytes(cat.bytes) }}
               </span>
             </span>
             <button
@@ -352,7 +359,7 @@ const barColor = (id: string): string => {
   min-height: 2.5rem;
   margin-inline: -0.5rem;
   padding: 0.25rem 0.5rem;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   transition: background-color 150ms;
 }
 .storage-other-toggle {
@@ -363,7 +370,7 @@ const barColor = (id: string): string => {
 }
 .storage-other-toggle:focus-visible {
   outline: none;
-  box-shadow: inset 0 0 0 2px var(--brand-glow);
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
 }
 .storage-other-list {
   padding-left: 1.25rem;
@@ -371,7 +378,7 @@ const barColor = (id: string): string => {
 .storage-dot {
   width: 0.625rem;
   height: 0.625rem;
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   flex-shrink: 0;
   background: var(--dot-color);
 }
@@ -425,7 +432,7 @@ const barColor = (id: string): string => {
   width: 2rem;
   height: 2rem;
   flex-shrink: 0;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   color: var(--text-secondary);
 }
 .storage-icon-btn:hover {
@@ -434,7 +441,7 @@ const barColor = (id: string): string => {
 }
 .storage-icon-btn:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 3px var(--brand-glow);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 /* Phone-width room (container set by StorageView): fixed percent and size
    columns would take the label's place. The label gets the full first line;

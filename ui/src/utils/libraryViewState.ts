@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import type { LibraryFilterSet } from "./libraryFilters.ts";
-import { LIBRARY_SOURCES, parseOwnership, tagFilterKey, type GameOwnership, type SourceMatch, type TagMatch } from "./libraryGames.ts";
+import { LIBRARY_SOURCES, NO_TAGS_FILTER, parseOwnership, tagFilterKey, type GameOwnership, type SourceMatch, type TagMatch } from "./libraryGames.ts";
 import { PLAY_STATUSES } from "./playStatus.ts";
 import { normalizeSeriesFilter, seriesKey } from "./series.ts";
 
@@ -35,8 +35,11 @@ export type FilterMinRating = (typeof FILTER_MIN_RATING_VALUES)[number];
 // The Thread state filter section: the developer's state of the game's thread.
 export const THREAD_STATE_FILTER_VALUES = ["finished", "onhold", "abandoned", "ongoing"] as const;
 export type ThreadStateFilter = (typeof THREAD_STATE_FILTER_VALUES)[number];
+// "finished" is the stored value (saved views, smart collections and sync use it)
+// and is shown as "Completed" on purpose: the word of F95Zone and LewdCorner.
+// "Finished" on screen is the user's play status (PLAY_STATUS_LABELS).
 export const THREAD_STATE_FILTER_LABELS: Record<ThreadStateFilter, string> = {
-  finished: "Finished",
+  finished: "Completed",
   onhold: "On hold",
   abandoned: "Abandoned",
   ongoing: "Ongoing",
@@ -424,7 +427,7 @@ export const normalizeFilterTags = (
 
   let allowed: Map<string, string>;
   try {
-    allowed = new Map<string, string>();
+    allowed = new Map([[NO_TAGS_FILTER, NO_TAGS_FILTER]]);
     for (const tag of validTags) {
       if (typeof tag === "string" && tag.trim()) {
         const label = tag.trim();

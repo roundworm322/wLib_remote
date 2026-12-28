@@ -6,7 +6,7 @@
 
 ## Locked dependencies
 
-[uv](https://docs.astral.sh/uv/) manages the Python dependencies. `pyproject.toml` states what wLib needs: `[project].dependencies` for the app (Pillow only on Windows) and the `dev` dependency group for `basedpyright`, `pytest` and `ruff`. `uv.lock` pins every package with hashes for Linux x86_64 and Windows x64 (`[tool.uv].environments`); the lock fails when a package has no wheel for one of them. `.python-version` selects Python 3.12.
+[uv](https://docs.astral.sh/uv/) manages the Python dependencies. `pyproject.toml` states what wLib needs: `[project].dependencies` for the app (Pillow only on Windows) and the `dev` dependency group for `basedpyright`, `hypothesis`, `pytest` and `ruff`. `uv.lock` pins every package with hashes for Linux x86_64 and Windows x64 (`[tool.uv].environments`); the lock fails when a package has no wheel for one of them. `.python-version` selects Python 3.12.
 
 CI and release builds install the lock with `uv sync --locked`, which stops when `pyproject.toml` and `uv.lock` do not agree. Builds add `--no-dev --inexact`, so they skip the dev tools but keep them in a developer's `.venv`. CI uses the uv version pinned in the `setup-uv` steps and the Python from `setup-python` (`UV_PYTHON_DOWNLOADS=never`). `wlib.sh` installs the `pyproject.toml` ranges with pip instead, since a user's system Python varies.
 
@@ -18,7 +18,15 @@ uv lock --upgrade-package ruff   # move one package forward
 uv lock --upgrade                # move every package forward
 ```
 
-The pinned Qt wheels need glibc 2.34 or newer, so Linux builds run on Ubuntu 22.04 (the CI runner) or newer. `tests/test_release_version.py` fails when `uv.lock` no longer has an exact pin from `pyproject.toml`.
+Some versions are limited on purpose. `pyproject.toml` has the reason next to each one:
+
+- **Qt:** the four Qt packages have exact pins and move together. Bindings and libraries of one pair have the same major and minor version: `PyQt6` with `PyQt6-Qt6` (6.12), and `PyQt6-WebEngine` with `PyQt6-WebEngine-Qt6` (6.140). Qt WebEngine has its own version numbers, so the two pairs differ. Before a release ships a new Qt set, check the features that use Qt in the packaged app on Linux and Windows. A window that opens is not enough. For a check without a visible window (`QT_QPA_PLATFORM=offscreen`), unset `DISPLAY` first: with a GPU-backed X display, WebEngine 6.140.1 crashes on its GPU thread (SIGTRAP) after a few frames. Windows on X11 and Wayland are not affected.
+- **pywebview:** stays below 7, which changes the JavaScript bridge. wLib replaces parts of the 6.x Qt backend.
+- **libtorrent:** stays at 2.1.1. With 2.1.3 a running client does not reconnect to a restarted peer within 20 seconds. Update it only when `pytest tests/test_torrent_engine.py -k test_resume_does_not_redownload_finished_pieces` passes with the newer version.
+
+The lock covers Python 3.12 to 3.14. libtorrent has no wheels for 3.14, so its requirement stops at 3.13: on 3.14 `wlib.sh` uses the distribution's libtorrent package when there is one, else it starts wLib without torrent downloads and says so. Builds use 3.12.
+
+The pinned Qt wheels need glibc 2.34 or newer, so Linux builds run on Ubuntu 22.04 (the CI runner) or newer. `tests/test_release_version.py` fails when `uv.lock` no longer has an exact pin from `pyproject.toml`, when a Qt pair does not match, or when the pywebview limit is missing.
 
 ## Bundled Ruffle
 
@@ -28,6 +36,21 @@ The built-in web game player runs Flash with Ruffle's self-hosted web build.
 - The `wlib-copy-ruffle` plugin in `ui/vite.config.js` copies `ruffle.js`, the `.wasm` files and the `LICENSE_*` files into `ui/dist/ruffle/` after `npm run build`. Nothing imports them, so the app bundle size does not change.
 - `scripts/build.sh` bundles all of `ui/dist`, so AppImage, tar.gz, Flatpak, Windows and AUR builds ship `ui/dist/ruffle/` without extra steps. The player serves it at `wlib-game://ruffle/`.
 - To update Ruffle, run `cd ui && npm install --save-dev --save-exact @ruffle-rs/ruffle@<version>`, rebuild, and check one AS2 and one AS3 `.swf` in the player. Ruffle is dual-licensed MIT and Apache-2.0; both license files stay in the bundle.
+
+## App icons
+
+Two drawings are the source: `icon.svg`, and `packaging/icon-small.svg` for 32 pixels and less (a larger mark without its thin lines). `python3 scripts/make_icons.py` (needs `rsvg-convert`) makes the other files:
+
+| File | Used by |
+|---|---|
+| `icon.svg`, `wlib.png` | The Linux app menu and taskbar, the app window, Steam |
+| `wlib-tray.png` | The tray (`core/tray.py` scales it) |
+| `packaging/windows/wlib.ico` | `wLib.exe`, the Start menu and Installed apps |
+| `extension/icon.svg`, `icon-16.png` to `icon-128.png` | The collapsed box on the forums, the browser toolbar, the extension stores |
+
+`extension/logo.svg` is the logo with the name (`ui/src/components/AppLogo.vue`) in fixed colors, `halftone.svg` the dots of the sidebar, `overpass.woff2` the Latin file of `@fontsource-variable/overpass` with its license. A unit test compares the logo with the app; copy the other two again when they change.
+
+After a change, raise `version` in `extension/manifest.json` too. The icon does not follow the accent or the style of the app. `ui/public/icon.svg` and `icon-dark.svg` are the older logo of the Classic sidebar: the script leaves them alone.
 
 ## Release version check
 
@@ -45,8 +68,33 @@ Backend changes are validated through `.github/workflows/python-checks.yml`, whi
 - It targets Python 3.12, matching the supported backend development toolchain and the GitHub Actions build environment.
 - The Ubuntu job runs `bash scripts/check-python-clean.sh`, which creates a fresh virtual environment from `uv.lock` (`uv sync --locked`).
 - The clean check executes `ruff check`, `ruff format --check`, `basedpyright`, `scripts/smoke_backend.py`, and the full `pytest` suite.
-- The Windows job creates `.venv` with `uv sync --locked` and runs those tools directly in PowerShell; the Bash wrappers assume Linux virtual-environment paths.
-- The Windows job also runs frontend unit tests, typecheck, and production build with Python 3.12 and Node 22. For local development, use Node 22.12+ to meet both Vite and unit-test requirements.
+- A new push to `master` or to a pull request stops the older run of the same branch, so a commit that was followed quickly by another one can have no finished run. Manual runs and the checks of a release are never stopped.
+- The tests run in 4 parallel Windows jobs, because one Windows job took 40 to 60 minutes. Each runs `pytest --shard PART/PARTS`, which keeps files whole and in order and gives each part about the same number of tests (`tests/sharding.py`). To change the number of parts, change the `shard` list in the workflow.
+- Each Windows job creates `.venv` with `uv sync --locked` and runs those tools directly in PowerShell; the Bash wrappers assume Linux virtual-environment paths.
+- Each Windows job also builds the frontend with Node 22, because some tests skip themselves without `ui/dist` or `ui/node_modules`. The last one also runs the frontend unit tests, typecheck, `ruff`, `basedpyright` and the smoke check. For local development, use Node 22.12+ to meet both Vite and unit-test requirements.
+
+### Security scan
+
+`.github/workflows/codeql.yml` runs GitHub's CodeQL on the Python code, the TypeScript/JavaScript code and the workflows. It starts by hand only: `gh workflow run codeql.yml`, or **Run workflow** on the Actions tab. Run it before a release and after merging a larger outside pull request. Results are under Security and quality > Code scanning.
+
+- It skips `tests/`, `*.test.ts` and `ui/src/services/mock/`, which hold made-up data and never run in the app.
+- Keep CodeQL's default setup off in the repository settings. GitHub refuses results from a workflow while it is on.
+- Dismiss a false alarm with a reason; it stays dismissed in later scans.
+
+### Mutation testing
+
+[mutmut](https://mutmut.readthedocs.io/en/latest/) shows which lines can break without a failing test. It makes one small change in the code, runs the tests that reach it, and lists the changes that no test caught. Run it by hand, on Linux, for one module at a time. It is not a CI check: many of the changes it lists make no difference, so read the list and don't aim for a score.
+
+```bash
+uv run --with mutmut mutmut run       # change the module and run its tests
+uv run --with mutmut mutmut results   # the changes that no test caught
+uv run --with mutmut mutmut show core.versions.x_compare_versions__mutmut_37
+```
+
+- `[tool.mutmut]` in `pyproject.toml` names the module and its tests. Change both for another module, delete the old `.mutmut/` folder, and don't commit the change.
+- It suits small modules with fast tests, such as `versions.py`, `store_links.py` or `play_history.py` (about 20 minutes). It doesn't suit `database.py` (hours), or Qt, launcher and torrent code, where tests wait for processes.
+- It only changes code inside functions. Tables, regular expressions at the top of a file and functions with a decorator stay as they are.
+- [Hypothesis](https://hypothesis.readthedocs.io/en/latest/) tests use the `mutmut` profile from `tests/conftest.py`: the same examples for every change.
 
 ### Compatibility suite
 
@@ -58,7 +106,7 @@ Backend changes are validated through `.github/workflows/python-checks.yml`, whi
 - `python scripts/compat_check.py --only source-rich` crosses the same library with the baseline: new files into the baseline, the baseline's legacy edit back by backup, sync file, database downgrade and re-upgrade and mixed folder sync, the baseline's own files of the library into this tree, latest sites, and the account marker on every device and in the sync folder.
 - `seed --game-versions` writes the game-versions library: one game with default `0.9`, a `kept` version `v0.8` with a real folder, an `installed` version `JP 0.9`, an ordinary target `Config`, version events and both version settings (`previous_versions_keep`, `backup_saves_on_version_switch`). `--versions-root DIR` sets the folder of the version folders and `--no-files` writes POSIX paths without files. `tests/compat/fixtures/backup-game-versions.json` and `sync-game-versions.json` were exported by this tree from `seed --game-versions --versions-root /games/compat-versions --no-files` in a temporary home. The baseline cannot write them, and `compat_make_fixtures.py` does not touch them. Export them again only for a reviewed, intended change.
 - `pytest tests/compat/test_version_compat.py` imports those fixtures, checks the round trip and an older backup without the version keys (local version data, events and the keep limit stay), and checks that the schema diff fails when a version column of `game_launch_targets` is removed.
-- `python scripts/compat_check.py --only game-versions` crosses the same library with the baseline: the backup imports there with version targets as ordinary targets (same name and executable) and comes back without losing version data, the sync file imports, and the baseline opens the database, launches `v0.8` and deletes `Config`. When this tree opens the database again, the other targets keep their version, folder and kind, and the events and settings stay. `check_schema` also requires the version columns and the `game_version_events` table (`REQUIRED_VERSION_SCHEMA`) and prints the added columns.
+- `python scripts/compat_check.py --only game-versions` crosses the same library with the baseline: the backup imports there with version targets as ordinary targets (same name and executable) and comes back without losing version data, the sync file imports, and the baseline opens the database, launches `v0.8` and deletes `Config`. When this tree opens the database again, the other targets keep their version, folder and kind, and the events and settings stay. The default and the targets also have their own launch modes, which must survive the round trip and the downgrade and never reach the sync file. `check_schema` also requires the version columns and the `game_version_events` table (`REQUIRED_VERSION_SCHEMA`) and prints the added columns.
 
 To reproduce one result, run the named check alone (`--only NAME`, see the script header for the list). A baseline that cannot be checked out or built fails the run; it never counts as a pass. Before any check runs, each tree's backend must report a data folder inside its temporary home (`probe.py where`); otherwise the run fails.
 
@@ -74,7 +122,7 @@ To reproduce one result, run the named check alone (`--only NAME`, see the scrip
 
 `.github/workflows/release.yml` first runs `python-checks.yml` as a reusable workflow, then validates the browser extension, signing the Firefox XPI for tagged releases and producing an unsigned XPI for manual branch builds. Tagged signing uses the `JWT_USER` and `JWT_SECRET` repository secrets for the add-on developer account. Linux (`ubuntu-22.04`) and Windows (`windows-2022`) then build in parallel using the same extension artifact. The Windows job runs both the frozen smoke check and MSI lifecycle validation before uploading its ZIP, MSI, and checksums; the Linux job runs `--smoke-test` against the extracted tarball and the AppImage. Release jobs use Node from `.nvmrc` and read-only repository access; only the publish job can write.
 
-Publishing waits for both platform builds and attaches their artifacts to one GitHub Release. The release body starts with the hand-written notes from `release-notes/<version>.md` between `<!-- wlib-release-notes:start -->` and `<!-- wlib-release-notes:end -->` markers (`scripts/release_notes.py github`), followed by the commit list in a collapsed "Commits" block. A release with no notes file shows the commit list open under "Changes". The `version` job runs `scripts/release_notes.py check` first: a stable `vX.Y.0` tag (or manual dispatch version) fails without a valid `release-notes/X.Y.0.md`, and any existing notes file must be valid. See [Release notes](#release-notes) for the release steps. The publish job also adds the signed Firefox XPI as `wlib-firefox-<extension version>.xpi` and an `updates.json` manifest pointing at it, so installed Firefox add-ons update themselves. Before "Create Release" it writes `SHA256SUMS.txt` with one `<sha256>  <asset name>` line for every other release file (a file whose name starts with a dot is listed as `default.<name>`, the name GitHub publishes), and links it under Downloads. See [In-app update inputs](#in-app-update-inputs). Branch dispatches upload test artifacts without publishing a release. Windows versions use three numeric parts; CI removes the leading `v` from the tag or dispatch input. Use a three-part tag such as `v1.2.3` for a release (or the same form for a manual dispatch), because the Windows MSI and frozen build reject suffixes such as `-rc1` or `-test`. Optional Authenticode signing uses the `WLIB_SIGNING_CERT_BASE64` and `WLIB_SIGNING_CERT_PASSWORD` repository secrets and the `WLIB_SIGNING_TIMESTAMP_URL` repository variable.
+Publishing waits for both platform builds and attaches their artifacts to one GitHub Release. The release body starts with the hand-written notes from `release-notes/<version>.md` between `<!-- wlib-release-notes:start -->` and `<!-- wlib-release-notes:end -->` markers (`scripts/release_notes.py github`), followed by the commit list in a collapsed "Commits" block. A release with no notes file shows the commit list open under "Changes". The `version` job runs `scripts/release_notes.py check` first: a stable `vX.Y.0` tag (or manual dispatch version) fails without a valid `release-notes/X.Y.0.md`, and any existing notes file must be valid. See [Release notes](#release-notes) for the release steps. The publish job also adds the signed Firefox XPI as `wlib-firefox-<extension version>.xpi` and an `updates.json` manifest pointing at it, so installed Firefox add-ons update themselves. Before "Create Release" it writes `SHA256SUMS.txt` with one `<sha256>  <asset name>` line for every other release file (a file whose name starts with a dot is listed as `default.<name>`, the name GitHub publishes), and links it under Downloads. See [In-app update inputs](#in-app-update-inputs). Releases are immutable on GitHub: files and tag cannot change after publishing, so every file is uploaded to a draft first. The action does this itself for stable tags; for a tag with a suffix the job keeps the draft and publishes it in its own step. Branch dispatches upload test artifacts without publishing a release. Windows versions use three numeric parts; CI removes the leading `v` from the tag or dispatch input. Use a three-part tag such as `v1.2.3` for a release (or the same form for a manual dispatch), because the Windows MSI and frozen build reject suffixes such as `-rc1` or `-test`. Optional Authenticode signing uses the `WLIB_SIGNING_CERT_BASE64` and `WLIB_SIGNING_CERT_PASSWORD` repository secrets and the `WLIB_SIGNING_TIMESTAMP_URL` repository variable.
 
 A separate `aur` job pushes the generated `wlib-bin` `PKGBUILD` and `.SRCINFO` to the AUR for stable `vX.Y.Z` tags when the `AUR_SSH_PRIVATE_KEY` secret is configured. Tags with suffixes such as `v1.2.3-rc1` cannot complete the Windows build, so they do not reach the AUR. Set the `WLIB_MAINTAINER` repository variable before a release; native package metadata and the AUR commit use it.
 
@@ -91,6 +139,8 @@ A separate `aur` job pushes the generated `wlib-bin` `PKGBUILD` and `.SRCINFO` t
 A fork numbers its own patch releases on from the wLib release it is based on (`APP_VERSION`), with the same three-part tags. The fork's MSI has wLib's product codes: it replaces a wLib install of a lower version; uninstall wLib first to install the same version.
 
 The `worker-image` job builds `worker/Dockerfile` (x86_64, as the lock file covers) and, for tags, pushes `ghcr.io/<owner>/wlib-worker` as `X.Y.Z` and, for tags without a suffix, `X.Y` and `latest`. A new package on ghcr.io is private: set it to public once in the package's settings on GitHub, or nobody can pull it. Both steps are in `scripts/worker-image.sh`, which takes the base image from Amazon's or Google's mirror of Docker Hub when Docker Hub refuses the runner. When only the image of a release failed, use GitHub's **Re-run failed jobs** on that release's run: it builds and pushes the image again and leaves the release alone. Not for an older release than the newest one: its image would take `latest` back.
+
+A separate `website` job rebuilds [wlib.app](https://wlib.app) after a stable tag is published. The site reads the latest release, `release-notes/` and `PRIVACY.md` when it builds, so it needs no change of its own for a release. The job calls the Netlify build hook in the `WLIB_SITE_BUILD_HOOK` repository secret and waits until the download page shows the new version. Without the secret it only prints a warning. If it fails, the release is not affected: rerun the job, or start a deploy on Netlify.
 
 ### In-app update inputs
 
@@ -117,14 +167,19 @@ Each major or minor release (`vX.Y.0`) needs a notes file, `release-notes/X.Y.0.
    python3 scripts/release_notes.py check v1.2.0
    ```
 
-3. After the release is published, print the forum and Discord posts and post them by hand:
+3. After the release is published, print the posts and post them by hand. Without a version, each command uses the newest stable notes file:
 
    ```bash
-   python3 scripts/release_notes.py forum 1.2.0
-   python3 scripts/release_notes.py discord 1.2.0
+   python3 scripts/release_notes.py forum
+   python3 scripts/release_notes.py lewdcorner
+   python3 scripts/release_notes.py discord
    ```
 
-   The forum post is BBCode for F95Zone and LewdCorner. The Discord command warns on stderr when the post is longer than 2000 characters.
+   `forum` and `lewdcorner` print the same BBCode post. Only the F95Zone one ends with a line that asks for a review, because LewdCorner threads have no reviews.
+
+   The Discord post has one line for each `###` group in **New** and **Performance** (its heading and first sentence), and one line for all fixes (how many, and their groups). When the first bullet does not sum up a group well, write one short sentence as a paragraph between the `###` heading and its bullets: Discord uses it, and the app and forum show it as an intro. The post stays within 4000 characters: when it is longer, the longest sentences are left out and their headings stay. The command warns on stderr when that is not enough.
+
+4. If the rating on F95Zone changed, update the F95Zone badge in `README.md` and `src/data/numbers.ts` in the website repository.
 
 The app bundles every notes file for its "What's new" page and reads the notes part of newer releases from GitHub, so the notes are the text users see in the app.
 
@@ -170,9 +225,17 @@ Build options:
 | `-SkipFrontend` | Reuses an existing `ui/dist/` build |
 | `-SkipMsi` | Builds only the portable ZIP and checksums; does not require WiX |
 
-Keep the whole extracted portable folder, including `_internal/`, beside `wLib.exe`. Both ZIP and MSI launches use `%LOCALAPPDATA%\wLib` for user data and browser downloads, so the portable ZIP does not store the library in its extraction directory.
+Keep the whole extracted portable folder, including `_internal/`, beside `wLib.exe`. A new file or folder at the top of the payload must be added to `PORTABLE_NAMES` in `core/app_update.py`: an update replaces only those names. Both ZIP and MSI launches use `%LOCALAPPDATA%\wLib` for user data and browser downloads, so the portable ZIP does not store the library in its extraction directory.
 
-The MSI installs per-user beneath `%LOCALAPPDATA%\Programs\wLib`, creates a Start Menu shortcut, and never targets `%LOCALAPPDATA%\wLib` user data. Its setup wizard (WiX UI extension, added automatically by the build script) offers an unchecked desktop-shortcut option and a "Launch wLib" option on the finish page; silent installs can pass `INSTALLDESKTOPSHORTCUT=1`. Validate install, repair, major upgrade, installed smoke, uninstall, shortcut cleanup, and data retention with:
+The MSI installs per-user beneath `%LOCALAPPDATA%\Programs\wLib`, creates a Start Menu shortcut, and never targets `%LOCALAPPDATA%\wLib` user data. Its setup wizard (WiX UI extension, added automatically by the build script) offers an unchecked desktop-shortcut option and a "Launch wLib" option on the finish page; silent installs can pass `INSTALLDESKTOPSHORTCUT=1`. Validate install, repair, major upgrade, installed smoke, uninstall, shortcut cleanup, and data retention with the script below. An uninstall runs `wLib.exe --remove-login-entry` before the files go (custom action `RemoveLoginEntry`, not in a major upgrade, result ignored), so no entry for a removed program stays at login. Run:
+
+For a new user the setup also shows a **Data folder** page. A library or a chosen folder in `%LOCALAPPDATA%\wLib` skips it. The public property `WLIBDATAFOLDER` does the same for a silent install:
+
+```powershell
+msiexec /i wLib-1.2.0-windows-x64.msi /qn WLIBDATAFOLDER="D:\wLib"
+```
+
+The setup creates no folder and touches no data. It only writes `HKCU\Software\wLib\wLib\RequestedDataFolder`; wLib checks that folder at its first start (`core/data_folder_start.py`) and ignores the value as soon as a library or a choice exists. Updates, repairs and uninstalls may therefore rewrite or remove it.
 
 ```powershell
 .\scripts\test-windows-msi.ps1 -MsiPath .\dist\windows\wLib-1.2.0-windows-x64.msi
@@ -195,7 +258,7 @@ The smoke test (`scripts/smoke_backend.py`) is a lightweight verification tool t
 - Tests Qt platform configuration and backend initialization
 - Exercises extension file synchronization
 
-Use it for quick CI checks or to verify backend changes before running the full app. See the [PowerShell smoke example](../CONTRIBUTING.md#smoke-backend-test) for Windows isolation. Linux contributors can run the same checks with `bash scripts/check-python.sh` inside an activated `.venv`, or use `bash scripts/check-python-clean.sh` to verify a fresh environment end-to-end.
+Use it for quick CI checks or to verify backend changes before running the full app. It runs the same way on Linux and Windows: `uv run python scripts/smoke_backend.py`. Linux contributors can run the same checks with `bash scripts/check-python.sh` inside an activated `.venv`, or use `bash scripts/check-python-clean.sh` to verify a fresh environment end-to-end.
 
 ### Library scale benchmarks
 
@@ -340,7 +403,7 @@ The crash guard is JSON (`{"pid", "started_at", "messages", "stable"}`). `start_
 
 ### Renderer Diagnostics Logging
 
-The shared launcher logs comprehensive launch context to `<data dir>/wlib-launch.log` by default. AppImage launches continue to log to `<data dir>/appimage-launch.log`:
+The shared launcher logs comprehensive launch context to `wlib-launch.log` in the default data folder. AppImage launches log to `appimage-launch.log` there. The logs stay there when the user chose another data folder; with `WLIB_DATA_DIR` they are in that folder:
 
 - Session type (X11/Wayland) and display server variables
 - Qt platform selection source and renderer backend choice

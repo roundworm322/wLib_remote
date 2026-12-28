@@ -1,8 +1,10 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
+import { usePageHold } from "../composables/usePageResume";
 import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef } from "vue";
 import { IconAlertTriangle, IconArrowsExchange, IconCloud, IconEye, IconEyeOff, IconHistory, IconLock, IconLockOpen, IconRefresh } from "@tabler/icons-vue";
 import { api, type LibrarySyncChoice, type LibrarySyncStatus, type SyncSnapshot } from "../services/api";
+import { takeSuggestedSyncFolder } from "../utils/dataFolder";
 import { useModalKeyboard } from "../utils/modalKeyboard";
 import { startPoller, type Poller } from "../utils/polling";
 
@@ -11,6 +13,8 @@ const loading = ref(true);
 const busy = ref(false);
 const error = ref("");
 const location = ref<"" | "folder" | "dropbox" | "gdrive">("");
+// A network folder that Settings refused as the data folder. It is only offered.
+const suggestedFolder = ref(takeSuggestedSyncFolder());
 const dialog = ref<"choice" | "unlock" | "encrypt" | "restore" | null>(null);
 const snapshots = ref<SyncSnapshot[]>([]);
 const snapshotsLoaded = ref(false);
@@ -93,6 +97,7 @@ function acceptStatus(result: LibrarySyncStatus, forceLocation = false) {
   if (result.state) {
     if (forceLocation || loading.value || result.location !== status.value.location) location.value = result.location || "";
     status.value = result;
+    if (suggestedFolder.value && !location.value) location.value = "folder";
     if (result.state !== previousState) {
       if (result.state === "needs_choice") dialog.value = "choice";
       if (result.state === "needs_passphrase") dialog.value = "unlock";
@@ -167,6 +172,15 @@ async function browseFolder() {
   }
   if (folder) await act(() => api.setSyncFolder(folder));
 }
+async function useSuggestedFolder() {
+  const folder = suggestedFolder.value;
+  suggestedFolder.value = "";
+  await act(() => api.setSyncFolder(folder));
+}
+function dropSuggestedFolder() {
+  suggestedFolder.value = "";
+  location.value = status.value.location || "";
+}
 function choose(choice: LibrarySyncChoice) { return act(() => api.resolveSyncChoice(choice), true); }
 function toggleEncryption(event: Event) {
   (event.target as HTMLInputElement).checked = Boolean(status.value.encrypted);
@@ -197,6 +211,12 @@ onBeforeUnmount(() => {
   poller?.stop();
   requestVersion++;
 });
+
+usePageHold(() => {
+  if (dialog.value || busy.value || browsing || passphrase.value || confirmation.value) return "the Sync page is in use";
+  // A location that is chosen but not connected.
+  return suggestedFolder.value || location.value !== (status.value.location || "") ? "a sync location is chosen" : "";
+});
 </script>
 
 <template>
@@ -216,6 +236,13 @@ onBeforeUnmount(() => {
           <button v-if="location === 'dropbox' && (status.location !== 'dropbox' || status.error_code === 'dropbox_auth_failed')" type="button" :class="connected && status.location !== 'dropbox' ? 'sync-btn' : 'sync-primary'" :disabled="disabled || !status.dropbox_available" @click="act(() => api.connectDropbox())">{{ status.location === 'dropbox' ? 'Sign in again' : 'Connect Dropbox' }}</button>
           <button v-if="location === 'gdrive' && (status.location !== 'gdrive' || status.error_code === 'gdrive_auth_failed')" type="button" :class="connected && status.location !== 'gdrive' ? 'sync-btn' : 'sync-primary'" :disabled="disabled || !status.gdrive_available" @click="act(() => api.connectGdrive())">{{ status.location === 'gdrive' ? 'Sign in again' : 'Connect Google Drive' }}</button>
           <button v-if="connected" type="button" class="sync-btn" :disabled="disabled" @click="act(() => api.disconnectSync())">Disconnect</button>
+        </div>
+      </div>
+      <div v-if="suggestedFolder" class="sync-suggestion" role="group" aria-labelledby="sync-suggestion-text" data-testid="sync-suggestion">
+        <p id="sync-suggestion-text">Sync your library with <span class="sync-path">{{ suggestedFolder }}</span>?{{ connected ? " It replaces the current sync location." : "" }} Nothing is synced until you confirm.</p>
+        <div class="sync-controls">
+          <button type="button" class="sync-primary" :disabled="disabled" @click="useSuggestedFolder">Use this folder</button>
+          <button type="button" class="sync-btn" :disabled="busy" @click="dropSuggestedFolder">Not now</button>
         </div>
       </div>
       <p v-if="location === 'folder'" class="sync-description">Choose a folder kept in sync by your preferred tool. wLib writes wlib-library.json there.</p>
@@ -265,6 +292,7 @@ onBeforeUnmount(() => {
                 <template v-if="dialog === 'choice'">
                   <h3 id="sync-dialog-title">Choose which library to use</h3>
                   <p>{{ choiceMessage }} No library has been changed yet.</p>
+                  <p data-testid="sync-choice-history">With every choice, wLib keeps the play sessions of both.</p>
                 </template>
                 <template v-else-if="dialog === 'restore' && !restoreTarget">
                   <h3 id="sync-dialog-title">Restore an earlier library</h3>
@@ -283,7 +311,7 @@ onBeforeUnmount(() => {
             </div>
             <div v-if="dialog === 'choice'" class="sync-options">
               <button type="button" class="sync-option" :disabled="busy" @click="choose('use-remote')"><strong>Use sync file</strong><span>Replace this library, including deletions. Keep local launch options for matching games.</span><span class="sync-option-risk"><IconAlertTriangle class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />Games that are not in the sync file are removed from this machine.</span></button>
-              <button type="button" class="sync-option" :disabled="busy" @click="choose('use-local')"><strong>Use this machine</strong><span>Replace the sync file with this machine's library.</span><span class="sync-option-risk"><IconAlertTriangle class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />Changes that other machines saved to the sync file are lost.</span></button>
+              <button type="button" class="sync-option" :disabled="busy" @click="choose('use-local')"><strong>Use this machine</strong><span>Replace the sync file with this machine's library.</span><span class="sync-option-risk"><IconAlertTriangle class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />Other changes that other machines saved to the sync file are lost.</span></button>
               <button type="button" class="sync-option" :disabled="busy" @click="choose('merge-once')"><strong>Merge once</strong><span>Combine both libraries, using sync file values for matches, then upload. Delete nothing.</span></button>
             </div>
             <template v-else-if="dialog === 'restore' && !restoreTarget">
@@ -326,7 +354,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .sync-panel { display: grid; gap: 1.5rem; margin-bottom: 1.5rem; color: var(--text-primary); overflow-wrap: anywhere; }
-.sync-card { display: grid; gap: .75rem; padding: 1.5rem; border: 1px solid var(--border); border-radius: .75rem; background: var(--bg-surface); }
+.sync-card { display: grid; gap: .75rem; padding: 1.5rem; border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--bg-surface); }
 .sync-card h3, .sync-card p { margin: 0; }
 .sync-description, dt { color: var(--text-secondary); font-size: .875rem; }
 .sync-note { font-size: .8125rem; }
@@ -335,29 +363,30 @@ onBeforeUnmount(() => {
 .sync-controls { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; }
 .sync-controls:empty { display: none; }
 label { font-size: .875rem; }
-button, select, .sync-pass { background: var(--bg-raised); color: var(--text-primary); border: 1px solid var(--border); border-radius: .5rem; min-height: 44px; padding: .625rem .875rem; font-size: .875rem; max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
+button, select, .sync-pass { background: var(--bg-raised); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius-lg); min-height: 44px; padding: .625rem .875rem; font-size: .875rem; max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
 .sync-input, .sync-pass { padding: .625rem 1rem; transition: border-color .15s ease, box-shadow .15s ease, background-color .15s ease, color .15s ease; }
-.sync-input:focus, .sync-pass:focus { outline: none; border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-glow); }
+.sync-input:focus, .sync-pass:focus { outline: none; border-color: var(--brand); box-shadow: 0 0 0 3px var(--focus-ring); }
 button:disabled, select:disabled { opacity: .55; cursor: not-allowed; }
 button:focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; }
-.sync-btn { background: var(--bg-overlay); border-color: var(--border-hover); font-weight: 600; }
-.sync-btn:hover:not(:disabled) { background: var(--border-hover); }
+.sync-btn { background: var(--button-bg); border-width: var(--button-border-width); border-color: var(--button-border); font-weight: var(--button-weight, 600); }
+.sync-btn:hover:not(:disabled) { background: var(--button-hover-bg); border-color: var(--button-hover-border, var(--button-border)); color: var(--button-hover-text, var(--button-text)); }
 .sync-primary { background: var(--brand); color: var(--on-brand); border-color: var(--brand); box-shadow: var(--shadow-brand); font-weight: 600; }
 .sync-primary:hover:not(:disabled) { filter: brightness(1.08); }
 .sync-link { text-decoration: underline; border-color: transparent; background: transparent; padding-inline: 0; }
 .sync-footer { padding-inline: 1.5rem; }
+.sync-suggestion { display: grid; gap: .75rem; padding: .75rem 1rem; border: 1px solid var(--border-hover); border-radius: var(--radius-lg); background: var(--bg-raised); font-size: .875rem; }
 .sync-path, dd { overflow-wrap: anywhere; }
 dl { display: flex; flex-wrap: wrap; gap: .5rem 2rem; margin: .5rem 0 0; }
 dl > div { min-width: 0; max-width: 100%; }
 dd { margin: .25rem 0 0; font-size: .875rem; }
 .sync-error { color: var(--danger-text); font-size: .875rem; }
-.sync-encryption { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 44px; padding: .75rem 1rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--bg-raised); }
-.sync-dialog { max-height: calc(var(--app-vh) * 0.9); background: var(--bg-surface); color: var(--text-primary); border: 1px solid var(--border); box-shadow: var(--shadow-modal); }
+.sync-encryption { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 44px; padding: .75rem 1rem; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg-raised); }
+.sync-dialog { max-height: calc(var(--app-vh) * 0.9); background: var(--bg-surface); color: var(--text-primary); border: var(--popup-border-width, 1px) solid var(--popup-border, var(--border)); box-shadow: var(--shadow-modal); }
 .sync-dialog-body { display: grid; gap: 1rem; padding: 1.5rem 1.5rem 1rem; overflow-y: auto; min-height: 0; }
 .sync-dialog-head { display: flex; gap: 1rem; }
-.sync-dialog-head h3 { font-size: 1.125rem; font-weight: 700; margin: .25rem 0 0; }
+.sync-dialog-head h3 { font-size: var(--dialog-title-size, 1.125rem); font-weight: var(--dialog-title-weight); letter-spacing: var(--dialog-title-tracking); margin: .25rem 0 0; }
 .sync-dialog-head p { margin: .25rem 0 0; font-size: .875rem; color: var(--text-secondary); }
-.sync-dialog-icon { display: inline-flex; align-items: center; justify-content: center; width: 2.5rem; height: 2.5rem; flex-shrink: 0; border-radius: 9999px; background: var(--brand-glow); color: var(--brand); }
+.sync-dialog-icon { display: inline-flex; align-items: center; justify-content: center; width: 2.5rem; height: 2.5rem; flex-shrink: 0; border-radius: var(--radius-full); background: var(--brand-glow); color: var(--brand); }
 .sync-dialog-note { margin: 0; font-size: .875rem; color: var(--text-muted); }
 .sync-options { display: grid; gap: .5rem; }
 .sync-option { display: block; width: 100%; text-align: left; background: var(--bg-inset); }
@@ -377,8 +406,8 @@ dd { margin: .25rem 0 0; font-size: .875rem; }
 .sync-fields input + label { margin-top: .25rem; }
 .sync-dialog-foot { display: flex; justify-content: flex-end; gap: .75rem; padding: 1rem 1.5rem; border-top: 1px solid var(--border); background: var(--bg-inset); }
 .sync-dialog-foot button { min-height: 0; padding: .625rem 1.25rem; }
-.sync-cancel { background: transparent; border-color: transparent; color: var(--text-secondary); font-weight: 500; }
-.sync-cancel:hover:not(:disabled) { color: var(--text-primary); background: var(--bg-overlay); }
+.sync-cancel { background: transparent; border-width: var(--button-border-width); border-color: var(--quiet-button-border, transparent); color: var(--text-secondary); font-weight: var(--button-weight, 500); }
+.sync-cancel:hover:not(:disabled) { color: var(--button-hover-text, var(--text-primary)); background: var(--quiet-button-hover-bg, var(--bg-overlay)); border-color: var(--button-hover-border, transparent); }
 .sync-dialog-foot .sync-primary { font-weight: 700; padding-inline: 1.5rem; }
 @media (max-width: 480px) { .sync-card { padding: 1rem; } .sync-footer { padding-inline: 1rem; } .sync-controls select { width: 100%; } .sync-dialog-body { padding: 1rem; } .sync-dialog-foot { padding: .75rem 1rem; } }
 </style>

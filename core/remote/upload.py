@@ -100,7 +100,7 @@ def parts_to_copy(
         within(path, served, strictly=True) for path in context.exe_paths
     ):
         return None
-    if source_kind != "archive":
+    if source_kind == "folder":
         # The worker installs its own torrents' folders, not this device's.
         own = str((as_dict(info.get("downloads")) or {}).get("folder") or "")
         return [] if within(archive_path, [own]) else None
@@ -109,7 +109,7 @@ def parts_to_copy(
         return []
     if not os.path.isfile(archive_path):
         return None
-    volumes = volume_set(archive_path)
+    volumes = volume_set(archive_path) if source_kind == "archive" else None
     parts = list(volumes.parts) if volumes is not None else [archive_path]
     if not all(os.path.isfile(part) for part in parts):
         return None  # A missing part: the install reports it as it would here.
@@ -121,12 +121,13 @@ def copy_archive(
     parts: Sequence[str],
     library_folder: str,
     *,
+    name: str = "",
     progress_cb: Callable[[str], None] | None = None,
     bytes_cb: Callable[[int, int], None] | None = None,
     cancel: threading.Event | None = None,
 ) -> CopiedArchive:
     """Copy `parts` (the archive first) into a new copy folder in the library
-    folder. Raises InstallCancelled or ArchiveInstallError with nothing left."""
+    folder. `name` is another name for the copy of a single file. Raises InstallCancelled or ArchiveInstallError with nothing left."""
     try:
         total = sum(os.path.getsize(part) for part in parts)
     except OSError as exc:
@@ -145,14 +146,18 @@ def copy_archive(
         ) from exc
     copied = CopiedArchive(
         folder=folder,
-        archive=os.path.join(folder, os.path.basename(parts[0])),
+        archive=os.path.join(folder, name or os.path.basename(parts[0])),
         originals=list(parts),
         heartbeat=StagingHeartbeat(folder),
     )
     done = 0
     try:
         for part in parts:
-            target = os.path.join(folder, os.path.basename(part))
+            target = (
+                copied.archive
+                if part == parts[0]
+                else os.path.join(folder, os.path.basename(part))
+            )
             with open(part, "rb") as source, open(target, "xb") as sink:
                 while chunk := source.read(_CHUNK):
                     if cancel is not None and cancel.is_set():

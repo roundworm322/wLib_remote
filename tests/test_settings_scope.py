@@ -19,15 +19,21 @@ SCOPES = ROOT / "ui" / "src" / "utils" / "settingsScope.json"
 
 # Synced, but set on another page or by wLib itself.
 SYNCED_ELSEWHERE = {
-    "auto_update_check",  # Updates → Update settings
+    "auto_update_check_frequency",  # Updates → Update settings
+    "auto_update_check",  # the form of it that older versions know
     "update_notifications",  # Updates → Update settings
     "tag_colors",  # Library filters and Game details
+    "discover_hidden",  # Discover → Hidden list
+    "discover_saved_searches",  # Discover → saved searches
+    "discover_taste",  # Discover → For you → Your taste
+    "discover_seen_until",  # Discover → New games → Mark all as seen
     "lc_plus",  # the old form of lc_plus_mode
     "f95_list_tag_colors_seeded",
     "onboarding",
 }
 # In the settings payload, but not a row of the Settings page.
 NOT_ON_THE_PAGE = {
+    "custom_play_statuses_known",  # sent beside custom_play_statuses
     "update_notifications",
     "torrent_export_warning_accepted",  # the download picker
     "whats_new_seen_version",

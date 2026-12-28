@@ -8,17 +8,22 @@ Everything here takes explicit paths so it can be tested against a temp dir.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import tempfile
+import time
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal, TypedDict, cast
 
+from core import web_storage
 from core.database import get_setting
 from core.host_platform import (
     WINDOWS_FOLDER_DOCUMENTS,
@@ -27,7 +32,13 @@ from core.host_platform import (
     is_windows,
     windows_known_folder,
 )
-from core.launcher import proton_compat_data_path
+from core.launcher import launch_env_overrides, proton_compat_data_path
+from core.save_backup_folder import (
+    MSG_UNAVAILABLE,
+    game_backup_dir as game_backup_dir,
+    is_available,
+    is_chosen_root,
+)
 
 INFOLDER_SAVE_DIRS = (
     os.path.join("game", "saves"),
@@ -77,14 +88,59 @@ def loose_save_files(folder: str) -> list[str]:
     return found
 
 
+def infolder_save_dirs(root: str) -> list[str]:
+    """The INFOLDER_SAVE_DIRS that exist under root, by the names on the drive.
+
+    exFAT, FAT32 and Windows open `save` under every spelling, so asking for
+    each one would find the same folder several times. Linux gives each
+    spelling an inode of its own there, so only the listing tells.
+    """
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return []
+    found: list[str] = []
+    for rel in INFOLDER_SAVE_DIRS:
+        if not os.path.isdir(os.path.join(root, rel)):
+            continue
+        if os.sep not in rel and rel not in names:
+            rel = next((n for n in names if n.casefold() == rel.casefold()), rel)
+        if rel not in found:
+            found.append(rel)
+    return found
+
+
+def infolder_save_relpaths(root: str) -> list[str]:
+    """Relative in-folder save paths under root (dirs + loose save files)."""
+    found = infolder_save_dirs(root)
+    for path in loose_save_files(root):
+        found.append(os.path.relpath(path, root))
+    return found
+
+
 BACKUP_NAME_PATTERN = re.compile(
     r"^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})(?:-(\d+))?$", re.ASCII
 )
 BACKUP_TIMESTAMP_FORMAT = "%Y-%m-%d_%H-%M-%S"
 
+# A copy that is not complete. The token is unique to each writer: the app and the
+# Steam runner can both make a backup of one game in the same second. wLib 2.0 and
+# older wrote names without a token.
+_PARTIAL_NAME = re.compile(
+    r"\.\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d+)?(?:\.[0-9a-f]{16})?\.partial",
+    re.ASCII,
+)
+# A complete backup that core/save_backup_move.py set aside before it deletes it.
+SET_ASIDE_SUFFIX = ".moved"
+_PARTIAL_MAX_AGE = 24 * 60 * 60
+# exFAT and some network drives round file times to 2 seconds.
+_TIME_TOLERANCE = 2.0
+
 # Hidden notes next to a backup: where a restore goes (`core/api_mixins/saves.py`)
-# and why the backup was made. Both hold the backup folder's identity, so a later
-# backup that reuses the name never takes over an older note.
+# and why the backup was made. Both name the backup folder they belong to: by its
+# identity on the drive, and by a fingerprint of its files. The identity changes
+# when a drive is connected again or a sync tool writes the folder; the
+# fingerprint does not. A new backup removes the notes left under its name.
 SOURCE_NOTE_SUFFIX = ".source.json"
 INFO_NOTE_SUFFIX = ".info.json"
 
@@ -101,6 +157,14 @@ class SaveOperationBusyError(GameSavesError):
     """Another save operation is already running for this game."""
 
 
+class GameRunsAgainError(GameSavesError):
+    """The game was started again before its automatic backup could begin."""
+
+
+class SaveBackupsMovingError(GameSavesError):
+    """Save backups are being moved to another folder."""
+
+
 class SaveLocation(TypedDict):
     path: str
     type: str
@@ -110,8 +174,16 @@ class SaveLocation(TypedDict):
 
 # Why a backup was made. The UI names these kinds; it shows nothing for others.
 BackupKind = Literal[
-    "manual", "restore", "import", "version_switch", "uninstall", "save_edit"
+    "manual",
+    "restore",
+    "import",
+    "version_switch",
+    "uninstall",
+    "save_edit",
+    "session",
 ]
+# Made after a play session, without a click: these have their own limit.
+AUTOMATIC_KIND = "session"
 
 
 @dataclass(frozen=True)
@@ -199,6 +271,64 @@ def _renpy_children(base: str, title_clean: str, game_name: str) -> list[str]:
             if os.path.isdir(candidate):
                 matched.append(candidate)
     return matched
+
+
+def _is_own_folder(
+    folder: str, title: str, game_name: str, *, renpy: bool = False
+) -> bool:
+    """True when a matched folder is this game's, not one with a longer name.
+
+    A match only needs the title somewhere in the name, so "College Kings" also
+    finds CollegeKings2-123. Such a folder is listed, but never used by itself.
+    After the title or the executable's name only save words and a version may
+    follow; one number alone ("My Game 2") names a sequel.
+    """
+    name = os.path.basename(folder)
+    if renpy:
+        # Ren'Py names the folder "<save_directory>-<number>".
+        name = re.sub(r"-\d+$", "", name)
+    tokens = _name_tokens(name)
+    game_key = "".join(_name_tokens(game_name))
+    if game_key in _GENERIC_EXE_STEMS:
+        game_key = ""
+    for key in filter(None, ("".join(_name_tokens(title)), game_key)):
+        for start in range(len(tokens)):
+            joined = ""
+            for end, token in enumerate(tokens[start:], start + 1):
+                joined += token
+                if joined == key and _is_save_or_version(tokens[end:]):
+                    return True
+    # A title in another script has no words above.
+    plain = title.casefold().replace(" ", "")
+    return bool(plain) and name.casefold().replace(" ", "") == plain
+
+
+def _is_own_profile_folder(entry: str, title: str, game_name: str) -> bool:
+    """`_is_own_folder()` for a folder that `_name_matches_game()` found.
+
+    That one also takes a generic executable's name ("Game-Saves") and the
+    title's longer words alone ("Long Road Home" for "The Long Road Home").
+    """
+    if _is_own_folder(entry, title, game_name):
+        return True
+    tokens = _name_tokens(entry)
+    game_key = "".join(_name_tokens(game_name))
+    if game_key in _GENERIC_EXE_STEMS and tokens[0] == game_key:
+        return all(token in _SAVE_WORDS for token in tokens[1:])
+    title_tokens = _name_tokens(title)
+    needed = {t for t in title_tokens if len(t) >= 4 or t.isdigit()}
+    # Without its number, the folder is the one of the game before a sequel.
+    if not needed or not needed <= set(tokens):
+        return False
+    last = max(i for i, token in enumerate(tokens) if token in title_tokens)
+    return _is_save_or_version(tokens[last + 1 :])
+
+
+def _is_save_or_version(words: list[str]) -> bool:
+    versions = [word for word in words if word not in _SAVE_WORDS]
+    if not all(re.fullmatch(r"v?\d+", word) for word in versions):
+        return False
+    return len(versions) != 1 or versions[0].startswith("v")
 
 
 def _joins_whole_words(key: str, tokens: list[str]) -> bool:
@@ -335,7 +465,9 @@ def detect_save_locations(
     """Searches common save locations for a game.
 
     The executable's own folder is reported with `eligible: False`: it only
-    qualifies as a lead (loose save files), never as an automatic target.
+    qualifies as a lead (loose save files), never as an automatic target. So is
+    a folder whose name says more than the game's (`_is_own_folder()`,
+    `_is_own_profile_folder()`).
     """
     if windows is None:
         windows = is_windows()
@@ -381,8 +513,8 @@ def detect_save_locations(
     game_name = os.path.splitext(os.path.basename(exe_path))[0] if exe_path else ""
     title_clean = title.strip() if title else game_name
 
-    def add(path: str, kind: str, description: str) -> None:
-        eligible = not (game_dir and _same_path(path, game_dir))
+    def add(path: str, kind: str, description: str, *, own: bool = True) -> None:
+        eligible = own and not (game_dir and _same_path(path, game_dir))
         results.append(
             {
                 "path": path,
@@ -393,18 +525,19 @@ def detect_save_locations(
         )
 
     # ── 1. Check game directory for common save folders/files ──
+    saves_in_game = False
     if game_dir and os.path.isdir(game_dir):
-        for pattern in INFOLDER_SAVE_DIRS:
-            candidate = os.path.join(game_dir, pattern)
-            if os.path.isdir(candidate):
-                is_www = pattern == os.path.join("www", "save")
-                add(
-                    candidate,
-                    "RPGMaker MV/MZ" if is_www else "Game folder",
-                    "RPGMaker MV/MZ web save folder"
-                    if is_www
-                    else f'Found "{pattern}/" folder next to executable',
-                )
+        infolder = infolder_save_dirs(game_dir)
+        saves_in_game = _is_rpg_maker_web_save(game_dir, infolder)
+        for name in infolder:
+            is_www = name == os.path.join("www", "save")
+            add(
+                os.path.join(game_dir, name),
+                "RPGMaker MV/MZ" if is_www else "Game folder",
+                "RPGMaker MV/MZ web save folder"
+                if is_www
+                else f'Found "{name}/" folder next to executable',
+            )
 
         # Loose save files (.dat excluded: too many games ship data as .dat)
         found = loose_save_files(game_dir)
@@ -432,6 +565,7 @@ def detect_save_locations(
                 candidate,
                 "Ren'Py",
                 f"Ren'Py native save folder: {candidate}",
+                own=_is_own_folder(candidate, title_clean, game_name, renpy=True),
             )
 
     if windows:
@@ -485,16 +619,22 @@ def detect_save_locations(
                                     child,
                                     f"Windows ({label})",
                                     f"{label}/{entry}/{os.path.basename(child)}",
+                                    own=_is_own_folder(child, title, game_name),
                                 )
                             continue
                         if entry.casefold() == "my games":
                             # Never treat the shared container as one game's saves.
                             continue
                     if _name_matches_game(entry, title_clean, game_name):
-                        add(candidate, f"Windows ({label})", f"{label}/{entry}")
+                        add(
+                            candidate,
+                            f"Windows ({label})",
+                            f"{label}/{entry}",
+                            own=_is_own_profile_folder(entry, title_clean, game_name),
+                        )
             except PermissionError:
                 continue
-        return _dedupe(results)
+        return _choose_save_locations(results, saves_in_game)
 
     for base in (
         os.path.join(profile_home, ".config"),
@@ -511,6 +651,7 @@ def detect_save_locations(
                             candidate,
                             "Linux Profile",
                             f"Linux save/config folder: {candidate}",
+                            own=_is_own_profile_folder(entry, title_clean, game_name),
                         )
         except OSError:
             continue
@@ -583,6 +724,9 @@ def detect_save_locations(
                                     child,
                                     "Ren'Py",
                                     f"Ren'Py save folder in Wine prefix: {child}",
+                                    own=_is_own_folder(
+                                        child, title_clean, game_name, renpy=True
+                                    ),
                                 )
                             continue
                         if label in _NESTED_SAVE_ROOTS:
@@ -597,6 +741,7 @@ def detect_save_locations(
                                         child,
                                         f"Wine Prefix ({label})",
                                         f"{label}/{entry}/{os.path.basename(child)}",
+                                        own=_is_own_folder(child, title, game_name),
                                     )
                                 continue
                             if entry.casefold() == "my games":
@@ -606,11 +751,47 @@ def detect_save_locations(
                                 candidate,
                                 f"Wine Prefix ({label})",
                                 f"{label}/{entry}",
+                                own=_is_own_profile_folder(
+                                    entry, title_clean, game_name
+                                ),
                             )
                 except PermissionError:
                     continue
 
-    return _dedupe(results)
+    return _choose_save_locations(results, saves_in_game)
+
+
+def _is_rpg_maker_web_save(game_dir: str, infolder: Collection[str]) -> bool:
+    """True when `infolder` has the saves folder of an RPG Maker MV or MZ game."""
+    if os.path.join("www", "save") in infolder:
+        return True
+    return any(name.casefold() == "save" for name in infolder) and any(
+        os.path.isfile(os.path.join(game_dir, "js", core))
+        for core in ("rmmz_core.js", "rpg_core.js")
+    )
+
+
+def _is_nwjs_profile(folder: str) -> bool:
+    """True for the browser profile that NW.js makes for a game."""
+    return os.path.isfile(os.path.join(folder, "Default", "Preferences")) or (
+        os.path.isfile(os.path.join(folder, "User Data", "Default", "Preferences"))
+    )
+
+
+def _choose_save_locations(
+    results: Sequence[SaveLocation], saves_in_game: bool
+) -> list[SaveLocation]:
+    """The unique locations, without a second one that is no choice.
+
+    RPG Maker MV and MZ save in the game folder (`saves_in_game`) and also leave
+    a browser profile named after the game: that one stays listed only.
+    """
+    unique = _dedupe(results)
+    if saves_in_game:
+        for result in unique:
+            if _is_nwjs_profile(result["path"]):
+                result["eligible"] = False
+    return unique
 
 
 def _dedupe(results: Sequence[SaveLocation]) -> list[SaveLocation]:
@@ -664,6 +845,10 @@ def resolve_game_saves_folder(
     from core.web_launch import resolve_web_player
 
     native = normalize_launch_mode(game.get("launch_mode")) == "native"
+    # Like the launcher, a WINEPREFIX= in the launch arguments wins.
+    launch_prefix = launch_env_overrides(
+        game.get("command_line_args"), game.get("launch_mode")
+    ).get("WINEPREFIX", "")
     uses_player = (
         resolve_web_player(
             game.get("exe_path"),
@@ -676,7 +861,7 @@ def resolve_game_saves_folder(
     locations = detect_save_locations(
         str(game.get("exe_path") or ""),
         str(game.get("title") or ""),
-        "" if native else str(game.get("custom_prefix") or ""),
+        "" if native else launch_prefix or str(game.get("custom_prefix") or ""),
         "" if native else str(game.get("proton_version") or ""),
         windows=is_windows(),
         game_id=game_id,
@@ -689,8 +874,10 @@ def resolve_game_saves_folder(
 # ── Override validation ──────────────────────────────────────────────────
 
 
-def validate_save_override(path: str, backups_root: str) -> str:
+def validate_save_override(path: str, backups_root: str | Sequence[str]) -> str:
     """Normalized absolute override for `path`; '' clears it.
+
+    `backups_root` is every folder that holds save backups.
 
     The folder may not exist yet (a game may create it on first launch).
     """
@@ -705,7 +892,8 @@ def validate_save_override(path: str, backups_root: str) -> str:
     if not os.path.isabs(expanded):
         raise GameSavesError("The saves folder must be an absolute path")
     normalized = os.path.normpath(expanded)
-    if is_within(normalized, backups_root):
+    roots = [backups_root] if isinstance(backups_root, str) else backups_root
+    if any(is_within(normalized, root) for root in roots):
         raise GameSavesError(
             "The saves folder cannot be inside wLib's save backups folder"
         )
@@ -715,10 +903,6 @@ def validate_save_override(path: str, backups_root: str) -> str:
 
 
 # ── Backups ──────────────────────────────────────────────────────────────
-
-
-def game_backup_dir(backups_root: str, game_id: int) -> str:
-    return os.path.join(backups_root, str(int(game_id)))
 
 
 def _backup_sort_key(name: str) -> tuple[str, int]:
@@ -751,7 +935,19 @@ def new_backup_name(backup_dir: str, now: datetime | None = None) -> str:
     the first free slot could return a name that sorts older than an existing
     backup (and a name a user already saw could later mean a different backup).
     """
-    stamp = (now or datetime.now()).strftime(BACKUP_TIMESTAMP_FORMAT)
+    return _free_backup_name(
+        backup_dir, (now or datetime.now()).strftime(BACKUP_TIMESTAMP_FORMAT)
+    )
+
+
+def new_backup_name_for(backup_dir: str, name: str) -> str:
+    """`name` when it is free in `backup_dir`, else a fresh one for its second."""
+    if not os.path.lexists(os.path.join(backup_dir, name)):
+        return name
+    return _free_backup_name(backup_dir, _backup_sort_key(name)[0])
+
+
+def _free_backup_name(backup_dir: str, stamp: str) -> str:
     highest = -1
     try:
         entries = os.listdir(backup_dir)
@@ -773,15 +969,37 @@ def backup_note_path(backup_dir: str, name: str, suffix: str) -> str:
     return os.path.join(backup_dir, f".{name}{suffix}")
 
 
+def backup_fingerprint(path: str) -> str:
+    """A hash of the relative names and sizes of a backup's files.
+
+    It is the same after a copy, a sync or a new mount. Times are left out:
+    some drives round them.
+    """
+    tree = scan_tree(path)
+    lines = sorted(
+        f"{rel.replace(os.sep, '/')}\0{os.path.getsize(os.path.join(path, rel))}"
+        for rel in tree.files
+    )
+    text = "\n".join(lines).encode("utf-8", "surrogateescape")
+    return hashlib.sha256(text).hexdigest()
+
+
 def write_backup_note(
     backup_dir: str, name: str, suffix: str, values: Mapping[str, object]
 ) -> None:
     """Write a hidden note for backup `name`. Raises OSError."""
-    note = {**values, "id": backup_identity(os.path.join(backup_dir, name))}
+    backup = os.path.join(backup_dir, name)
+    note = {
+        **values,
+        "id": backup_identity(backup),
+        "files": backup_fingerprint(backup),
+    }
     fd, temp = tempfile.mkstemp(prefix=".wlib-note-", dir=backup_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(note, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temp, backup_note_path(backup_dir, name, suffix))
     finally:
         if os.path.lexists(temp):
@@ -789,20 +1007,40 @@ def write_backup_note(
     drop_stale_backup_notes(backup_dir)
 
 
-def read_backup_note(backup_dir: str, name: str, suffix: str) -> dict[str, object]:
-    """The note of backup `name`, or {} when it has none of its own."""
+def read_backup_note(
+    backup_dir: str, name: str, suffix: str, *, folder: str = ""
+) -> dict[str, object]:
+    """The note of backup `name`, or {} when it has none of its own.
+
+    `folder` is where the backup is when it does not have its name now. Then
+    only the fingerprint counts: files can be missing, which the identity does
+    not tell on Windows.
+    """
     try:
         with open(
             backup_note_path(backup_dir, name, suffix), encoding="utf-8"
         ) as handle:
             note = cast(object, json.load(handle))
-        identity = backup_identity(os.path.join(backup_dir, name))
+        if not isinstance(note, dict):
+            return {}
+        data = cast(dict[str, object], note)
+        backup = folder or os.path.join(backup_dir, name)
+        if not folder and data.get("id") == backup_identity(backup):
+            return data
+        # Notes from wLib before this change have no fingerprint.
+        files = data.get("files")
+        return data if files and files == backup_fingerprint(backup) else {}
     except (OSError, ValueError):
         return {}
-    if not isinstance(note, dict):
-        return {}
-    data = cast(dict[str, object], note)
-    return data if data.get("id") == identity else {}
+
+
+def remove_backup_notes(backup_dir: str, name: str) -> None:
+    """Delete the notes of backup `name`. Raises OSError."""
+    for suffix in (SOURCE_NOTE_SUFFIX, INFO_NOTE_SUFFIX):
+        try:
+            os.remove(backup_note_path(backup_dir, name, suffix))
+        except FileNotFoundError:
+            pass
 
 
 def drop_stale_backup_notes(backup_dir: str) -> None:
@@ -815,7 +1053,9 @@ def drop_stale_backup_notes(backup_dir: str) -> None:
         for suffix in (SOURCE_NOTE_SUFFIX, INFO_NOTE_SUFFIX):
             if not (entry.startswith(".") and entry.endswith(suffix)):
                 continue
-            if not os.path.isdir(os.path.join(backup_dir, entry[1 : -len(suffix)])):
+            name = entry[1 : -len(suffix)]
+            owners = (name, f".{name}{SET_ASIDE_SUFFIX}")
+            if not any(os.path.isdir(os.path.join(backup_dir, x)) for x in owners):
                 try:
                     os.remove(os.path.join(backup_dir, entry))
                 except OSError:
@@ -835,16 +1075,40 @@ def read_backup_reason(backup_dir: str, name: str) -> dict[str, str]:
     }
 
 
-def prune_backups(
-    backup_dir: str, keep: int | None, protect: Collection[str] = ()
+def excess_backups(
+    backup_dir: str,
+    keep: int | None,
+    *,
+    automatic: bool,
+    protect: Collection[str] = (),
 ) -> list[str]:
-    """Delete backups beyond the newest `keep`, never one in `protect`."""
+    """Backups of one kind beyond its newest `keep`, never one in `protect`.
+
+    A backup is automatic only when its note says so. Without a readable note
+    it counts with the user's own backups, so a lost note never deletes a
+    backup too soon.
+    """
     if keep is None:
         return []
+    kind = [
+        name
+        for name in list_backups(backup_dir)
+        if (read_backup_reason(backup_dir, name).get("kind") == AUTOMATIC_KIND)
+        == automatic
+    ]
+    return [name for name in kind[keep:] if name not in protect]
+
+
+def prune_backups(
+    backup_dir: str,
+    keep: int | None,
+    protect: Collection[str] = (),
+    *,
+    automatic: bool = False,
+) -> list[str]:
+    """Delete what `excess_backups()` selects; returns the deleted names."""
     deleted: list[str] = []
-    for name in list_backups(backup_dir)[keep:]:
-        if name in protect:
-            continue
+    for name in excess_backups(backup_dir, keep, automatic=automatic, protect=protect):
         try:
             shutil.rmtree(os.path.join(backup_dir, name))
         except OSError:
@@ -870,7 +1134,9 @@ def resolve_backup(backups_root: str, game_id: int, backup_name: str) -> str:
 
 
 @dataclass
-class _Tree:
+class FileTree:
+    """What a folder holds, as relative paths."""
+
     dirs: list[str] = field(default_factory=list)
     files: list[str] = field(default_factory=list)
     skipped_links: int = 0
@@ -881,13 +1147,13 @@ def _raise_scan_error(exc: OSError) -> None:
     raise exc
 
 
-def _scan_tree(root: str) -> _Tree:
+def scan_tree(root: str) -> FileTree:
     """Relative dirs and regular files under root; symlinks are skipped.
 
     Raises OSError when a folder cannot be read. os.walk() would skip it
     silently, and a backup or copy that misses saves must not count as done.
     """
-    tree = _Tree()
+    tree = FileTree()
     for current, dirnames, filenames in os.walk(
         root, onerror=_raise_scan_error, followlinks=False
     ):
@@ -914,9 +1180,9 @@ def _scan_tree(root: str) -> _Tree:
     return tree
 
 
-def _file_list(folder: str, names: Sequence[str]) -> _Tree:
+def _file_list(folder: str, names: Sequence[str]) -> FileTree:
     """A tree of the regular files `names` directly in `folder`."""
-    tree = _Tree()
+    tree = FileTree()
     for name in names:
         if not name or os.path.basename(name) != name or name in (".", ".."):
             continue
@@ -932,8 +1198,29 @@ def _file_list(folder: str, names: Sequence[str]) -> _Tree:
     return tree
 
 
+def make_dirs_below(base: str, relative: str) -> None:
+    """Create `relative` inside `base`, which must exist.
+
+    os.makedirs() would also make `base` again after its drive went away, and
+    the copy would go on in the empty mount point.
+    """
+    path = base
+    for part in relative.split(os.sep):
+        path = os.path.join(path, part)
+        try:
+            os.mkdir(path)
+        except FileExistsError:
+            if not os.path.isdir(path):
+                raise
+
+
 def _copy_tree(
-    source: str, destination: str, tree: _Tree, *, touch: bool = False
+    source: str,
+    destination: str,
+    tree: FileTree,
+    *,
+    touch: bool = False,
+    make_root: bool = True,
 ) -> None:
     """Copy the scanned tree, never writing through a link in `destination`.
 
@@ -942,7 +1229,8 @@ def _copy_tree(
     copy is newer, so a restored save that kept its old time would lose to
     the newer copy it was meant to replace.
     """
-    os.makedirs(destination, exist_ok=True)
+    if make_root:
+        os.makedirs(destination, exist_ok=True)
     root_real = os.path.realpath(destination)
     for rel in tree.dirs:
         target = os.path.join(destination, rel)
@@ -950,7 +1238,7 @@ def _copy_tree(
             raise OSError(
                 f"'{rel}' is a symbolic link that points outside the saves folder"
             )
-        os.makedirs(target, exist_ok=True)
+        make_dirs_below(destination, rel)
     for rel in tree.files:
         target = os.path.join(destination, rel)
         parent = os.path.dirname(target)
@@ -958,7 +1246,8 @@ def _copy_tree(
             raise OSError(
                 f"'{rel}' is under a symbolic link that points outside the saves folder"
             )
-        os.makedirs(parent, exist_ok=True)
+        if os.path.dirname(rel):
+            make_dirs_below(destination, os.path.dirname(rel))
         # copy2() would follow a symlink already at `target` and overwrite the
         # file it points at. Copy to a fresh file and rename over the entry so
         # only the saves folder is touched.
@@ -981,7 +1270,7 @@ def copy_folder_contents(source: str, destination: str) -> int:
 
     Symlinks are skipped. Raises OSError on failure; returns the file count.
     """
-    tree = _scan_tree(source)
+    tree = scan_tree(source)
     _copy_tree(source, destination, tree)
     return len(tree.files)
 
@@ -991,6 +1280,125 @@ def has_content(folder: str) -> bool:
         return os.path.isdir(folder) and any(True for _ in os.scandir(folder))
     except OSError:
         return False
+
+
+def new_partial_token() -> str:
+    return secrets.token_hex(8)
+
+
+def partial_name(name: str, token: str) -> str:
+    """The hidden folder that one writer uses until backup `name` is complete."""
+    return f".{name}.{token}.partial"
+
+
+def is_partial_name(entry: str) -> bool:
+    return _PARTIAL_NAME.fullmatch(entry) is not None
+
+
+def publish_backup(
+    folder: str,
+    backup_dir: str,
+    name: str,
+    *,
+    rename: Callable[[str, str], None] = os.rename,
+    on_new_name: Callable[[str], None] | None = None,
+) -> str:
+    """Rename the complete `folder` to backup `name`; returns the name it got.
+
+    When another writer took the name meanwhile, the next free suffix is used,
+    after `on_new_name(name)`. A rename never replaces a folder with files, and
+    the check before it also leaves an empty one alone (POSIX would replace it).
+    """
+    while True:
+        final = os.path.join(backup_dir, name)
+        if not os.path.lexists(final):
+            try:
+                rename(folder, final)
+                return name
+            except OSError:
+                if not os.path.lexists(final):
+                    raise
+        name = new_backup_name_for(backup_dir, name)
+        if on_new_name is not None:
+            on_new_name(name)
+
+
+def remove_old_partials(backup_dir: str) -> None:
+    """Delete copies that a stopped process left more than a day ago.
+
+    A newer one can belong to a copy that another process still makes.
+    """
+    try:
+        entries = os.listdir(backup_dir)
+    except OSError:
+        return
+    for entry in entries:
+        if not is_partial_name(entry):
+            continue
+        path = os.path.join(backup_dir, entry)
+        try:
+            age = time.time() - os.lstat(path).st_mtime
+        except OSError:
+            continue
+        if age > _PARTIAL_MAX_AGE:
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def _file_stamps(folder: str) -> dict[str, tuple[int, float]]:
+    """Size and time of each regular file by relative path. Raises OSError."""
+    stamps: dict[str, tuple[int, float]] = {}
+    for rel in scan_tree(folder).files:
+        info = os.stat(os.path.join(folder, rel))
+        stamps[rel] = (info.st_size, info.st_mtime)
+    return stamps
+
+
+def _saved_stamps(
+    stamps: Mapping[str, tuple[int, float]],
+) -> dict[str, tuple[int, float]]:
+    return {
+        rel: stamp
+        for rel, stamp in stamps.items()
+        if web_storage.is_saved_file(rel, stamps.keys())
+    }
+
+
+def _is_web_player_storage(folder: str) -> bool:
+    from core.game_sandbox import web_player_folder
+
+    return _same_path(os.path.dirname(folder), os.path.dirname(web_player_folder(1)))
+
+
+def saves_match_backup(saves_dir: str, backup: str) -> bool:
+    """True when the backup holds the same files as the saves folder.
+
+    Compares path, size and time. In the built-in player's storage only what the
+    game stored counts, because Chromium writes there at every start. A folder
+    that cannot be read does not match.
+    """
+    try:
+        saves = _file_stamps(saves_dir)
+        copies = _file_stamps(backup)
+        if _is_web_player_storage(saves_dir):
+            if web_storage.database_writes(
+                saves_dir, saves
+            ) != web_storage.database_writes(backup, copies):
+                return False
+            saves = _saved_stamps(saves)
+            copies = _saved_stamps(copies)
+    except (OSError, ValueError):
+        return False
+    return saves.keys() == copies.keys() and all(
+        size == copies[rel][0] and abs(changed - copies[rel][1]) <= _TIME_TOLERANCE
+        for rel, (size, changed) in saves.items()
+    )
+
+
+def _make_game_folder(backups_root: str, backup_dir: str) -> None:
+    if is_chosen_root(backups_root):
+        make_dirs_below(backups_root, os.path.basename(backup_dir))
+    else:
+        os.makedirs(backup_dir, exist_ok=True)
 
 
 def backup_saves(
@@ -1004,6 +1412,7 @@ def backup_saves(
     files: Sequence[str] | None = None,
     on_created: Callable[[str], None] | None = None,
     reason: BackupReason | None = None,
+    title: str = "",
 ) -> BackupInfo:
     """Copy `saves_dir` into a new timestamped backup folder, then prune.
 
@@ -1014,16 +1423,23 @@ def backup_saves(
     backup came from). When it raises OSError, the new backup is removed,
     nothing is pruned, and the backup fails.
 
-    `reason` is recorded for the list of backups. It is only a label, so a
-    reason that cannot be written does not fail the backup.
+    `reason` is recorded for the list of backups, and it decides which limit
+    counts: `keep` applies to automatic backups or to all others. A reason
+    that cannot be written does not fail the backup.
 
-    The copy lands in a `.partial` sibling and is renamed into place, so an
-    interrupted or failed backup never looks like a real one.
+    `title` names the game's folder when a chosen root has none yet. A chosen
+    root that is missing is never created: the backup fails.
+
+    The copy lands in a `.partial` sibling that only this call uses and is
+    renamed into place, so an interrupted or failed backup never looks like a
+    real one, and two processes can back up one game at the same time.
     """
     if not os.path.isdir(saves_dir):
         raise NothingToBackUpError(
             "The saves folder does not exist, so there is nothing to back up"
         )
+    if not is_available(backups_root):
+        raise GameSavesError(MSG_UNAVAILABLE)
     if is_within(backups_root, saves_dir):
         raise GameSavesError(
             "The saves folder contains wLib's save backups folder, so it cannot be backed up"
@@ -1034,7 +1450,7 @@ def backup_saves(
         )
 
     try:
-        tree = _scan_tree(saves_dir) if files is None else _file_list(saves_dir, files)
+        tree = scan_tree(saves_dir) if files is None else _file_list(saves_dir, files)
     except OSError as exc:
         raise GameSavesError(
             f"Backup failed: part of the saves folder cannot be read: {exc}"
@@ -1044,21 +1460,30 @@ def backup_saves(
             "The saves folder is empty, so there is nothing to back up"
         )
 
-    backup_dir = game_backup_dir(backups_root, game_id)
-    name = ""
+    backup_dir = game_backup_dir(backups_root, game_id, title)
     partial = ""
     try:
-        os.makedirs(backup_dir, exist_ok=True)
+        _make_game_folder(backups_root, backup_dir)
+        remove_old_partials(backup_dir)
         name = new_backup_name(backup_dir, now)
-        partial = os.path.join(backup_dir, f".{name}.partial")
-        if os.path.lexists(partial):
-            shutil.rmtree(partial)
-        _copy_tree(saves_dir, partial, tree)
+        partial = os.path.join(backup_dir, partial_name(name, new_partial_token()))
+        try:
+            os.mkdir(partial)
+        except FileNotFoundError:
+            # A move of the backups can remove the empty game folder just now.
+            _make_game_folder(backups_root, backup_dir)
+            os.mkdir(partial)
+        _copy_tree(saves_dir, partial, tree, make_root=False)
+        name = publish_backup(partial, backup_dir, name)
         final = os.path.join(backup_dir, name)
-        os.rename(partial, final)
+        # Only now the name is ours: these are left from an older backup.
+        with suppress(OSError):
+            remove_backup_notes(backup_dir, name)
     except (OSError, shutil.Error) as exc:
         if partial:
             shutil.rmtree(partial, ignore_errors=True)
+        if not is_available(backups_root):
+            raise GameSavesError(MSG_UNAVAILABLE) from exc
         raise GameSavesError(f"Backup failed: {exc}") from exc
 
     if on_created is not None:
@@ -1085,7 +1510,12 @@ def backup_saves(
         except OSError as exc:
             print(f"Could not record why save backup {name} was made: {exc}")
 
-    pruned = prune_backups(backup_dir, keep, protect={name, *protect})
+    pruned = prune_backups(
+        backup_dir,
+        keep,
+        protect={name, *protect},
+        automatic=reason is not None and reason.kind == AUTOMATIC_KIND,
+    )
     if pruned:
         drop_stale_backup_notes(backup_dir)
     return BackupInfo(
@@ -1112,6 +1542,7 @@ def import_saves(
     backup_files: Sequence[str] | None = None,
     on_backup: Callable[[str], None] | None = None,
     backup_reason: BackupReason | None = None,
+    title: str = "",
 ) -> ImportInfo:
     """Merge `source` into `saves_dir`: same-named files are overwritten.
 
@@ -1133,7 +1564,7 @@ def import_saves(
         raise GameSavesError("The saves folder path is a file, not a folder")
 
     try:
-        tree = _scan_tree(source)
+        tree = scan_tree(source)
     except OSError as exc:
         raise GameSavesError(
             f"Part of the folder to import cannot be read: {exc}"
@@ -1184,6 +1615,7 @@ def import_saves(
                 files=backup_files,
                 on_created=on_backup,
                 reason=backup_reason,
+                title=title,
             )
         except NothingToBackUpError:
             backup = None

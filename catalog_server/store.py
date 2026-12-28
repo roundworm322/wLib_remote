@@ -20,9 +20,13 @@ LANE_BACKGROUND = "background"
 PAUSE_KEY = "paused_until"
 # `origin` of rows and details copied from an Atlas database.
 IMPORT_ORIGIN = "import"
+# `origin` of links from Japanese aliases, the weakest kind.
+ALIAS_ORIGIN = "alias"
 # Version of the developer-ID kinds kept from first posts. Details stored with
 # an older version are read again (2 added DLsite and FANZA work IDs).
 IDS_VERSION = 2
+# A GLOB pattern for text with kana or CJK ideographs.
+JAPANESE_GLOB = "*[\u3040-\u30ff\u3400-\u9fff]*"
 # Version of the images taken from LC thread pages. Plus threads, and Free
 # threads without a cover, whose page was read before it (`screens_version`
 # lower) are read once again.
@@ -140,6 +144,9 @@ VNDB_WORK_COLUMNS: dict[str, str] = {
     "aliases": "TEXT",
     # [{lang, title, latin, official, main}]; `title` keeps the chosen title.
     "titles": "TEXT",
+    # ["ja", "en"]: the languages the work is available in, as VNDB's codes.
+    # `olang` stays the original language.
+    "languages": "TEXT",
     "platforms": "TEXT",
     # VNDB's 1-5 length category, the average play time and its votes.
     "length": "INTEGER",
@@ -442,6 +449,19 @@ CREATE TABLE IF NOT EXISTS request_log (
     lane TEXT NOT NULL DEFAULT 'fresh'
 );
 CREATE INDEX IF NOT EXISTS request_log_site_at ON request_log (site, at);
+-- What a site answered when a request failed (never published), so the cause
+-- can be looked up later. `status` is NULL without an answer; `headers` is JSON.
+CREATE TABLE IF NOT EXISTS request_errors (
+    id INTEGER PRIMARY KEY,
+    site TEXT NOT NULL,
+    at REAL NOT NULL,
+    status INTEGER,
+    reason TEXT NOT NULL,
+    url TEXT NOT NULL,
+    headers TEXT NOT NULL,
+    text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS request_errors_site ON request_errors (site, id);
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY,
     started_at TEXT NOT NULL,
@@ -977,6 +997,20 @@ class CatalogStore:
             missing += row[0]
         return missing
 
+    def missing_keys(self, source: str, sweep_started_at: str) -> set[str]:
+        """The keys of the rows `mark_removed` would mark."""
+        return {
+            str(value)
+            for table, key in SOURCE_TABLES[source]
+            for (value,) in cast(
+                list[tuple[object]],
+                self.conn.execute(
+                    f"SELECT {key} FROM {table} {_MISSING}{_owned(source)}",
+                    (sweep_started_at,),
+                ).fetchall(),
+            )
+        }
+
     def dlsite_details_queue(
         self, kind: str, limit: int, *, now: str | None = None
     ) -> list[tuple[str, str]]:
@@ -1196,8 +1230,10 @@ class CatalogStore:
         """Threads to read: changed ones newest first, then never-read ones most viewed first.
 
         The backfill also visits successful details with no count attempt.
-        Among the backfill, threads with no review count come first, so
-        imported counts wait. Details read before the current `IDS_VERSION`
+        After the never-read threads come those read before the current
+        `IDS_VERSION` whose first post has a Japanese title and that have no
+        DLsite link, then threads with no review count, so imported counts
+        wait. Other details read before the current `IDS_VERSION`
         come last. Changed means a feed `ts` newer than the stored details, or a thread
         never read whose `ts` is newer than `since_ts`. `kind` is
         `QUEUE_CHANGED` for only the changed threads, `QUEUE_BACKFILL` for
@@ -1209,9 +1245,18 @@ class CatalogStore:
             "(d.status = 'ok' AND d.ids_version < :ids AND d.rating_count_attempted != 0 "
             + "AND t.ts <= d.thread_ts)"
         )
+        # Also read before then, with a Japanese title and no DLsite link yet:
+        # the post most likely names a DLsite work the stored details lack.
+        lost_link = (
+            "(d.status = 'ok' AND d.ids_version < :ids "
+            + "AND (d.original_title GLOB :japanese OR d.aliases GLOB :japanese) "
+            + "AND NOT EXISTS (SELECT 1 FROM links l WHERE l.src_a = 'f95' "
+            + "AND l.id_a = CAST(t.thread_id AS TEXT) AND l.src_b = 'dlsite'))"
+        )
         rank = (
-            f"CASE WHEN {changed} THEN 0 WHEN {old_ids} THEN 3 "
-            + "WHEN d.rating_count IS NULL THEN 1 ELSE 2 END"
+            f"CASE WHEN {changed} THEN 0 WHEN d.thread_id IS NULL THEN 1 "
+            + f"WHEN {lost_link} THEN 2 WHEN {old_ids} THEN 5 "
+            + "WHEN d.rating_count IS NULL THEN 3 ELSE 4 END"
         )
         rows = self.conn.execute(
             "SELECT t.thread_id, t.ts FROM f95_threads t "
@@ -1224,7 +1269,12 @@ class CatalogStore:
             + f"ORDER BY {rank}, "
             + f"CASE WHEN {changed} THEN t.ts ELSE COALESCE(t.views, 0) END DESC, "
             + "t.thread_id LIMIT :limit",
-            {"since": since_ts, "limit": limit, "ids": IDS_VERSION},
+            {
+                "since": since_ts,
+                "limit": limit,
+                "ids": IDS_VERSION,
+                "japanese": JAPANESE_GLOB,
+            },
         )
         return cast(list[tuple[int, int]], rows.fetchall())
 
@@ -1718,6 +1768,21 @@ class CatalogStore:
         return cursor.rowcount
 
 
+# Saved failed answers per site (`request_errors`).
+ERRORS_KEPT = 50
+
+
+@dataclass(frozen=True)
+class SavedError:
+    site: str
+    at: float
+    status: int | None
+    reason: str
+    url: str
+    headers: dict[str, str]
+    text: str
+
+
 class StateStore:
     def __init__(self, path: str) -> None:
         self.conn: sqlite3.Connection = sqlite3.connect(path)
@@ -2068,6 +2133,53 @@ class StateStore:
             _ = self.conn.execute(
                 "DELETE FROM request_log WHERE at < ?", (at - 90000.0,)
             )
+
+    def save_error(
+        self,
+        site: str,
+        at: float,
+        status: int | None,
+        reason: str,
+        url: str,
+        headers: Mapping[str, str],
+        text: str,
+    ) -> None:
+        """Store one failed answer; each site keeps its newest `ERRORS_KEPT`."""
+        with self.conn:
+            _ = self.conn.execute(
+                "INSERT INTO request_errors "
+                + "(site, at, status, reason, url, headers, text) "
+                + "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (site, at, status, reason, url, json.dumps(dict(headers)), text),
+            )
+            _ = self.conn.execute(
+                "DELETE FROM request_errors WHERE site = ? AND id NOT IN "
+                + "(SELECT id FROM request_errors WHERE site = ? ORDER BY id DESC LIMIT ?)",
+                (site, site, ERRORS_KEPT),
+            )
+
+    def errors(self, site: str | None = None, limit: int = 20) -> list[SavedError]:
+        """The newest saved errors, newest first."""
+        rows = cast(
+            list[tuple[str, float, int | None, str, str, str, str]],
+            self.conn.execute(
+                "SELECT site, at, status, reason, url, headers, text FROM request_errors "
+                + "WHERE ? IS NULL OR site = ? ORDER BY id DESC LIMIT ?",
+                (site, site, limit),
+            ).fetchall(),
+        )
+        return [
+            SavedError(
+                name,
+                at,
+                status,
+                reason,
+                url,
+                cast(dict[str, str], json.loads(headers)),
+                text,
+            )
+            for name, at, status, reason, url, headers, text in rows
+        ]
 
     def request_times(
         self, site: str, since: float, lane: str | None = None

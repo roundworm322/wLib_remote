@@ -41,6 +41,30 @@
      "backup_saves_on_version_switch"
     ]
    },
+   "general-auto-backup-saves": {
+    "scope": "synced",
+    "keys": [
+     "auto_backup_saves"
+    ]
+   },
+   "general-auto-save-backup-keep": {
+    "scope": "synced",
+    "keys": [
+     "auto_save_backup_keep"
+    ]
+   },
+   "save-backup-folder": {
+    "scope": "device",
+    "keys": [
+     "save_backup_folder"
+    ]
+   },
+   "general-update-old-version": {
+    "scope": "device",
+    "keys": [
+     "update_old_version"
+    ]
+   },
    "general-previous-versions-keep": {
     "scope": "device",
     "keys": [
@@ -51,6 +75,12 @@
     "scope": "device",
     "keys": [
      "storage_recount_after_changes"
+    ]
+   },
+   "general-stats": {
+    "scope": "synced",
+    "keys": [
+     "stats_enabled"
     ]
    }
   }
@@ -83,6 +113,18 @@
      "download_max_active",
      "download_pause_while_playing",
      "download_pause_on_battery"
+    ]
+   },
+   "downloads-notifications": {
+    "scope": "synced",
+    "keys": [
+     "download_notifications"
+    ]
+   },
+   "downloads-keep-awake": {
+    "scope": "device",
+    "keys": [
+     "keep_awake_downloads"
     ]
    }
   },
@@ -265,6 +307,12 @@
        "rpgmaker_linux_runner_path"
       ]
      },
+     "rpgmaker-runner-scripts": {
+      "scope": "synced",
+      "keys": [
+       "rpgmaker_runner_scripts"
+      ]
+     },
      "renpy-static-0": {
       "scope": "device",
       "keys": [
@@ -333,6 +381,12 @@
       "scope": "synced",
       "keys": [
        "sandbox_new_games"
+      ]
+     },
+     "sandbox-block-network-new-games": {
+      "scope": "synced",
+      "keys": [
+       "block_network_new_games"
       ]
      },
      "sandbox-static-8": {
@@ -519,6 +573,14 @@
  "appearance": {
   "scope": "device",
   "rows": {
+   "appearance-static-8": {
+    "scope": "device",
+    "kept": "browser storage"
+   },
+   "appearance-static-9": {
+    "scope": "device",
+    "kept": "browser storage"
+   },
    "appearance-static-0": {
     "scope": "device",
     "kept": "browser storage"
@@ -532,6 +594,10 @@
     "kept": "browser storage"
    },
    "appearance-static-3": {
+    "scope": "device",
+    "kept": "browser storage"
+   },
+   "appearance-static-7": {
     "scope": "device",
     "kept": "browser storage"
    },
@@ -569,6 +635,16 @@
  "advanced": {
   "scope": "device",
   "rows": {
+   "advanced-close-window": {
+    "scope": "device",
+    "keys": [
+     "close_behavior"
+    ]
+   },
+   "advanced-login-entry": {
+    "scope": "device",
+    "kept": "the login entry of the system"
+   },
    "general-static-0": {
     "scope": "synced",
     "keys": [
@@ -594,6 +670,10 @@
      "link_browser_name",
      "link_private_window"
     ]
+   },
+   "advanced-data-folder": {
+    "scope": "device",
+    "kept": "data-location.json in the default data folder"
    },
    "library-downloads-static-0": {
     "scope": "device",

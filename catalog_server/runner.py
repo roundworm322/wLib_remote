@@ -215,6 +215,8 @@ def run_source(source: Source, ctx: SourceContext) -> SourceResult:
         log.exception("%s failed", source.name)
         result.status = "error"
         result.detail = f"{type(exc).__name__}: {exc}"
+        if ctx.pacer.sent.get(source.name, 0) > sent_before:
+            ctx.pacer.save_error(source.name, result.detail)
     result.rows = ctx.rows
     result.requests = ctx.pacer.sent.get(source.name, 0) - sent_before
     return result
@@ -356,6 +358,7 @@ def publish_cycle(
                             on_published=_published,
                             packages=packages,
                             core_patch=core_patch,
+                            games=groups,
                         )
                     finally:
                         if result.manifest is not None:

@@ -21,7 +21,7 @@ from typing import cast
 
 from core.app_version import APP_VERSION
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 # An empty file an app puts in a library folder to ask the worker where it is.
 MARKER_PREFIX = ".wlib-marker-"
 # The largest request body the worker accepts: a new download can carry a

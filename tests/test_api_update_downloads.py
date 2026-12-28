@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+from types import SimpleNamespace
 import pytest
 
 from core import database, update_downloads
@@ -142,6 +143,7 @@ def browser_download_api(monkeypatch):
     database.init_db()
     api = Api.__new__(Api)
     api._update_downloads = UpdateDownloads(DownloadManager())
+    api._nas_downloads = SimpleNamespace(seeding=lambda: [])
     queue = DownloadQueue(
         [BrowserWorker()],
         run_thread=False,
@@ -511,7 +513,9 @@ def test_choose_browser_download_file(
     if selected:
         path.write_bytes(b"PK\x03\x04")
     monkeypatch.setattr(
-        api, "browse_archive_file", lambda _folder: str(path) if selected else ""
+        api,
+        "browse_archive_file",
+        lambda _folder, _game_files: str(path) if selected else "",
     )
     result = api.choose_browser_download_file(job_id)
     row = api._download_queue.get(job_id)
@@ -524,6 +528,42 @@ def test_choose_browser_download_file(
     else:
         assert result["success"]
         assert row.details["archive_path"] == str(path)
+
+
+@pytest.mark.parametrize("mod", [False, True])
+@pytest.mark.parametrize("name", ["TFoG.exe", "Story.html", "Game.apk"])
+def test_choose_a_single_game_file(
+    monkeypatch, browser_download_api, tmp_path, name, mod
+):
+    from core.downloads.queue import MOD_PURPOSE
+
+    api, game_id, link_id, _ = browser_download_api
+    monkeypatch.setattr(
+        api, "open_in_browser", lambda _, kind="page": {"success": True}
+    )
+    job_id = api.open_update_download_in_browser(game_id, link_id)["job_id"]
+    row = api._download_queue.get(job_id)
+    if mod:
+        row.source["purpose"] = MOD_PURPOSE
+    path = tmp_path / name
+    path.write_bytes(b"MZ")
+    asked = []
+    monkeypatch.setattr(
+        api,
+        "browse_archive_file",
+        lambda _folder, game_files: asked.append(game_files) or str(path),
+    )
+    result = api.choose_browser_download_file(job_id)
+    assert asked == [not mod]
+    if mod:
+        assert result == {"success": False, "error": "Choose an archive for a mod"}
+    elif name.endswith(".apk"):
+        assert not result["success"] and ".exe" in result["error"]
+    else:
+        assert result["success"], result
+        assert row.details["archive_path"] == str(path)
+        return
+    assert row.details["stage"] == "waiting_file"
 
 
 @pytest.mark.parametrize("available", [True, False])
@@ -1641,6 +1681,26 @@ def test_saved_job_finds_its_build_after_the_kind_changed(monkeypatch):
     assert resolve(lambda _stage: None, None)["url"] == "https://buzzheavier.com/small"
 
 
+def test_saved_job_finds_its_part_after_the_kind_changed(monkeypatch):
+    # wLib 2.0.0 saved "PART 1" as a full build; now it is an episode, and the
+    # other parts have the same row label.
+    _read_builds(
+        monkeypatch,
+        [
+            _build("Win", "PART 2", "windows", "full", "https://buzzheavier.com/two"),
+            _build(
+                "Win", "PART 1", "windows", "episode", "https://buzzheavier.com/one"
+            ),
+        ],
+    )
+    service = UpdateDownloads(DownloadManager())
+    resolve = service.relink(
+        _saved_full_job("Win", "buzzheavier", "BZZHR", section="PART 1"),
+        user_action=True,
+    )
+    assert resolve(lambda _stage: None, None)["url"] == "https://buzzheavier.com/one"
+
+
 def test_saved_job_does_not_fall_back_to_an_old_build(monkeypatch):
     from core.downloads.transfer import DownloadError
 
@@ -1787,14 +1847,14 @@ def _two_forum_game(f95_version="1.2", lc_version="1.2", latest="both"):
 _FORUM_IDS = iter(range(5000, 90_000))
 
 
-def _forum_reads(monkeypatch):
+def _forum_reads(monkeypatch, **versions):
     reads = []
 
     def fetch(url, site="f95"):
         reads.append(site)
         return {
             "success": True,
-            "version": "1.2",
+            "version": versions.get(site, "1.2"),
             "builds": [
                 {
                     "label": label,
@@ -1852,7 +1912,7 @@ def test_game_order_beats_global_order_and_reads_only_the_chosen_site(monkeypatc
 
 def test_legacy_default_and_a_turned_off_preferred_site(monkeypatch):
     game_id = _two_forum_game("1.1", "1.2", latest="lc")
-    _ = _forum_reads(monkeypatch)
+    _ = _forum_reads(monkeypatch, f95="1.1")
     service = UpdateDownloads(DownloadManager())
     automatic = service.get_links(game_id)
     assert automatic["site"] == "lc"
@@ -1930,6 +1990,35 @@ def test_live_version_change_requires_review_in_picker_and_bulk(monkeypatch):
         assert result["sites"][0]["version"] == "1.2"
 
 
+def test_a_matching_live_version_clears_the_stored_review(monkeypatch):
+    # The LC thread was saved after the last update check: no stored version.
+    gid = _two_forum_game("v1.2", "", latest="f95")
+    _forum_reads(monkeypatch)
+    service = UpdateDownloads(DownloadManager())
+    f95 = service.get_links(gid)
+    assert [(s["site"], s["review"]) for s in f95["sites"]] == [
+        ("f95", ""),
+        ("lc", "unknown_version"),
+    ]
+    lc = service.get_links(gid, "lc")
+    assert lc["version"] == "1.2"
+    assert lc["review"] is None
+    assert [
+        (s["site"], s["version"], s["older"], s["review"], s["review_message"])
+        for s in lc["sites"]
+    ] == [("f95", "v1.2", False, "", ""), ("lc", "1.2", False, "", "")]
+
+
+def test_a_matching_live_version_corrects_the_reason_of_the_only_site(monkeypatch):
+    gid = _two_forum_game("1.2", "", latest="f95")
+    database.update_setting("sources_off", '["f95"]')
+    _forum_reads(monkeypatch)
+    result = UpdateDownloads(DownloadManager()).get_links(gid)
+    assert (result["site"], result["review"]) == ("lc", None)
+    assert result["ranking"]["reason_code"] == "tracked"
+    assert result["ranking"]["reason"] == "LewdCorner has the tracked version 1.2."
+
+
 @pytest.mark.parametrize("change", ["target", "thread", "tier"])
 def test_queue_refuses_changed_source_or_target(monkeypatch, change):
     from core.downloads.transfer import DownloadError
@@ -1955,3 +2044,45 @@ def test_queue_refuses_changed_source_or_target(monkeypatch, change):
     with pytest.raises(DownloadError, match="Reload the download list"):
         service.start(gid, link_id)
     service.queue.add.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("label", "part", "expected"),
+    [
+        ("Season 3", "Season 2", True),
+        ("Season 3", "S3", False),
+        # The installed part is unknown, so the file may be another one.
+        ("", "Season 2", True),
+        ("Season 3", "", False),
+    ],
+)
+def test_the_queue_says_which_downloads_install_another_part(
+    browser_download_api, label, part, expected
+):
+    api, game_id, _, _ = browser_download_api
+    database.update_game(
+        game_id, {"exe_path": "/games/Wanted/game.exe", "default_target_label": label}
+    )
+    source = {"game_part": part, "game_part_current": False} if part else {}
+    _ = api._download_queue.add("browser", game_id, "Wanted", "v2", source)
+    (job,) = api.get_download_queue()["jobs"]
+    assert job["installs_part"] is expected
+
+
+def test_the_part_of_a_build_goes_into_its_download(monkeypatch, browser_download_api):
+    api, game_id, _, response = browser_download_api
+    response["builds"][0].update(part="Season 2", part_current=False)
+    links = api._update_downloads.get_links(game_id)
+    assert (links["builds"][0]["part"], links["builds"][0]["part_current"]) == (
+        "Season 2",
+        False,
+    )
+    monkeypatch.setattr(
+        api, "open_in_browser", lambda _url, kind="page": {"success": True}
+    )
+    link_id = links["builds"][0]["mirrors"][0]["link_id"]
+    result = api.open_update_download_in_browser(game_id, link_id)
+    source = api._download_queue.get(result["job_id"]).source
+    assert (source["game_part"], source["game_part_current"]) == ("Season 2", False)
+    # The piece of a split archive keeps its own key.
+    assert source["part"] == ""

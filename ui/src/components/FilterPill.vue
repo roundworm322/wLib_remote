@@ -6,10 +6,12 @@
 // Alt+click or the minus key on the pill emit `exclude` too. Controller X
 // presses that button (utils/filterPillController.ts reads the data-filter-*
 // marks).
+// `hidden` marks a tag of Discover's Hidden list: it cannot be included or
+// excluded, and a click still emits `activate` (Discover opens the list).
 // Other listeners and attributes, such as `data-tag` and the tag pill's
 // contextmenu and Shift+F10 handlers, go to the main button, not the wrapper.
 import { computed, nextTick, useAttrs, useTemplateRef } from "vue";
-import { IconBan, IconCheck, IconLock, IconMinus } from "@tabler/icons-vue";
+import { IconBan, IconCheck, IconEyeOff, IconLock, IconMinus } from "@tabler/icons-vue";
 import type { FilterValueState } from "../utils/libraryGames";
 
 defineOptions({ inheritAttrs: false });
@@ -17,7 +19,7 @@ defineOptions({ inheritAttrs: false });
 const attrs = useAttrs();
 const props = defineProps<{
   label: string;
-  state: FilterValueState;
+  state: FilterValueState | "hidden";
   count?: number | undefined;
   color?: string | undefined;
   excludable?: boolean | undefined;
@@ -25,6 +27,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{ activate: []; exclude: [] }>();
+const canExclude = computed(() => !!props.excludable && !props.locked && props.state !== "hidden");
 
 const mainTitle = computed(() =>
   props.locked
@@ -51,12 +54,12 @@ function emitExclude(): void { const previous = document.activeElement; emit("ex
 
 function onClick(event: MouseEvent): void {
   if (props.locked) return;
-  if (props.excludable && event.altKey) emitExclude();
+  if (canExclude.value && event.altKey) emitExclude();
   else emitActivate();
 }
 
 function onKeydown(event: KeyboardEvent): void {
-  if (props.locked || !props.excludable || event.key !== "-" || event.ctrlKey || event.metaKey) return;
+  if (!canExclude.value || event.key !== "-" || event.ctrlKey || event.metaKey) return;
   event.preventDefault();
   emitExclude();
 }
@@ -69,20 +72,20 @@ function onKeydown(event: KeyboardEvent): void {
     :class="[
       `filter-pill--${props.state}`,
       {
-        'filter-pill--excludable': props.excludable && !props.locked,
+        'filter-pill--excludable': canExclude,
         'filter-pill--locked': props.locked,
       },
     ]"
     :data-tag-color="props.color || undefined"
     :data-filter-state="props.state"
     :data-filter-locked="props.locked ? 'true' : undefined"
-    :data-filter-excludable="props.excludable && !props.locked ? 'true' : undefined"
+    :data-filter-excludable="canExclude ? 'true' : undefined"
   >
     <button
       type="button"
       v-bind="$attrs"
       class="filter-pill-main"
-      :aria-pressed="props.state === 'include'"
+      :aria-pressed="props.state === 'hidden' ? undefined : props.state === 'include'"
       :aria-disabled="props.locked ? 'true' : undefined"
       :title="mainTitle"
       @click="onClick"
@@ -90,6 +93,7 @@ function onKeydown(event: KeyboardEvent): void {
     >
       <IconCheck v-if="props.state === 'include'" class="filter-pill-icon" aria-hidden="true" />
       <IconBan v-else-if="props.state === 'exclude'" class="filter-pill-icon" aria-hidden="true" />
+      <IconEyeOff v-else-if="props.state === 'hidden'" class="filter-pill-icon" aria-hidden="true" />
       <span v-else-if="props.color" class="filter-pill-dot" aria-hidden="true"></span>
       <slot v-else name="icon" />
       <span class="filter-pill-label">{{ props.label }}</span>
@@ -98,10 +102,11 @@ function onKeydown(event: KeyboardEvent): void {
       <!-- The pill is relative so this absolute span stays inside the filter
            pane's scroll area; otherwise it can stretch <main> past the window. -->
       <span v-if="props.state === 'exclude'" class="sr-only">, excluded</span>
+      <span v-if="props.state === 'hidden'" class="sr-only">, hidden</span>
       <span v-if="props.locked" class="sr-only">, locked by smart collection</span>
     </button>
     <button
-      v-if="props.excludable && !props.locked"
+      v-if="canExclude"
       type="button"
       class="filter-pill-exclude"
       data-filter-exclude
@@ -121,7 +126,7 @@ function onKeydown(event: KeyboardEvent): void {
   display: inline-flex;
   max-width: 100%;
   border: 1px solid var(--border);
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   background: var(--bg-raised);
   color: var(--text-secondary);
   font-size: 0.75rem;
@@ -134,15 +139,16 @@ function onKeydown(event: KeyboardEvent): void {
   color: var(--text-primary);
 }
 .filter-pill--include {
-  border-color: var(--brand-mark);
-  background: var(--brand-glow);
-  color: var(--text-primary);
+  border-color: var(--selected-border);
+  background: var(--selected-bg);
+  color: var(--selected-text);
 }
 .filter-pill--include:hover {
-  border-color: var(--brand-mark);
+  border-color: var(--selected-border);
+  color: var(--selected-text);
 }
 .filter-pill--include .filter-pill-icon {
-  color: var(--brand);
+  color: var(--selected-mark);
 }
 /* A tag color fills the pill only once the tag is included. */
 .filter-pill--include[data-tag-color] {
@@ -163,6 +169,13 @@ function onKeydown(event: KeyboardEvent): void {
 .filter-pill--exclude .filter-pill-label {
   text-decoration: line-through;
   text-decoration-thickness: 1.5px;
+}
+/* A tag on the Hidden list: a dashed edge and a plain fill, no strike-through,
+   so it does not read as an excluded filter. */
+.filter-pill--hidden {
+  border-style: dashed;
+  border-color: var(--border-control);
+  background: transparent;
 }
 .filter-pill-main {
   display: inline-flex;
@@ -211,7 +224,7 @@ function onKeydown(event: KeyboardEvent): void {
   width: 0.5rem;
   height: 0.5rem;
   flex-shrink: 0;
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   background: var(--tag-border);
 }
 /* The count is quieter than the label through a color token, not opacity,
@@ -242,7 +255,7 @@ function onKeydown(event: KeyboardEvent): void {
   width: 1.25rem;
   height: 1.25rem;
   border: 1px solid var(--border-hover);
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   background: var(--bg-surface);
   color: var(--text-secondary);
   box-shadow: 0 1px 3px rgb(0 0 0 / 0.25);

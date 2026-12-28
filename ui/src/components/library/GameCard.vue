@@ -24,6 +24,7 @@ import CoverPlaceholder from "../CoverPlaceholder.vue";
 import type { GameRecord } from "../../services/api";
 import type { LayoutMode } from "../../utils/libraryViewState";
 import { gameCoverSrc } from "../../utils/gameCover";
+import { moveLabel, queuedGameNote } from "../../utils/gameFiles";
 import { resolveDisplayedDevelopmentStatus } from "../../utils/manualDetails";
 import {
   formatCardRating,
@@ -49,6 +50,8 @@ const props = defineProps<{
   /** "moving" or "waiting" while the game is in the move queue. */
   moveState?: "" | "moving" | "waiting";
   movePercent?: number;
+  /** The queued job copies the game and keeps its original folder. */
+  moveCopy?: boolean;
   menuOpen: boolean;
   updating: boolean;
   updateBusy: boolean;
@@ -96,7 +99,7 @@ const additionalTargets = computed(() => hasAdditionalLaunchTargets(props.game, 
 const effectiveTargets = computed(() => (props.menuOpen ? getEffectiveLaunchTargets(props.game) : []));
 const playVerb = computed(() => (props.backingUpSaves ? "Backing up saves…" : !installed.value ? "Set up" : props.running ? "Stop" : "Play"));
 const playLabel = computed(() => (props.backingUpSaves ? `Backing up saves for ${props.game.title}` : `${playVerb.value} ${props.game.title}`));
-const playTitle = computed(() => (props.moveState ? "This game is being moved. Wait for the move to finish." : props.backingUpSaves ? "Backing up saves…" : playLabel.value));
+const playTitle = computed(() => (props.moveState ? queuedGameNote(!!props.moveCopy) : props.backingUpSaves ? "Backing up saves…" : playLabel.value));
 const targetMenuId = computed(() => `launch-targets-${props.game.id}`);
 // The menu opens above Play. A card in the first row has little room there: open it below then.
 const targetMenu = useTemplateRef<HTMLElement>("targetMenu");
@@ -165,7 +168,7 @@ const onUpdateClick = (event: MouseEvent) => {
     >
       <span v-if="updateAvailable" :id="`versions-${game.id}`" hidden>Installed {{ game.version || "Unknown" }}. Update {{ game.latest_version }}.</span>
       <div v-if="moveState" class="card-move" role="status">
-        <span class="card-move-label">{{ moveState === "moving" ? `Moving ${movePercent ?? 0}%` : "Waiting" }}</span>
+        <span class="card-move-label">{{ moveLabel(moveState, movePercent ?? 0, !!moveCopy) }}</span>
         <span class="card-move-track" aria-hidden="true"><span class="card-move-fill" :style="{ width: `${moveState === 'moving' ? (movePercent ?? 0) : 0}%` }"></span></span>
       </div>
       <CoverImage
@@ -274,7 +277,7 @@ const onUpdateClick = (event: MouseEvent) => {
         </h3>
         <span
           v-if="rating"
-          class="rating-badge text-xs font-bold px-1.5 py-0.5 rounded flex items-center gap-1"
+          class="rating-badge text-xs font-bold px-1.5 py-0.5 rounded-sm flex items-center gap-1"
           role="img"
           :aria-label="rating.label"
           :title="rating.title"
@@ -385,7 +388,7 @@ const onUpdateClick = (event: MouseEvent) => {
           :title="manualStatus.attribution"
         >{{ manualStatus.label }}</span>
         <template v-else>
-          <span v-if="game.thread_completed" class="card-fact card-fact--finished" title="Observed from source">Finished</span>
+          <span v-if="game.thread_completed" class="card-fact card-fact--finished" title="Observed from source">Completed</span>
           <span v-if="game.thread_onhold === 1" class="card-fact card-fact--onhold" title="Observed from source">On hold</span>
           <span v-if="game.thread_abandoned === 1" class="card-fact card-fact--abandoned" title="Observed from source">Abandoned</span>
         </template>
@@ -433,7 +436,7 @@ const onUpdateClick = (event: MouseEvent) => {
   width: 1.5rem;
   height: 1.5rem;
   border: 2px solid var(--brand);
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   background: var(--brand);
   color: var(--on-brand);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
@@ -450,14 +453,14 @@ const onUpdateClick = (event: MouseEvent) => {
 /* The title, or the rating, and the controls share this row at the bottom of the cover. */
 .cover-row--grid,
 .cover-row--compact {
-  padding: 0.5rem;
+  padding: var(--cover-tag-inset);
 }
 /* Banner: the title stands on a fade with no hard edge. Black at 62% or more behind the
    title line keeps white text at 4.5:1 on a white cover. */
 .cover-row--banner {
   min-height: 5rem;
   padding: 0.375rem 0.75rem;
-  border-radius: 0 0 0.75rem 0.75rem;
+  border-radius: 0 0 var(--radius-xl) var(--radius-xl);
   background: linear-gradient(
     to top,
     rgba(0, 0, 0, 0.82) 0,
@@ -541,13 +544,13 @@ const onUpdateClick = (event: MouseEvent) => {
 .game-card.is-running:hover .card-cover {
   box-shadow:
     0 0 0 2px var(--brand),
-    0 4px 20px var(--brand-glow);
+    var(--shadow-hover);
 }
 .cover-badges {
   position: absolute;
   z-index: 10;
-  top: 0.5rem;
-  left: 0.5rem;
+  top: var(--cover-tag-inset);
+  left: var(--cover-tag-inset);
   right: 2.75rem;
   display: flex;
   flex-wrap: wrap;
@@ -564,7 +567,7 @@ const onUpdateClick = (event: MouseEvent) => {
   gap: 0.2rem;
   background: var(--brand);
   color: var(--on-brand);
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
   padding: 0.2rem 0.4rem;
   font-size: 0.75rem;
   font-weight: 700;
@@ -583,7 +586,7 @@ const onUpdateClick = (event: MouseEvent) => {
   padding: 0.45rem 0;
   margin: -0.45rem 0;
   border: 0;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   background: transparent;
   cursor: pointer;
   text-align: left;
@@ -602,14 +605,16 @@ const onUpdateClick = (event: MouseEvent) => {
   gap: 0.25rem;
   min-width: 0;
   max-width: 100%;
-  padding: 0.2rem 0.45rem 0.2rem 0.3rem;
-  border-radius: 0.25rem;
+  padding: var(--cover-tag-padding);
+  /* The New style cuts the end of the tag at an angle. */
+  clip-path: var(--cover-tag-shape);
+  border-radius: var(--radius-sm);
   background: var(--success-text);
   color: var(--text-inverse);
   font-size: 0.75rem;
   font-weight: 800;
   line-height: 1.2;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-marker);
   transition: filter var(--motion-fast) ease, transform var(--motion-fast) ease;
 }
 span.update-marker .update-marker-body {
@@ -628,13 +633,15 @@ button.update-marker:active .update-marker-body {
   z-index: 2;
 }
 .update-marker:focus-visible .update-marker-body {
+  /* A clipped tag would cut its focus ring off. */
+  clip-path: none;
   outline: 2px solid var(--brand);
   outline-offset: 2px;
-  box-shadow: 0 0 0 2px var(--bg-surface), 0 2px 6px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 0 0 2px var(--bg-surface), var(--shadow-marker);
 }
 html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
   outline: none;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-marker);
 }
 @media (prefers-reduced-motion: reduce) {
   .update-marker-body { transition: none; }
@@ -652,7 +659,7 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-data);
   font-weight: 600;
 }
 .update-marker-status {
@@ -690,7 +697,8 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
 .card-meta {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  /* The version has another font than the facts: centered, the two sit at different heights. */
+  align-items: baseline;
   column-gap: 0.8rem;
   row-gap: 0.15rem;
   overflow: hidden;
@@ -716,11 +724,14 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
 }
 .card-fact {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   gap: 0.2rem;
   color: var(--text-primary);
   font-weight: 600;
   white-space: nowrap;
+}
+.card-fact > svg {
+  align-self: center;
 }
 /* The version is always the first fact, so it has no dot. It is right-to-left text: a dot would land on its last characters. */
 .card-version::before {
@@ -749,9 +760,9 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
   justify-content: center;
   background: var(--overlay-scrim-strong);
   border: 1px solid var(--overlay-border);
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
   padding: 0.25rem;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-marker);
 }
 .favorite-marker {
   color: var(--favorite-on-cover);
@@ -764,8 +775,8 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
   min-width: 11rem;
   max-width: 16rem;
   padding: 0.35rem;
-  border: 1px solid var(--border-hover);
-  border-radius: 0.625rem;
+  border: var(--popup-border-width, 1px) solid var(--popup-border, var(--border-hover));
+  border-radius: var(--radius-chip);
   background: var(--bg-surface);
   box-shadow: var(--shadow-modal);
 }
@@ -783,7 +794,7 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
   width: 100%;
   min-height: 2.25rem;
   padding: 0.45rem 0.55rem;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   color: var(--text-primary);
   font-size: 0.75rem;
   text-align: left;
@@ -834,7 +845,7 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
   min-width: 2.25rem;
   min-height: 2.25rem;
   margin-left: 0.25rem;
-  border: 1px solid rgba(255, 255, 255, 0.28);
+  border: 1px solid var(--cover-control-border);
 }
 
 .cover-play-btn {
@@ -860,27 +871,27 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
 }
 
 .cover-play-btn.ui-setup-btn {
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
+  box-shadow: inset 0 0 0 1px var(--cover-control-border);
 }
 
 .cover-target-toggle,
 .cover-play-btn.ui-setup-btn {
-  background: rgba(17, 24, 39, 0.62);
-  color: #f8fafc;
+  background: var(--cover-control-bg);
+  color: var(--cover-control-text);
 }
 
 .cover-target-toggle:hover,
 .cover-play-btn.ui-setup-btn:hover:not(:disabled) {
-  background: rgba(17, 24, 39, 0.78);
-  color: #f8fafc;
+  background: var(--cover-control-hover-bg);
+  color: var(--cover-control-text);
 }
 
 .cover-target-toggle:hover {
-  border-color: rgba(255, 255, 255, 0.42);
+  border-color: var(--cover-control-hover-border);
 }
 
 .cover-play-btn.ui-setup-btn:hover:not(:disabled) {
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.42);
+  box-shadow: inset 0 0 0 1px var(--cover-control-hover-border);
 }
 
 /* Over cover art, Stop uses a dark crimson scrim so it stays distinct and readable on any artwork. */
@@ -923,9 +934,9 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
    focus land on the card), and stays full strength on touch screens. */
 @media (hover: hover) and (pointer: fine) {
   .game-card:not(:hover):not(:focus-within):not(.is-menu-open) .cover-play-btn.play-quiet {
-    background: rgba(17, 24, 39, 0.62);
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
-    color: #f8fafc;
+    background: var(--cover-control-bg);
+    box-shadow: inset 0 0 0 1px var(--cover-control-border);
+    color: var(--cover-control-text);
   }
 }
 
@@ -939,7 +950,7 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
   color: var(--overlay-control-text);
 }
 .rating-badge svg {
-  color: #facc15;
+  color: var(--cover-rating);
 }
 .rating-badge-site {
   font-weight: 600;
@@ -986,7 +997,7 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
 .unplayed-label {
   display: inline-block;
   padding: 2px 6px;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
   background: var(--bg-raised);
   color: var(--text-primary);
   font-size: 0.75rem;
@@ -999,10 +1010,10 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
 .card-move {
   position: absolute; top: 0.5rem; left: 0.5rem; right: 0.5rem; z-index: 5;
   display: flex; flex-direction: column; gap: 0.25rem; padding: 0.35rem 0.5rem;
-  border-radius: 0.5rem; background: var(--bg-surface); border: 1px solid var(--border-hover);
+  border-radius: var(--radius-lg); background: var(--bg-surface); border: 1px solid var(--border-hover);
   box-shadow: var(--shadow-card); pointer-events: none;
 }
 .card-move-label { font-size: 0.75rem; font-weight: 700; color: var(--text-primary); }
-.card-move-track { display: block; height: 0.25rem; border-radius: 9999px; background: var(--bg-inset); overflow: hidden; }
+.card-move-track { display: block; height: 0.25rem; border-radius: var(--radius-full); background: var(--bg-inset); overflow: hidden; }
 .card-move-fill { display: block; height: 100%; background: var(--brand); transition: width 0.4s ease; }
 </style>

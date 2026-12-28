@@ -1,5 +1,6 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
+import { usePageResume } from "../composables/usePageResume";
 import { computed, onMounted, ref } from "vue";
 import { IconCircleCheck, IconDownload, IconSparkles } from "@tabler/icons-vue";
 import { api, onWebviewReady, type AppReleaseNotes } from "../services/api";
@@ -26,6 +27,8 @@ const SECTION_TITLES: Record<ReleaseNotesSectionName, string> = {
   Fixes: "Fixes and improvements",
   Updating: "Updating",
 };
+
+const REVIEW_URL = "https://f95zone.to/threads/288927/reviews/";
 
 const loading = ref(true);
 const loadError = ref("");
@@ -99,6 +102,9 @@ onMounted(async () => {
     await loadNewerReleases();
   });
 });
+
+// A page in the tray may be unloaded (utils/pageResume.ts).
+usePageResume("whats-new");
 </script>
 
 <template>
@@ -110,6 +116,11 @@ onMounted(async () => {
       </h2>
       <p class="text-sm" style="color: var(--text-secondary)">
         Release notes for each wLib version, newest first.
+      </p>
+      <p class="text-sm mt-1" style="color: var(--text-secondary)" @click="openNotesLink">
+        Do you like wLib?
+        <a :href="REVIEW_URL" class="review-link" data-testid="whats-new-review">Write a review on F95Zone</a>
+        to help other people find it.
       </p>
     </header>
 
@@ -175,6 +186,9 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+.review-link { color: var(--brand); text-decoration: underline; text-underline-offset: 2px; }
+.review-link:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: var(--radius-sm); }
+
 .release-entry {
   background: var(--bg-surface);
   border: 1px solid var(--border);
@@ -187,7 +201,7 @@ onMounted(async () => {
   align-items: center;
   gap: 0.25rem;
   padding: 0.125rem 0.5rem;
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   font-size: 0.75rem;
   font-weight: 600;
   line-height: 1.25rem;

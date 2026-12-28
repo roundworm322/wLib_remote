@@ -19,6 +19,11 @@ SUPPORTED_SCHEMA_VERSIONS: frozenset[int] = frozenset({1})
 MANIFEST_KEY = "v1/manifest.json"
 SNAPSHOT_PREFIX = "v1/snapshots/"
 
+# Every listing row has `first_seen TEXT NOT NULL`: the UTC time
+# (`2026-12-25T06:00:22Z`) at which the catalog first saw the listing. A later
+# read, a removal and a return keep it. Discover works out which games are new
+# from it, so a lost builder database must start again from the newest published
+# snapshot, which has the dates, and not from zero (docs/catalog.md).
 SOURCES: tuple[str, ...] = (
     "f95",
     "lc",
@@ -35,6 +40,9 @@ MANIFEST_SCHEMA_VERSION = "schema_version"
 MANIFEST_GENERATED_AT = "generated_at"
 MANIFEST_SNAPSHOT = "snapshot"
 MANIFEST_SOURCES = "sources"
+# Number of game groups: the cards Discover shows with every site on. The app
+# does not read it; wlib.app shows it.
+MANIFEST_GAMES = "games"
 SNAPSHOT_PATH = "path"
 SNAPSHOT_SIZE = "size"
 SNAPSHOT_SHA256 = "sha256"

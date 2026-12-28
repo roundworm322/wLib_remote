@@ -12,16 +12,23 @@ import html
 import mimetypes
 import ntpath
 import os
+import signal
+import socket
 import sys
 import threading
 import unicodedata
 from collections.abc import Callable, Iterable, Set
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal, final, override
+from typing import TYPE_CHECKING, Literal, final, override
 from urllib.parse import quote, unquote, urlsplit
 
 from core.host_platform import is_windows
+
+if TYPE_CHECKING:
+    from PyQt6.QtWidgets import QApplication
+
+    from core.web_variables_pane import VariablesPane
 
 SCHEME = "wlib-game"
 GAME_HOST = "game"
@@ -410,7 +417,7 @@ def gui_thread_relay(callback: Callable[[str], None]) -> Callable[[str], None]:
             super().__init__()
             # The receiver is this object, which lives on the GUI thread, so an
             # emit from another thread is queued to the GUI thread.
-            _ = self.called.connect(self.deliver)  # pyright: ignore[reportUnknownMemberType]
+            _ = self.called.connect(self.deliver)
 
         def deliver(self, text: str) -> None:
             callback(text)
@@ -423,6 +430,48 @@ def gui_thread_relay(callback: Callable[[str], None]) -> Callable[[str], None]:
     return emit
 
 
+def quit_on_sigterm(app: QApplication) -> socket.socket | None:
+    """End the player on SIGTERM as if the user closed its window.
+
+    Stop in wLib and "Exit game" in Steam send SIGTERM. Chromium writes
+    localStorage some seconds after the game saved, so a player that dies on
+    the signal loses the last save. Windows has no SIGTERM: there wLib asks the
+    window to close (core/launcher.py).
+
+    Python runs a signal handler only between its own instructions, and Qt's
+    event loop runs none while it waits. The socket that Python writes each
+    signal to wakes the loop. Keep the returned socket while the loop runs.
+    """
+    if is_windows():
+        return None
+    from PyQt6.QtCore import QSocketNotifier, QTimer
+
+    reader, writer = socket.socketpair()
+    reader.setblocking(False)
+    writer.setblocking(False)
+
+    def on_signal() -> None:
+        try:
+            _ = reader.recv(64)
+        except BlockingIOError:
+            pass
+
+    def stop(_signum: int, _frame: object) -> None:
+        # From a timer, so a signal just before app.exec() counts too.
+        QTimer.singleShot(0, app.quit)
+
+    notifier = QSocketNotifier(
+        # The PyQt6 stub wants a voidptr; a file descriptor is an int.
+        reader.fileno(),  # pyright: ignore[reportArgumentType]
+        QSocketNotifier.Type.Read,
+        app,
+    )
+    _ = notifier.activated.connect(on_signal)
+    _ = signal.set_wakeup_fd(writer.fileno(), warn_on_full_buffer=False)
+    _ = signal.signal(signal.SIGTERM, stop)
+    return writer
+
+
 def ruffle_root() -> str:
     """Folder holding the bundled Ruffle build (ui/dist/ruffle)."""
     base = (
@@ -431,6 +480,31 @@ def ruffle_root() -> str:
         else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     )
     return os.path.join(base, "ui", "dist", "ruffle")
+
+
+def detection_action(
+    attempt: int, result: object
+) -> Literal["enable", "retry", "stop"]:
+    if result == "true":
+        return "enable"
+    return "retry" if attempt < 60 else "stop"
+
+
+def pane_sizes(width: int, variables: bool | None, devtools: bool | None) -> list[int]:
+    """First sizes of the panes. None means never created, False means hidden.
+
+    A hidden pane does not take room from the game, but it gets its normal size:
+    the splitter uses that when the pane shows again.
+    """
+    tools = int(width * 0.4)
+    editor = min(380, (width - (tools if devtools else 0)) // 2)
+    used = (editor if variables else 0) + (tools if devtools else 0)
+    sizes = [max(1, width - used)]
+    if variables is not None:
+        sizes.append(editor)
+    if devtools is not None:
+        sizes.append(tools)
+    return sizes
 
 
 def run(args: PlayerArgs) -> int:
@@ -446,6 +520,7 @@ def run(args: PlayerArgs) -> int:
         QObject,
         Qt,
         QUrl,
+        QTimer,
     )
     from PyQt6.QtGui import QAction, QContextMenuEvent, QKeySequence, QShortcut
     from PyQt6.QtWebEngineCore import (
@@ -462,7 +537,7 @@ def run(args: PlayerArgs) -> int:
         QWebEnginePage,
     )
     from PyQt6.QtWebEngineWidgets import QWebEngineView
-    from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox, QSplitter
+    from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox, QSplitter, QMenu
 
     scheme = QWebEngineUrlScheme(QByteArray(SCHEME.encode()))
     scheme.setSyntax(QWebEngineUrlScheme.Syntax.Host)
@@ -471,7 +546,8 @@ def run(args: PlayerArgs) -> int:
         | QWebEngineUrlScheme.Flag.CorsEnabled
         | QWebEngineUrlScheme.Flag.FetchApiAllowed
     )
-    QWebEngineUrlScheme.registerScheme(scheme)
+    # The PyQt6 stub types this static method's argument as `Self`.
+    QWebEngineUrlScheme.registerScheme(scheme)  # pyright: ignore[reportUnknownMemberType]
 
     os.makedirs(args.profile, exist_ok=True)
     app = QApplication([sys.argv[0]])
@@ -621,7 +697,8 @@ def run(args: PlayerArgs) -> int:
             return False
 
         @override
-        def createWindow(
+        # The PyQt6 stubs want the same class back; Qt accepts any page.
+        def createWindow(  # pyright: ignore[reportIncompatibleMethodOverride]
             self, type: QWebEnginePage.WebWindowType
         ) -> QWebEnginePage | None:  # noqa: A002, N802
             # New windows are routed through a throwaway page so the target URL
@@ -651,12 +728,15 @@ def run(args: PlayerArgs) -> int:
             return False
 
         @override
-        def createWindow(
+        # The PyQt6 stubs want the same class back; Qt accepts any page.
+        def createWindow(  # pyright: ignore[reportIncompatibleMethodOverride]
             self, type: QWebEnginePage.WebWindowType
         ) -> QWebEnginePage | None:  # noqa: A002, N802
             return _LinkProbe(self.profile(), self)
 
     class GameView(QWebEngineView):
+        _context_menu: QMenu | None = None
+
         @override
         def contextMenuEvent(self, a0: QContextMenuEvent | None) -> None:  # noqa: N802
             if a0 is None:
@@ -674,14 +754,20 @@ def run(args: PlayerArgs) -> int:
                 replacement = QAction(
                     inspect.text() if inspect is not None else "Inspect", menu
                 )
-                _ = replacement.triggered.connect(inspect_element)  # pyright: ignore[reportUnknownMemberType]
+                _ = replacement.triggered.connect(inspect_element)
                 if listed:
                     menu.insertAction(inspect, replacement)
                 else:
                     _ = menu.addSeparator()
-                    menu.addAction(replacement)  # pyright: ignore[reportUnknownMemberType]
+                    menu.addAction(replacement)
             if listed:
                 menu.removeAction(inspect)
+            if edit_key.isEnabled():
+                edit = QAction("Edit variables", menu)
+                _ = edit.triggered.connect(toggle_variables)
+                menu.addAction(edit)
+            # Keep the Python wrapper alive until Qt closes the popup.
+            self._context_menu = menu
             menu.popup(a0.globalPos())
 
     class _LinkProbe(QWebEnginePage):
@@ -768,7 +854,7 @@ def run(args: PlayerArgs) -> int:
                 QMessageBox.ButtonRole.ActionRole,
             )
             if action is not None:
-                _ = action.clicked.connect(use_saved_path)  # pyright: ignore[reportUnknownMemberType]
+                _ = action.clicked.connect(use_saved_path)
         message.setWindowModality(Qt.WindowModality.NonModal)
         message.show()
 
@@ -822,10 +908,10 @@ def run(args: PlayerArgs) -> int:
                     request.interruptReasonString() or "The download did not finish.",
                 )
 
-        _ = request.isFinishedChanged.connect(on_finished)  # pyright: ignore[reportUnknownMemberType]
+        _ = request.isFinishedChanged.connect(on_finished)
         request.accept()
 
-    _ = profile.downloadRequested.connect(on_download)  # pyright: ignore[reportUnknownMemberType]
+    _ = profile.downloadRequested.connect(on_download)
 
     if not args.flash:
         # On the game page only, so the bootstrap never runs in DevTools.
@@ -837,24 +923,103 @@ def run(args: PlayerArgs) -> int:
         script.setRunsOnSubFrames(True)
         scripts = page.scripts()
         assert scripts is not None
-        scripts.insert(script)  # pyright: ignore[reportUnknownMemberType]
+        scripts.insert(script)
 
     # Made on the first F12 only, so a game nobody inspects starts no second renderer.
     devtools: list[tuple[QWebEngineView, DevToolsPage]] = []
+
+    variables: VariablesPane | None = None
+    edit_key = QShortcut(QKeySequence("F10"), window)
+    edit_key.setContext(Qt.ShortcutContext.ApplicationShortcut)
+    edit_key.setEnabled(False)
+
+    def size_panes() -> None:
+        # Only when a pane is made. Later the splitter keeps the user's sizes.
+        sizes = pane_sizes(
+            window.width(),
+            None if variables is None else not variables.isHidden(),
+            None if not devtools else not devtools[0][0].isHidden(),
+        )
+        window.setSizes(sizes)
+
+    def evaluate(script: str, callback: Callable[[object], None]) -> None:
+        page.runJavaScript(script, callback)
+
+    def hide_variables() -> None:
+        if variables is not None:
+            variables.hide()
+            view.setFocus()
+
+    def toggle_variables() -> None:
+        nonlocal variables
+        if variables is not None and not variables.isHidden():
+            hide_variables()
+            return
+        if not edit_key.isEnabled():
+            return
+        if variables is None:
+            from core.web_variables_pane import VariablesPane
+
+            variables = VariablesPane(evaluate, hide_variables)
+            window.insertWidget(1, variables)
+            variables.show()
+            size_panes()
+        variables.show()
+
+    _ = edit_key.activated.connect(toggle_variables)
+    if not args.flash:
+        from core.web_variables import DETECT
+
+        retry = QTimer(window)
+        retry.setSingleShot(True)
+        generation = 0
+        attempts = 0
+
+        def reset_detection() -> None:
+            nonlocal generation, attempts
+            generation += 1
+            attempts = 0
+            retry.stop()
+            edit_key.setEnabled(False)
+            if variables is not None:
+                variables.set_ready(False)
+
+        def detect() -> None:
+            nonlocal attempts
+            attempts += 1
+            current = generation
+
+            def checked(result: object) -> None:
+                if current != generation:
+                    return
+                action = detection_action(attempts, result)
+                if action == "enable":
+                    edit_key.setEnabled(True)
+                    if variables is not None:
+                        variables.set_ready(True)
+                elif action == "retry":
+                    retry.start(1000)
+
+            evaluate(DETECT, checked)
+
+        _ = page.loadStarted.connect(reset_detection)
+        _ = page.loadFinished.connect(detect)
+        _ = retry.timeout.connect(detect)
+        _ = app.aboutToQuit.connect(reset_detection)
 
     def show_devtools() -> None:
         if not devtools:
             dev_view = QWebEngineView()
             dev_page = DevToolsPage(profile, dev_view)
             dev_view.setPage(dev_page)
-            page.setDevToolsPage(dev_page)
+            # The PyQt6 stubs want the class of `page`; Qt accepts any page.
+            page.setDevToolsPage(dev_page)  # pyright: ignore[reportArgumentType]
             # The DevTools close button hides the pane; the player stays open.
-            _ = dev_page.windowCloseRequested.connect(dev_view.hide)  # pyright: ignore[reportUnknownMemberType]
+            _ = dev_page.windowCloseRequested.connect(dev_view.hide)
             window.addWidget(dev_view)
-            width = max(window.width(), 2)
-            game_width = int(width * 0.6)
-            window.setSizes([game_width, width - game_width])  # pyright: ignore[reportUnknownMemberType]
             devtools.append((dev_view, dev_page))
+            dev_view.show()
+            size_panes()
         devtools[0][0].show()
 
     def toggle_devtools() -> None:
@@ -872,7 +1037,7 @@ def run(args: PlayerArgs) -> int:
             origin, feature, QWebEnginePage.PermissionPolicy.PermissionDeniedByUser
         )
 
-    _ = page.featurePermissionRequested.connect(on_permission)  # pyright: ignore[reportUnknownMemberType]
+    _ = page.featurePermissionRequested.connect(on_permission)
 
     def on_fullscreen(request: QWebEngineFullScreenRequest) -> None:
         request.accept()
@@ -881,7 +1046,9 @@ def run(args: PlayerArgs) -> int:
         else:
             window.showNormal()
 
-    _ = page.fullScreenRequested.connect(on_fullscreen)  # pyright: ignore[reportUnknownMemberType]
+    _ = page.fullScreenRequested.connect(on_fullscreen)
+    # A game's own Exit button calls window.close().
+    _ = page.windowCloseRequested.connect(window.close)
 
     def toggle_fullscreen() -> None:
         if window.isFullScreen():
@@ -902,12 +1069,13 @@ def run(args: PlayerArgs) -> int:
     for sequence, action in bindings:
         shortcut = QShortcut(QKeySequence(sequence), window)
         shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
-        _ = shortcut.activated.connect(action)  # pyright: ignore[reportUnknownMemberType]
+        _ = shortcut.activated.connect(action)
 
     entry = FLASH_PAGE if args.flash else quote(args.entry, safe="/")
     view.setUrl(QUrl(f"{SCHEME}://{GAME_HOST}/{entry}"))
     window.show()
     app.setQuitOnLastWindowClosed(True)
+    _signal_writer = quit_on_sigterm(app)
     code = app.exec()
     # Delete the pages before their profile, so storage is flushed and released
     # in order instead of at interpreter shutdown.

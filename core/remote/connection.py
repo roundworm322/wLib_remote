@@ -15,6 +15,7 @@ import http.client
 import json
 import socket
 import ssl
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -242,9 +243,10 @@ class WorkerClient:
         new_default_error: str | None,
         *,
         discard: bool = False,
-    ) -> str:
+    ) -> tuple[str, dict[str, object]]:
         """Undo a placed job; the folder its new version is still in, when it
-        was renamed or could not go (`discard`: delete it)."""
+        was renamed or could not go (`discard`: delete it), and what
+        save_prefix_settings() has to write."""
         result = self._call(
             "POST",
             f"/v1/jobs/{urllib.parse.quote(job_id)}/undo",
@@ -255,7 +257,10 @@ class WorkerClient:
                 "discard": discard,
             },
         )
-        return str(result.get("kept_new") or "")
+        return (
+            str(result.get("kept_new") or ""),
+            protocol.as_dict(result.get("prefix_settings")) or {},
+        )
 
     def delete_trash(self, path: str) -> None:
         _ = self._call("POST", "/v1/trash", {"path": path})
@@ -300,7 +305,12 @@ class WorkerClient:
         return self._call(
             "POST",
             "/v1/inbox/inspect",
-            {"path": path, "library_folder": library_folder},
+            {
+                "path": path,
+                "library_folder": library_folder,
+                # Some single game files run on one system only.
+                "platform": sys.platform,
+            },
         )
 
     def installed(self) -> dict[str, object]:

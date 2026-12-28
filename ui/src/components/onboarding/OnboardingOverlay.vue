@@ -431,8 +431,8 @@ watch(
   max-width: 100%;
   max-height: 100%;
   background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: 1rem;
+  border: var(--popup-border-width, 1px) solid var(--popup-border, var(--border));
+  border-radius: var(--radius-2xl);
   box-shadow: var(--shadow-modal);
   overflow: hidden;
   outline: none;
@@ -452,7 +452,7 @@ watch(
   gap: 0.625rem;
   margin: 0 1.5rem 0.75rem;
   padding: 0.625rem 0.875rem;
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
   border: 1px solid var(--danger-border, var(--border-hover));
   background: var(--danger-bg, var(--bg-raised));
   color: var(--danger-text);
@@ -481,13 +481,17 @@ watch(
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 1.75rem 2rem;
+  /* Named, because Welcome draws over this padding. */
+  --onboarding-pad-y: 1.75rem;
+  --onboarding-pad-x: 2rem;
+  padding: var(--onboarding-pad-y) var(--onboarding-pad-x);
   /* Focus moves (scrollIntoView "nearest") stop clear of the edge fades. */
   scroll-padding-block: 2rem;
 }
 
 .onboarding-panel--compact .onboarding-body {
-  padding: 1rem 1.25rem;
+  --onboarding-pad-y: 1rem;
+  --onboarding-pad-x: 1.25rem;
 }
 
 /* Compact and TV layouts: a smaller step icon tile gives the content more height. */
@@ -498,7 +502,7 @@ watch(
 .onboarding-panel--compact .onboarding-body :deep(.step-icon-tile) {
   width: 2.25rem;
   height: 2.25rem;
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
 }
 
 .onboarding-panel--compact .onboarding-body :deep(.step-icon-tile svg) {
@@ -512,14 +516,14 @@ watch(
 
 /* Compact and TV layouts: a smaller Welcome hero, so Get started and Skip
    setup fit without scrolling at 1280x800 in Gaming Mode. */
-.onboarding-panel--compact .onboarding-body :deep(.welcome-step) {
+.onboarding-panel--compact .onboarding-body :deep(.welcome-step:not(.welcome-step--drawn)) {
   padding-block: 0.5rem;
 }
 
 .onboarding-panel--compact .onboarding-body :deep(.welcome-logo-wrap) {
   width: 4.5rem;
   height: 4.5rem;
-  border-radius: 1rem;
+  border-radius: var(--radius-2xl);
   margin-bottom: 1rem;
 }
 

@@ -35,6 +35,9 @@ from core.archive_install import (
     prune_versions,
     record_install,
     resolve_old_version_choice,
+    save_added_rpgm_plugins,
+    save_prefix_settings,
+    single_file_name,
 )
 from core.remote import pending, protocol, upload
 from core.remote.connection import WorkerClient
@@ -186,6 +189,7 @@ class InstallArgs(TypedDict, total=False):
     engine: str
     cover_image: str
     tags: str | list[str]
+    site_tags: Sequence[str]
     rating: str
     lc_url: str
     lc_dismissed: str
@@ -197,6 +201,10 @@ class InstallArgs(TypedDict, total=False):
     mode: str | None
     version_name: str
     expected_destination: str
+    part: str
+    part_current: bool
+    make_default: bool
+    installed_part: str
     remove_old: bool
     old_version: str | None
     delete_archive: bool
@@ -206,6 +214,7 @@ class InstallArgs(TypedDict, total=False):
     source_kind: str
     exe_relpath: str
     password: str
+    keep_added_files: bool
 
 
 def _install_here(archive_path: str, args: InstallArgs) -> dict[str, object]:
@@ -266,7 +275,10 @@ def install_archive_remote(
         mode=args.get("mode"),
         version_name=args.get("version_name", ""),
         expected_destination=args.get("expected_destination", ""),
-        keep_old=old_version == "keep",
+        part=args.get("part", ""),
+        installed_part=args.get("installed_part", ""),
+        keep_old=old_version in ("keep", "try"),
+        keep_added_files=args.get("keep_added_files", True),
     )
     unavailable = str_list(info.get("unavailable_folders"))
     if lexically_within(library_folder, away_folders(unavailable, client.shares)):
@@ -291,6 +303,8 @@ def install_archive_remote(
             + "NAS's share and try again."
         )
 
+    # The game's settings are on this device, and place_files() turns mods off.
+    save_added_rpgm_plugins(context, target_id)
     progress_cb = args.get("progress_cb")
     bytes_cb = args.get("bytes_cb")
     cancel = args.get("cancel")
@@ -300,6 +314,8 @@ def install_archive_remote(
         copied = upload.copy_archive(
             copy_parts,
             library_folder,
+            # The worker cannot tell which part of the name wLib added here.
+            name=single_file_name(archive_path) if source_kind == "file" else "",
             progress_cb=progress_cb,
             bytes_cb=bytes_cb,
             cancel=cancel,
@@ -326,12 +342,17 @@ def install_archive_remote(
     record: dict[str, object] = {
         "cover_image": args.get("cover_image", ""),
         "tags": args.get("tags", ""),
+        "site_tags": list(args.get("site_tags", ())),
         "rating": args.get("rating", ""),
         "lc_url": args.get("lc_url", ""),
         "lc_dismissed": args.get("lc_dismissed", ""),
         "ownership": args.get("ownership", ""),
         "collections": args.get("collections"),
         "screenshots": list(args.get("screenshots", ())),
+        "part_current": args.get("part_current", False),
+        "make_default": args.get("make_default", False),
+        "installed_part": args.get("installed_part", ""),
+        "try_old": old_version == "try",
     }
     # From here on it goes on without this device; a copy does not.
     _set_active(1)
@@ -584,6 +605,7 @@ def complete_install(
             )
         finished = as_dict(status.get("result")) or {}
         kept_reason = str(finished.get("kept_old_folder_reason") or "")
+        save_prefix_settings(recorded.game_id, finished.get("prefix_settings"))
         pending.remove(job_id)
         _ = _see_folders(
             placed.library_folder,
@@ -632,7 +654,10 @@ def _record(
 
     def undo(updated: bool, exe: str, error: str | None) -> str:
         try:
-            return client.undo(job_id, updated, exe, error)
+            kept_new, moved = client.undo(job_id, updated, exe, error)
+            # record_install() saves where a Wine prefix is now.
+            placed.prefixes["moved"] = moved
+            return kept_new
         except WorkerError as exc:
             # Like a failed rename in undo_placement(): the error wins.
             raise OSError(
@@ -649,6 +674,7 @@ def _record(
             tags=[str(t) for t in cast(list[object], raw_tags)]
             if isinstance(raw_tags, list)
             else str(raw_tags or ""),
+            site_tags=str_list(args.get("site_tags")),
             rating=str(args.get("rating") or ""),
             lc_url=str(args.get("lc_url") or ""),
             lc_dismissed=str(args.get("lc_dismissed") or ""),
@@ -657,6 +683,10 @@ def _record(
             if raw_collections is not None
             else None,
             screenshots=str_list(args.get("screenshots")),
+            part_current=args.get("part_current") is True,
+            make_default=args.get("make_default") is True,
+            installed_part=str(args.get("installed_part") or ""),
+            try_old=args.get("try_old") is True,
             undo=undo,
         )
     except BaseException:

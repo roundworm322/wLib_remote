@@ -159,7 +159,7 @@ async (page) => {
     const main = footer.getByRole("button", { name: "Install update", exact: true });
     const isOpen = async (how) => {
       await install.waitFor({ timeout: 5000 }).catch(() => { throw new Error(`${how} did not open the install dialog`); });
-      check((await install.getByLabel("Archive file").inputValue()).endsWith("Demo-0.7.zip"), `${how} must use the downloaded file`);
+      check((await install.getByLabel("Archive or game file").inputValue()).endsWith("Demo-0.7.zip"), `${how} must use the downloaded file`);
       await install.getByRole("button", { name: "Close", exact: true }).first().click();
       await install.waitFor({ state: "detached" });
     };
@@ -175,7 +175,7 @@ async (page) => {
     await isOpen("The More menu");
     await footer.getByRole("button", { name: "More update actions", exact: true }).click();
     const names = (await page.getByRole("menu", { name: "More update actions" }).getByRole("menuitem").allInnerTexts()).map((text) => text.trim());
-    check(names.join("|") === "Download again|Install update from archive…|Skip version 0.7", `Update menu: ${names.join("|")}`);
+    check(names.join("|") === "Changelog|Download again|Install update from archive…|Skip version 0.7", `Update menu: ${names.join("|")}`);
     await page.keyboard.press("Escape");
     await close();
     // An older download is not the update.

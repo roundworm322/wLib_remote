@@ -143,6 +143,29 @@ def test_inspect_reads_the_archive_on_the_worker(config, inbox_dir, lib, tmp_pat
         _ = worker_inbox.inspect(config, Downloads(config), {"path": "relative.zip"})
 
 
+def test_a_single_game_file_is_listed_and_read(worker, config, inbox_dir):
+    _ = (inbox_dir / "Story.swf").write_bytes(b"FWS")
+    # A program in a folder below is part of an unpacked game.
+    (inbox_dir / "Unpacked").mkdir()
+    _ = (inbox_dir / "Unpacked" / "Game.exe").write_bytes(b"MZ")
+    assert _names(worker_inbox.list_archives(config)) == ["Story.swf"]
+
+    info = _client(worker).inspect_archive(str(inbox_dir / "Story.swf"), "")
+    assert (info["success"], info["source_kind"]) == (True, "file")
+    assert info["source_hints"] == []
+
+
+def test_the_devices_system_decides_which_single_files_run(config, inbox_dir):
+    path = inbox_dir / "Game.AppImage"
+    _ = path.write_bytes(b"x")
+    downloads = Downloads(config)
+    for platform, kind in (("linux", "file"), ("win32", None)):
+        info = worker_inbox.inspect(
+            config, downloads, {"path": str(path), "platform": platform}
+        )
+        assert info.get("source_kind") == kind
+
+
 def test_inbox_over_http_and_through_the_client(worker, inbox_dir, monkeypatch):
     archive = _zip(inbox_dir / "Alpha-1.0.zip")
     _use_worker(worker, inbox_dir.parent)

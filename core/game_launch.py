@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from collections.abc import Callable, Generator, Mapping
@@ -10,11 +11,17 @@ from contextlib import AbstractContextManager, contextmanager
 from typing import TypedDict, cast
 
 from core import display_server, gamescope, steam_env
-from core.database import normalize_launch_mode
+from core.database import (
+    game_as_launched,
+    normalize_launch_mode,
+    target_launch_mode,
+)
 from core.display_server import DisplayMode
 from core.gamescope import GamescopeOptions
 from core.launcher import Launcher
 from core.web_launch import resolve_web_player as resolve_web_player
+
+_log = logging.getLogger(__name__)
 
 
 class _OptionalLaunchOptions(TypedDict, total=False):
@@ -24,6 +31,8 @@ class _OptionalLaunchOptions(TypedDict, total=False):
     display_mode: DisplayMode
     display_mode_skip: str
     easyrpg_mode: str
+    runner_scripts: str
+    nwjs_version: str
 
 
 def _session_launch_version(
@@ -31,18 +40,25 @@ def _session_launch_version(
 ) -> tuple[str, bool]:
     """(session_version, other_version) for a tracked launch.
 
-    `other_version` is True for a version target whose version differs from
-    the installed one: its sessions must not move the last played version.
+    `other_version` is True for a target whose version differs from the
+    installed one: its sessions must not move the last played version. A part
+    without a version is recorded under its name.
     """
+    from core.database import (
+        default_part_version,
+        default_target_version,
+        has_parts,
+        is_part_target,
+        is_version_launch_target,
+        list_game_launch_targets,
+    )
+    from core.game_parts import has_part_number
+
     default_version = str(stored_game.get("version") or "")
     if game_id is None or not target_path:
         return default_version, False
     normalized_target = _normalize_compare_path(target_path)
     canonical = _normalize_compare_path(stored_game.get("exe_path"))
-    if canonical and normalized_target == canonical:
-        return default_version, False
-    from core.database import is_version_launch_target, list_game_launch_targets
-
     raw_targets = stored_game.get("launch_targets")
     targets: list[Mapping[str, object]]
     if isinstance(raw_targets, list):
@@ -55,6 +71,13 @@ def _session_launch_version(
         targets = [
             cast(Mapping[str, object], t) for t in list_game_launch_targets(game_id)
         ]
+    if canonical and normalized_target == canonical:
+        name = str(stored_game.get("default_target_label") or "").strip()
+        own = default_target_version(stored_game)
+        other = default_part_version(stored_game) is not None
+        if not own and name and (other or has_parts(targets) or has_part_number(name)):
+            return name, True
+        return (own, True) if other else (default_version, False)
     for target in targets:
         if not is_version_launch_target(target):
             continue
@@ -65,6 +88,8 @@ def _session_launch_version(
             other = normalize_version(target_version) != normalize_version(
                 default_version
             )
+            if not target_version.strip() and is_part_target(target):
+                return str(target.get("label") or ""), True
             return target_version, other
     return default_version, False
 
@@ -82,7 +107,11 @@ def _normalize_compare_path(value: object) -> str:
 
 
 def request_from_game(game: Mapping[str, object]) -> dict[str, object]:
-    """Build a launch request from the persisted game settings."""
+    """Build a launch request from the persisted game settings.
+
+    The request carries the game's launch mode. launch_tracked() puts the
+    target's own mode in its place once it knows which target starts.
+    """
     path = str(game.get("exe_path") or "").strip()
     if not path:
         raise ValueError("Uninstalled games cannot be launched.")
@@ -91,7 +120,10 @@ def request_from_game(game: Mapping[str, object]) -> dict[str, object]:
 
     if (
         resolve_web_player(
-            path, mode, game.get("html_player"), html_builtin_player_enabled()
+            path,
+            game_as_launched(game)["launch_mode"],
+            game.get("html_player"),
+            html_builtin_player_enabled(),
         )
         == "browser"
     ):
@@ -140,23 +172,198 @@ def _default_save_operation(game_id: int) -> Generator[None]:
             _fallback_saves_busy.discard(game_id)
 
 
+SaveOperation = Callable[[int], AbstractContextManager[None]]
+# A function, because the folder can change while the game runs.
+BackupsRoot = str | Callable[[], str]
+
+
+def is_starting(game_id: int) -> bool:
+    """True while this process prepares a launch of the game."""
+    with _starting_lock:
+        return game_id in _starting
+
+
+def _root_now(backups_root: BackupsRoot | None) -> str:
+    if isinstance(backups_root, str):
+        return backups_root
+    if backups_root is not None:
+        return backups_root()
+    from core.save_backup_folder import current_root
+
+    return current_root()
+
+
+def _back_up_session(
+    game_id: int,
+    game: Mapping[str, object],
+    launch_exe: str,
+    version: str,
+    *,
+    save_operation: SaveOperation,
+    backups_root: BackupsRoot | None,
+    on_copy: Callable[[], None] | None = None,
+) -> bool:
+    """Back up the saves when they differ from the game's newest backup.
+
+    Returns True when it made a backup. Raises GameSavesError.
+    """
+    from core.game_saves import (
+        GameSavesError,
+        has_content,
+        resolve_game_saves_folder,
+    )
+
+    # Detect from the executable that ran, like the version switch backup.
+    saves_game = game_as_launched(game, launch_exe)
+    effective, _detected = resolve_game_saves_folder(saves_game, game_id)
+    if not effective or not has_content(effective):
+        return False
+    with save_operation(game_id):
+        while True:
+            root = _root_now(backups_root)
+            try:
+                made = _copy_changed_saves(
+                    effective,
+                    root,
+                    game_id,
+                    str(game.get("title") or ""),
+                    version,
+                    on_copy,
+                )
+            except GameSavesError:
+                if _root_now(backups_root) == root:
+                    raise
+                continue
+            # The app can move the backups while the Steam runner copies. The
+            # backup then also goes to the new folder, where the user looks.
+            if _root_now(backups_root) == root:
+                return made
+
+
+def _copy_changed_saves(
+    effective: str,
+    root: str,
+    game_id: int,
+    title: str,
+    version: str,
+    on_copy: Callable[[], None] | None,
+) -> bool:
+    from core.database import get_auto_save_backup_keep
+    from core.game_saves import (
+        AUTOMATIC_KIND,
+        BackupReason,
+        GameSavesError,
+        NothingToBackUpError,
+        backup_saves,
+        game_backup_dir,
+        list_backups,
+        saves_match_backup,
+    )
+    from core.save_backup_folder import MSG_UNAVAILABLE, is_available
+
+    if not is_available(root):
+        raise GameSavesError(MSG_UNAVAILABLE)
+    backup_dir = game_backup_dir(root, game_id, title)
+    newest = next(iter(list_backups(backup_dir)), "")
+    if newest and saves_match_backup(effective, os.path.join(backup_dir, newest)):
+        return False
+    if on_copy is not None:
+        on_copy()
+    try:
+        _ = backup_saves(
+            effective,
+            root,
+            game_id,
+            get_auto_save_backup_keep(),
+            reason=BackupReason(AUTOMATIC_KIND, version.strip()),
+            title=title,
+        )
+    except NothingToBackUpError:
+        return False
+    return True
+
+
+def _auto_backup_on() -> bool:
+    """The setting; a database error must not stop an exit or a launch."""
+    from core.database import auto_backup_saves_enabled
+
+    try:
+        return auto_backup_saves_enabled()
+    except Exception as exc:
+        print(f"Could not read the automatic save backup setting: {exc}")
+        return False
+
+
+def _catch_up_missed_backup(
+    game_id: int,
+    stored_game: Mapping[str, object],
+    launch_exe: str,
+    *,
+    save_operation: SaveOperation,
+    backups_root: BackupsRoot | None,
+    on_stage: Callable[[str], None] | None,
+    on_save_backup: Callable[[str], None] | None,
+) -> None:
+    """Back up what an earlier session saved when wLib did not see its end.
+
+    A failure is reported and never stops the launch.
+    """
+    from core.database import get_latest_play_session_version, has_play_session
+    from core.game_saves import SaveBackupsMovingError, SaveOperationBusyError
+
+    if not _auto_backup_on():
+        return
+    staged = False
+
+    def show_stage() -> None:
+        nonlocal staged
+        if on_stage is not None:
+            staged = True
+            on_stage("backing_up_saves")
+
+    error = ""
+    try:
+        if not has_play_session(game_id):
+            return
+        made = _back_up_session(
+            game_id,
+            stored_game,
+            launch_exe,
+            get_latest_play_session_version(game_id),
+            save_operation=save_operation,
+            backups_root=backups_root,
+            on_copy=show_stage,
+        )
+        if not made:
+            return
+    except (SaveOperationBusyError, SaveBackupsMovingError):
+        # The user's own save operation or a move runs; the launch goes on.
+        return
+    except Exception as exc:
+        print(f"Automatic save backup of game {game_id} failed: {exc}")
+        error = str(exc) or "The backup failed"
+    finally:
+        if staged and on_stage is not None:
+            on_stage("")
+    if on_save_backup is not None:
+        on_save_backup(error)
+
+
 def _maybe_backup_saves_before_switch(
     game_id: int,
     stored_game: Mapping[str, object],
     launch_version: str,
     launch_exe: str,
     *,
-    skip_switch_backup: bool,
-    save_operation: Callable[[int], AbstractContextManager[None]] | None,
-    backups_root: str | None,
+    save_operation: SaveOperation,
+    backups_root: BackupsRoot | None,
     on_stage: Callable[[str], None] | None,
-) -> dict[str, object] | None:
+) -> tuple[dict[str, object] | None, bool]:
     """Back up the effective saves folder before switching versions, if needed.
 
-    Returns an error payload when the launch must stop, or None to proceed.
+    Returns an error payload when the launch must stop, and whether it made
+    a backup.
     """
-    if skip_switch_backup:
-        return None
     from core.database import (
         backup_saves_on_version_switch_enabled,
         get_latest_play_session_version,
@@ -164,12 +371,13 @@ def _maybe_backup_saves_before_switch(
     )
 
     if not backup_saves_on_version_switch_enabled():
-        return None
+        return None, False
     last_version = get_latest_play_session_version(game_id)
     from core.game_saves import (
         BackupReason,
         GameSavesError,
         NothingToBackUpError,
+        SaveBackupsMovingError,
         SaveOperationBusyError,
         backup_saves,
         has_content,
@@ -178,24 +386,20 @@ def _maybe_backup_saves_before_switch(
     )
 
     if not is_version_switch(launch_version, last_version):
-        return None
+        return None, False
     # Detect from the launched executable, like the Saves section of a version.
-    saves_game = {**stored_game, "exe_path": launch_exe} if launch_exe else stored_game
+    saves_game = game_as_launched(stored_game, launch_exe)
     effective, _detected = resolve_game_saves_folder(saves_game, game_id)
     if not effective or not has_content(effective):
-        return None
-    from core.host_platform import get_data_subdir
-
-    root = backups_root if backups_root is not None else get_data_subdir("save-backups")
-    lock_cm = save_operation or _default_save_operation
+        return None, False
     try:
-        with lock_cm(game_id):
+        with save_operation(game_id):
             if on_stage is not None:
                 on_stage("backing_up_saves")
             try:
                 _ = backup_saves(
                     effective,
-                    root,
+                    _root_now(backups_root),
                     game_id,
                     get_save_backup_keep(),
                     reason=BackupReason(
@@ -203,22 +407,25 @@ def _maybe_backup_saves_before_switch(
                         str(last_version or "").strip(),
                         launch_version.strip(),
                     ),
+                    title=str(stored_game.get("title") or ""),
                 )
             finally:
                 if on_stage is not None:
                     on_stage("")
     except NothingToBackUpError:
-        return None
+        return None, False
     except SaveOperationBusyError as exc:
-        return {"success": False, "code": "game_busy", "error": str(exc)}
+        return {"success": False, "code": "game_busy", "error": str(exc)}, False
+    except SaveBackupsMovingError as exc:
+        return {"success": False, "code": "game_busy", "error": str(exc)}, False
     except GameSavesError as exc:
         return {
             "success": False,
             "code": "save_backup_failed",
             "error_code": "save_backup_failed",
             "error": str(exc),
-        }
-    return None
+        }, False
+    return None, True
 
 
 REVIEW_GAME_ERROR = (
@@ -256,17 +463,28 @@ def launch_tracked(
     *,
     on_warning: Callable[[str], None] | None = None,
     after_commands_done: threading.Event | None = None,
-    save_operation: Callable[[int], AbstractContextManager[None]] | None = None,
-    backups_root: str | None = None,
+    exit_backup_done: threading.Event | None = None,
+    save_operation: SaveOperation | None = None,
+    exit_save_operation: SaveOperation | None = None,
+    backups_root: BackupsRoot | None = None,
     on_stage: Callable[[str], None] | None = None,
+    on_save_backup: Callable[[str], None] | None = None,
 ) -> Mapping[str, object]:
     """Launch a game and track its run.
 
+    The target that starts decides the launch mode: its own mode, else the
+    requested one (the game's).
+
     Before the game starts, the global then the game's Before launch command
     runs (core/launch_commands.py); a failure stops the launch. After the
-    final exit (also after Stop), the game's then the global After exit
-    command runs on a daemon thread; a failure calls `on_warning`.
-    `after_commands_done` is set once nothing more will run.
+    final exit (also after Stop), a daemon thread makes the automatic save
+    backup, then runs the game's and the global After exit command; a failed
+    command calls `on_warning`. `exit_backup_done` is set once the backup part
+    is over, `after_commands_done` once nothing more will run.
+
+    `on_save_backup(error)` reports each automatic backup that was made (error
+    "") or failed. `exit_save_operation` holds the game's saves after the exit;
+    it may wait, `save_operation` holds them before the start.
     """
     exe_path = str(request.get("exe_path") or "")
     command_line_args = str(request.get("command_line_args") or "")
@@ -327,13 +545,12 @@ def launch_tracked(
             target_path or os.path.expanduser(canonical_path),
         )
 
-    print(
-        f"Launching {target_path} (Args: {command_line_args}, JP Locale: {run_japanese_locale}, Xwayland fixes: {run_wayland}, Auto Inject CE: {auto_inject_ce}, Custom Prefix: {custom_prefix}, Proton Version: {proton_version}, Launch Mode: {launch_mode})"
-    )
-
     from core.database import (
+        UpdateTrial,
         get_all_games,
+        get_open_update_trial,
         record_play_tick,
+        record_update_trial_tick,
         start_play_session,
         update_playtime,
     )
@@ -347,6 +564,17 @@ def launch_tracked(
         if game_id is not None
         else empty_game
     )
+    own_mode = target_launch_mode(stored_game, target_path)
+    if own_mode:
+        if normalize_launch_mode(launch_mode) == "custom":
+            # The whole line is the game's custom command, not arguments.
+            command_line_args = ""
+        launch_mode = own_mode
+
+    print(
+        f"Launching {target_path} (Args: {command_line_args}, JP Locale: {run_japanese_locale}, Xwayland fixes: {run_wayland}, Auto Inject CE: {auto_inject_ce}, Custom Prefix: {custom_prefix}, Proton Version: {proton_version}, Launch Mode: {launch_mode})"
+    )
+
     from core.database import get_setting, normalize_tool_override
 
     def tool_enabled(name: str) -> bool:
@@ -409,10 +637,13 @@ def launch_tracked(
         key: str(get_setting(key) or "")
         for key in ("pre_launch_command", "post_exit_command", "launch_commands_review")
     }
+    launch_version, other_version = _session_launch_version(
+        stored_game, target_path, game_id
+    )
     command_context = launch_commands.CommandContext(
         game_id=int(game_id or 0),
         title=str(stored_game.get("title") or ""),
-        version=str(stored_game.get("version") or ""),
+        version=launch_version,
         game_exe=target_path,
     )
     after_lines = (
@@ -426,13 +657,56 @@ def launch_tracked(
     final_seen = False
     launch_succeeded: bool | None = None
     after_started = False
+    run_tracked = False
+
+    def back_up_after_exit() -> None:
+        # On shutdown the game can still run; the next launch catches up.
+        if game_id is None or getattr(launcher, "shutting_down", False) is True:
+            return
+        from core.database import get_game
+        from core.game_saves import GameRunsAgainError
+
+        error = ""
+        try:
+            # Read again: the user can choose a saves folder while the game runs.
+            game = get_game(game_id)
+            if game is None or not _back_up_session(
+                game_id,
+                game,
+                target_path,
+                launch_version,
+                save_operation=exit_save_operation
+                or save_operation
+                or _default_save_operation,
+                backups_root=backups_root,
+            ):
+                return
+        except GameRunsAgainError:
+            # The end of the new session, or the launch after it, covers this one.
+            return
+        except Exception as exc:
+            print(f"Automatic save backup of game {game_id} failed: {exc}")
+            error = str(exc) or "The backup failed"
+        if on_save_backup is not None:
+            on_save_backup(error)
+
+    def finish_exit_backup() -> None:
+        if exit_backup_done is not None:
+            exit_backup_done.set()
 
     def finish_after_commands() -> None:
+        finish_exit_backup()
         if after_commands_done is not None:
             after_commands_done.set()
 
-    def run_after_commands(seconds: int) -> None:
+    def run_after_exit(seconds: int, auto_backup: bool) -> None:
         try:
+            if auto_backup:
+                try:
+                    back_up_after_exit()
+                except Exception as exc:
+                    print(f"Could not report the automatic save backup: {exc}")
+            finish_exit_backup()
             for _level, line in after_lines:
                 outcome = launch_commands.run_command(
                     line, command_context, "after", play_seconds=seconds
@@ -451,13 +725,14 @@ def launch_tracked(
         if after_started or not final_seen or launch_succeeded is None:
             return
         after_started = True
-        if not launch_succeeded or not after_lines:
+        auto_backup = bool(launch_succeeded and run_tracked and _auto_backup_on())
+        if not launch_succeeded or not (after_lines or auto_backup):
             finish_after_commands()
             return
         threading.Thread(
-            target=run_after_commands,
-            args=(run_seconds,),
-            name="wlib-after-exit-command",
+            target=run_after_exit,
+            args=(run_seconds, auto_backup),
+            name="wlib-after-exit",
             daemon=True,
         ).start()
 
@@ -467,15 +742,14 @@ def launch_tracked(
             os.close(lock_fd)
             lock_fd = None
 
-    launch_version, other_version = _session_launch_version(
-        stored_game, target_path, game_id
-    )
     session_id: int | None = None
     session_failed = False
     session_lock = threading.Lock()
     pending_ticks: list[tuple[int, bool]] = []
+    crossed_update_trial: UpdateTrial | None = None
 
     def save_tick(delta: int, is_final: bool) -> None:
+        nonlocal crossed_update_trial
         if game_id is None:
             return
         last_played_version: str | None = None
@@ -506,16 +780,39 @@ def launch_tracked(
                     }
                 )
             raise
-        if on_tick is not None:
-            on_tick(
-                {
-                    "gameId": game_id,
-                    "delta": max(int(delta), 0),
-                    "isFinal": bool(is_final),
-                    "lastPlayedVersion": last_played_version,
-                    "sessionId": session_id,
-                }
+        try:
+            crossed = record_update_trial_tick(game_id, target_path, delta)
+            if crossed is not None:
+                crossed_update_trial = crossed
+            if is_final and crossed_update_trial is not None:
+                # The user can answer while the game still runs.
+                still_open = get_open_update_trial(game_id)
+                if (
+                    still_open is None
+                    or still_open["target_id"] != crossed_update_trial["target_id"]
+                ):
+                    crossed_update_trial = None
+        except Exception as exc:
+            _log.warning(
+                "Failed to update trial playtime for game %s: %s", game_id, exc
             )
+        if on_tick is not None:
+            detail: dict[str, object] = {
+                "gameId": game_id,
+                "delta": max(int(delta), 0),
+                "isFinal": bool(is_final),
+                "lastPlayedVersion": last_played_version,
+                "sessionId": session_id,
+            }
+            if is_final and crossed_update_trial is not None:
+                detail["updateTrial"] = {
+                    "targetId": crossed_update_trial["target_id"],
+                    "version": crossed_update_trial["version"],
+                    "oldVersion": crossed_update_trial["old_version"],
+                    "oldLabel": crossed_update_trial["old_label"],
+                }
+                crossed_update_trial = None
+            on_tick(detail)
 
     def on_exit(delta: int, is_final: bool = True) -> None:
         nonlocal launch_ended, run_seconds, final_seen
@@ -568,18 +865,29 @@ def launch_tracked(
                     "code": "launch_commands_review",
                     "error": review,
                 }
-            backup_failure = _maybe_backup_saves_before_switch(
-                game_id,
-                stored_game,
-                launch_version,
-                target_path,
-                skip_switch_backup=bool(request.get("skip_switch_backup")),
-                save_operation=save_operation,
-                backups_root=backups_root,
-                on_stage=on_stage,
-            )
-            if backup_failure is not None:
-                return backup_failure
+            if not request.get("skip_switch_backup"):
+                hold_saves = save_operation or _default_save_operation
+                backup_failure, backed_up = _maybe_backup_saves_before_switch(
+                    game_id,
+                    stored_game,
+                    launch_version,
+                    target_path,
+                    save_operation=hold_saves,
+                    backups_root=backups_root,
+                    on_stage=on_stage,
+                )
+                if backup_failure is not None:
+                    return backup_failure
+                if not backed_up:
+                    _catch_up_missed_backup(
+                        game_id,
+                        stored_game,
+                        target_path,
+                        save_operation=hold_saves,
+                        backups_root=backups_root,
+                        on_stage=on_stage,
+                        on_save_backup=on_save_backup,
+                    )
             for _level, line in launch_commands.commands_for(
                 stored_game, command_settings, "before"
             ):
@@ -596,6 +904,10 @@ def launch_tracked(
             optional_options["html_player"] = str(stored_game["html_player"])
         if stored_game.get("easyrpg_mode"):
             optional_options["easyrpg_mode"] = str(stored_game["easyrpg_mode"])
+        if stored_game.get("runner_scripts"):
+            optional_options["runner_scripts"] = str(stored_game["runner_scripts"])
+        if stored_game.get("nwjs_version"):
+            optional_options["nwjs_version"] = str(stored_game["nwjs_version"])
         if gamescope_options is not None:
             optional_options["gamescope"] = gamescope_options
         if mode != "auto" or display_skip:
@@ -637,6 +949,7 @@ def launch_tracked(
         )
         with session_lock:
             launch_succeeded = bool(result.get("success"))
+            run_tracked = bool(result.get("tracks_playtime", True))
             maybe_start_after_commands()
         if (
             result.get("success")

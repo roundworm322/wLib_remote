@@ -8,7 +8,14 @@ import time
 import pytest
 
 from core.api import Api
-from core.database import add_game, get_game, init_db, update_game, update_setting
+from core.database import (
+    add_game,
+    add_game_launch_target,
+    get_game,
+    init_db,
+    update_game,
+    update_setting,
+)
 import core.game_files as gf
 from core.game_saves import list_backups, read_backup_reason
 
@@ -494,8 +501,6 @@ def test_version_uninstall(env):
 
 
 def test_version_bulk(env):
-    from core.database import add_game_launch_target
-
     api, library, _ = env
     ids = []
     for i in range(2):
@@ -515,8 +520,6 @@ def test_version_bulk(env):
 
 def test_two_folders_of_one_game_go_aside_in_one_clock_tick(env, monkeypatch):
     """Windows' clock can return one time_ns() for both folders."""
-    from core.database import add_game_launch_target
-
     api, library, _ = env
     gid = _install(library / "game")
     exe = library / "old" / "game.exe"
@@ -686,3 +689,265 @@ def test_failed_event_write_does_not_fail_make_default_prune_or_uninstall(
     assert database.get_game(gid)["exe_path"] == ""
     assert database.get_version_events(gid) == []
     assert "Failed to record version event" in caplog.text
+
+
+# ── Copies of a folder import ──
+
+
+def _wait_summary(api):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        status = api.get_move_status()
+        if "summary" in status:
+            return status["summary"]
+        time.sleep(0.01)
+    raise AssertionError("queue did not finish")
+
+
+def _copy_item(game_id, folder, name="Game.exe"):
+    return {
+        "game_id": game_id,
+        "folder": str(folder),
+        "exe_path": str(folder / name),
+    }
+
+
+def test_import_copy_through_the_bridge(env, tmp_path):
+    api, library, _backups = env
+    folder = tmp_path / "old" / "Game"
+    game_id = _install(folder)
+    plan = api.plan_import_copy([str(folder)], str(library))
+    assert plan["success"] is True and plan["free_bytes"] > 0
+    assert plan["folders"] == [{"folder": str(folder), "problem": "", "size_bytes": 2}]
+
+    started = api.start_game_copy([_copy_item(game_id, folder)], str(library))
+    assert started == {"success": True, "queued": [game_id]}
+    assert _wait_summary(api)["copied"] == 1
+    row = get_game(game_id)
+    assert row is not None
+    assert row["exe_path"] == str(library / "Game" / "Game.exe")
+    assert (folder / "Game.exe").is_file()
+
+    # A later scan of the source knows the copy.
+    _ = (tmp_path / "old" / "New").mkdir()
+    (tmp_path / "old" / "New" / "New.exe").touch()
+    games = api.scan_games_folder(str(tmp_path / "old"))["games"]
+    assert [
+        (game["title"], game["in_library"], game["copy_in_library"]) for game in games
+    ] == [("Game", False, True), ("New", False, False)]
+    assert games[0]["folder"] == str(folder)
+
+
+def test_import_copy_with_a_pattern_from_scan_to_second_scan(env, tmp_path):
+    api, library, _backups = env
+    source, pattern = tmp_path / "old", "{creator}/{title}/{version}"
+    for parts in (("Caribdis", "Eternum", "0.8"), ("Dev", "Quest", "0.8")):
+        folder = source.joinpath(*parts)
+        folder.mkdir(parents=True)
+        (folder / "Game.exe").write_bytes(b"MZ")
+    scan = api.scan_games_folder(str(source), pattern)
+    assert scan["root"] == str(source) and scan["limit_reached"] is False
+    items = []
+    for game in scan["games"]:
+        added = api.add_game(
+            title=game["title"],
+            exe_path=game["exe_path"],
+            version=game["version"],
+            developer=game["developer"],
+            fetch_metadata=False,
+        )
+        items.append({**game, "game_id": added["id"]})
+    folders = [game["folder"] for game in scan["games"]]
+    plan = api.plan_import_copy(folders, str(library), scan["root"])
+    assert [row["problem"] for row in plan["folders"]] == ["", ""]
+
+    started = api.start_game_copy(items, str(library), scan["root"])
+    assert len(started["queued"]) == 2
+    assert _wait_summary(api)["copied"] == 2
+    copies = [
+        library / "Caribdis" / "Eternum" / "0.8" / "Game.exe",
+        library / "Dev" / "Quest" / "0.8" / "Game.exe",
+    ]
+    rows = [get_game(item["game_id"]) for item in items]
+    assert [row["exe_path"] for row in rows] == [str(path) for path in copies]
+    assert [row["developer"] for row in rows] == ["Caribdis", "Dev"]
+
+    # The same version folder of a third developer is another game.
+    third = source / "Third" / "Tale" / "0.8"
+    third.mkdir(parents=True)
+    (third / "Game.exe").write_bytes(b"MZ")
+    again = api.scan_games_folder(str(source), pattern)["games"]
+    assert {game["title"]: game["copy_in_library"] for game in again} == {
+        "Eternum": True,
+        "Quest": True,
+        "Tale": False,
+    }
+
+
+def test_import_copy_refuses_a_wrong_scanned_folder(env, tmp_path):
+    api, library, _backups = env
+    folder = tmp_path / "old" / "Dev" / "Game"
+    game_id = _install(folder)
+    items = [_copy_item(game_id, folder)]
+    for root in (None, 5, ["/a"]):
+        plan = api.plan_import_copy([str(folder)], str(library), root)
+        assert plan["success"] is False
+        assert api.start_game_copy(items, str(library), root)["success"] is False
+    # Not above the game folder.
+    root = str(tmp_path / "elsewhere")
+    (row,) = api.plan_import_copy([str(folder)], str(library), root)["folders"]
+    assert row["problem"] == gf.COPY_FILES_MISSING
+    assert api.start_game_copy(items, str(library), root)["success"] is False
+    assert list(library.iterdir()) == []
+
+
+@pytest.mark.parametrize("folders", [None, "x", [1], [""], ["/a"] * 101])
+def test_import_copy_plan_refuses_wrong_folders(env, folders):
+    api, library, _backups = env
+    assert api.plan_import_copy(folders, str(library))["success"] is False
+
+
+@pytest.mark.parametrize(
+    "items",
+    [
+        None,
+        [],
+        "x",
+        [1],
+        [{}],
+        [{"game_id": "x", "folder": "/a", "exe_path": "/a/b"}],
+        [{"game_id": 1}],
+        [{"game_id": 1, "folder": "/a"}],
+        [{"game_id": 1, "folder": "/a", "exe_path": 1}],
+    ],
+)
+def test_import_copy_refuses_wrong_items(env, items):
+    api, library, _backups = env
+    assert api.start_game_copy(items, str(library))["success"] is False
+    assert api.get_move_status()["running"] is False
+
+
+def test_import_copy_needs_an_available_library_folder(env, tmp_path, monkeypatch):
+    import core.archive_install
+
+    api, library, _backups = env
+    folder = tmp_path / "old" / "Game"
+    game_id = _install(folder)
+    items = [_copy_item(game_id, folder)]
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    for dest in (str(elsewhere), "", None, 5):
+        assert api.plan_import_copy([str(folder)], dest)["success"] is False
+        assert api.start_game_copy(items, dest)["success"] is False
+    monkeypatch.setattr(core.archive_install, "_writable_in_sandbox", lambda _p: False)
+    assert api.start_game_copy(items, str(library))["error"] == (
+        "The library folder is not available."
+    )
+    assert list(library.iterdir()) == []
+
+
+def test_import_copy_leaves_out_a_game_with_other_files(env, tmp_path):
+    api, library, _backups = env
+    installed = _install(tmp_path / "installed" / "Game")
+    folder = tmp_path / "old" / "Game"
+    folder.mkdir(parents=True)
+    (folder / "Game.exe").write_bytes(b"MZ")
+    started = api.start_game_copy([_copy_item(installed, folder)], str(library))
+    assert started == {"success": True, "queued": []}
+    # A path that no file can have is no error for the page.
+    broken = {"game_id": installed, "folder": "/a\0b", "exe_path": "/a\0b/c"}
+    assert api.start_game_copy([broken], str(library)) == started
+    assert list(library.iterdir()) == []
+
+
+def test_import_copy_leaves_out_an_installed_game_of_the_same_folder(env, tmp_path):
+    # The library starts Game.sh, the scan found Game.exe beside it, and the
+    # link of the row joined it to that game.
+    api, library, _backups = env
+    folder = tmp_path / "old" / "Game"
+    installed = _install(folder)
+    (folder / "Game.sh").write_text("#!/bin/sh")
+    assert update_game(installed, {"exe_path": str(folder / "Game.sh")})
+    started = api.start_game_copy([_copy_item(installed, folder)], str(library))
+    assert started == {"success": True, "queued": []}
+    row = get_game(installed)
+    assert row is not None and row["exe_path"] == str(folder / "Game.sh")
+    assert list(library.iterdir()) == []
+
+
+@pytest.mark.parametrize("state", ["waiting", "moving"])
+def test_a_copying_game_is_busy(env, tmp_path, monkeypatch, state):
+    import threading
+
+    from core.game_saves import GameSavesError
+    from core.game_tools import GameToolError
+
+    api, library, _backups = env
+    first = _install(tmp_path / "old" / "First", title="First")
+    second = _install(tmp_path / "old" / "Second", title="Second")
+    gate, started = threading.Event(), threading.Event()
+
+    def held(_job, _cancel, _on_bytes, _set_total):
+        started.set()
+        assert gate.wait(5)
+        return gf.MoveOutcome("cancelled")
+
+    monkeypatch.setattr(api._game_moves, "_runner", held)
+    items = [
+        _copy_item(first, tmp_path / "old" / "First"),
+        _copy_item(second, tmp_path / "old" / "Second"),
+    ]
+    assert api.start_game_copy(items, str(library))["queued"] == [first, second]
+    # A second request does not queue a game twice.
+    assert api.start_game_copy(items, str(library))["queued"] == []
+    assert started.wait(5)
+    game_id = first if state == "moving" else second
+    assert api._game_moves.state(game_id) == state
+    try:
+        assert api.delete_game(game_id)["error"] == gf.COPYING_BUSY
+        assert api.uninstall_games([game_id], {})["error"] == gf.COPYING_BUSY
+        assert api.launch_game(game_id)["error"] == gf.COPYING_BUSY
+        assert api.start_game_move([game_id], str(library))["queued"] == []
+        plan = api.plan_game_move([game_id], str(library))["games"][0]
+        assert plan["blocked_reason"] == gf.COPYING_BUSY
+        with api._status_lock:
+            # Archive installs and web-media jobs ask this.
+            assert api._game_busy_reason(game_id) == gf.COPYING_BUSY
+        with pytest.raises(GameToolError, match="being copied"):
+            with api._tool_run(game_id, "extract"):
+                pass
+        with pytest.raises(GameSavesError, match="being copied"):
+            with api._save_operation(game_id, writes=True):
+                pass
+    finally:
+        _ = api.cancel_game_move(True)
+        gate.set()
+    assert _wait_summary(api)["cancelled"] == 2
+
+
+def test_uninstall_keeps_the_saves_of_every_version(env):
+    api, library, backups = env
+    update_setting("save_backup_keep", "1")
+    game_id = _install(library / "Game" / "1.1", version="1.1")
+    old = library / "Game" / "1.0"
+    for folder, text in ((library / "Game" / "1.1", "current"), (old, "older one")):
+        (folder / "www" / "save").mkdir(parents=True)
+        (folder / "Game.exe").write_bytes(b"MZ")
+        (folder / "www" / "save" / "file1.rpgsave").write_text(text)
+    _ = add_game_launch_target(
+        game_id, "1.0", str(old / "Game.exe"), version="1.0", version_kind="kept"
+    )
+
+    (backups / str(game_id) / "2020-01-01_10-00-00").mkdir(parents=True)
+
+    result = api.uninstall_games([game_id], {"backup_saves": True})
+    assert result["success"] is True, result
+    assert not (library / "Game" / "1.1").exists() and not old.exists()
+    backup_dir = backups / str(game_id)
+
+    def saved():
+        names = list_backups(str(backup_dir))
+        return [(backup_dir / n / "file1.rpgsave").read_text() for n in names]
+
+    # The limit spares the backups of this uninstall, not the one before it.
+    assert saved() == ["current", "older one"]

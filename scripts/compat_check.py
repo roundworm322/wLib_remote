@@ -24,7 +24,9 @@ network access, and checks:
    same type, on a new database and on one the baseline made. Objects only
    this tree has are listed;
 4. mixed-version folder sync: a baseline and a current device sync through one
-   folder three times with edits in between and end equal;
+   folder three times with edits in between and end equal. Then both play
+   and remove games: this tree keeps the play history of the removed ones,
+   writes it to the file again, and the exchange ends;
 5. catalog: a snapshot built here with Steam apps, itch.io games, Anime-Sharing
    threads, their groups, links and tag map rows and VNDB status gives a
    baseline without those sites (v1.1.0) the same Discover cards and catalog
@@ -41,17 +43,20 @@ network access, and checks:
    launch mode; a mixed-version folder sync keeps the series here.
 8. catalog patch: this tree's builder publishes two cores and a core patch to
    a local server (127.0.0.1, never the production bucket). The baseline
-   installs the second core from the full snapshot whether the manifest
-   advertises the patch or not; this tree installs the same bytes from the
+   installs the second core from the patch when it reads patches (v2.0.0 and
+   later), else from the full snapshot, and from the full snapshot when the
+   manifest advertises no patch; this tree installs the same bytes from the
    patch, and falls back to the full snapshot once when the patch is damaged
    or missing.
 9. source rich: a library with every per-game preference column of the
-   multisource milestone, protected blanks, two DLsite editions, an offline
+   multisource milestone, a filled Hidden list of Discover, the kept play
+   history of a removed game with the Stats setting, protected blanks, two DLsite editions, an offline
    local game and device-local account data. The baseline reads new backup
    and sync files; its legacy edit comes back by file, database downgrade and
    re-upgrade and mixed folder sync without losing a newer choice; this tree
    reads the baseline's files of the same library; latest sites stay ones the
-   baseline knows; account data never leaves its device.
+   baseline knows; account data never leaves its device. From v2.1.0 on, the
+   date that the baseline gives a finished game arrives here too.
 10. catalog delivery: core-only, enriched (gallery package), stale package,
    damaged package, interrupted patch and a new device without a base. Every
    device ends on the same core; the baseline never asks for optional data and
@@ -66,23 +71,37 @@ network access, and checks:
    an ordinary target, and when this tree reopens the database every target the
    baseline did not delete keeps its version, install folder and version kind,
    along with version events and both settings.
+12. check frequency: "Every start", "Daily" and "Catalog only" chosen here reach
+   the baseline by backup, sync file and in the same database, and "Daily" by
+   mixed folder sync. A release that does not know a choice reads it as weekly,
+   and "Catalog only" as off;
+   this tree keeps them when the baseline changed nothing, and follows a change
+   that the baseline makes.
+13. data folder: this tree uses a library in a chosen data folder, without
+   WLIB_DATA_DIR. A baseline from v2.1.0 on opens the same library. An older
+   one does not know the choice: it opens its own empty library in the default
+   folder and changes no file of the chosen one. This tree then opens the
+   chosen library again, unchanged.
 
-Usage: python scripts/compat_check.py [--baseline v1.3.0] [--only NAME ...]
+Usage: python scripts/compat_check.py [--baseline v2.1.0] [--only NAME ...]
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
 import json
 import logging
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -99,6 +118,7 @@ from compat_tools import (  # noqa: E402
     new_home,
     probe,
     probe_json,
+    release_at_least,
     release_tree,
 )
 
@@ -198,7 +218,21 @@ def _same(left: object, right: object) -> bool:
         return True
     # SQLite gives back 1 for a stored True and None for an empty JSON list.
     empty = (None, "", "[]", "{}", 0, False)
-    return left in empty and right in empty
+    if left in empty and right in empty:
+        return True
+    # An import writes JSON columns with other spacing than the app does.
+    left_json, right_json = _json_container(left), _json_container(right)
+    return left_json is not None and left_json == right_json
+
+
+def _json_container(value: object) -> object:
+    """The object or list in a JSON text; None for anything else."""
+    if not isinstance(value, str) or not value.startswith(("{", "[")):
+        return None
+    try:
+        return cast(object, json.loads(value))
+    except ValueError:
+        return None
 
 
 def _field_names(tree: Tree, home: Home, kinds: Sequence[str]) -> list[str]:
@@ -706,6 +740,7 @@ REQUIRED_VERSION_SCHEMA: Mapping[str, Mapping[str, object]] = {
             "version": "TEXT",
             "install_root": "TEXT",
             "version_kind": "TEXT",
+            "launch_mode": "TEXT",
         },
     },
     "table:game_version_events": {
@@ -830,6 +865,70 @@ def check_mixed_sync(scratch: Path, baseline: Tree, current: Tree) -> list[str]:
     for _tree, _home, _thread, title, _latest in edits:
         if title not in titles:
             problems.append(f"mixed sync: edit {title!r} did not reach both devices")
+    return problems + _mixed_play_problems(baseline, current, old, new, folder)
+
+
+def _mixed_play_problems(
+    baseline: Tree, current: Tree, old: Home, new: Home, folder: Path
+) -> list[str]:
+    """Both devices play and remove games. The baseline writes files without
+    kept play history; this tree keeps its own, uploads it again and stops."""
+
+    def file_bytes() -> bytes:
+        return (folder / "wlib-library.json").read_bytes()
+
+    def history() -> dict[str, list[int]]:
+        dump = probe_json(current, new, "dump")
+        raw = dump.get("play_history") if isinstance(dump, Mapping) else None
+        removed = raw.get("removed") if isinstance(raw, Mapping) else None
+        if not isinstance(removed, list):
+            raise CheckFailed("the dump has no play history")
+        return {
+            str(game["title"]): [int(session[3]) for session in game["sessions"]]
+            for game in removed
+        }
+
+    problems: list[str] = []
+    try:
+        # Here: one game played and removed, two more played.
+        for thread, seconds in (("100005", 500), ("100001", 600), ("100002", 700)):
+            _ = probe(
+                current, new, "play", "--thread", thread, "--seconds", str(seconds)
+            )
+        _ = probe(current, new, "remove", "--thread", "100005")
+        _sync(current, new, folder)
+        _sync(baseline, old, folder)
+        # There: one of them played, the other one removed.
+        _ = probe(baseline, old, "play", "--thread", "100002", "--seconds", "800")
+        _ = probe(baseline, old, "remove", "--thread", "100001")
+        _sync(baseline, old, folder)
+        if "play_history" in json.loads(file_bytes()):
+            print(f"mixed play: {baseline.name} writes play_history itself")
+        _sync(current, new, folder)
+        want = {"Compat Archived": [500], "Compat F95 Only R1": [600]}
+        if history() != want:
+            problems.append(f"mixed play: kept histories {history()}, expected {want}")
+        stored = json.loads(file_bytes()).get("play_history") or {}
+        if len(stored.get("removed_games") or []) != 2:
+            problems.append("mixed play: the file did not get the histories again")
+        for tree, home in ((baseline, old), (current, new)):
+            _sync(tree, home, folder)
+        settled = file_bytes()
+        for tree, home in ((baseline, old), (current, new), (baseline, old)):
+            _sync(tree, home, folder)
+        if file_bytes() != settled:
+            problems.append("mixed play: the exchange does not end")
+        for tree, home in ((baseline, old), (current, new)):
+            games = _by(_games(probe_json(tree, home, "dump")), "title")
+            sessions = games["Compat Both Tie R2"].get("sessions")
+            if sessions != [700, 800]:
+                problems.append(f"mixed play: {tree.name} has sessions {sessions}")
+            if want.keys() & games.keys():
+                problems.append(f"mixed play: {tree.name} still has a removed game")
+        if history() != want:
+            problems.append(f"mixed play: the histories changed to {history()}")
+    except (CheckFailed, RuntimeError, KeyError) as exc:
+        problems.append(f"mixed play: {exc}")
     return problems
 
 
@@ -919,6 +1018,7 @@ FEATURE_TITLES = (
     "Compat Series Part Two",
     "Compat Launch Commands",
     "Compat RPG Maker 2003",
+    "Compat RPG Maker MV",
 )
 FEATURE_COLUMNS = (
     "series",
@@ -926,15 +1026,25 @@ FEATURE_COLUMNS = (
     "pre_launch_command",
     "post_exit_command",
     "easyrpg_mode",
+    "runner_scripts",
+    "nwjs_version",
     "launch_mode",
 )
-# Keys a sync file must never hold (launch commands are not synced).
+# Keys a sync file must never hold (launch settings are not synced).
 NEVER_SYNCED = frozenset(
-    {"pre_launch_command", "post_exit_command", "launch_commands_review"}
+    {
+        "pre_launch_command",
+        "post_exit_command",
+        "launch_commands_review",
+        "runner_scripts",
+        "nwjs_version",
+    }
 )
-GLOBAL_COMMANDS = {
+# Settings of `probe.py seed --library-features` that must stay.
+FEATURE_SETTINGS = {
     "pre_launch_command": "notify-send before",
     "post_exit_command": "notify-send after",
+    "rpgmaker_runner_scripts": "none",
 }
 
 
@@ -983,7 +1093,7 @@ def _feature_problems(
         if isinstance(settings, Mapping) and "pre_launch_command" in want.get(
             "Compat Launch Commands", {}
         ):
-            for key, value in GLOBAL_COMMANDS.items():
+            for key, value in FEATURE_SETTINGS.items():
                 if settings.get(key) != value:
                     problems.append(f"{name}: setting {key} is {settings.get(key)!r}")
     return problems
@@ -1316,8 +1426,14 @@ def _fixture_catalog(path: Path, *, new_sites: bool) -> None:
         catalog.conn.commit()
     _ = rebuild_links(catalog)
     _ = rebuild_groups(catalog)
-    logging.getLogger("catalog_server").setLevel(logging.ERROR)
-    _ = publish_tag_map(catalog, state)
+    # Tests import this module, so the shared logger gets its level back.
+    logger = logging.getLogger("catalog_server")
+    level = logger.level
+    logger.setLevel(logging.ERROR)
+    try:
+        _ = publish_tag_map(catalog, state)
+    finally:
+        logger.setLevel(level)
     if not new_sites:
         with catalog.conn:
             for table in _NEW_CATALOG_TABLES:
@@ -1535,6 +1651,14 @@ def _installed(home: Home) -> tuple[str, Mapping[str, object]]:
     return hashlib.sha256(data).hexdigest(), cast(Mapping[str, object], sidecar)
 
 
+# The first release that installs a core patch. Older ones ignore it and take
+# the full snapshot.
+CORE_PATCHES_SINCE = "v2.0.0"
+# The first release that dates a finished game itself, knows "Catalog only" and
+# opens the library in a chosen data folder.
+RELEASE_2_1 = "v2.1.0"
+
+
 def check_catalog_patch(scratch: Path, baseline: Tree, current: Tree) -> list[str]:
     """Baseline and this tree install the same core from a manifest with a
     core patch; this tree recovers from a damaged or missing patch."""
@@ -1589,16 +1713,18 @@ def check_catalog_patch(scratch: Path, baseline: Tree, current: Tree) -> list[st
     _ = plain.pop("core_patches", None)
     without_patch = json.dumps(plain, indent=2).encode()
     full = ["/v1/manifest.json", "/" + fixture.snapshot_key]
+    patched = ["/v1/manifest.json", "/" + fixture.patch_key]
+    reads_patches = release_at_least(baseline.name, CORE_PATCHES_SINCE)
     try:
-        for label, manifest in (
-            ("with", fixture.second_manifest),
-            ("without", without_patch),
+        for label, manifest, want in (
+            ("with", fixture.second_manifest, patched if reads_patches else full),
+            ("without", without_patch, full),
         ):
             seen, digest, _ = update(baseline, f"patch-baseline-{label}", manifest)
-            if seen != full or digest != fixture.second_db_sha256:
+            if seen != want or digest != fixture.second_db_sha256:
                 problems.append(
-                    f"catalog patch: {baseline.name} {label} the patch requested {seen} "
-                    + f"and installed {digest[:12]}, not the full snapshot"
+                    f"catalog patch: {baseline.name} {label} the patch requested {seen}, "
+                    + f"not {want}, and installed {digest[:12]}"
                 )
         seen, digest, sidecar = update(
             current, "patch-current", fixture.second_manifest
@@ -1750,7 +1876,8 @@ def check_catalog_delivery(scratch: Path, baseline: Tree, current: Tree) -> list
     try:
         # The baseline: enriched publication, core only, legacy lookups work.
         seen, home, _ = install(baseline, "delivery-baseline", fixture.second_manifest)
-        if package_path in seen or patch_path in seen:
+        reads_patches = release_at_least(baseline.name, CORE_PATCHES_SINCE)
+        if package_path in seen or (patch_path in seen) != reads_patches:
             problems.append(f"catalog delivery: {baseline.name} requested {seen}")
         titles = {
             str(card.get("title"))
@@ -1859,7 +1986,19 @@ RICH_TITLES = tuple(
     str(game["title"])
     for game in cast(Sequence[Mapping[str, object]], _PROBE["SOURCE_RICH_GAMES"])
 )
-RICH_SETTINGS = ("metadata_field_order", "game_tracking_policy", "download_policy")
+RICH_SETTINGS = (
+    "metadata_field_order",
+    "game_tracking_policy",
+    "download_policy",
+    "discover_hidden",
+    "discover_saved_searches",
+    "discover_taste",
+    "discover_seen_until",
+    "stats_enabled",
+)
+KEPT_TITLE = str(_PROBE["KEPT_TITLE"])
+KEPT_UID = str(_PROBE["KEPT_UID"])
+FORGOTTEN_UID = str(_PROBE["FORGOTTEN_UID"])
 RICH_GAME = "Compat Rich Choices"
 RICH_THREAD = "100201"
 ACCOUNT_MARKER = str(_PROBE["ACCOUNT_MARKER"])
@@ -1884,16 +2023,27 @@ def _rich_state(dump: object) -> dict[str, object]:
     settings = settings if isinstance(settings, Mapping) else {}
     return {
         "games": {
-            title: {col: _decoded(game.get(col)) for col in RICH_COLUMNS}
+            title: {
+                col: _decoded(game.get(col)) for col in (*RICH_COLUMNS, "completed_at")
+            }
             for title, game in games.items()
         },
+        # The kept play history of removed games and the forgotten identities.
+        "play_history": dump.get("play_history") if isinstance(dump, Mapping) else None,
         "settings": {key: _decoded(settings.get(key)) for key in RICH_SETTINGS},
     }
 
 
 def _rich_problems(
-    name: str, want: Mapping[str, object], dump: object, *, play_status: str = ""
+    name: str,
+    want: Mapping[str, object],
+    dump: object,
+    *,
+    play_status: str = "",
+    finished_at: str | None = None,
 ) -> list[str]:
+    """What differs from `want`. `finished_at` is the date that the older device
+    gave the rich game; None when it does not know the date, so ours stays."""
     try:
         got = _rich_state(dump)
     except CheckFailed as exc:
@@ -1906,7 +2056,14 @@ def _rich_problems(
         if game is None:
             problems.append(f"{name}: {title!r} is missing")
             continue
-        for column, value in columns.items():
+        for column, wanted in columns.items():
+            value = wanted
+            if (
+                column == "completed_at"
+                and title == RICH_GAME
+                and finished_at is not None
+            ):
+                value = finished_at
             if game.get(column) != value:
                 problems.append(
                     f"{name}: {title}: {column} {game.get(column)!r}, expected {value!r}"
@@ -1914,6 +2071,11 @@ def _rich_problems(
     if got["settings"] != want["settings"]:
         problems.append(
             f"{name}: settings {got['settings']!r}, expected {want['settings']!r}"
+        )
+    if got["play_history"] != want["play_history"]:
+        problems.append(
+            f"{name}: play history {got['play_history']!r}, "
+            + f"expected {want['play_history']!r}"
         )
     if play_status:
         game = _by(_games(dump), "title").get(RICH_GAME) or {}
@@ -1932,8 +2094,11 @@ def _account_problems(name: str, tree: Tree, home: Home, want: object) -> list[s
     return []
 
 
-def _baseline_edit(baseline: Tree, home: Home) -> None:
-    """The older device marks the rich game completed (a legacy-only edit)."""
+def _baseline_edit(baseline: Tree, home: Home) -> str | None:
+    """The older device marks the rich game completed (a legacy-only edit).
+
+    Returns the date it gave the game, None from a release without that date.
+    """
     _ = probe(
         baseline,
         home,
@@ -1949,6 +2114,13 @@ def _baseline_edit(baseline: Tree, home: Home) -> None:
         "--play-status",
         "Completed",
     )
+    if not release_at_least(baseline.name, RELEASE_2_1):
+        return None
+    game = _by(_games(probe_json(baseline, home, "dump")), "title").get(RICH_GAME)
+    finished_at = str((game or {}).get("completed_at") or "")
+    if not finished_at:
+        raise CheckFailed(f"{baseline.name} gave the finished game no date")
+    return finished_at
 
 
 def check_source_rich(scratch: Path, baseline: Tree, current: Tree) -> list[str]:
@@ -1967,12 +2139,30 @@ def check_source_rich(scratch: Path, baseline: Tree, current: Tree) -> list[str]
     if set(cast(Mapping[str, object], original["games"])) != set(RICH_TITLES):
         return [f"source rich: seeded games are {sorted(original['games'])}"]
     problems = _account_problems("source rich: seed", current, here, SEEDED_ACCOUNT)
+    if KEPT_TITLE not in str(original["play_history"]):
+        problems.append("source rich: the seed holds no kept play history")
     backup = here.path / "rich-backup.json"
     sync = here.path / "rich-sync.json"
     _ = probe(current, here, "export", str(backup), str(sync))
     for path in (backup, sync):
         if ACCOUNT_MARKER in path.read_text(encoding="utf-8"):
             problems.append(f"source rich: {path.name} holds device-local account data")
+        general = json.loads(path.read_text(encoding="utf-8"))["settings"]["general"]
+        if "Compat Hidden Studio" not in str(general.get("discover_hidden")):
+            problems.append(f"source rich: {path.name} lacks the Hidden list")
+        if "Compat Saved Search" not in str(general.get("discover_saved_searches")):
+            problems.append(f"source rich: {path.name} lacks the saved searches")
+        if "compat boosted tag" not in str(general.get("discover_taste")):
+            problems.append(f"source rich: {path.name} lacks the taste choices")
+        if general.get("discover_seen_until") != "2026-12-20T06:00:22Z":
+            problems.append(f"source rich: {path.name} lacks the seen date")
+        history = json.loads(path.read_text(encoding="utf-8")).get("play_history") or {}
+        for section, uid in (
+            ("removed_games", KEPT_UID),
+            ("forgotten", FORGOTTEN_UID),
+        ):
+            if [item["uid"] for item in history.get(section) or []] != [uid]:
+                problems.append(f"source rich: {path.name} lacks {section}")
     problems += [
         f"source rich: {problem}"
         for problem in _latest_site_problems(scratch, baseline, (backup, sync))
@@ -1989,6 +2179,10 @@ def check_source_rich(scratch: Path, baseline: Tree, current: Tree) -> list[str]
         try:
             _ = probe(baseline, there, "import", str(path), "--mode", kind)
             old_games = _games(probe_json(baseline, there, "dump"))
+            if KEPT_TITLE in {str(game.get("title")) for game in old_games}:
+                problems.append(
+                    f"source rich: {kind} into {baseline.name}: a removed game is back"
+                )
             problems += _compare(
                 f"source rich: {kind} into {baseline.name}",
                 [g for g in new_games if g.get("title") in RICH_TITLES],
@@ -1998,7 +2192,7 @@ def check_source_rich(scratch: Path, baseline: Tree, current: Tree) -> list[str]
             problems += _account_problems(
                 f"source rich: {kind} into {baseline.name}", baseline, there, NO_ACCOUNT
             )
-            _baseline_edit(baseline, there)
+            finished_at = _baseline_edit(baseline, there)
             back, back_sync = there.path / "back.json", there.path / "back-sync.json"
             _ = probe(baseline, there, "export", str(back), str(back_sync))
             back_home = new_home(scratch, f"rich-{kind}-back")
@@ -2016,7 +2210,11 @@ def check_source_rich(scratch: Path, baseline: Tree, current: Tree) -> list[str]
             problems.append(f"source rich: {kind} round trip: {exc}")
             continue
         problems += _rich_problems(
-            f"source rich: {kind} back", original, dump, play_status="Completed"
+            f"source rich: {kind} back",
+            original,
+            dump,
+            play_status="Completed",
+            finished_at=finished_at,
         )
         problems += _account_problems(
             f"source rich: {kind} back", current, back_home, SEEDED_ACCOUNT
@@ -2054,12 +2252,14 @@ def check_source_rich(scratch: Path, baseline: Tree, current: Tree) -> list[str]
     for cycle in (1, 2):
         name = f"source rich: downgrade {cycle}"
         try:
-            _baseline_edit(baseline, down)
+            finished_at = _baseline_edit(baseline, down)
             dump = probe_json(current, down, "dump")
         except (RuntimeError, CheckFailed) as exc:
             problems.append(f"{name}: {exc}")
             break
-        problems += _rich_problems(name, original, dump, play_status="Completed")
+        problems += _rich_problems(
+            name, original, dump, play_status="Completed", finished_at=finished_at
+        )
         problems += _account_problems(name, current, down, SEEDED_ACCOUNT)
 
     problems += _rich_sync_problems(scratch, baseline, current, original)
@@ -2079,7 +2279,7 @@ def _rich_sync_problems(
     try:
         _sync(current, new, folder)
         _sync(baseline, old, folder)
-        _baseline_edit(baseline, old)
+        finished_at = _baseline_edit(baseline, old)
         _sync(baseline, old, folder)
         _sync(current, new, folder)
         _sync(baseline, old, folder)
@@ -2087,7 +2287,11 @@ def _rich_sync_problems(
     except (CheckFailed, RuntimeError) as exc:
         return [f"source rich: mixed sync: {exc}"]
     problems = _rich_problems(
-        "source rich: mixed sync", original, dump, play_status="Completed"
+        "source rich: mixed sync",
+        original,
+        dump,
+        play_status="Completed",
+        finished_at=finished_at,
     )
     problems += _account_problems("source rich: mixed sync", baseline, old, NO_ACCOUNT)
     problems += _account_problems(
@@ -2136,6 +2340,90 @@ def _event_tuples(state: object) -> list[tuple[str, str, str]]:
     ]
 
 
+PART_LABEL = "Season 1"
+
+# The own launch mode of the seeded default (None) and targets.
+OWN_LAUNCH_MODES: Mapping[str | None, str] = {
+    None: "wine_proton",
+    "v0.8": "native",
+    "JP 0.9": "auto",
+    "Config": "",
+}
+
+
+def _set_launch_modes(home: Home) -> None:
+    with contextlib.closing(sqlite3.connect(home.data_dir / "wlib.db")) as conn, conn:
+        _ = conn.execute(
+            "UPDATE games SET default_launch_mode = ? WHERE title = ?",
+            (OWN_LAUNCH_MODES[None], GAME_VERSIONS_TITLE),
+        )
+        for label, mode in OWN_LAUNCH_MODES.items():
+            if label is not None:
+                _ = conn.execute(
+                    "UPDATE game_launch_targets SET launch_mode = ? WHERE label = ?",
+                    (mode, label),
+                )
+
+
+def _launch_mode_problems(what: str, home: Home, labels: Sequence[str]) -> list[str]:
+    """The default and the targets `labels` still have their own launch mode."""
+    with contextlib.closing(sqlite3.connect(home.data_dir / "wlib.db")) as conn:
+        found: dict[str | None, object] = dict(
+            conn.execute("SELECT label, launch_mode FROM game_launch_targets")
+        )
+        row = conn.execute(
+            "SELECT default_launch_mode FROM games WHERE title = ?",
+            (GAME_VERSIONS_TITLE,),
+        ).fetchone()
+    found[None] = row[0] if row is not None else None
+    return [
+        f"launch modes: {what}: {label or 'default'} has {found.get(label)!r}, "
+        + f"expected {OWN_LAUNCH_MODES[label]!r}"
+        for label in (None, *labels)
+        if found.get(label) != OWN_LAUNCH_MODES[label]
+    ]
+
+
+def _add_part(home: Home) -> str:
+    """Add a part and an older default part to the seeded game; returns the marker."""
+    db_path = home.data_dir / "wlib.db"
+    with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+        game_id, exe_path = conn.execute(
+            "SELECT id, exe_path FROM games WHERE title = ?", (GAME_VERSIONS_TITLE,)
+        ).fetchone()
+        part_exe, part_root = conn.execute(
+            "SELECT exe_path, install_root FROM game_launch_targets WHERE game_id = ? AND label = 'v0.8'",
+            (game_id,),
+        ).fetchone()
+        marker = json.dumps({"exe_path": exe_path, "version": "0.7"})
+        _ = conn.execute(
+            "UPDATE games SET default_part = ? WHERE id = ?", (marker, game_id)
+        )
+        _ = conn.execute(
+            "INSERT INTO game_launch_targets (game_id, label, exe_path, sort_order, version, install_root, version_kind) VALUES (?, ?, ?, 9, '', ?, 'part')",
+            (game_id, PART_LABEL, part_exe, part_root),
+        )
+    return marker
+
+
+def _part_problems(home: Home, marker: str) -> list[str]:
+    """The part and the default's own version survive the older wLib."""
+    with contextlib.closing(sqlite3.connect(home.data_dir / "wlib.db")) as conn:
+        kind = conn.execute(
+            "SELECT version_kind FROM game_launch_targets WHERE label = ?",
+            (PART_LABEL,),
+        ).fetchone()
+        stored = conn.execute(
+            "SELECT default_part FROM games WHERE title = ?", (GAME_VERSIONS_TITLE,)
+        ).fetchone()
+    problems: list[str] = []
+    if kind != ("part",):
+        problems.append(f"game parts: reopened part has kind {kind!r}")
+    if stored != (marker,):
+        problems.append(f"game parts: reopened default_part is {stored!r}")
+    return problems
+
+
 def check_game_versions(scratch: Path, baseline: Tree, current: Tree) -> list[str]:
     """Game versions across releases (verify-game-version-integration).
 
@@ -2149,7 +2437,12 @@ def check_game_versions(scratch: Path, baseline: Tree, current: Tree) -> list[st
        kept "v0.8", installed "JP 0.9" and plain "Config", launches "v0.8"
        as an ordinary target, deletes "Config", and when this tree reopens
        the database, "v0.8" and "JP 0.9" keep their version, install folder
-       and kind, along with version events and both settings.
+       and kind, along with version events and both settings. A part ("Season
+       1") starts in the baseline and is still a part afterwards, and so is
+       the default part's own version.
+    The default and two targets have their own launch mode. The baseline
+    imports the backup with them, and they are still there after its backup
+    comes back and after the downgrade. No sync file holds them.
     """
     problems: list[str] = []
     here = new_home(scratch, "versions-current")
@@ -2162,6 +2455,7 @@ def check_game_versions(scratch: Path, baseline: Tree, current: Tree) -> list[st
         "--versions-root",
         str(folders_root),
     )
+    _set_launch_modes(here)
     original_state = probe_json(current, here, "versions-state")
     original_targets = _targets_by_label(original_state)
     if set(original_targets) != {"v0.8", "JP 0.9", "Config"}:
@@ -2188,6 +2482,16 @@ def check_game_versions(scratch: Path, baseline: Tree, current: Tree) -> list[st
             )
     if any("launch_targets" in g for g in sync_data.get("games") or []):
         problems.append("game versions: sync file carries launch_targets")
+    if '"default_launch_mode": "wine_proton"' not in backup.read_text(encoding="utf-8"):
+        problems.append("launch modes: the backup has no default_launch_mode")
+    for game in sync_data.get("games") or []:
+        if "launch_mode" in json.dumps(game):
+            problems.append("launch modes: the sync file carries a launch mode")
+    exported_home = new_home(scratch, "versions-round-trip")
+    _ = probe(current, exported_home, "import", str(backup), "--mode", "backup")
+    problems += _launch_mode_problems(
+        "backup round trip", exported_home, ("v0.8", "JP 0.9", "Config")
+    )
 
     # 1. Backup into the baseline: generated backup and committed fixture.
     backup_inputs: list[tuple[str, Path, Mapping[str, dict[str, object]] | None]] = [
@@ -2234,6 +2538,11 @@ def check_game_versions(scratch: Path, baseline: Tree, current: Tree) -> list[st
                 back_targets = _targets_by_label(
                     probe_json(current, back_home, "versions-state")
                 )
+                problems += _launch_mode_problems(
+                    f"backup back from {baseline.name}",
+                    back_home,
+                    ("v0.8", "JP 0.9", "Config"),
+                )
             except (RuntimeError, CheckFailed) as exc:
                 problems.append(f"game versions: backup back into current: {exc}")
                 continue
@@ -2260,34 +2569,38 @@ def check_game_versions(scratch: Path, baseline: Tree, current: Tree) -> list[st
     down = new_home(scratch, "versions-downgrade")
     shutil.rmtree(down.data_dir)
     _ = shutil.copytree(here.data_dir, down.data_dir)
+    part_marker = _add_part(down)
     try:
         base_state = probe_json(baseline, down, "versions-state")
         base_targets = _targets_by_label(base_state)
-        if set(base_targets) != {"v0.8", "JP 0.9", "Config"}:
+        if set(base_targets) != {"v0.8", "JP 0.9", "Config", PART_LABEL}:
             problems.append(
                 f"game versions: downgrade: {baseline.name} sees {sorted(base_targets)}"
             )
-        launched = probe_json(
-            baseline,
-            down,
-            "launch-target",
-            "--title",
-            GAME_VERSIONS_TITLE,
-            "--label",
-            "v0.8",
-        )
-        if not isinstance(launched, Mapping) or not isinstance(
-            launched.get("launch_result"), Mapping
-        ):
-            problems.append(f"game versions: downgrade launch returned {launched!r}")
-        elif (
-            cast(Mapping[str, object], launched["launch_result"]).get("success")
-            is not True
-        ):
-            problems.append(
-                f"game versions: {baseline.name} failed to launch v0.8: "
-                + repr(launched["launch_result"])
+        for target_label in ("v0.8", PART_LABEL):
+            launched = probe_json(
+                baseline,
+                down,
+                "launch-target",
+                "--title",
+                GAME_VERSIONS_TITLE,
+                "--label",
+                target_label,
             )
+            if not isinstance(launched, Mapping) or not isinstance(
+                launched.get("launch_result"), Mapping
+            ):
+                problems.append(
+                    f"game versions: downgrade launch returned {launched!r}"
+                )
+            elif (
+                cast(Mapping[str, object], launched["launch_result"]).get("success")
+                is not True
+            ):
+                problems.append(
+                    f"game versions: {baseline.name} failed to launch {target_label}: "
+                    + repr(launched["launch_result"])
+                )
         deleted = probe_json(
             baseline,
             down,
@@ -2309,11 +2622,15 @@ def check_game_versions(scratch: Path, baseline: Tree, current: Tree) -> list[st
     except (RuntimeError, CheckFailed) as exc:
         return [*problems, f"game versions: downgrade: {exc}"]
 
+    problems.extend(_part_problems(down, part_marker))
+    problems.extend(
+        _launch_mode_problems("downgrade and back", down, ("v0.8", "JP 0.9"))
+    )
     reopened_targets = _targets_by_label(reopened)
-    if set(reopened_targets) != {"v0.8", "JP 0.9"}:
+    if set(reopened_targets) != {"v0.8", "JP 0.9", PART_LABEL}:
         problems.append(
             f"game versions: reopened targets {sorted(reopened_targets)}, "
-            + "expected ['JP 0.9', 'v0.8']"
+            + f"expected ['JP 0.9', '{PART_LABEL}', 'v0.8']"
         )
     else:
         for name in ("v0.8", "JP 0.9"):
@@ -2341,6 +2658,162 @@ def check_game_versions(scratch: Path, baseline: Tree, current: Tree) -> list[st
     return problems
 
 
+class _DefaultFolderHome(Home):
+    """A device without WLIB_DATA_DIR: each tree finds its data folder itself."""
+
+    @property
+    @override
+    def data_dir(self) -> Path:
+        return self.path / "home" / ".local" / "share" / "wLib"
+
+    @override
+    def env(self) -> dict[str, str]:
+        env = super().env()
+        del env["WLIB_DATA_DIR"]
+        _ = env.pop("WLIB_DEFAULT_DATA_DIR", None)
+        env["LOCALAPPDATA"] = str(self.data_dir.parent)
+        return env
+
+
+def _folder_hashes(folder: Path) -> dict[str, str]:
+    return {
+        path.relative_to(folder).as_posix(): hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+        for path in sorted(folder.rglob("*"))
+        if path.is_file()
+    }
+
+
+def check_data_folder(scratch: Path, baseline: Tree, current: Tree) -> list[str]:
+    source = _current_library(scratch, current)
+    home = _DefaultFolderHome(new_home(scratch, "data-folder").path)
+    home.data_dir.mkdir(parents=True)
+    for tree in (baseline, current):
+        # Without the override, so prove it again before anything is written.
+        check_isolated(tree, home)
+    shutil.rmtree(home.data_dir)
+    home.data_dir.mkdir()
+    chosen = home.path / "drive" / "wLib"
+    _ = shutil.copytree(source.data_dir, chosen)
+    choice = home.data_dir / "data-location.json"
+    _ = choice.write_text(
+        json.dumps({"version": 1, "path": str(chosen)}), encoding="utf-8"
+    )
+
+    def used(tree: Tree) -> Path:
+        where = probe_json(tree, home, "where")
+        return Path(str(cast(Mapping[str, object], where)["data_dir"])).resolve()
+
+    problems: list[str] = []
+    if used(current) != chosen.resolve():
+        return ["data folder: this tree does not use the chosen folder"]
+    before = probe_json(current, home, "dump")
+    count = len(_games(before))
+    if not count:
+        return ["data folder: the chosen library is empty"]
+    files, choice_text = _folder_hashes(chosen), choice.read_bytes()
+    if (home.data_dir / "wlib.db").exists():
+        problems.append("data folder: this tree made a library in the default folder")
+
+    if release_at_least(baseline.name, RELEASE_2_1):
+        if used(baseline) != chosen.resolve():
+            problems.append(
+                f"data folder: {baseline.name} does not use the chosen folder"
+            )
+        there = _by(_games(probe_json(baseline, home, "dump")), "title")
+        if set(there) != set(_by(_games(before), "title")):
+            problems.append(f"data folder: {baseline.name} shows other games")
+        if (home.data_dir / "wlib.db").exists():
+            problems.append(
+                f"data folder: {baseline.name} made a library in the default folder"
+            )
+    else:
+        if used(baseline) != home.data_dir.resolve():
+            problems.append(
+                f"data folder: {baseline.name} does not use its default folder"
+            )
+        if _games(probe_json(baseline, home, "dump")):
+            problems.append(
+                f"data folder: {baseline.name} shows games of the other folder"
+            )
+        if not (home.data_dir / "wlib.db").is_file():
+            problems.append(f"data folder: {baseline.name} made no library of its own")
+        if _folder_hashes(chosen) != files:
+            problems.append(f"data folder: {baseline.name} changed the chosen folder")
+    if choice.read_bytes() != choice_text:
+        problems.append(f"data folder: {baseline.name} changed the choice")
+
+    if used(current) != chosen.resolve():
+        problems.append("data folder: this tree lost the choice after the downgrade")
+    if probe_json(current, home, "dump") != before:
+        problems.append("data folder: the chosen library changed after the downgrade")
+    print(f"    {count} games in the chosen folder, before and after {baseline.name}")
+    return problems
+
+
+def check_frequency(scratch: Path, baseline: Tree, current: Tree) -> list[str]:
+    problems: list[str] = []
+
+    def used(tree: Tree, home: Home, chosen: str = "") -> str:
+        args = ("--set", chosen) if chosen else ()
+        answer = cast(Mapping[str, object], probe_json(tree, home, "frequency", *args))
+        if answer["legacy"] not in ("weekly", "monthly", "off"):
+            problems.append(f"check frequency: {tree.name} stored {answer['legacy']!r}")
+        return str(answer["frequency"])
+
+    def expect(what: str, found: str, wanted: str) -> None:
+        if found != wanted:
+            problems.append(f"check frequency: {what}: {found}, expected {wanted}")
+
+    knows_both = (baseline.path / "core" / "update_frequency.py").is_file()
+    knows_catalog = release_at_least(baseline.name, RELEASE_2_1)
+    for chosen in ("start", "daily", "monthly", "catalog", "off"):
+        if chosen == "catalog":
+            old = chosen if knows_catalog else "off"
+        else:
+            old = chosen if knows_both or chosen in ("monthly", "off") else "weekly"
+        home = new_home(scratch, f"frequency-{chosen}")
+        expect("chosen here", used(current, home, chosen), chosen)
+        backup, sync = home.path / "backup.json", home.path / "sync.json"
+        _ = probe(current, home, "export", str(backup), str(sync))
+        for kind, path in (("backup", backup), ("sync", sync)):
+            target = new_home(scratch, f"frequency-{chosen}-{kind}")
+            _ = probe(baseline, target, "import", str(path), "--mode", kind)
+            expect(f"{chosen} by {kind}", used(baseline, target), old)
+            # Back again, over a device that has the choice.
+            back = [target.path / f"back-{name}.json" for name in ("backup", "sync")]
+            _ = probe(baseline, target, "export", *map(str, back))
+            returned = str(back[0 if kind == "backup" else 1])
+            _ = probe(current, home, "import", returned, "--mode", kind)
+            expect(f"{chosen} back by {kind}", used(current, home), chosen)
+        expect(f"{chosen} in the same database", used(baseline, home), old)
+        expect(f"{chosen} after the downgrade", used(current, home), chosen)
+        other = "monthly" if chosen in ("catalog", "off") else "off"
+        expect("changed by the baseline", used(baseline, home, other), other)
+        expect(f"{chosen} changed to {other} there", used(current, home), other)
+
+    folder = scratch / "frequency-folder"
+    folder.mkdir()
+    new, older = new_home(scratch, "frequency-new"), new_home(scratch, "frequency-old")
+    # Two devices need a game before they sync.
+    _ = probe(current, new, "seed")
+    expect("chosen before the sync", used(current, new, "daily"), "daily")
+    for tree, home in ((current, new), (baseline, older), (current, new)):
+        _sync(tree, home, folder)
+    expect(
+        "daily after a folder sync",
+        used(baseline, older),
+        "daily" if knows_both else "weekly",
+    )
+    expect("daily kept after a folder sync", used(current, new), "daily")
+    _ = used(baseline, older, "off")
+    for tree, home in ((baseline, older), (current, new)):
+        _sync(tree, home, folder)
+    expect("off after a folder sync", used(current, new), "off")
+    return problems
+
+
 CHECKS: dict[str, Callable[[Path, Tree, Tree], list[str]]] = {
     "new-files": check_new_files_into_baseline,
     "downgrade": check_database_downgrade,
@@ -2353,6 +2826,8 @@ CHECKS: dict[str, Callable[[Path, Tree, Tree], list[str]]] = {
     "source-rich": check_source_rich,
     "catalog-delivery": check_catalog_delivery,
     "game-versions": check_game_versions,
+    "check-frequency": check_frequency,
+    "data-folder": check_data_folder,
 }
 
 

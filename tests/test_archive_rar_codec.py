@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 import shutil
 import subprocess
 import sys
@@ -72,7 +71,7 @@ def _which(monkeypatch, mapping):
 
 
 def _rar_codec(monkeypatch, tools):
-    monkeypatch.setattr(ai, "seven_zip_reads_rar", lambda tool: tool in tools)
+    monkeypatch.setattr(ai, "_seven_zip_unpacks_rar", lambda tool: tool in tools)
 
 
 @pytest.mark.parametrize(
@@ -84,8 +83,12 @@ def _rar_codec(monkeypatch, tools):
         ("", False),
     ],
 )
-def test_codecs_section_decides_rar(info, expected):
-    assert ai._codecs_list_rar5(info) is expected
+def test_codecs_section_decides_rar(monkeypatch, info, expected):
+    def run_tool(tool, args, env):
+        return subprocess.CompletedProcess([tool, *args], 0, info, "")
+
+    monkeypatch.setattr(ai, "_run_tool", run_tool)
+    assert ai.seven_zip_reads_rar("/usr/bin/7z") is expected
 
 
 def test_codec_check_runs_seven_zip_once_per_tool(monkeypatch):
@@ -109,14 +112,6 @@ def test_codec_check_counts_a_tool_that_fails_to_run_as_without(monkeypatch):
     assert not ai.seven_zip_reads_rar("/usr/bin/7z")
 
 
-def test_bundled_seven_zip_has_the_codec(monkeypatch):
-    def run_tool(tool, args, env):
-        raise AssertionError("not run")
-
-    monkeypatch.setattr(ai, "_run_tool", run_tool)
-    assert ai.seven_zip_reads_rar(ai.BUNDLED_7ZZ)
-
-
 def test_rar_prefers_unrar_over_seven_zip_without_the_codec(monkeypatch):
     _no_flatpak(monkeypatch)
     _which(monkeypatch, {"7z": "/usr/bin/7z", "unrar": "/usr/bin/unrar"})
@@ -134,14 +129,12 @@ def test_rar_uses_the_first_seven_zip_with_the_codec(monkeypatch):
     assert ai.detect_archive_tool("/g/game.rar") == ("/usr/bin/7z", None)
 
 
-def test_rar_falls_back_to_seven_zip_without_the_codec(monkeypatch, caplog):
+def test_rar_falls_back_to_seven_zip_without_the_codec(monkeypatch):
     # It still unpacks RAR archives stored without compression.
     _no_flatpak(monkeypatch)
     _which(monkeypatch, {"7z": "/usr/bin/7z"})
     _rar_codec(monkeypatch, set())
-    with caplog.at_level(logging.WARNING, logger="wlib.archive"):
-        assert ai.detect_archive_tool("/g/game.rar") == ("/usr/bin/7z", None)
-    assert "no RAR codec" in caplog.text
+    assert ai.detect_archive_tool("/g/game.rar") == ("/usr/bin/7z", None)
 
 
 def test_rar_prefers_bsdtar_over_seven_zip_without_the_codec(monkeypatch):
@@ -168,7 +161,7 @@ def test_seven_zip_archives_do_not_check_the_rar_codec(monkeypatch):
     def no_check(_tool):
         raise AssertionError("not checked")
 
-    monkeypatch.setattr(ai, "seven_zip_reads_rar", no_check)
+    monkeypatch.setattr(ai, "_seven_zip_unpacks_rar", no_check)
     assert ai.detect_archive_tool("/g/game.7z") == ("/usr/bin/7z", None)
 
 
@@ -193,13 +186,8 @@ def test_missing_rar_codec_error_is_one_short_line():
     message = str(ai._tool_failure(_unsupported(300), "Extraction failed"))
     assert "\n" not in message
     assert "file0" not in message
-    assert "no RAR codec" in message and "300 files" in message
+    assert "cannot unpack this RAR archive" in message
     assert "unrar" in message and "7zip-rar" in message
-
-
-def test_missing_codec_error_for_one_file():
-    message = str(ai._tool_failure(_unsupported(1), "Extraction failed"))
-    assert "could not unpack 1 file." in message
 
 
 def test_other_per_file_errors_are_counted_by_reason():
@@ -301,7 +289,7 @@ def test_seven_zip_without_the_codec_fails_compressed_rar5_briefly(tmp_path):
     with pytest.raises(ai.ArchiveInstallError) as failure:
         _ = ai.extract_with_tool(tool, str(COMPRESSED), str(tmp_path / "staging"))
     message = str(failure.value)
-    assert "no RAR codec" in message and "\n" not in message
+    assert "RAR" in message and "\n" not in message
 
 
 def test_stored_rar5_extracts_with_any_seven_zip(tmp_path):

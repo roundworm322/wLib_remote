@@ -6,9 +6,15 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from discover_catalog import SHARED_ITCH_LINK_SQL, make_catalog
+from discover_catalog import (
+    FIRST_SEEN,
+    LANGUAGES_SQL,
+    SHARED_ITCH_LINK_SQL,
+    add_tagged_games,
+    make_catalog,
+)
 
-from core import database
+from core import catalog_discover, database
 from core.api import Api
 from core.api_mixins.base import (
     SOURCES_RESOLVED_ONCE_SETTING,
@@ -17,6 +23,7 @@ from core.api_mixins.base import (
 from core.catalog import CatalogClient
 from core.database import get_game, init_db, update_setting
 from core.downloads.queue import QueueJob
+from core.update_downloads import download_sites
 
 
 @pytest.fixture(autouse=True)
@@ -105,6 +112,23 @@ def test_search_filters_and_markers(tmp_path, monkeypatch) -> None:
     assert hidden["total"] == 0
 
 
+def test_search_and_filters_with_languages(tmp_path, monkeypatch) -> None:
+    api = _api(tmp_path, monkeypatch, sql=LANGUAGES_SQL)
+    filters = api.get_discover_filters()
+    counts = {
+        item["name"]: item["count"]
+        for item in cast(list[dict[str, object]], filters["languages"])
+    }
+    assert counts["English"] == 5 and filters["unknown_language_count"] == 3
+    for name, count in counts.items():
+        assert api.search_discover({"languages": [name]})["total"] == count
+    both = api.search_discover({"languages": ["German"], "unknown_language": True})
+    assert both["success"] and both["total"] == 1 + 3
+    for bad in ("German", 7, None, [["German"]], ["nope"]):
+        result = api.search_discover({"languages": bad, "unknown_language": 1})
+        assert result["success"] and result["total"] == 10
+
+
 def test_game_details_prefer_the_f95_overview(tmp_path, monkeypatch) -> None:
     api = _api(
         tmp_path,
@@ -131,7 +155,7 @@ def test_game_details_prefer_the_f95_overview(tmp_path, monkeypatch) -> None:
         "available": True,
         "reason": "",
         "site": "f95",
-        "identity": "f95:100",
+        "identities": ["f95:100"],
     }
     dlsite = cast(dict[str, object], api.get_discover_game("dlsite:RJ01234567")["game"])
     assert "overview" not in dlsite
@@ -156,8 +180,49 @@ def test_lc_plus_thread_needs_lc_plus(tmp_path, monkeypatch) -> None:
         "available": True,
         "reason": "",
         "site": "lc",
-        "identity": "lc:400",
+        "identities": ["lc:400"],
     }
+
+
+def test_download_saves_both_forum_threads(tmp_path, monkeypatch) -> None:
+    api = _api(
+        tmp_path,
+        monkeypatch,
+        sql="UPDATE lc_threads SET tier = 'Free' WHERE thread_id = 300;",
+    )
+
+    def download() -> dict[str, object]:
+        game = cast(dict[str, object], api.get_discover_game("f95:100")["game"])
+        return cast(dict[str, object], game["download"])
+
+    # "Find LewdCorner threads" is off by default: no LC thread beside F95.
+    assert download()["identities"] == ["f95:100"]
+    update_setting("lc_enabled", "1")
+    # A site that is off is not saved.
+    update_setting("sources_off", '["lc"]')
+    assert download()["identities"] == ["f95:100"]
+    update_setting("sources_off", '["f95"]')
+    assert download() == {
+        "available": True,
+        "reason": "",
+        "site": "lc",
+        "identities": ["lc:300"],
+    }
+    update_setting("sources_off", "[]")
+    both = download()
+    assert both == {
+        "available": True,
+        "reason": "",
+        "site": "f95",
+        "identities": ["f95:100", "lc:300"],
+    }
+    added = api.add_discover_game("f95:100", both["identities"])
+    row = cast(dict[str, object], get_game(cast(int, added["game_id"])))
+    assert row["f95_url"] == "https://f95zone.to/threads/100/"
+    assert row["lc_url"] == "https://lewdcorner.com/threads/300/"
+    # The build picker offers both sites.
+    sites = download_sites(row, lc_enabled=True, lc_plus=False, catalog_tier="Free")
+    assert [item["site"] for item in sites] == ["f95", "lc"]
 
 
 def test_discover_uses_the_library_games_actual_builds(tmp_path, monkeypatch):
@@ -197,10 +262,10 @@ def test_download_follows_build_providers(tmp_path, monkeypatch) -> None:
         "available": True,
         "reason": "",
         "site": "dlsite",
-        "identity": "dlsite:RJ01234567",
+        "identities": ["dlsite:RJ01234567"],
     }
     # Download saves only that identity: no forum partner is added.
-    added = api.add_discover_game("dlsite:RJ01234567", [owned["identity"]])
+    added = api.add_discover_game("dlsite:RJ01234567", owned["identities"])
     game_id = cast(int, added["game_id"])
     assert _links(game_id) == {("dlsite", "RJ01234567")}
     assert not cast(dict[str, object], get_game(game_id))["f95_url"]
@@ -628,3 +693,265 @@ def test_a_discover_add_joins_the_collection_for_new_games(
     assert result["success"] and result["created"] is True
     game = next(g for g in database.get_all_games() if g["id"] == result["game_id"])
     assert game["collections"] == ["Inbox"]
+
+
+# --- For you (add-for-you-sort) --------------------------------------------------
+
+
+@pytest.fixture
+def tagged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Api:
+    """A catalog with 100 role-playing games and 100 dating sims; the user has
+    six of the role-playing games."""
+    update_setting(SOURCES_RESOLVED_ONCE_SETTING, "1")
+    update_setting(SOURCE_TAGS_MERGED_ONCE_SETTING, "1")
+    add_tagged_games(make_catalog(tmp_path))
+    api = Api()
+    monkeypatch.setattr(api.catalog, "installed_sha256", lambda: "sha")
+    assert api.discover_index.ensure(tmp_path / "catalog.db", "sha") is True
+    for number in range(1000, 1006):
+        _ = _own(number)
+    return api
+
+
+def _own(thread: int) -> int:
+    return database.add_game(
+        f"Mine {thread}",
+        "/games/x",
+        f95_url=f"https://f95zone.to/threads/{thread}/",
+        tags="rpg, fantasy",
+    )
+
+
+def _for_you(api: Api, **params: object) -> tuple[list[str], object]:
+    result = api.search_discover({"sort": "for_you", **params})
+    assert result["success"], result
+    games = cast(list[dict[str, object]], result["games"])
+    return [str(game["key"]) for game in games], result["ranking"]
+
+
+def _count_rankings(monkeypatch: pytest.MonkeyPatch) -> list[None]:
+    made: list[None] = []
+    rank = catalog_discover.rank_for_you
+
+    def counted(*args: object, **kwargs: object) -> object:
+        made.append(None)
+        return rank(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(catalog_discover, "rank_for_you", counted)
+    return made
+
+
+def test_for_you_keeps_its_order_while_the_library_changes(
+    tagged: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = _count_rankings(monkeypatch)
+    before, token = _for_you(tagged)
+    assert token and isinstance(token, str)
+    assert tagged.add_discover_game(before[10])["success"]
+    # A favorite of the other kind would change a new order.
+    liked = _own(2000)
+    assert database.update_game(liked, {"is_favorite": True})
+    after, same = _for_you(tagged, ranking=token)
+    assert same == token and len(made) == 1
+    left = [key for key in before if key not in (before[10], "f95:2000")]
+    assert after[: len(left)] == left
+    # A hidden game leaves too.
+    assert tagged.hide_in_discover("game", after[3])["success"]
+    assert _for_you(tagged, ranking=token)[0][: len(left) - 1] == [
+        key for key in left if key != after[3]
+    ]
+    # A new search works out the taste of now.
+    fresh, other = _for_you(tagged)
+    assert other != token and len(made) == 2
+    assert fresh[:50] != after[:50]
+
+
+def test_for_you_works_out_nothing_for_another_sort(
+    tagged: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = _count_rankings(monkeypatch)
+    monkeypatch.setattr(
+        database, "get_library_signals", lambda: pytest.fail("read the signals")
+    )
+    result = tagged.search_discover({"sort": "rating", "ranking": "x"})
+    assert result["success"] and not made
+    assert "ranking" not in result and "enough" not in result
+
+
+@pytest.mark.parametrize("token", ["", "unknown", 5, None, ["a"], {"a": "b"}, True])
+def test_for_you_with_an_unknown_token(tagged: Api, token: object) -> None:
+    keys, first = _for_you(tagged, ranking=token)
+    assert first != token
+    liked = _own(2000)
+    assert database.update_game(liked, {"is_favorite": True})
+    again, second = _for_you(tagged, ranking=token)
+    # The taste of now.
+    assert again != keys and second not in (first, token)
+
+
+def test_a_new_filter_uses_the_order_of_an_unchanged_library(
+    tagged: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = _count_rankings(monkeypatch)
+    keys, token = _for_you(tagged)
+    animated, same = _for_you(tagged, include_tags=["animated"])
+    assert (len(made), same) == (1, token) and animated != keys
+    assert tagged.set_discover_taste("romance", "boost")["success"]
+    boosted, other = _for_you(tagged)
+    assert (len(made), other != token) == (2, True) and boosted != keys
+
+
+def test_for_you_says_whether_the_taste_is_known(tagged: Api) -> None:
+    assert tagged.search_discover({"sort": "for_you"})["enough"] is True
+    for game_id in list(database.get_all_game_ids())[:3]:
+        database.delete_game(game_id)
+    update_setting(database.STATS_SETTING, "false")
+    assert tagged.search_discover({"sort": "for_you"})["enough"] is False
+
+
+def test_a_new_index_drops_the_rankings(tagged: Api, tmp_path: Path) -> None:
+    _, token = _for_you(tagged)
+    assert _for_you(tagged, ranking=token)[1] == token
+    assert tagged.discover_index.ensure(tmp_path / "catalog.db", "other") is True
+    assert _for_you(tagged, ranking=token)[1] != token
+
+
+def test_removed_games_count_only_while_stats_is_on(tagged: Api) -> None:
+    game_id = _own(2001)
+    database.update_game(game_id, {"title": "Gone", "tags": "dating sim, romance"})
+    session = database.start_play_session(game_id, "1")
+    database.record_play_tick(game_id, session, 40 * 3600, True)
+    database.delete_game(game_id)
+    result = tagged.search_discover({"sort": "for_you", "search": "sim"})
+    games = cast(list[dict[str, object]], result["games"])
+    assert "f95:2001" not in {game["key"] for game in games}
+    assert {"kind": "played", "title": "Gone", "tags": []} in [
+        game.get("reason") for game in games
+    ]
+    token = result["ranking"]
+
+    assert tagged.save_settings({"stats_enabled": False})["success"]
+    result = tagged.search_discover(
+        {"sort": "for_you", "search": "sim", "ranking": token}
+    )
+    # The kept order with the title of the removed game is gone.
+    assert result["ranking"] != token
+    assert "Gone" not in str(result)
+    games = cast(list[dict[str, object]], result["games"])
+    assert "f95:2001" in {game["key"] for game in games}
+
+
+def test_for_you_with_a_site_turned_off(tagged: Api) -> None:
+    """Until the index is built again, the query leaves the site out."""
+    update_setting("sources_off", '["f95"]')
+    result = tagged.search_discover({"sort": "for_you"})
+    games = cast(list[dict[str, object]], result["games"])
+    assert result["success"] and games
+    assert all(game["sites"] != ["f95"] for game in games)
+
+
+def test_for_you_from_two_threads(tagged: Api) -> None:
+    _, token = _for_you(tagged)
+    answers: list[tuple[list[str], object]] = []
+
+    def search(ranking: object) -> None:
+        answers.append(_for_you(tagged, ranking=ranking))
+
+    threads = [
+        threading.Thread(target=search, args=(ranking,))
+        for ranking in (token, None, token, None)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert len(answers) == 4
+    assert all(keys == answers[0][0] for keys, _ in answers)
+
+
+def test_a_failed_read_is_an_answer(
+    tagged: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail() -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(database, "get_library_signals", fail)
+    result = tagged.search_discover({"sort": "for_you"})
+    assert result["success"] is False and "disk I/O" in str(result["error"])
+
+
+# --- The start date of "New games" ------------------------------------------
+
+DAY_2, DAY_3 = "2026-01-02T06:00:22Z", "2026-01-03T06:00:22Z"
+
+
+def _start() -> str | None:
+    return database.get_setting("discover_seen_start")
+
+
+def _install(api: Api, sha: str, sql: str) -> None:
+    with closing(sqlite3.connect(api.catalog.catalog_path)) as conn, conn:
+        _ = conn.executescript(sql)
+    assert api.discover_index.ensure(api.catalog.catalog_path, sha) is True
+
+
+def test_the_first_index_sets_the_start_date_once(tmp_path, monkeypatch) -> None:
+    api = _api(tmp_path, monkeypatch)
+    assert _start() == FIRST_SEEN
+    assert api.search_discover({"new_only": True})["total"] == 0
+    # The next catalog and the next start do not move it.
+    _install(
+        api, "2", f"UPDATE f95_threads SET first_seen = '{DAY_2}' WHERE thread_id = 200"
+    )
+    assert _start() == FIRST_SEEN
+    assert api.discover_index.ensure(api.catalog.catalog_path, "2") is False
+    assert _start() == FIRST_SEEN
+    assert api.search_discover({"new_only": True})["total"] == 1
+
+
+def test_a_catalog_without_dates_sets_no_start_date(tmp_path, monkeypatch) -> None:
+    tables = ("f95_threads", "lc_threads", "dlsite_works", "vndb_vns", "ryuu_posts")
+    api = _api(
+        tmp_path,
+        monkeypatch,
+        sql="".join(f"UPDATE {table} SET first_seen = '';" for table in tables),
+    )
+    assert _start() is None
+    assert api.get_discover_status()["dates"] is False
+    # The first catalog with dates does.
+    _install(api, "2", f"UPDATE f95_threads SET first_seen = '{DAY_2}'")
+    assert _start() == DAY_2
+    assert api.get_discover_status()["dates"] is True
+
+
+def test_a_synced_date_wins_over_a_later_start_date(tmp_path, monkeypatch) -> None:
+    api = _api(
+        tmp_path,
+        monkeypatch,
+        sql=f"UPDATE f95_threads SET first_seen = '{DAY_3}' WHERE thread_id = 200;"
+        + f"UPDATE lc_threads SET first_seen = '{DAY_2}' WHERE thread_id = 400;",
+    )
+    assert _start() == DAY_3
+    assert api.search_discover({"new_only": True})["total"] == 0
+    update_setting("discover_seen_until", FIRST_SEEN)
+    result = api.search_discover({"new_only": True, "sort": "added"})
+    assert [game["key"] for game in result["games"]] == ["f95:200", "lc:400"]
+    assert result["added"] == {"since": FIRST_SEEN, "until": DAY_3, "any": True}
+
+
+def test_a_start_date_that_cannot_be_stored_stops_nothing(
+    tmp_path, monkeypatch
+) -> None:
+    api = _api(tmp_path, monkeypatch)
+    update_setting("discover_seen_start", "")
+    requested: list[str] = []
+    monkeypatch.setattr(api.match_review, "request", requested.append)
+
+    def fail(*_args: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(database, "update_setting", fail)
+    api._on_discover_index_ready()
+    assert len(requested) == 1
+    # Without a date, no game is new.
+    assert api.search_discover({"new_only": True})["total"] == 0

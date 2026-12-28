@@ -1,5 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
+import { useKeptScroll, useKeptValue, usePageResume } from "../composables/usePageResume";
+import { keepValue } from "../utils/pageResume";
 import { refreshEventGameIds } from "../utils/libraryRefresh";
 import { useSitesOff } from "../composables/useSitesOff";
 import {
@@ -61,6 +63,7 @@ import {
   type EffectiveLaunchTarget,
 } from "../utils/libraryGames";
 import { discoverSession } from "../utils/discoverView";
+import { dropFilter, filterMessage, focusIsFree, handOverFilter, libraryFilterSet, takeFilter, type FilterLink } from "../utils/filterLinks";
 import {
   NO_SERIES_FILTER,
   renameSeriesFilterValue,
@@ -74,18 +77,22 @@ import GameCard from "../components/library/GameCard.vue";
 import GameRow from "../components/library/GameRow.vue";
 import LibraryViewMenu from "../components/library/LibraryViewMenu.vue";
 import { runningGameIds, refreshRunningGames } from "../composables/useRunningGames";
-import { ref, shallowRef, useTemplateRef, computed, nextTick, onMounted, onUnmounted, toRaw, watch } from "vue";
+import { onScopeDispose, ref, shallowRef, useTemplateRef, computed, nextTick, onMounted, onUnmounted, toRaw, watch } from "vue";
 import { useEventListener } from "../composables/useEventListener";
 import { openModalCount, takeDropFor, useLibraryDropHost } from "../composables/useNativeDrop";
+import { showDroppedScreenshots, whileAddingDropped } from "../composables/useOwnScreenshots";
 import { DROP_MESSAGES, type DropSurface } from "../utils/nativeDrop";
 import { gamesStore } from "../composables/useGamesStore";
 import {
   FOCUS_HOLD_MS,
+  createFirstFrame,
   gridColumnCount,
+  keptLibraryWindow,
   measuredPitch,
   nextMetrics,
   renderWindow,
   sameWindow,
+  showsOtherGames,
   type RenderWindow,
   type WindowMetrics,
   type WindowView,
@@ -145,7 +152,7 @@ import {
   IconPuzzle,
 } from "@tabler/icons-vue";
 import { api, onWebviewReady } from "../services/api";
-import type { AddGameExtra, CatalogMatchSelection, CompanionTool, GameRecord, LaunchMode, OwnershipReviewCandidate, PersonalBookmark, StoreLink } from "../services/api";
+import type { AddGameExtra, CatalogMatchSelection, CompanionTool, GameRecord, LaunchMode, OwnershipReviewCandidate, OwnScreenshotsResponse, PersonalBookmark, StoreLink } from "../services/api";
 import AddGameModal from "../components/modals/AddGameModal.vue";
 import OwnershipReviewDialog from "../components/modals/OwnershipReviewDialog.vue";
 import { useOnboarding } from "../composables/useOnboarding";
@@ -209,7 +216,7 @@ import {
 import { loadPlatformCapabilities } from "../utils/platformCapabilities";
 import { filtersPaneMode, libraryFiltersPaneOpen } from "../utils/navLayout";
 import { useWindowCssWidth } from "../utils/windowWidth";
-import { notify, notifyError, notifyUndo } from "../utils/toast";
+import { dismissToast, notify, notifyError, notifyUndo } from "../utils/toast";
 import {
   approveItems,
   formatApproveOutcome,
@@ -221,8 +228,8 @@ import {
   type MatchReviewEntry,
 } from "../utils/matchReview";
 import {
-  addTagCsv, applyBulkGameMatches, checksSnapshot, engineSnapshot, findLinksNothingMessage, formatMigrateToast, isAutoApplyMatch, launchModeApplicable, launchModeSnapshot,
-  removeTagCsv, runBulk, runBulkSaveBackup, runtimeSnapshot, sandboxSnapshot, statusSnapshot, tagsSnapshot,
+  addTagCsv, applyBulkGameMatches, blockNetworkSnapshot, checksSnapshot, engineSnapshot, findLinksNothingMessage, formatMigrateToast, isAutoApplyMatch, launchModeApplicable, launchModeSnapshot,
+  noInternetOnApplicable, removeTagCsv, runBulk, runBulkSaveBackup, runtimeSnapshot, sandboxSnapshot, statusSnapshot, tagsSnapshot,
   versionSnapshot, wineApplicable, type FindLinksCatalogState, type GameMatchApplyEntry,
 } from "../utils/bulkActions";
 import BulkActionBar from "../components/BulkActionBar.vue";
@@ -252,11 +259,15 @@ import { localeEmulatorLaunchError } from "../utils/localeEmulator";
 import { launchCommandLaunchError } from "../utils/launchCommands";
 import { randomPickPool } from "../utils/randomPick";
 import RandomPickDialog from "../components/library/RandomPickDialog.vue";
+import { offerGamePart } from "../utils/gamePartOffer";
 import { openInstallArchive } from "../utils/installArchive";
 import {
   LIBRARY_SOURCES,
   librarySourceOptions,
-  buildTagFilterOptions,
+  keptTagFilterOptions,
+  countUntaggedGames,
+  NO_TAGS_FILTER,
+  tagFilterLabel,
   compareLibraryGames,
   gameFolder,
   gameOwnership,
@@ -331,6 +342,7 @@ interface AddGamePayload {
   cleared_fields?: AddGameExtra["cleared_fields"];
   request_id?: string;
   entered_identities?: string[];
+  site_tags?: string[];
   dropped_cover_stage?: string;
   collections?: string[];
 }
@@ -423,7 +435,7 @@ const showImportModal = ref(false);
 const showDetailModal = ref(false);
 interface DroppedCover { stageId: string; previewUrl: string; name: string }
 const detailModal = ref<{
-  requestClose: (options?: { force?: boolean }) => Promise<boolean>;
+  requestClose: (options?: { force?: boolean; beforeClose?: () => Promise<boolean> }) => Promise<boolean>;
   showTab: (tab: "Mods", seed?: ModSeed | null) => void;
   useDroppedCover: (cover: DroppedCover & { gameId: number }) => boolean;
 } | null>(null);
@@ -862,6 +874,10 @@ watch(filtersAsDrawer, (drawer) => {
   if (!drawer && filtersDrawerOpen.value) isFiltersCollapsed.value = false;
   filtersDrawerOpen.value = false;
 });
+// The closed pane is empty until it opens for the first time: a pill for each
+// tag of the library is more than half of the page.
+const filtersPaneBuilt = ref(false);
+watch(filtersPaneShown, (shown) => { if (shown) filtersPaneBuilt.value = true; }, { flush: "sync" });
 // The app sidebar collapses while the pane is open beside the games.
 watch([filtersAsDrawer, filtersPaneShown], ([drawer, shown]) => { libraryFiltersPaneOpen.value = !drawer && shown; });
 watch(showLibraryTools, shown => { if (!shown) closeFiltersDrawer(); });
@@ -1155,7 +1171,17 @@ const removeSeries = async (name: string) => {
   });
 };
 
-const tagOptions = computed(() => buildTagFilterOptions(games.value));
+const untaggedCount = computed(() => countUntaggedGames(games.value));
+const noTagsPill = computed(() => tagPill(NO_TAGS_FILTER));
+const tagSearchInput = useTemplateRef<HTMLInputElement>("tagSearchInput");
+const setNoTagsFilter = (toggle: FilterValueToggle) => {
+  setTagFilter(toggle, NO_TAGS_FILTER);
+  // Cleared at zero, the pill goes away and takes the focus with it.
+  void nextTick(() => {
+    if (document.activeElement === document.body) tagSearchInput.value?.focus({ preventScroll: true });
+  });
+};
+const tagOptions = computed(() => keptTagFilterOptions(games.value));
 const uniqueTags = computed(() => tagOptions.value.map((option) => option.label));
 
 // Active tags sit in a pinned group at the top of the tag list. The group comes
@@ -1730,10 +1756,18 @@ let windowView: WindowView = { top: 0, height: 0 };
 let focusedGameId: number | null = null;
 let focusMovedAt = -Infinity;
 let focusHoldTimer: ReturnType<typeof setTimeout> | undefined;
+// The few rows of a first frame do not give the exact pitch. A new pitch would
+// move the page, so the old one stays until the other rows are there.
+let keepPitch = false;
+// Other cards appear: render the ones on screen first.
+const firstFrame = createFirstFrame(() => {
+  pitchStale = true;
+  updateWindow();
+});
 const updateWindow = () => {
   const focus = focusedGameId === null ? -1 : filteredGames.value.findIndex((game) => game.id === focusedGameId);
   const moving = performance.now() - focusMovedAt < FOCUS_HOLD_MS;
-  const next = renderWindow(filteredGames.value.length, windowMetrics, windowView, focus < 0 ? null : focus, moving);
+  const next = renderWindow(filteredGames.value.length, windowMetrics, windowView, focus < 0 ? null : focus, moving, !firstFrame.active);
   if (!sameWindow(next, shownWindow.value)) shownWindow.value = next;
 };
 const measureWindow = () => {
@@ -1759,13 +1793,14 @@ const measureWindow = () => {
     const lastRowTop = items[(rows - 1) * columns]?.getBoundingClientRect().top ?? first.top;
     const pitch = measuredPitch(toCssPx(first.top), toCssPx(lastRowTop), rows, toCssPx(first.height), Number.parseFloat(style.rowGap) || 0);
     if (pitch > 0) {
-      windowMetrics = nextMetrics(windowMetrics, { columns, pitch }, pitchStale);
+      windowMetrics = nextMetrics(windowMetrics, { columns, pitch }, pitchStale && !(firstFrame.active && keepPitch));
       pitchStale = false;
     }
   }
   const stickyInset = layoutMode.value !== "list" && stickyContextVisible.value ? stickyBarHeight.value : 0;
   const origin = toCssPx(container.getBoundingClientRect().top - scroller.getBoundingClientRect().top) - scroller.clientTop + scroller.scrollTop;
   windowView = { top: scroller.scrollTop + stickyInset - origin, height: Math.max(0, scroller.clientHeight - stickyInset) };
+  Object.assign(keptLibraryWindow, { key: `${layoutMode.value} ${cardSize.value}`, metrics: windowMetrics, height: windowView.height });
   updateWindow();
 };
 const focusFirstResult = async (event: KeyboardEvent) => {
@@ -1783,10 +1818,26 @@ const focusFirstResult = async (event: KeyboardEvent) => {
   if (document.activeElement === searchInput.value)
     windowContainer.value?.querySelector<HTMLElement>(`[data-game-id="${first.id}"]`)?.focus();
 };
+/** Focus a game after the list changed, unless a dialog is open or the user went on to another control. */
+const focusShownGame = async (id?: number) => {
+  measureWindow();
+  await nextTick();
+  if (modalStack.length || !focusIsFree(windowContainer.value)) return;
+  const card = id === undefined ? "[data-game-id][data-controller-primary]" : `[data-game-id="${id}"]`;
+  // Without an id, the place was just restored and must stay.
+  (windowContainer.value?.querySelector<HTMLElement>(card) ?? searchInput.value)?.focus({ preventScroll: id === undefined });
+};
 const renderedGames = computed(() => {
   const { start, end } = shownWindow.value;
   const list = filteredGames.value;
   return start === 0 && end >= list.length ? list : list.slice(start, end);
+});
+watch([filteredGames, layoutMode, cardSize], ([games, layout, size], [oldGames, oldLayout, oldSize]) => {
+  const sameLayout = layout === oldLayout && size === oldSize;
+  if (sameLayout && !showsOtherGames(oldGames, games, shownWindow.value, (game) => game.id)) return;
+  firstFrame.hold();
+  keepPitch = sameLayout;
+  updateWindow();
 });
 // Measure again after the shown cards change: the columns and the position come
 // from them. The pitch is taken again only after a layout change.
@@ -1839,6 +1890,7 @@ watch([libraryScroller, listScroller, windowContainer, libraryHeaderContext, bot
 }, { flush: "post" });
 onUnmounted(() => {
   windowResize?.disconnect();
+  firstFrame.stop();
   clearTimeout(focusHoldTimer);
 });
 // A single floating comparison keeps full versions readable without changing
@@ -1971,13 +2023,13 @@ const moveStarted = (queued: number) => {
   if (queued) notify(queued === 1 ? "The move runs in the background." : `${queued} games move in the background, one at a time.`, "info");
   gameMoves.refresh();
 };
-const bulkShowRuntime = ref(false);
+const bulkPlatform = ref("");
 const bulkTagSuggestions = computed(() => [...new Set(games.value.flatMap((game) => gameTags(game)))].sort((a, b) => a.localeCompare(b)));
 const eligibleUpdates = computed(() => selectedGames.value.filter((game) => hasAvailableUpdate(game)));
 const eligibleDownloads = computed(() => downloadReviewIds(eligibleUpdates.value, game => ({
   canDownload: canDownloadGameUpdate(game),
   running: runningGameIds.value.has(game.id) || updateDownloads.runningGames.value.includes(game.id),
-  downloadJob: updateDownloads.jobFor(game.id),
+  downloadJob: updateDownloads.updateJobFor(game.id),
 })));
 const eligibleChecks = computed(() => selectedGames.value.filter(canCheckGame));
 const eligibleF95Refreshes = computed(() => selectedGames.value.filter((game) => !!game.f95_url));
@@ -2003,7 +2055,7 @@ watch(
 );
 onMounted(() => {
   onWebviewReady(() => {
-    void loadPlatformCapabilities().then((capabilities) => { bulkShowRuntime.value = capabilities.platform === "linux"; });
+    void loadPlatformCapabilities().then((capabilities) => { bulkPlatform.value = capabilities.platform; });
     void refreshFindLinksCatalogState();
   });
 });
@@ -2213,9 +2265,40 @@ const bulkAction = async (action: string, value = "") => {
   }
   if (action === "sandbox-on" || action === "sandbox-off") {
     const enable = action === "sandbox-on";
-    const affected = games.filter((game) => !!game.sandbox_enabled !== enable).length;
-    if (!enable && affected && !(await confirmAction({ title: "Turn sandbox off", message: `Turn off the sandbox for ${affected} game${affected === 1 ? "" : "s"}? They will launch with full access to your files.`, confirmLabel: "Sandbox off", danger: true }))) return;
+    const affectedGames = games.filter((game) => !!game.sandbox_enabled !== enable);
+    const affected = affectedGames.length;
+    if (!enable && affected) {
+      const blocked = bulkPlatform.value === "windows"
+        ? affectedGames.filter((game) => !!game.block_network).length
+        : 0;
+      const blockedNote = blocked
+        ? ` ${blocked} game${blocked === 1 ? " has" : "s have"} No internet on and will not start until No internet is turned off or the sandbox is turned on again.`
+        : "";
+      const message = `Turn off the sandbox for ${affected} game${affected === 1 ? "" : "s"}? They will launch with full access to your files.${blockedNote}`;
+      if (!(await confirmAction({ title: "Turn sandbox off", message, confirmLabel: "Sandbox off", danger: true }))) return;
+    }
     await runBulkFields(games, (game) => !!game.sandbox_enabled === enable ? null : bulkUpdate(game.id, { sandbox_enabled: enable }), (game) => sandboxSnapshot(game, bulkUpdate));
+    return;
+  }
+  if (action === "no-internet-on" || action === "no-internet-off") {
+    const enable = action === "no-internet-on";
+    if (!enable) {
+      const affected = games.filter((game) => !!game.block_network).length;
+      if (affected && !(await confirmAction({
+        title: "Turn No internet off",
+        message: `Turn off No internet for ${affected} game${affected === 1 ? "" : "s"}? ${affected === 1 ? "It" : "They"} will get network access from the next launch.`,
+        confirmLabel: "No internet off",
+        danger: true,
+      }))) return;
+    }
+    await runBulkFields(
+      games,
+      (game) => {
+        const applies = enable ? noInternetOnApplicable(game, bulkPlatform.value) : !!game.block_network;
+        return applies ? bulkUpdate(game.id, { block_network: enable }) : null;
+      },
+      (game) => blockNetworkSnapshot(game, bulkUpdate),
+    );
     return;
   }
   if (action === "add-tag" || action === "remove-tag") {
@@ -2329,6 +2412,15 @@ const applyTabSortForSmart = (name: string) => {
   const key = name.toLowerCase();
   const smart = smartCollections.value.find((entry) => entry.name.toLowerCase() === key);
   tabSort.value = smart?.sort ? { ...smart.sort } : null;
+};
+
+// The sort of a smart collection that the page had before it was unloaded in
+// the tray. It comes back once the collections are there.
+let keptTabSort: SortState | null = null;
+const applyKeptTabSort = () => {
+  const kept = keptTabSort;
+  keptTabSort = null;
+  if (kept?.sortBy && kept.sortDir && activeCollectionKind.value === "smart" && activeCollection.value) tabSort.value = { ...kept };
 };
 
 const endSmartEdit = () => {
@@ -2903,6 +2995,83 @@ const cancelSmartCollectionEdit = async () => {
   await confirmLeaveSmartEdit();
 };
 
+// --- Links from a game's tag, developer or engine (utils/filterLinks.ts) ---------
+interface FilterLinkSnapshot {
+  groups: LibraryFilterSet[];
+  selectedGroup: number;
+  collection: string;
+  collectionKind: CollectionTabKind;
+  /** Null for the collection's stored sort, also while the collections still load. */
+  tabSort: SortState | null;
+  search: string;
+  scrollTop: number;
+  listScrollTop: number;
+}
+let filterLinkToast: number | null = null;
+const closeFilterLinkToast = () => {
+  if (filterLinkToast !== null) dismissToast(filterLinkToast);
+  filterLinkToast = null;
+};
+onUnmounted(closeFilterLinkToast);
+const setSearchNow = (text: string) => {
+  searchQuery.value = text;
+  appliedSearch.value = text;
+};
+/** Show All games with one value as the only filter. `values` are its spellings. */
+const applyFilterTarget = async ({ target, values }: FilterLink) => {
+  const before: FilterLinkSnapshot = {
+    groups: effectiveUserFilterGroups.value.map(cloneFilterSet),
+    selectedGroup: selectedFilterGroup.value,
+    collection: activeCollection.value,
+    collectionKind: activeCollectionKind.value,
+    tabSort: tabSort.value ? { ...tabSort.value } : null,
+    search: searchQuery.value,
+    scrollTop: libraryScroller.value?.scrollTop ?? 0,
+    listScrollTop: listScroller.value?.scrollTop ?? 0,
+  };
+  applyUserFilterGroups([libraryFilterSet(target.kind, values)]);
+  setSearchNow("");
+  await selectCollectionTab("");
+  filterLinkToast = notifyUndo(filterMessage(target), () => undoFilterTarget(before), { key: "filter-link", keepFocus: true });
+  // The dialog gives focus back to the card that opened it, then the list changes.
+  await nextTick();
+  libraryScroller.value?.scrollTo({ top: 0, behavior: "instant" });
+  listScroller.value?.scrollTo({ top: 0, behavior: "instant" });
+  await focusShownGame(filteredGames.value[0]?.id);
+};
+const undoFilterTarget = async (before: FilterLinkSnapshot) => {
+  filterLinkToast = null;
+  if (!(await confirmLeaveSmartEdit())) return;
+  // The collection can be gone since then, and its stored sort can be new.
+  const smart = before.collectionKind === "smart";
+  const ready = smart ? presetsLoaded.value : collectionsLoaded.value;
+  const collection = ready
+    ? normalizeActiveCollection(before.collection, userCollections.value, before.collectionKind, smartCollections.value.map((entry) => entry.name))
+    : before.collection;
+  applyUserFilterGroups(before.groups, before.selectedGroup);
+  setSearchNow(before.search);
+  await selectCollectionTab(collection, before.collectionKind);
+  if (smart && collection && before.tabSort) tabSort.value = { ...before.tabSort };
+  await nextTick();
+  // The list needs its full height before it can scroll.
+  measureWindow();
+  await nextTick();
+  libraryScroller.value?.scrollTo({ top: before.scrollTop, behavior: "instant" });
+  listScroller.value?.scrollTo({ top: before.listScrollTop, behavior: "instant" });
+  await focusShownGame();
+};
+/** The dialog saves its fields, then a rule edit asks, then the dialog closes. */
+const followFilterLink = async (link: FilterLink) => {
+  if (!(await detailModal.value?.requestClose({ beforeClose: confirmLeaveSmartEdit }))) return;
+  if (link.page === "library") {
+    await applyFilterTarget(link);
+    return;
+  }
+  handOverFilter(link);
+  const opened = await router.push("/discover").then((failure) => !failure, () => false);
+  if (!opened) dropFilter();
+};
+
 // The Library unmounts on another page, so unsaved rule edits would be lost
 // without asking. Query-only changes on this route do not leave it.
 onBeforeRouteLeave(() => confirmLeaveSmartEdit());
@@ -3191,6 +3360,7 @@ const loadLibrarySettings = async () => {
         activeCollectionKind.value = "manual";
         tabSort.value = null;
       }
+      applyKeptTabSort();
     }
   } catch (error) {
     console.error("Failed to load library settings", error);
@@ -3489,7 +3659,7 @@ const runSingleGameUpdateCheck = async (game: GameRecord) => {
       if (result.note) notify(result.note, "info");
       if (result.newly_abandoned) notify(`${game.title} was abandoned by its developer`, "info");
       if (result.newly_finished) {
-        notify(`${game.title} is finished`, "success");
+        notify(`${game.title} was completed by its developer`, "success");
         return { type: "" as const, message: "" };
       }
       if (result.has_update) {
@@ -3836,8 +4006,15 @@ const librarySurface = (): DropSurface => {
 useLibraryDropHost({
   surface: librarySurface,
   handle: async (route, detail) => {
-    const result = await takeDropFor(detail, route);
+    const result = route.use === "cover" && route.gameId !== undefined && (detail.count ?? 0) > 1
+      ? await whileAddingDropped(route.gameId, () => takeDropFor(detail, route))
+      : await takeDropFor(detail, route);
     if (!result) return;
+    if (result.kind === "screenshots") {
+      // Several images on an open game: the bridge added them to that game.
+      if (route.gameId !== undefined) showDroppedScreenshots(route.gameId, result as OwnScreenshotsResponse);
+      return;
+    }
     const path = result.path || "";
     const cover = result.kind === "image" && result.stage_id && result.preview_url
       ? { stageId: result.stage_id, previewUrl: result.preview_url, name: result.name || "" }
@@ -3923,6 +4100,7 @@ const handleAddGame = async (gameData: AddGamePayload) => {
         cleared_fields: gameData.cleared_fields,
         request_id: gameData.request_id,
         entered_identities: gameData.entered_identities,
+        site_tags: gameData.site_tags,
         dropped_cover_stage: gameData.dropped_cover_stage,
         collections: gameData.collections,
       },
@@ -3986,17 +4164,31 @@ const openExistingFromAdd = (gameId: number) => {
   openDetail(game);
 };
 
+// The thread belongs to another library game: the file becomes a part of it.
+// Cancel leaves the form as it is.
+const addPartFromAdd = async (existing: { gameId: number; title: string }, exePath: string) => {
+  const name = await offerGamePart({ ...existing, exePath });
+  if (name === null) return;
+  showAddModal.value = false;
+  void router.replace({ path: "/", query: {} });
+  await loadGames();
+  notify(`${name} is now a part of ${existing.title}.`, "success", "", {
+    label: "Open",
+    run: () => openExistingFromAdd(existing.gameId),
+  });
+};
+
 const canDownloadGameUpdate = (game: GameRecord): boolean =>
   downloadSites(game, { lc_plus: lcPlus.value, sites_off: sitesOff.value }).length > 0;
 
 const downloadStatusForGame = (gameId: number): string =>
-  gameDownloadStatus(updateDownloads.jobFor(gameId));
+  gameDownloadStatus(updateDownloads.updateJobFor(gameId));
 
 const isDownloadRunningForGame = (gameId: number): boolean =>
-  updateDownloads.jobFor(gameId)?.state === "running";
+  updateDownloads.updateJobFor(gameId)?.state === "running";
 
 const isDownloadReadyForGame = (gameId: number): boolean => {
-  const job = updateDownloads.jobFor(gameId);
+  const job = updateDownloads.updateJobFor(gameId);
   return !!job && job.state === "ready" && !awaitsSeedAnswer(job);
 };
 
@@ -4007,12 +4199,12 @@ const contextUpdateAction = computed(() => {
     version: game.latest_version,
     canDownload: canDownloadGameUpdate(game),
     running: runningGameIds.value.has(game.id),
-    downloadJob: updateDownloads.jobFor(game.id),
+    downloadJob: updateDownloads.updateJobFor(game.id),
   });
 });
 
 const startGameUpdate = (game: GameRecord) => {
-  const job = updateDownloads.jobFor(game.id);
+  const job = updateDownloads.updateJobFor(game.id);
   const action = resolveLibraryUpdateAction({
     version: game.latest_version,
     canDownload: canDownloadGameUpdate(game),
@@ -4460,9 +4652,19 @@ watch(showImportModal, (open) => {
 });
 
 let removeSmartEditLeaveGuard: (() => void) | null = null;
+// Before the first render, so the cards of the default view are never rendered.
+restoreLibraryViewState();
+filtersPaneBuilt.value = filtersPaneShown.value;
+if (keptLibraryWindow.key === `${layoutMode.value} ${cardSize.value}`) {
+  windowMetrics = keptLibraryWindow.metrics;
+  windowView = { top: 0, height: keptLibraryWindow.height };
+}
+firstFrame.hold();
+updateWindow();
 onMounted(() => {
   removeSmartEditLeaveGuard = addLeaveGuard(() => confirmLeaveSmartEdit());
-  restoreLibraryViewState();
+  const link = takeFilter("library");
+  if (link) void applyFilterTarget(link);
   libraryFiltersPaneOpen.value = !filtersAsDrawer.value && filtersPaneShown.value;
   onWebviewReady(() => {
     void loadTagColors().catch(console.error);
@@ -4492,6 +4694,36 @@ onUnmounted(() => {
     clearTimeout(modalUpdateTimeout);
   }
 });
+
+// A page in the tray may be unloaded (utils/pageResume.ts). Filters, layout and
+// the shown collection are stored; the rest of the view is only here.
+usePageResume("library", () => {
+  if (selecting.value || selectedIds.value.size) return "games are selected";
+  if (smartEdit.value || smartEditSaveAsNewOpen.value || savePresetOpen.value || showNewCollectionInline.value || renamingCollection.value || renamingSeries.value) return "a collection is being edited";
+  if (showAddModal.value || showImportModal.value || showDetailModal.value || webMediaOpen.value || uninstallOpen.value || moveOpen.value
+    || bulkWineOpen.value || findLinksReviewOpen.value || ownershipReviewOpen.value || matchReviewOpen.value || randomPickOpen.value) return "a dialog is open";
+  if (contextMenu.value || collectionTabMenu.value || createCollectionMenu.value || seriesMenu.value || tagColorPicker.value || openLaunchTargetMenuId.value !== null) return "a menu is open";
+  if (bulkBusy.value || bulkSavesBusy.value || addingGame.value || updatingId.value !== null || modalUpdateGameId.value !== null
+    || markingUpdatedIds.value.size || backingUpGameIds.value.size || ownershipReviewSubmitting.value || matchReviewBusy.value || matchReviewProgress.value) return "the library works";
+  return "";
+});
+onScopeDispose(keepValue({
+  key: "library.search",
+  read: () => searchQuery.value,
+  write: (value) => { if (typeof value === "string") searchQuery.value = appliedSearch.value = value; },
+}));
+onScopeDispose(keepValue({
+  key: "library.tabSort",
+  read: () => tabSort.value,
+  write: (value) => {
+    keptTabSort = value as SortState | null;
+    if (presetsLoaded.value) applyKeptTabSort();
+  },
+}));
+useKeptValue("library.tagSearch", tagSearchQuery);
+useKeptValue("library.matchReviewHiddenAt", matchReviewHiddenAt);
+useKeptScroll("library", () => libraryScroller.value);
+useKeptScroll("library.list", () => (layoutMode.value === "list" ? listScroller.value : null));
 </script>
 
 <template>
@@ -4518,7 +4750,7 @@ onUnmounted(() => {
           : ['filters-pane shrink-0 h-full collapse-width-transition', isFiltersCollapsed ? 'w-0 filters-pane-collapsed' : 'w-64']
       "
     >
-      <div class="h-full flex flex-col overflow-y-auto" :class="filtersAsDrawer ? 'w-full' : 'w-64'">
+      <div v-if="filtersPaneBuilt" class="h-full flex flex-col overflow-y-auto" :class="filtersAsDrawer ? 'w-full' : 'w-64'">
         <div v-if="filtersAsDrawer" class="filters-drawer-head">
           <h2 id="library-filters-title" class="filters-drawer-title">Filters</h2>
           <button
@@ -5033,12 +5265,12 @@ onUnmounted(() => {
               :aria-describedby="seriesError ? 'library-series-error' : undefined"
               @keydown.escape.prevent="cancelSeriesRename"
             />
-            <button type="submit" class="ui-icon-btn p-1 rounded" title="Save name" aria-label="Save series name">
+            <button type="submit" class="ui-icon-btn p-1 rounded-sm" title="Save name" aria-label="Save series name">
               <IconCheck class="w-4 h-4" aria-hidden="true" />
             </button>
             <button
               type="button"
-              class="ui-icon-btn p-1 rounded"
+              class="ui-icon-btn p-1 rounded-sm"
               title="Cancel rename"
               aria-label="Cancel rename"
               @click="cancelSeriesRename"
@@ -5126,12 +5358,26 @@ onUnmounted(() => {
           </div>
           <div v-show="filterSections.tags" id="library-filter-tags" class="mt-3">
             <input
+              ref="tagSearchInput"
               v-model="tagSearchQuery"
+              data-page-kept
               type="search"
               aria-label="Search tags"
               placeholder="Search tags…"
               class="library-search-input w-full rounded-lg px-3 py-2 text-xs mb-3"
             />
+            <div v-if="untaggedCount || noTagsPill.state !== 'neutral'" class="filter-pill-list mb-2">
+              <FilterPill
+                :label="tagFilterLabel(NO_TAGS_FILTER)"
+                :count="untaggedCount"
+                :state="noTagsPill.state"
+                :locked="noTagsPill.locked"
+                excludable
+                class="tag-pill"
+                @activate="setNoTagsFilter(toggleIncludedFilterValue)"
+                @exclude="setNoTagsFilter(toggleExcludedFilterValue)"
+              />
+            </div>
             <div
               ref="tagList"
               role="group"
@@ -5303,12 +5549,12 @@ onUnmounted(() => {
                 class="library-search-input rounded-lg px-2 py-1 text-sm w-36"
                 @keydown.escape.prevent="cancelCollectionRename"
               />
-              <button type="submit" class="ui-icon-btn p-1 rounded" title="Save name" aria-label="Save collection name">
+              <button type="submit" class="ui-icon-btn p-1 rounded-sm" title="Save name" aria-label="Save collection name">
                 <IconCheck class="w-4 h-4" aria-hidden="true" />
               </button>
               <button
                 type="button"
-                class="ui-icon-btn p-1 rounded"
+                class="ui-icon-btn p-1 rounded-sm"
                 title="Cancel rename"
                 aria-label="Cancel rename"
                 @click="cancelCollectionRename"
@@ -5373,12 +5619,12 @@ onUnmounted(() => {
                 class="library-search-input rounded-lg px-2 py-1 text-sm w-36"
                 @keydown.escape.prevent="cancelCollectionRename"
               />
-              <button type="submit" class="ui-icon-btn p-1 rounded" title="Save name" aria-label="Save smart collection name">
+              <button type="submit" class="ui-icon-btn p-1 rounded-sm" title="Save name" aria-label="Save smart collection name">
                 <IconCheck class="w-4 h-4" aria-hidden="true" />
               </button>
               <button
                 type="button"
-                class="ui-icon-btn p-1 rounded"
+                class="ui-icon-btn p-1 rounded-sm"
                 title="Cancel rename"
                 aria-label="Cancel rename"
                 @click="cancelCollectionRename"
@@ -5442,7 +5688,7 @@ onUnmounted(() => {
             />
             <button
               type="submit"
-              class="ui-icon-btn p-1 rounded"
+              class="ui-icon-btn p-1 rounded-sm"
               :title="createCollectionKind === 'smart' ? 'Create smart collection' : 'Create collection'"
               :aria-label="createCollectionKind === 'smart' ? 'Create smart collection' : 'Create collection'"
             >
@@ -5450,7 +5696,7 @@ onUnmounted(() => {
             </button>
             <button
               type="button"
-              class="ui-icon-btn p-1 rounded"
+              class="ui-icon-btn p-1 rounded-sm"
               title="Cancel"
               aria-label="Cancel new collection"
               @click="cancelInlineCollectionCreate"
@@ -5494,6 +5740,7 @@ onUnmounted(() => {
           <input
             ref="searchInput"
             v-model="searchQuery"
+            data-page-kept
             type="text"
             aria-label="Search games"
             aria-describedby="library-search-hint"
@@ -5507,7 +5754,7 @@ onUnmounted(() => {
             type="button"
             aria-label="Clear search field"
             title="Clear search field"
-            class="ui-icon-btn absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded"
+            class="ui-icon-btn absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-sm"
             @click="clearSearch"
           >
             <IconX class="w-4 h-4" aria-hidden="true" />
@@ -5529,7 +5776,7 @@ onUnmounted(() => {
             <span class="library-toolbar-label">Filters</span>
             <span
               v-if="activeFilterCount > 0"
-              class="library-toolbar-badge absolute -top-1.5 -right-1.5 min-w-5 h-5 rounded-full px-1 text-xs font-bold flex items-center justify-center"
+              class="library-toolbar-badge absolute -top-1.5 -right-1.5 min-w-5 h-5 rounded-(--radius-full) px-1 text-xs font-bold flex items-center justify-center"
               style="background: var(--brand); color: var(--on-brand)"
               aria-hidden="true"
             >
@@ -5812,7 +6059,7 @@ onUnmounted(() => {
           <span
             v-for="chip in unit.chips"
             :key="`smart:${chip.key}`"
-            class="filter-chip filter-chip--locked px-3 py-1 rounded-full text-xs"
+            class="filter-chip filter-chip--locked px-3 py-1 rounded-(--radius-full) text-xs"
             :class="{ 'filter-chip--excluded': chip.excluded }"
             title="Rule from this smart collection. Choose Edit rules to change it."
           >
@@ -5841,7 +6088,7 @@ onUnmounted(() => {
             v-for="chip in activeChipUnits[0]!.chips"
             :key="chip.key"
             type="button"
-            class="filter-chip ui-action-btn px-3 py-1 rounded-full text-xs"
+            class="filter-chip ui-action-btn px-3 py-1 rounded-(--radius-full) text-xs"
             :class="{ 'filter-chip--excluded': chip.excluded }"
             :aria-label="`Remove filter ${chip.label}`"
             @click="removeFilterChip(chip)"
@@ -5888,7 +6135,7 @@ onUnmounted(() => {
                   v-for="chip in unit.chips"
                   :key="chip.key"
                   type="button"
-                  class="filter-chip ui-action-btn px-3 py-1 rounded-full text-xs"
+                  class="filter-chip ui-action-btn px-3 py-1 rounded-(--radius-full) text-xs"
                   :class="{ 'filter-chip--excluded': chip.excluded }"
                   :aria-label="`Remove filter ${chip.label} from group ${unit.groupNumber}`"
                   @click.stop="removeFilterChip(chip)"
@@ -6169,6 +6416,7 @@ onUnmounted(() => {
               :row-index="shownWindow.start + index + 2"
               :move-state="gameMoves.moveStateFor(game.id).state"
               :move-percent="gameMoves.moveStateFor(game.id).percent"
+              :move-copy="gameMoves.moveStateFor(game.id).copy"
               :selected="selectedIds.has(game.id)"
               :selection-mode="selectionMode"
               :running="runningGameIds.has(game.id)"
@@ -6214,6 +6462,7 @@ onUnmounted(() => {
           :game="game"
           :move-state="gameMoves.moveStateFor(game.id).state"
           :move-percent="gameMoves.moveStateFor(game.id).percent"
+          :move-copy="gameMoves.moveStateFor(game.id).copy"
           :layout-mode="layoutMode"
           :selected="selectedIds.has(game.id)"
           :running="runningGameIds.has(game.id)"
@@ -6416,7 +6665,7 @@ onUnmounted(() => {
               <label
                 v-for="name in userCollections"
                 :key="name"
-                class="context-collection-item flex items-center gap-2 px-2 py-1.5 text-xs cursor-pointer rounded ui-hover-surface"
+                class="context-collection-item flex items-center gap-2 px-2 py-1.5 text-xs cursor-pointer rounded-sm ui-hover-surface"
                 :style="
                   gameInCollection(contextMenu.game, name)
                     ? 'color: var(--text-primary)'
@@ -6427,7 +6676,7 @@ onUnmounted(() => {
                   type="checkbox"
                   :checked="gameInCollection(contextMenu.game, name)"
                   @change="toggleGameCollection(contextMenu.game, name)"
-                  class="rounded"
+                  class="rounded-sm"
                 />
                 <span class="truncate">{{ name }}</span>
               </label>
@@ -6443,11 +6692,11 @@ onUnmounted(() => {
                 type="text"
                 aria-label="New collection name"
                 placeholder="New collection"
-                class="library-search-input min-w-0 flex-1 rounded px-1.5 py-1 text-xs"
+                class="library-search-input min-w-0 flex-1 rounded-sm px-1.5 py-1 text-xs"
               />
               <button
                 type="submit"
-                class="context-collection-add rounded px-2 py-1 text-xs font-semibold border"
+                class="context-collection-add rounded-sm px-2 py-1 text-xs font-semibold border"
                 style="color: var(--text-secondary); border-color: var(--border)"
               >
                 Add
@@ -6553,7 +6802,7 @@ onUnmounted(() => {
         :tag-suggestions="bulkTagSuggestions"
         :series-suggestions="uniqueSeries"
         :running-ids="runningGameIds"
-        :show-runtime="bulkShowRuntime"
+        :platform="bulkPlatform"
         :busy="bulkBusy"
         :checking="bulkChecking"
         :saves-busy="bulkSavesBusy"
@@ -6587,7 +6836,7 @@ onUnmounted(() => {
         @use-browser="webMediaUseBrowser"
         @play-anyway="webMediaPlayAnyway"
       />
-      <ImportFolderModal ref="importModal" v-model="showImportModal" />
+      <ImportFolderModal ref="importModal" v-model="showImportModal" @copies-started="gameMoves.refresh" />
       <AddGameModal
         ref="addModal"
         v-model="showAddModal"
@@ -6595,6 +6844,7 @@ onUnmounted(() => {
         :error="addGameError"
         @save="handleAddGame"
         @open-game="openExistingFromAdd"
+        @add-part="addPartFromAdd"
       />
       <FindLinksReviewDialog
         v-model="matchReviewOpen"
@@ -6633,6 +6883,7 @@ onUnmounted(() => {
         :update-check-state="shownModalUpdateState"
         :toggle-update-checks="toggleUpdateChecks"
         :moving="!!selectedGame && !!gameMoves.moveStateFor(selectedGame.id).state"
+        :copying="!!selectedGame && gameMoves.moveStateFor(selectedGame.id).copy"
         @remove="scheduleRemoval([$event])"
         @uninstall="(game, id) => openUninstall([game], undefined, id)"
         @move="openMove([$event])"
@@ -6641,6 +6892,7 @@ onUnmounted(() => {
         @check-updates="handleModalUpdateCheck"
         @targets-changed="handleLaunchTargetsChanged"
         @open-game="openSeriesGame"
+        @filter="followFilterLink"
       />
     </div>
     <TagColorPicker v-if="tagColorPicker" :key="tagColorPicker.tag" :tag="tagColorPicker.tag" :anchor="tagColorPicker.anchor" @close="tagColorPicker = null" />
@@ -6730,7 +6982,7 @@ onUnmounted(() => {
   gap: 0.3rem;
   flex-shrink: 0;
   padding: 0.15rem 0.5rem;
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   border: 1px solid var(--border-hover);
   background: var(--bg-raised);
   color: var(--text-primary);
@@ -6757,9 +7009,9 @@ onUnmounted(() => {
 .library-skeleton { background: var(--bg-surface); border: 1px solid var(--border); animation: skeleton-pulse 1.5s ease-in-out infinite alternate; }
 /* The shape of a grid card: the cover, the title, the developer line and one line of facts. */
 .library-skeleton--grid { background: none; border: 0; }
-.library-toolbar-skeleton { height: 2.375rem; border-radius: 0.5rem; background: var(--bg-surface); }
-.library-skeleton-cover { aspect-ratio: 16/9; border-radius: 0.75rem; background: var(--bg-surface); box-shadow: 0 0 0 1px var(--border); }
-.library-skeleton-line { width: 70%; border-radius: 0.25rem; background: var(--bg-surface); background-clip: content-box; padding-block: 0.125rem; box-sizing: border-box; height: 1.5rem; }
+.library-toolbar-skeleton { height: 2.375rem; border-radius: var(--radius-lg); background: var(--bg-surface); }
+.library-skeleton-cover { aspect-ratio: 16/9; border-radius: var(--radius-xl); background: var(--bg-surface); box-shadow: 0 0 0 1px var(--border); }
+.library-skeleton-line { width: 70%; border-radius: var(--radius-sm); background: var(--bg-surface); background-clip: content-box; padding-block: 0.125rem; box-sizing: border-box; height: 1.5rem; }
 .library-skeleton-line--byline { width: 50%; height: 1.25rem; margin-bottom: 0.125rem; }
 .library-skeleton-line--facts { width: 60%; height: 1rem; }
 .library-skeleton--compact { aspect-ratio: 16/9; }
@@ -6784,7 +7036,7 @@ onUnmounted(() => {
 .collection-count {
   background: var(--brand);
   color: var(--on-brand);
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
   padding: 0.15rem 0.35rem;
   font-size: 0.75rem;
   font-weight: 700;
@@ -6805,7 +7057,7 @@ onUnmounted(() => {
   min-height: 2.25rem;
   padding: 0.35rem 0.75rem;
   border: 1px solid transparent;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   font-size: 0.875rem;
   font-weight: 500;
   white-space: nowrap;
@@ -6817,9 +7069,9 @@ onUnmounted(() => {
   color: var(--text-secondary);
 }
 .collection-tab[aria-selected="true"] {
-  border-color: var(--brand-mark);
-  background: var(--brand-glow);
-  color: var(--text-primary);
+  border-color: var(--selected-border);
+  background: var(--selected-bg);
+  color: var(--selected-text);
 }
 .collection-tab:not([aria-selected="true"]):hover {
   background: var(--bg-overlay);
@@ -6846,10 +7098,10 @@ onUnmounted(() => {
   min-height: 2.25rem;
   margin-left: -1px;
   padding: 0.35rem;
-  border: 1px solid var(--brand-mark);
-  border-radius: 0 0.5rem 0.5rem 0;
-  background: var(--brand-glow);
-  color: var(--text-primary);
+  border: 1px solid var(--selected-border);
+  border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
+  background: var(--selected-bg);
+  color: var(--selected-text);
   transition: background-color 0.15s ease, color 0.15s ease;
 }
 .collection-tab-more:hover {
@@ -6882,7 +7134,7 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 0.5rem 1rem;
   padding: 0.6rem 0.85rem;
-  border-radius: 0.75rem;
+  border-radius: var(--radius-xl);
   border: 1px solid color-mix(in srgb, var(--brand) 42%, var(--border));
   background: color-mix(in srgb, var(--brand) 8%, var(--bg-surface));
   box-shadow: var(--shadow-card);
@@ -6910,7 +7162,7 @@ onUnmounted(() => {
   justify-content: center;
   min-height: 2.25rem;
   padding: 0.35rem 0.75rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   border: 1px solid var(--border);
   background: var(--bg-surface);
   color: var(--text-primary);
@@ -6966,7 +7218,7 @@ onUnmounted(() => {
   gap: 0.25rem 0.75rem;
   max-width: min(26rem, var(--app-vw) - 1rem);
   padding: 0.625rem 0.75rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   background: var(--bg-overlay);
   box-shadow: var(--shadow-modal);
   color: var(--text-secondary);
@@ -6974,7 +7226,7 @@ onUnmounted(() => {
 }
 .library-version-tip bdi {
   color: var(--text-primary);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-data);
   overflow-wrap: anywhere;
 }
 .library-table-spacer td {
@@ -6991,7 +7243,7 @@ onUnmounted(() => {
   min-height: 14rem;
   container-type: inline-size;
   border: 1px solid var(--border);
-  border-radius: 0.75rem;
+  border-radius: var(--radius-xl);
   background: var(--bg-surface);
   box-shadow: var(--shadow-card);
 }
@@ -7125,7 +7377,7 @@ onUnmounted(() => {
   min-height: 2.25rem;
   padding: 0.25rem 0.4rem;
   border: 1px solid var(--border);
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   background: var(--bg-inset);
   color: var(--text-primary);
   font-size: 0.75rem;
@@ -7194,14 +7446,15 @@ onUnmounted(() => {
 .filters-drawer-title {
   color: var(--text-primary);
   font-size: 1rem;
-  font-weight: 700;
+  font-weight: var(--dialog-title-weight);
+  letter-spacing: var(--dialog-title-tracking);
 }
 .filters-drawer-close {
   display: grid;
   place-items: center;
   width: 2.5rem;
   height: 2.5rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   color: var(--text-secondary);
 }
 
@@ -7239,7 +7492,7 @@ onUnmounted(() => {
   height: 2rem;
   padding: 0 0.45rem;
   border: 1px solid var(--border-control);
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   background: var(--bg-raised);
   color: var(--text-secondary);
   font-size: 0.75rem;
@@ -7253,9 +7506,9 @@ onUnmounted(() => {
 }
 .filters-group-btn--selected,
 .filters-group-btn--selected:hover {
-  border-color: var(--brand-mark);
-  background: var(--brand-glow);
-  color: var(--text-primary);
+  border-color: var(--selected-border);
+  background: var(--selected-bg);
+  color: var(--selected-text);
   font-weight: 700;
 }
 .filters-group-btn:focus-visible,
@@ -7269,7 +7522,7 @@ onUnmounted(() => {
   flex-shrink: 0;
   width: 2rem;
   height: 2rem;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   color: var(--text-secondary);
 }
 .filters-group-delete:hover {
@@ -7283,12 +7536,12 @@ onUnmounted(() => {
   flex-shrink: 0;
   padding: 2px;
   border: 1px solid var(--border-control);
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   background: var(--bg-raised);
 }
 .filter-match-option {
   padding: 0.15rem 0.375rem;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
@@ -7302,9 +7555,9 @@ onUnmounted(() => {
 }
 .filter-match-option--active,
 .filter-match-option--active:hover {
-  border-color: var(--brand-mark);
-  background: var(--brand-glow);
-  color: var(--text-primary);
+  border-color: var(--selected-border);
+  background: var(--selected-bg);
+  color: var(--selected-text);
 }
 .filter-match-option:focus-visible {
   outline: 2px solid var(--brand);
@@ -7352,7 +7605,7 @@ onUnmounted(() => {
   gap: 0.5rem;
   margin-top: 0.5rem;
   padding: 0.625rem 1.125rem;
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
   border: 1px solid var(--brand);
   background: var(--brand);
   color: var(--on-brand);
@@ -7369,7 +7622,7 @@ onUnmounted(() => {
   width: 100%;
   margin-top: 1rem;
   border: 1px solid var(--border);
-  border-radius: 0.75rem;
+  border-radius: var(--radius-xl);
   background: var(--bg-surface);
   overflow: hidden;
   text-align: left;
@@ -7435,7 +7688,7 @@ onUnmounted(() => {
   min-height: 2.25rem;
   margin-top: 0.5rem;
   padding: 0.25rem 0.5rem;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   font-size: 0.875rem;
   color: var(--text-secondary);
   text-decoration: underline;
@@ -7475,7 +7728,7 @@ onUnmounted(() => {
   padding: 0.375rem 0.75rem;
   background: var(--bg-surface);
   border: 1px solid var(--border-hover);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   color: var(--text-primary);
   font-size: 0.875rem;
   font-weight: 500;
@@ -7513,7 +7766,7 @@ onUnmounted(() => {
 .filter-preset-btn {
   min-height: 2.25rem;
   border: 1px solid transparent;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   color: var(--text-secondary);
 }
 .filter-preset-btn:hover {
@@ -7528,7 +7781,7 @@ onUnmounted(() => {
 .filter-or-btn {
   min-height: 2.25rem;
   border: 1px dashed var(--border-control);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   background: var(--bg-surface);
   color: var(--text-primary);
 }
@@ -7555,7 +7808,7 @@ onUnmounted(() => {
   max-width: 100%;
   padding: 0.25rem 0.375rem;
   border: 1px dashed var(--border-control);
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
   background: var(--bg-surface);
   cursor: pointer;
 }
@@ -7572,16 +7825,16 @@ onUnmounted(() => {
   min-height: 1.75rem;
   padding: 0 0.35rem;
   border: 1px solid var(--border-control);
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   background: var(--bg-raised);
   color: var(--text-secondary);
   font-size: 0.75rem;
   font-weight: 700;
 }
 .filter-group-unit-tag--selected {
-  border-color: var(--brand-mark);
-  background: var(--brand-glow);
-  color: var(--text-primary);
+  border-color: var(--selected-border);
+  background: var(--selected-bg);
+  color: var(--selected-text);
 }
 .filter-group-unit-tag:focus-visible,
 .filter-group-empty-btn:focus-visible {
@@ -7594,7 +7847,7 @@ onUnmounted(() => {
   gap: 0.3rem;
   min-height: 2rem;
   padding: 0.2rem 0.5rem;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   color: var(--text-primary);
   font-size: 0.75rem;
   font-weight: 600;
@@ -7643,7 +7896,7 @@ onUnmounted(() => {
   min-height: 2.25rem;
   padding: 0.375rem 0.75rem;
   border: 1px solid var(--border-hover);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   background: var(--bg-surface);
   color: var(--text-primary);
   font-size: 0.75rem;
@@ -7662,7 +7915,7 @@ onUnmounted(() => {
   gap: 0.5rem;
   padding: 0.625rem 0.75rem;
   border: 1px dashed var(--border-hover);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   background: var(--bg-raised);
   color: var(--text-secondary);
   font-size: 0.75rem;
@@ -7706,7 +7959,7 @@ onUnmounted(() => {
   min-width: 0;
   min-height: 2.25rem;
   padding: 0.25rem 0.25rem;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   color: var(--text-muted);
   font-size: 0.75rem;
   font-weight: 700;
@@ -7749,7 +8002,7 @@ onUnmounted(() => {
   flex-shrink: 0;
   min-height: 2.25rem;
   padding: 0.125rem 0.25rem;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
   color: var(--text-secondary);
   font-size: 0.75rem;
   font-weight: 500;
@@ -7770,7 +8023,7 @@ onUnmounted(() => {
 }
 .filter-clear--all {
   padding: 0.25rem 0.625rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
 }
 .filter-clear--all:hover {
   background: var(--danger-bg);
@@ -7888,7 +8141,7 @@ onUnmounted(() => {
   padding: 0.375rem 0.75rem;
   background: var(--bg-surface);
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   color: var(--text-primary);
   font-size: 0.875rem;
   font-weight: 500;
@@ -7903,9 +8156,9 @@ onUnmounted(() => {
   border-color: var(--border-hover);
 }
 .library-toolbar-btn[aria-pressed="true"] {
-  background: var(--brand-glow);
-  border-color: var(--brand-mark);
-  color: var(--text-primary);
+  background: var(--selected-bg);
+  border-color: var(--selected-border);
+  color: var(--selected-text);
 }
 .library-toolbar-badge {
   font-variant-numeric: tabular-nums;

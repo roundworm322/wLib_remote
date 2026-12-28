@@ -781,6 +781,18 @@ LIBRARY_FEATURES_GAMES: list[dict[str, Any]] = [
         "version": "1.0",
         "columns": {"engine": "RPGM", "launch_mode": "auto", "easyrpg_mode": "on"},
     },
+    {
+        "key": "rpg_maker_mv",
+        "title": "Compat RPG Maker MV",
+        "f95_url": "https://f95zone.to/threads/compat-mv.100105/",
+        "exe_path": "/games/mv/Game.exe",
+        "version": "1.0",
+        "columns": {
+            "engine": "RPGM",
+            "runner_scripts": "cheat_menu,save_slots",
+            "nwjs_version": "0.90.0",
+        },
+    },
 ]
 # The columns library-features adds; a tree that has them must keep them.
 LIBRARY_FEATURES_COLUMNS = (
@@ -789,6 +801,8 @@ LIBRARY_FEATURES_COLUMNS = (
     "pre_launch_command",
     "post_exit_command",
     "easyrpg_mode",
+    "runner_scripts",
+    "nwjs_version",
     "launch_mode",
 )
 LIBRARY_FEATURES_SETTINGS: dict[str, str] = {
@@ -821,6 +835,7 @@ LIBRARY_FEATURES_SETTINGS: dict[str, str] = {
     ),
     "pre_launch_command": "notify-send before",
     "post_exit_command": "notify-send after",
+    "rpgmaker_runner_scripts": "none",
 }
 
 
@@ -901,6 +916,8 @@ SOURCE_RICH_GAMES: list[dict[str, Any]] = [
             "tag_edits": '{"removed":["compat-removed"],"added":["compat-added"]}',
             "gallery_choice": '{"mode":"combine","sources":["f95","dlsite"]}',
             "tracking_policy": '{"version":{"mode":"preferred","sources":["lc","f95"]}}',
+            # In user_state, not in RICH_COLUMNS (metadata).
+            "completed_at": "2026-01-05T10:00:00+00:00",
             "download_policy": '{"order":["dlsite","f95"],"prefer_purchases":true}',
             "metadata_locked": 0,
             "locked_fields": '["title","tags"]',
@@ -947,7 +964,148 @@ SOURCE_RICH_SETTINGS: dict[str, str] = {
     "game_tracking_policy": '{"status":{"mode":"multiple","sources":["f95","vndb"]}}',
     "download_policy": '{"order":["f95","dlsite"]}',
     "sources_off": json.dumps(SOURCES_OFF),
+    # v2.0.0 and older ignore the Hidden list of Discover.
+    "discover_hidden": json.dumps(
+        {
+            "games": [
+                {"title": "Compat Hidden", "ids": ["f95:100299", "dlsite:RJ01000299"]}
+            ],
+            "developers": ["Compat Hidden Studio"],
+            "tags": ["compat hidden tag"],
+        }
+    ),
+    # v2.0.0 and older ignore the saved searches of Discover.
+    "discover_saved_searches": json.dumps(
+        {
+            "searches": [
+                {
+                    "name": "Compat Saved Search",
+                    "search": "academy",
+                    "filters": {
+                        "includeSites": ["vndb"],
+                        "includeDevelopers": ["Compat Studio"],
+                        "includeLanguages": ["English"],
+                        "unknownLanguage": True,
+                        "sort": "rating",
+                    },
+                }
+            ],
+            "default": "Compat Saved Search",
+        }
+    ),
+    # v2.0.0 and older ignore the taste choices of Discover.
+    "discover_taste": json.dumps(
+        {"boost": ["compat boosted tag"], "ignore": ["compat ignored tag"]}
+    ),
+    # v2.0.0 and older ignore the seen date of Discover's new games.
+    "discover_seen_until": "2026-12-20T06:00:22Z",
 }
+# The play history of removed games; v2.0.0 and older ignore all of it.
+SOURCE_RICH_SETTINGS["stats_enabled"] = "false"
+KEPT_UID = "c0" * 16
+KEPT_TITLE = "Compat Removed Game"
+FORGOTTEN_UID = "f0" * 16
+KEPT_GAME: dict[str, object] = {
+    "uid": KEPT_UID,
+    "title": KEPT_TITLE,
+    "developer": "Dev Removed",
+    "engine": "Ren'Py",
+    "tags": "3dcg, compat",
+    "f95_url": "https://f95zone.to/threads/100290/",
+    "lc_url": "https://lewdcorner.com/threads/200290/",
+    "links": '[{"source": "vndb", "id": "v4290", "url": "https://vndb.org/v4290"}]',
+    "playtime_seconds": 5000,
+    "last_played": LATER_TIME,
+    "last_played_version": "0.9",
+    "play_status": "Completed",
+    "completed_at": LATER_TIME,
+    "date_added": FIXED_TIME,
+    "removed_at": LATER_TIME,
+}
+KEPT_SESSIONS = (
+    ("0.8", "2026-01-03T10:00:00.000001+00:00", "2026-01-03T11:00:00+00:00", 3600),
+    ("0.9", "2026-01-04T10:00:00.000002+00:00", None, 400),
+)
+
+
+def _table_names(conn: sqlite3.Connection) -> set[str]:
+    return {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+    }
+
+
+def _seed_play_history(conn: sqlite3.Connection) -> None:
+    if "removed_games" not in _table_names(conn):
+        return
+    conn.execute(
+        f"INSERT INTO removed_games ({', '.join(KEPT_GAME)}) "
+        + f"VALUES ({', '.join('?' for _ in KEPT_GAME)})",
+        list(KEPT_GAME.values()),
+    )
+    conn.executemany(
+        "INSERT INTO removed_play_sessions "
+        + "(uid, version, started_at, ended_at, duration_seconds) VALUES (?, ?, ?, ?, ?)",
+        [(KEPT_UID, *session) for session in KEPT_SESSIONS],
+    )
+    conn.execute(
+        "INSERT INTO forgotten_games (uid, at) VALUES (?, ?)",
+        (FORGOTTEN_UID, FIXED_TIME),
+    )
+
+
+def play_history_state(conn: sqlite3.Connection) -> dict[str, object] | None:
+    """Every kept history with its sessions, and the forgotten identities;
+    None on a wLib without them."""
+    if "removed_games" not in _table_names(conn):
+        return None
+    conn.row_factory = sqlite3.Row
+    removed: list[dict[str, object]] = []
+    for row in conn.execute("SELECT * FROM removed_games ORDER BY uid").fetchall():
+        game: dict[str, object] = {str(key): row[key] for key in row.keys()}
+        game["sessions"] = [
+            list(session)
+            for session in conn.execute(
+                "SELECT version, started_at, ended_at, duration_seconds "
+                + "FROM removed_play_sessions WHERE uid = ? ORDER BY started_at",
+                (row["uid"],),
+            ).fetchall()
+        ]
+        removed.append(game)
+    return {
+        "removed": removed,
+        "forgotten": [
+            str(row[0])
+            for row in conn.execute("SELECT uid FROM forgotten_games ORDER BY uid")
+        ],
+    }
+
+
+def play(f95_thread: str, seconds: int) -> dict[str, object]:
+    """Play one game for a while, as a launch from wLib records it."""
+    database = _init()
+    game = _game_by_thread(database, f95_thread)
+    session = database.start_play_session(game, "1.0")
+    database.record_play_tick(game, session, seconds, True)
+    return {"sessions": len(database.get_play_sessions(game))}
+
+
+def remove(f95_thread: str) -> None:
+    database = _init()
+    database.delete_game(_game_by_thread(database, f95_thread))
+
+
+def _game_by_thread(database: Any, f95_thread: str) -> int:
+    with closing(database.get_connection()) as conn:
+        rows = conn.execute("SELECT id, f95_url FROM games").fetchall()
+    for game_id, url in rows:
+        if str(url or "").rstrip("/").replace(".", "/").endswith(f"/{f95_thread}"):
+            return int(game_id)
+    raise RuntimeError(f"no game with F95 thread {f95_thread}")
+
+
 # Device-local account data. The marker must never reach a backup or sync
 # file, and must stay on this device after any round trip.
 ACCOUNT_MARKER = "compat-account-secret-7f3a"
@@ -970,6 +1128,7 @@ def seed_source_rich() -> dict[str, int]:
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
             [*SOURCE_RICH_SETTINGS.items(), *ACCOUNT_SETTINGS.items()],
         )
+        _seed_play_history(conn)
         tables = {
             str(row[0])
             for row in conn.execute(
@@ -1486,6 +1645,22 @@ def _queue_rows(database: Any) -> list[dict[str, object]]:
         ]
 
 
+def check_frequency(chosen: str) -> dict[str, object]:
+    """Choose the automatic check frequency through Api, or only read it."""
+    database = _init()
+    from core.api import Api
+
+    api = Api()
+    if chosen:
+        answer = api.set_auto_check_setting(chosen)
+        if answer.get("success") is not True:
+            raise RuntimeError(f"frequency {chosen!r} was refused: {answer}")
+    return {
+        "frequency": api.get_auto_check_setting()["frequency"],
+        "legacy": database.get_setting("auto_update_check"),
+    }
+
+
 def queue(remove: list[str]) -> dict[str, object]:
     """Start the backend on the saved queue, list it, remove `remove`, list again."""
     database = _init()
@@ -1529,6 +1704,10 @@ def export(backup_path: str, sync_path: str) -> None:
         json.dump(sync, handle, indent=2, sort_keys=True, ensure_ascii=False)
 
 
+def _combines_play(library_backup: Any) -> bool:
+    return hasattr(library_backup, "combine_from_backup")
+
+
 def import_file(path: str, mode: str) -> dict[str, object]:
     _init()
     from core import library_backup
@@ -1536,8 +1715,13 @@ def import_file(path: str, mode: str) -> dict[str, object]:
     with open(path, encoding="utf-8") as handle:
         backup = json.load(handle)
     if mode == "sync":
+        # A sync of this wLib combines play sessions; older ones have no mode.
+        mode_option = {"play_mode": "combine"} if _combines_play(library_backup) else {}
         return library_backup.apply_library_backup(
-            backup, {"sections": list(library_backup.SYNC_SECTIONS)}, sync=True
+            backup,
+            {"sections": list(library_backup.SYNC_SECTIONS)},
+            sync=True,
+            **mode_option,
         )
     sections = [
         section
@@ -1583,11 +1767,20 @@ def dump() -> dict[str, object]:
             str(row["key"]): row["value"]
             for row in conn.execute("SELECT key, value FROM settings")
         }
+        sessions: dict[int, list[int]] = {}
+        if "play_sessions" in tables:
+            for row in conn.execute(
+                "SELECT game_id, duration_seconds FROM play_sessions "
+                + "ORDER BY game_id, started_at"
+            ):
+                sessions.setdefault(int(row[0]), []).append(int(row[1]))
+        history = play_history_state(conn)
     for game in games:
         game_id = int(game["id"])
         game["links"] = links.get(game_id, [])
         game["source_state"] = states.get(game_id, {})
-    return {"games": games, "settings": settings}
+        game["sessions"] = sessions.get(game_id, [])
+    return {"games": games, "settings": settings, "play_history": history}
 
 
 def presets_list() -> list[dict[str, object]]:
@@ -1840,6 +2033,11 @@ def main(argv: list[str]) -> int:
     edit_cmd.add_argument("--finished", required=True)
     edit_cmd.add_argument("--latest", required=True)
     edit_cmd.add_argument("--play-status", default="")
+    play_cmd = commands.add_parser("play")
+    play_cmd.add_argument("--thread", required=True)
+    play_cmd.add_argument("--seconds", type=int, required=True)
+    remove_cmd = commands.add_parser("remove")
+    remove_cmd.add_argument("--thread", required=True)
     check_cmd = commands.add_parser("check")
     check_cmd.add_argument("out")
     fields_cmd = commands.add_parser("fields")
@@ -1873,6 +2071,9 @@ def main(argv: list[str]) -> int:
     presets_cmd.add_argument("out")
     account_cmd = commands.add_parser("account")
     account_cmd.add_argument("out")
+    frequency_cmd = commands.add_parser("frequency")
+    frequency_cmd.add_argument("--set", default="")
+    frequency_cmd.add_argument("out")
     where_cmd = commands.add_parser("where")
     where_cmd.add_argument("out")
     ver_state_cmd = commands.add_parser("versions-state")
@@ -1917,6 +2118,10 @@ def main(argv: list[str]) -> int:
         _write(args.out, schema())
     elif args.command == "edit":
         edit(args.thread, args.title, args.finished, args.latest, args.play_status)
+    elif args.command == "play":
+        _ = play(args.thread, args.seconds)
+    elif args.command == "remove":
+        remove(args.thread)
     elif args.command == "check":
         _ = _init()
         _write(args.out, mocked_update_check())
@@ -1944,6 +2149,10 @@ def main(argv: list[str]) -> int:
         _write(args.out, presets_list())
     elif args.command == "account":
         _write(args.out, account_state())
+    elif args.command == "frequency":
+        _write(args.out, check_frequency(args.set))
+        sys.stdout.flush()
+        os._exit(0)
     elif args.command == "where":
         database = _database()
         _write(

@@ -1,18 +1,26 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
 import { refreshEventGameIds } from "./utils/libraryRefresh";
-import { computed, ref, useTemplateRef, watch, onMounted, onUnmounted, type ComponentPublicInstance } from "vue";
+import { computed, nextTick, ref, useTemplateRef, watch, onMounted, onUnmounted, type ComponentPublicInstance } from "vue";
 import { useEventListener } from "./composables/useEventListener";
 import { modalStack } from "./utils/modalKeyboard";
 import { interfaceScale } from "./utils/interfaceScalePreference";
 import { useToastPlacement } from "./composables/useToastPlacement";
 import { inputModality, listenForPointer, setInputModality } from "./utils/inputModality";
 import { gamingMode, tvModeActive } from "./utils/tvMode";
-import AppLogo from "./components/AppLogo.vue";
+import NavIcon from "./components/NavIcon.vue";
+import SidebarBrand from "./components/SidebarBrand.vue";
+import SidebarGirl from "./components/SidebarGirl.vue";
+import { sidebarGirl } from "./utils/sidebarGirl";
+import { stylePreference } from "./utils/stylePreference";
 import ControllerHints from "./components/ControllerHints.vue";
 import ControllerSelect from "./components/ControllerSelect.vue";
+import { noteController } from "./utils/controllerButtons";
 import { startControllerInput } from "./utils/controllerInput";
 import { onWindowActivated, startPoller, type Poller } from "./utils/polling";
+import { collectPageState, commitTypedField, forgetViewState, registeredFacts, resumePage, startPageReports, watchFields, type PageFacts } from "./utils/pageResume";
+import { useKeptScroll } from "./composables/usePageResume";
+import { keepAppState } from "./utils/pageAppState";
 import { isUiBusy, onUiBusyChange } from "./utils/uiBusy";
 import { refreshRunningGames } from "./composables/useRunningGames";
 import { updateCheckRunning } from "./composables/useUpdateCheckState";
@@ -22,6 +30,7 @@ import {
   IconBrandDiscord,
   IconBrandGithub,
   IconCloud,
+  IconChartBar,
   IconChartPie,
   IconDatabaseExport,
   IconCompass,
@@ -37,10 +46,13 @@ import {
   IconSun,
   IconX,
 } from "@tabler/icons-vue";
-import { api, onWebviewReady, type DownloadOffer, type GameRecord } from "./services/api";
-import { isNewerVersion } from "./utils/appVersion";
-import { decideWhatsNew } from "./utils/whatsNew";
+import { api, onWebviewReady, type ApiErrorResult, type CloseWorkItem, type DataFolderInfo, type DownloadOffer, type GameRecord } from "./services/api";
+import { APP_RELEASE_EVENT, isNewerVersion } from "./utils/appVersion";
+import { showStyleNotice } from "./utils/styleNotice";
+import { styleWasChosen } from "./utils/stylePreference";
+import { decideStyleNotice, decideWhatsNew } from "./utils/whatsNew";
 import { loadSitesOff, policyLoaded } from "./composables/useSitesOff";
+import { loadStatsEnabled, statsEnabled } from "./composables/useStatsEnabled";
 import { providerForMediaUrl, setNetworkPolicyState } from "./utils/networkPolicy";
 import { bundledNoteVersions } from "./utils/bundledReleaseNotes";
 import type { OnboardingStateResponse } from "./services/api";
@@ -53,13 +65,17 @@ import {
 } from "./utils/themePreference";
 import { isNavAutoCollapsed, libraryFiltersPaneOpen, navAutoOverride, wantsNavAutoCollapse } from "./utils/navLayout";
 import { useWindowCssWidth } from "./utils/windowWidth";
-import { confirmAction } from "./utils/confirm";
+import { confirmAction, confirmChoiceFirst, confirmQueue } from "./utils/confirm";
+import { CLOSE_BEHAVIOR_EVENT, CLOSE_REQUEST_EVENT, OPEN_PAGE_EVENT, createCloseRequestHandler, openPagePath } from "./utils/closeRequest";
 import { trackSyncProblem } from "./utils/syncProblem";
 import { gamesStore } from "./composables/useGamesStore";
 import { useOpenGameMods } from "./composables/useOpenGameMods";
 import { answerPairingRequests, EXTENSION_PAIRING_EVENT } from "./utils/extensionPairing";
-import { dismissToast, notify, notifyError, notifyUndo, runNewestUndo, runUndo, setToastHeld, toasts } from "./utils/toast";
-import { isPendingRemoval } from "./utils/pendingRemovals";
+import { dismissToast, followPageVisibility, notify, notifyError, notifyUndo, runNewestUndo, runUndo, setToastHeld, toastComesBack, toasts } from "./utils/toast";
+import { dataFolderToast, rememberDataFolderFailure } from "./utils/dataFolder";
+import { backupMoveToast, backupMoveView, type SaveBackupMoveEnd } from "./utils/saveBackupFolder";
+import { isPendingRemoval, pendingRemovalIds } from "./utils/pendingRemovals";
+import { pendingUninstallCount } from "./utils/pendingUninstalls";
 import { hasAvailableUpdate } from "./utils/libraryGames";
 import { changedInfoOfFinishedRefresh, libraryRefreshAfterPoll, shouldScanDownloadsAfterCheck } from "./utils/updateCheck";
 import { waitForStartupGate } from "./utils/startupGate";
@@ -71,6 +87,7 @@ import {
 } from "./utils/installArchive";
 import InstallArchiveModal from "./components/modals/InstallArchiveModal.vue";
 import ConfirmDialog from "./components/ConfirmDialog.vue";
+import AddGamePartDialog from "./components/modals/AddGamePartDialog.vue";
 import OnboardingOverlay from "./components/onboarding/OnboardingOverlay.vue";
 import UpdateDownloadModal from "./components/modals/UpdateDownloadModal.vue";
 import { useOnboarding } from "./composables/useOnboarding";
@@ -84,16 +101,23 @@ const backgroundInstalls = useBackgroundInstalls();
 const onboarding = useOnboarding();
 // Keep remote media out of the renderer until both startup reads finish.
 void loadSitesOff();
+void loadStatsEnabled();
 watch([onboarding.setupHeld, policyLoaded], ([held, loaded]) => {
   setNetworkPolicyState({ setupHold: held || !loaded });
 }, { immediate: true });
 
 import { extensionAddQuery, extensionOpenQuery, type ExtensionGameDetail } from "./utils/storeLinks";
 import { convertSteamCovers } from "./utils/steamCovers";
+import { updateTrialToastText } from "./utils/updateTrial";
 
 const router = useRouter();
 const route = useRoute();
 const openGameMods = useOpenGameMods();
+
+// Turned off on the page, in Settings or by a sync.
+watch(statsEnabled, (on) => {
+  if (!on && route.name === "stats") void router.replace("/");
+});
 
 const openFooterLink = async (url: string) => {
   try {
@@ -138,7 +162,7 @@ onMounted(() => {
     setInputModality("controller");
     dispatchController(action, () => router.back());
     window.dispatchEvent(new Event("wlib-controller-action"));
-  });
+  }, noteController);
   window.addEventListener("wlib-controller-presence", handleControllerPresence);
 });
 onUnmounted(() => {
@@ -148,12 +172,15 @@ onUnmounted(() => {
   stopPointer?.();
 });
 const mainRef = useTemplateRef<HTMLElement>("mainRef");
+// Views with a scroller of their own keep that one too.
+useKeptScroll("main", () => mainRef.value);
 // Give controller users the full Undo window without requiring them to cross
 // the whole page first. Focusing the button holds the timer until focus leaves.
 // When that toast goes away, focus goes back to where the user was.
 let undoFocusReturn: { id: number; element: HTMLElement } | null = null;
 watch(() => [...toasts].reverse().find((toast) => toast.undo)?.id, (id, previous) => {
   if (id === undefined || (previous !== undefined && id <= previous) || inputModality.value !== "controller" || modalStack.length) return;
+  if (toasts.find((toast) => toast.id === id)?.keepFocus) return;
   const button = mainRef.value?.querySelector<HTMLButtonElement>(`[data-undo-id="${id}"]`);
   if (!button) return;
   const before = document.activeElement;
@@ -343,6 +370,8 @@ const installArchivePath = ref("");
 const installArchivePassword = ref("");
 const installVersion = ref("");
 const installAnotherVersion = ref(false);
+const installPart = ref("");
+const installPartCurrent = ref(false);
 const installSeed = ref<InstallArchiveSeed | undefined>();
 
 let installRequestId = 0;
@@ -369,6 +398,8 @@ const runInstallArchiveRequest = async (detail: InstallArchiveRequest) => {
   installArchivePassword.value = detail.archivePassword || "";
   installAnotherVersion.value = detail.anotherVersion === true;
   installVersion.value = detail.version || "";
+  installPart.value = detail.part || "";
+  installPartCurrent.value = detail.partCurrent === true;
   installSeed.value = detail.seed;
   showInstallModal.value = true;
 };
@@ -472,8 +503,71 @@ const scanDownloadOffers = async () => {
   }
 };
 
+// Closing the window while work runs. Without `closeRequestShown()` wLib quits
+// after a few seconds, so tell it only once the question is on screen.
+const askBeforeClosing = createCloseRequestHandler({
+  ask: confirmChoiceFirst,
+  shown: async () => {
+    await nextTick();
+    await api.closeRequestShown();
+  },
+  answer: async (answer, remember) => {
+    const result = await api.answerCloseRequest(answer, remember);
+    if (remember && result.success && answer !== "cancel") window.dispatchEvent(new CustomEvent(CLOSE_BEHAVIOR_EVENT, { detail: answer === "keep" ? "finish" : "quit" }));
+  },
+});
+const handleCloseRequest = (event: Event) => {
+  const work = (event as CustomEvent<{ work?: CloseWorkItem[] }>).detail?.work ?? [];
+  askBeforeClosing(work).catch((error: unknown) => {
+    console.error("Failed to answer the close request", error);
+  });
+};
+const handleOpenPage = (event: Event) => {
+  const path = openPagePath((event as CustomEvent<unknown>).detail);
+  if (path && !onboarding.open.value) void router.push(path);
+};
+
 let startupGateOpen = false;
 let unmounted = false;
+
+// A page in the tray may be unloaded (utils/pageResume.ts).
+let startDone = false;
+let stopPageReports: (() => void) | null = null;
+const pageFacts = (): PageFacts => ({
+  started: startDone,
+  setup: onboarding.open.value || onboarding.handoffPending.value,
+  dialogs: modalStack.length,
+  questions: confirmQueue.length,
+  toasts: toasts.filter((toast) => !toastComesBack(toast)).length,
+  pendingUndo: pendingRemovalIds.size + pendingUninstallCount(),
+  busy: isUiBusy(),
+  calls: api.pendingCalls,
+  ...registeredFacts(document),
+});
+/** Whether this page continues one that was unloaded. Then it is no start of wLib. */
+const continueUnloadedPage = async (): Promise<boolean> => {
+  const answer = await api.takePageResume().catch(() => null);
+  await router.isReady();
+  const resumed = resumePage(answer, route.fullPath);
+  const { path } = route;
+  const stop = router.afterEach((to) => {
+    if (to.path === path) return;
+    stop();
+    forgetViewState();
+  });
+  return resumed;
+};
+keepAppState({
+  notifiedFinishedIds,
+  notifiedAbandonedIds,
+  shownOfferKeys,
+  poll: {
+    read: () => ({ lastUpdateProgress, firstUpdatePollDone, wasUpdateRunning, lastInfoRefreshToast, lastSyncProblem }),
+    write: (kept) => ({ lastUpdateProgress, firstUpdatePollDone, wasUpdateRunning, lastInfoRefreshToast, lastSyncProblem } = kept),
+  },
+  openPage: (path) => void router.push(path),
+  downloads: updateDownloads,
+});
 
 const handleWindowFocus = () => {
   void reportWindowFocus();
@@ -495,6 +589,10 @@ let stopBusyReport: (() => void) | null = null;
 // after its bridge has gone away. A normal minimize still reports visibility.
 let pageHidden = false;
 useEventListener(window, "pagehide", () => { pageHidden = true; });
+useEventListener(document, "visibilitychange", () => {
+  followPageVisibility();
+  if (document.visibilityState === "hidden") commitTypedField(document);
+});
 useEventListener(window, "pageshow", () => {
   if (!pageHidden) return;
   pageHidden = false;
@@ -551,7 +649,7 @@ const pollLibraryUpdates = async () => {
     for (const result of status.results) {
       if (result.newly_finished && !notifiedFinishedIds.has(result.id)) {
         notifiedFinishedIds.add(result.id);
-        notify(`${result.title} is finished`, "success");
+        notify(`${result.title} was completed by its developer`, "success");
       }
       if (result.newly_abandoned && !notifiedAbandonedIds.has(result.id)) {
         notifiedAbandonedIds.add(result.id);
@@ -559,8 +657,10 @@ const pollLibraryUpdates = async () => {
       }
     }
     // A catalog update can find an abandoned thread before any check does.
-    for (const notice of await api.takeAbandonedNotices().catch(() => [])) {
-      notify(`${notice.title} was abandoned by its developer`, "info");
+    if (status.abandoned_notices) {
+      for (const notice of await api.takeAbandonedNotices().catch(() => [])) {
+        notify(`${notice.title} was abandoned by its developer`, "info");
+      }
     }
     const { signature, changed, refresh } = libraryRefreshAfterPoll(
       lastUpdateProgress,
@@ -703,8 +803,81 @@ const handleLaunchCommandWarning = (event: Event) => {
   notify(detail.error, "error", title ? `${title}: After exit command` : "After exit command");
 };
 
-// One toast after an update to a version with release notes. A fresh install
-// only records the version, and the toast waits until onboarding closes.
+// The automatic save backup after a session, or before a launch, failed.
+const handleSaveBackup = (event: Event) => {
+  const detail = (event as CustomEvent<{ gameId?: number | null; success?: boolean; error?: string }>).detail;
+  if (!detail || detail.success !== false || !detail.error) return;
+  const title = gamesStore.games.value.find((game) => game.id === detail.gameId)?.title;
+  notify(detail.error, "error", title ? `${title}: saves not backed up` : "Saves not backed up");
+};
+
+// A move of the save backups ended; it goes on when the user leaves Settings.
+const handleSaveBackupMove = (event: Event) => {
+  const end = (event as CustomEvent<SaveBackupMoveEnd>).detail;
+  const toast = end && backupMoveToast(end, backupMoveView.rowVisible());
+  if (toast) notify(toast.message, toast.type, toast.title);
+};
+
+// wLib started again after a change of its data folder. The deletion of the old
+// copy can end later than the first question and comes as an event.
+let dataFolderResultShown = false;
+const showDataFolderResult = (info: DataFolderInfo | ApiErrorResult | null | undefined) => {
+  if (!info || info.success === false || !("path" in info)) return;
+  // Files that are left from an earlier start show only in Settings.
+  if (!info.result && !dataFolderResultShown) return;
+  const toast = dataFolderToast(info);
+  if (!toast) return;
+  dataFolderResultShown = true;
+  rememberDataFolderFailure(info);
+  notify(toast.message, toast.type, toast.title, undefined, { key: "data-folder" });
+  if (info.result) void api.acknowledgeDataFolderResult().catch(() => {});
+};
+const handleDataFolder = (event: Event) => {
+  const info = (event as CustomEvent<DataFolderInfo>).detail;
+  if (info?.result || (info?.left_count ?? 0) > 0) showDataFolderResult(info);
+};
+
+const handleUpdateTrialPlaytimeTick = (event: Event) => {
+  const detail = (
+    event as CustomEvent<{
+      gameId?: number | null;
+      isFinal?: boolean;
+      updateTrial?: {
+        targetId?: number;
+        version?: string;
+        oldVersion?: string;
+        oldLabel?: string;
+      } | null;
+    }>
+  ).detail;
+  if (!detail?.isFinal || !detail.updateTrial || typeof detail.gameId !== "number") return;
+  const gameId = detail.gameId;
+  const game = gamesStore.games.value.find((item) => item.id === gameId);
+  const text = updateTrialToastText({
+    title: game?.title,
+    version: detail.updateTrial.version,
+    oldVersion: detail.updateTrial.oldVersion,
+    oldLabel: detail.updateTrial.oldLabel,
+  });
+  notify(
+    text.message,
+    "info",
+    text.title,
+    {
+      label: text.actionLabel,
+      run: () => {
+        void router
+          .push({ path: "/", query: { action: "open", gameId: String(gameId) } })
+          .catch((err) => console.error("Router error:", err));
+      },
+    },
+    { key: `update-trial:${gameId}` },
+  );
+};
+
+// One toast after an update to a version with release notes, and one after the
+// update that brought the New style. A fresh install only records the version,
+// and the toasts wait until onboarding closes.
 const showWhatsNewNotice = async (
   onboardingState: Promise<OnboardingStateResponse | null>,
   onboardingStarted: Promise<boolean>,
@@ -716,15 +889,16 @@ const showWhatsNewNotice = async (
       api.getSettings(),
     ]);
     if (!state || state.success === false) return;
-    const decision = decideWhatsNew({
+    const start = {
       running: versionInfo?.version || "",
-      notedVersions: bundledNoteVersions(),
       seen: settings?.whats_new_seen_version || "",
       // An existing install without setup status is not a new install.
       onboardingFinishedAtStart:
         state.status === "done" || state.status === "skipped" || state.profile === "existing" || state.profile === "finished",
-    });
-    if (decision.show) {
+    };
+    const decision = decideWhatsNew({ ...start, notedVersions: bundledNoteVersions() });
+    const styleNotice = decideStyleNotice({ ...start, styleChosen: styleWasChosen() });
+    if (decision.show || styleNotice) {
       await onboardingStarted;
       if (onboarding.open.value) {
         await new Promise<void>((resolve) => {
@@ -742,18 +916,30 @@ const showWhatsNewNotice = async (
     if (decision.show) {
       notify(`wLib updated to v${decision.version}`, "info", "", {
         label: "See what's new",
+        route: "/whats-new",
         run: () => void router.push("/whats-new"),
       });
     }
+    if (styleNotice) showStyleNotice();
   } catch (error) {
     console.error("Could not check the update notice", error);
   }
 };
 
+const showAppRelease = (version: string | undefined) => {
+  if (!version || !currentVersion.value) return;
+  latestVersion.value = version;
+  hasAppUpdate.value = isNewerVersion(version, currentVersion.value);
+};
+const handleAppRelease = (event: Event) =>
+  showAppRelease((event as CustomEvent<{ version?: string }>).detail?.version);
+
 onMounted(() => {
-  // Check for App Updates on Startup
+  watchFields(document);
   onWebviewReady(async () => {
     const firstLibraryLoad = gamesStore.refresh();
+    const resumed = await continueUnloadedPage();
+    if (unmounted) return;
     const presenceEventsAtRequest = controllerPresenceEvents;
     void api.getControllerPresence().then(({ success, present }) => {
       if (success && presenceEventsAtRequest === controllerPresenceEvents) {
@@ -767,11 +953,12 @@ onMounted(() => {
       return null;
     });
     const onboardingStarted = onboardingState.then((state) => onboarding.start(state ?? undefined));
-    void showWhatsNewNotice(onboardingState, onboardingStarted);
+    if (!resumed) void showWhatsNewNotice(onboardingState, onboardingStarted);
     handleSteamCovers();
     // Requests that arrived before the window could show a question.
     handleExtensionPairing();
     void api.getStartupLaunchError().then(({ error }) => { if (error) notify(error, "error", "Game launch failed"); });
+    void api.getDataFolder().then(showDataFolderResult).catch(() => {});
     void showModRepairNotices();
     // Listen only once the backend is injected: a focus event at startup would
     // otherwise scan the mocks and the 60 s throttle would skip this real scan.
@@ -789,7 +976,7 @@ onMounted(() => {
     await waitForStartupGate(firstLibraryLoad);
     if (unmounted) return;
     startupGateOpen = true;
-    void api.reportFirstLibraryLoad().catch(() => {});
+    if (!resumed) void api.reportFirstLibraryLoad().catch(() => {});
     void syncSourceHealth();
     updateDownloads.startPolling();
     backgroundInstalls.start();
@@ -797,7 +984,7 @@ onMounted(() => {
     syncPoller = startPoller(pollSyncStatus, () => 15000);
     syncPoller.runNow();
     try {
-      const extensionSync = await api.getStartupExtensionSyncStatus();
+      const extensionSync = resumed ? null : await api.getStartupExtensionSyncStatus();
       if (extensionSync?.success && extensionSync?.updated) {
         const version = extensionSync.installed_version || extensionSync.bundled_version;
         notify(
@@ -812,27 +999,27 @@ onMounted(() => {
       const versionInfo = await api.get_app_version();
       currentVersion.value = versionInfo?.version || "";
 
-      const release = await api.check_app_updates();
-      if (release && release.success && release.version) {
-        latestVersion.value = release.version;
-        if (isNewerVersion(release.version, currentVersion.value)) {
-          hasAppUpdate.value = true;
-        }
-      }
+      // The backend looks for a new release by itself (core/background_schedule.py)
+      // and sends wlib-app-release.
+      showAppRelease((await api.getKnownAppRelease())?.version);
     } catch (e) {
-      console.error("Failed to check for app updates globally", e);
+      console.error("Failed to read the app version", e);
     }
-
-    // Run the scheduled (weekly/monthly) game update check regardless of the open view.
-    try {
-      await api.maybeAutoCheck();
-    } catch (e) {
-      console.error("Auto-check trigger failed", e);
-    }
+    await onboardingStarted;
+    startDone = true;
+    stopPageReports = startPageReports(document, pageFacts, () => collectPageState(route.fullPath),
+      (mayUnload, reason, state) => api.reportPageState(mayUnload, reason, state));
   });
 });
 useEventListener(window, "wlib-launch-error", handleLaunchError);
+useEventListener(window, APP_RELEASE_EVENT, handleAppRelease);
+useEventListener(window, CLOSE_REQUEST_EVENT, handleCloseRequest);
+useEventListener(window, OPEN_PAGE_EVENT, handleOpenPage);
 useEventListener(window, "wlib-launch-command-warning", handleLaunchCommandWarning);
+useEventListener(window, "wlib-save-backup", handleSaveBackup);
+useEventListener(window, "wlib-save-backup-move", handleSaveBackupMove);
+useEventListener(window, "wlib-data-folder", handleDataFolder);
+useEventListener(window, "wlib-playtime-tick", handleUpdateTrialPlaytimeTick);
 useEventListener(window, "wlib-steam-covers", handleSteamCovers);
 useEventListener(window, "keydown", handleGlobalShortcut);
 useEventListener(window, "wlib-extension-add", handleExtensionAdd);
@@ -861,6 +1048,7 @@ onUnmounted(() => {
   syncPoller?.stop();
   stopActivationRefresh?.();
   stopBusyReport?.();
+  stopPageReports?.();
 });
 </script>
 
@@ -882,45 +1070,20 @@ onUnmounted(() => {
     >
       <!-- Takes the free height, so the gap between the page groups can grow. -->
       <div class="flex flex-1 flex-col">
-        <!-- Same top padding in both states, so the logo does not move on collapse. -->
-        <div :class="navCollapsed ? 'px-2 pt-8 pb-6' : 'pl-6 pr-4 pt-8 pb-8'">
-          <div
-            class="flex items-center"
-            :class="navCollapsed ? 'justify-center' : 'gap-3'"
-          >
-            <AppLogo alt="wLib Logo" class="w-8 h-8 drop-shadow-lg" />
-            <h1
-              class="brand-gradient-text text-2xl font-extrabold bg-clip-text text-transparent whitespace-nowrap transition-opacity duration-150"
-              :class="navCollapsed ? 'opacity-0 w-0 overflow-hidden' : 'opacity-100'"
-            >
-              wLib
-            </h1>
-          </div>
-          <p
-            class="text-xs uppercase tracking-widest font-semibold whitespace-nowrap transition-opacity duration-150"
-            :class="
-              navCollapsed
-                ? 'opacity-0 h-0 mt-0 overflow-hidden'
-                : 'opacity-100 mt-1.5'
-            "
-            style="color: var(--text-muted)"
-          >
-            Game Manager
-          </p>
-        </div>
+        <SidebarBrand :collapsed="navCollapsed" />
 
-        <nav class="sidebar-nav" :class="navCollapsed ? 'px-2 mt-2' : 'px-4 mt-2'">
+        <nav class="sidebar-nav mt-2" :class="navCollapsed ? 'px-2' : 'sidebar-nav--wide'">
           <router-link
             to="/"
             :title="navCollapsed ? 'Library' : ''"
             :class="[
-              'nav-link flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
+              'nav-entry flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
               navCollapsed ? 'justify-center' : 'gap-3',
             ]"
             active-class="nav-active"
             exact-active-class="nav-active"
           >
-            <IconLayout2 class="shrink-0" :size="18" />
+            <NavIcon name="library"><IconLayout2 class="shrink-0" :size="18" /></NavIcon>
             <span
               class="whitespace-nowrap transition-opacity duration-150"
               :class="navCollapsed ? 'opacity-0 w-0 overflow-hidden' : 'opacity-100'"
@@ -933,13 +1096,13 @@ onUnmounted(() => {
             :title="navCollapsed ? 'Discover' : ''"
             aria-label="Discover"
             :class="[
-              'nav-link flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
+              'nav-entry flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
               navCollapsed ? 'justify-center' : 'gap-3',
             ]"
             active-class="nav-active"
             exact-active-class="nav-active"
           >
-            <IconCompass class="shrink-0" :size="18" />
+            <NavIcon name="discover"><IconCompass class="shrink-0" :size="18" /></NavIcon>
             <span
               class="whitespace-nowrap transition-opacity duration-150"
               :class="navCollapsed ? 'opacity-0 w-0 overflow-hidden' : 'opacity-100'"
@@ -952,13 +1115,13 @@ onUnmounted(() => {
             :title="updatesNavTitle"
             :aria-label="updatesNavTitle"
             :class="[
-              'nav-link relative flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
+              'nav-entry flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
               navCollapsed ? 'justify-center' : 'gap-3',
             ]"
             active-class="nav-active"
             exact-active-class="nav-active"
           >
-            <IconReload class="shrink-0" :size="18" />
+            <NavIcon name="updates"><IconReload class="shrink-0" :size="18" /></NavIcon>
             <span
               class="whitespace-nowrap transition-opacity duration-150"
               :class="navCollapsed ? 'opacity-0 w-0 overflow-hidden' : 'opacity-100'"
@@ -966,7 +1129,7 @@ onUnmounted(() => {
             >
             <span
               v-if="availableUpdateCount"
-              class="nav-count rounded-full px-1.5 min-w-5 text-center font-bold"
+              class="nav-count rounded-(--radius-full) px-1.5 min-w-5 text-center font-bold"
               :class="navCollapsed ? 'absolute -top-1 -right-1' : 'ml-auto'"
               style="background: var(--brand); color: var(--on-brand)"
               aria-hidden="true"
@@ -974,7 +1137,7 @@ onUnmounted(() => {
             >
             <span
               v-if="sourceHealthPending"
-              class="rounded-full w-2 h-2"
+              class="rounded-(--radius-full) w-2 h-2"
               :class="navCollapsed ? 'absolute top-1 left-1' : availableUpdateCount ? '' : 'ml-auto'"
               style="background: #ef4444"
               aria-hidden="true"
@@ -987,13 +1150,13 @@ onUnmounted(() => {
             :title="downloadsNavTitle"
             :aria-label="downloadsNavTitle"
             :class="[
-              'nav-link relative flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
+              'nav-entry flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
               navCollapsed ? 'justify-center' : 'gap-3',
             ]"
             active-class="nav-active"
             exact-active-class="nav-active"
           >
-            <IconDownload class="shrink-0" :size="18" />
+            <NavIcon name="downloads"><IconDownload class="shrink-0" :size="18" /></NavIcon>
             <span
               class="whitespace-nowrap transition-opacity duration-150"
               :class="navCollapsed ? 'opacity-0 w-0 overflow-hidden' : 'opacity-100'"
@@ -1001,7 +1164,7 @@ onUnmounted(() => {
             >
             <span
               v-if="updateDownloads.badge.value.count"
-              class="nav-count rounded-full px-1.5 min-w-5 text-center font-bold"
+              class="nav-count rounded-(--radius-full) px-1.5 min-w-5 text-center font-bold"
               :class="navCollapsed ? 'absolute -top-1 -right-1' : 'ml-auto'"
               style="background: var(--brand); color: var(--on-brand)"
               aria-hidden="true"
@@ -1010,7 +1173,7 @@ onUnmounted(() => {
             >
             <span
               v-if="backgroundInstalls.installs.value.length"
-              class="rounded-full w-2 h-2 animate-pulse"
+              class="rounded-(--radius-full) w-2 h-2 animate-pulse"
               :class="navCollapsed ? 'absolute bottom-1 right-1' : updateDownloads.badge.value.count ? '' : 'ml-auto'"
               style="background: var(--brand)"
               aria-hidden="true"
@@ -1018,12 +1181,32 @@ onUnmounted(() => {
             ></span>
             <span
               v-if="updateDownloads.badge.value.warning"
-              class="rounded-full w-2 h-2"
+              class="rounded-(--radius-full) w-2 h-2"
               :class="navCollapsed ? 'absolute top-1 left-1' : updateDownloads.badge.value.count || backgroundInstalls.installs.value.length ? '' : 'ml-auto'"
               style="background: #ef4444"
               aria-hidden="true"
               data-testid="downloads-warning"
             ></span>
+          </router-link>
+
+          <router-link
+            v-if="statsEnabled"
+            to="/stats"
+            :title="navCollapsed ? 'Stats' : ''"
+            aria-label="Stats"
+            :class="[
+              'nav-entry flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
+              navCollapsed ? 'justify-center' : 'gap-3',
+            ]"
+            active-class="nav-active"
+            exact-active-class="nav-active"
+          >
+            <NavIcon name="stats"><IconChartBar class="shrink-0" :size="18" /></NavIcon>
+            <span
+              class="whitespace-nowrap transition-opacity duration-150"
+              :class="navCollapsed ? 'opacity-0 w-0 overflow-hidden' : 'opacity-100'"
+              >Stats</span
+            >
           </router-link>
 
           <!-- Daily pages above, utility pages below. -->
@@ -1034,13 +1217,13 @@ onUnmounted(() => {
             :title="navCollapsed ? 'Storage' : ''"
             :aria-label="navCollapsed ? 'Storage' : undefined"
             :class="[
-              'nav-link flex items-center px-4 py-2.5 rounded-lg text-sm font-medium w-full text-left',
+              'nav-entry flex items-center px-4 py-2.5 rounded-lg text-sm font-medium w-full text-left',
               navCollapsed ? 'justify-center' : 'gap-3',
             ]"
             active-class="nav-active"
             exact-active-class="nav-active"
           >
-            <IconChartPie class="shrink-0" :size="18" />
+            <NavIcon name="storage"><IconChartPie class="shrink-0" :size="18" /></NavIcon>
             <span
               class="whitespace-nowrap transition-opacity duration-150"
               :class="navCollapsed ? 'opacity-0 w-0 overflow-hidden' : 'opacity-100'"
@@ -1053,13 +1236,13 @@ onUnmounted(() => {
             :title="navCollapsed ? 'Import / Export' : ''"
             :aria-label="navCollapsed ? 'Import / Export' : undefined"
             :class="[
-              'nav-link flex items-center px-4 py-2.5 rounded-lg text-sm font-medium w-full text-left',
+              'nav-entry flex items-center px-4 py-2.5 rounded-lg text-sm font-medium w-full text-left',
               navCollapsed ? 'justify-center' : 'gap-3',
             ]"
             active-class="nav-active"
             exact-active-class="nav-active"
           >
-            <IconDatabaseExport class="shrink-0" :size="18" />
+            <NavIcon name="importExport"><IconDatabaseExport class="shrink-0" :size="18" /></NavIcon>
             <span
               class="whitespace-nowrap transition-opacity duration-150"
               :class="navCollapsed ? 'opacity-0 w-0 overflow-hidden' : 'opacity-100'"
@@ -1071,13 +1254,13 @@ onUnmounted(() => {
             to="/sync"
             :title="syncNavTitle"
             :class="[
-              'nav-link relative flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
+              'nav-entry flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
               navCollapsed ? 'justify-center' : 'gap-3',
             ]"
             active-class="nav-active"
             exact-active-class="nav-active"
           >
-            <IconCloud class="shrink-0" :size="18" />
+            <NavIcon name="sync"><IconCloud class="shrink-0" :size="18" /></NavIcon>
             <span
               class="whitespace-nowrap transition-opacity duration-150"
               :class="navCollapsed ? 'opacity-0 w-0 overflow-hidden' : 'opacity-100'"
@@ -1085,7 +1268,7 @@ onUnmounted(() => {
             >
             <span
               v-if="syncAttention"
-              class="rounded-full w-2 h-2"
+              class="rounded-(--radius-full) w-2 h-2"
               :class="navCollapsed ? 'absolute top-1 right-1' : 'ml-auto'"
               style="background: #ef4444"
               aria-label="Sync needs attention"
@@ -1097,13 +1280,13 @@ onUnmounted(() => {
             to="/extension"
             :title="navCollapsed ? 'Extension' : ''"
             :class="[
-              'nav-link flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
+              'nav-entry flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
               navCollapsed ? 'justify-center' : 'gap-3',
             ]"
             active-class="nav-active"
             exact-active-class="nav-active"
           >
-            <IconPuzzle class="shrink-0" :size="18" />
+            <NavIcon name="extension"><IconPuzzle class="shrink-0" :size="18" /></NavIcon>
             <span
               class="whitespace-nowrap transition-opacity duration-150"
               :class="navCollapsed ? 'opacity-0 w-0 overflow-hidden' : 'opacity-100'"
@@ -1115,26 +1298,27 @@ onUnmounted(() => {
             to="/settings"
             :title="navCollapsed ? 'Settings' : ''"
             :class="[
-              'nav-link flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
+              'nav-entry flex items-center px-4 py-2.5 rounded-lg text-sm font-medium',
               navCollapsed ? 'justify-center' : 'gap-3',
             ]"
             active-class="nav-active"
             exact-active-class="nav-active"
           >
-            <IconSettings class="shrink-0" :size="18" />
+            <NavIcon name="settings"><IconSettings class="shrink-0" :size="18" /></NavIcon>
             <span
               class="whitespace-nowrap transition-opacity duration-150"
               :class="navCollapsed ? 'opacity-0 w-0 overflow-hidden' : 'opacity-100'"
               >Settings</span
             >
           </router-link>
+          <SidebarGirl v-if="sidebarGirl && stylePreference === 'ink' && !navCollapsed" />
         </nav>
       </div>
 
       <!-- Footer: one icon strip (theme, links, collapse) and the app version line under it -->
       <div
         class="footer-block flex flex-col"
-        :class="navCollapsed ? 'items-center gap-1 px-2 py-3' : 'gap-1 px-6 py-3'"
+        :class="navCollapsed ? 'items-center gap-1 px-2 py-3' : 'footer-block--wide gap-1 py-3'"
         style="border-top: 1px solid var(--border)"
       >
         <div
@@ -1149,9 +1333,11 @@ onUnmounted(() => {
             :title="themeControlLabel"
             :aria-label="themeControlLabel"
           >
-            <IconDeviceDesktop v-if="themePreference === 'system'" :size="18" aria-hidden="true" />
-            <IconSun v-else-if="themePreference === 'light'" :size="18" aria-hidden="true" />
-            <IconMoon v-else :size="18" aria-hidden="true" />
+            <NavIcon :name="themePreference === 'system' ? 'themeSystem' : themePreference === 'light' ? 'themeLight' : 'themeDark'">
+              <IconDeviceDesktop v-if="themePreference === 'system'" :size="18" aria-hidden="true" />
+              <IconSun v-else-if="themePreference === 'light'" :size="18" aria-hidden="true" />
+              <IconMoon v-else :size="18" aria-hidden="true" />
+            </NavIcon>
           </button>
 
           <a
@@ -1163,7 +1349,7 @@ onUnmounted(() => {
             aria-label="View Source on GitHub"
             @click.prevent="openFooterLink('https://github.com/kirin-3/wLib')"
           >
-            <IconBrandGithub :size="18" aria-hidden="true" />
+            <NavIcon name="github"><IconBrandGithub :size="18" aria-hidden="true" /></NavIcon>
           </a>
 
           <a
@@ -1175,7 +1361,7 @@ onUnmounted(() => {
             aria-label="Join the Discord"
             @click.prevent="openFooterLink('https://thekirin.net/discord')"
           >
-            <IconBrandDiscord :size="18" aria-hidden="true" />
+            <NavIcon name="discord"><IconBrandDiscord :size="18" aria-hidden="true" /></NavIcon>
           </a>
 
           <a
@@ -1187,10 +1373,12 @@ onUnmounted(() => {
             aria-label="Buy Me a Coffee"
             @click.prevent="openFooterLink('https://buymeacoffee.com/thekirin')"
           >
-            <!-- Buy Me a Coffee logo from Simple Icons (CC0) -->
-            <svg class="w-[18px] h-[18px]" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M20.216 6.415l-.132-.666c-.119-.598-.388-1.163-1.001-1.379-.197-.069-.42-.098-.57-.241-.152-.143-.196-.366-.231-.572-.065-.378-.125-.756-.192-1.133-.057-.325-.102-.69-.25-.987-.195-.4-.597-.634-.996-.788a5.723 5.723 0 00-.626-.194c-1-.263-2.05-.36-3.077-.416a25.834 25.834 0 00-3.7.062c-.915.083-1.88.184-2.75.5-.318.116-.646.256-.888.501-.297.302-.393.77-.177 1.146.154.267.415.456.692.58.36.162.737.284 1.123.366 1.075.238 2.189.331 3.287.37 1.218.05 2.437.01 3.65-.118.299-.033.598-.073.896-.119.352-.054.578-.513.474-.834-.124-.383-.457-.531-.834-.473-.466.074-.96.108-1.382.146-1.177.08-2.358.082-3.536.006a22.228 22.228 0 01-1.157-.107c-.086-.01-.18-.025-.258-.036-.243-.036-.484-.08-.724-.13-.111-.027-.111-.185 0-.212h.005c.277-.06.557-.108.838-.147h.002c.131-.009.263-.032.394-.048a25.076 25.076 0 013.426-.12c.674.019 1.347.067 2.017.144l.228.031c.267.04.533.088.798.145.392.085.895.113 1.07.542.055.137.08.288.111.431l.319 1.484a.237.237 0 01-.199.284h-.003c-.037.006-.075.01-.112.015a36.704 36.704 0 01-4.743.295 37.059 37.059 0 01-4.699-.304c-.14-.017-.293-.042-.417-.06-.326-.048-.649-.108-.973-.161-.393-.065-.768-.032-1.123.161-.29.16-.527.404-.675.701-.154.316-.199.66-.267 1-.069.34-.176.707-.135 1.056.087.753.613 1.365 1.37 1.502a39.69 39.69 0 0011.343.376.483.483 0 01.535.53l-.071.697-1.018 9.907c-.041.41-.047.832-.125 1.237-.122.637-.553 1.028-1.182 1.171-.577.131-1.165.2-1.756.205-.656.004-1.31-.025-1.966-.022-.699.004-1.556-.06-2.095-.58-.475-.458-.54-1.174-.605-1.793l-.731-7.013-.322-3.094c-.037-.351-.286-.695-.678-.678-.336.015-.718.3-.678.679l.228 2.185.949 9.112c.147 1.344 1.174 2.068 2.446 2.272.742.12 1.503.144 2.257.156.966.016 1.942.053 2.892-.122 1.408-.258 2.465-1.198 2.616-2.657.34-3.332.683-6.663 1.024-9.995l.215-2.087a.484.484 0 01.39-.426c.402-.078.787-.212 1.074-.518.455-.488.546-1.124.385-1.766zm-1.478.772c-.145.137-.363.201-.578.233-2.416.359-4.866.54-7.308.46-1.748-.06-3.477-.254-5.207-.498-.17-.024-.353-.055-.47-.18-.22-.236-.111-.71-.054-.995.052-.26.152-.609.463-.646.484-.057 1.046.148 1.526.22.577.088 1.156.159 1.737.212 2.48.226 5.002.19 7.472-.14.45-.06.899-.13 1.345-.21.399-.072.84-.206 1.08.206.166.281.188.657.162.974a.544.544 0 01-.169.364zm-6.159 3.9c-.862.37-1.84.788-3.109.788a5.884 5.884 0 01-1.569-.217l.877 9.004c.065.78.717 1.38 1.5 1.38 0 0 1.243.065 1.658.065.447 0 1.786-.065 1.786-.065.783 0 1.434-.6 1.499-1.38l.94-9.95a3.996 3.996 0 00-1.322-.238c-.826 0-1.491.284-2.26.613z" />
-            </svg>
+            <NavIcon name="coffee">
+              <!-- Buy Me a Coffee logo from Simple Icons (CC0) -->
+              <svg class="w-[18px] h-[18px]" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M20.216 6.415l-.132-.666c-.119-.598-.388-1.163-1.001-1.379-.197-.069-.42-.098-.57-.241-.152-.143-.196-.366-.231-.572-.065-.378-.125-.756-.192-1.133-.057-.325-.102-.69-.25-.987-.195-.4-.597-.634-.996-.788a5.723 5.723 0 00-.626-.194c-1-.263-2.05-.36-3.077-.416a25.834 25.834 0 00-3.7.062c-.915.083-1.88.184-2.75.5-.318.116-.646.256-.888.501-.297.302-.393.77-.177 1.146.154.267.415.456.692.58.36.162.737.284 1.123.366 1.075.238 2.189.331 3.287.37 1.218.05 2.437.01 3.65-.118.299-.033.598-.073.896-.119.352-.054.578-.513.474-.834-.124-.383-.457-.531-.834-.473-.466.074-.96.108-1.382.146-1.177.08-2.358.082-3.536.006a22.228 22.228 0 01-1.157-.107c-.086-.01-.18-.025-.258-.036-.243-.036-.484-.08-.724-.13-.111-.027-.111-.185 0-.212h.005c.277-.06.557-.108.838-.147h.002c.131-.009.263-.032.394-.048a25.076 25.076 0 013.426-.12c.674.019 1.347.067 2.017.144l.228.031c.267.04.533.088.798.145.392.085.895.113 1.07.542.055.137.08.288.111.431l.319 1.484a.237.237 0 01-.199.284h-.003c-.037.006-.075.01-.112.015a36.704 36.704 0 01-4.743.295 37.059 37.059 0 01-4.699-.304c-.14-.017-.293-.042-.417-.06-.326-.048-.649-.108-.973-.161-.393-.065-.768-.032-1.123.161-.29.16-.527.404-.675.701-.154.316-.199.66-.267 1-.069.34-.176.707-.135 1.056.087.753.613 1.365 1.37 1.502a39.69 39.69 0 0011.343.376.483.483 0 01.535.53l-.071.697-1.018 9.907c-.041.41-.047.832-.125 1.237-.122.637-.553 1.028-1.182 1.171-.577.131-1.165.2-1.756.205-.656.004-1.31-.025-1.966-.022-.699.004-1.556-.06-2.095-.58-.475-.458-.54-1.174-.605-1.793l-.731-7.013-.322-3.094c-.037-.351-.286-.695-.678-.678-.336.015-.718.3-.678.679l.228 2.185.949 9.112c.147 1.344 1.174 2.068 2.446 2.272.742.12 1.503.144 2.257.156.966.016 1.942.053 2.892-.122 1.408-.258 2.465-1.198 2.616-2.657.34-3.332.683-6.663 1.024-9.995l.215-2.087a.484.484 0 01.39-.426c.402-.078.787-.212 1.074-.518.455-.488.546-1.124.385-1.766zm-1.478.772c-.145.137-.363.201-.578.233-2.416.359-4.866.54-7.308.46-1.748-.06-3.477-.254-5.207-.498-.17-.024-.353-.055-.47-.18-.22-.236-.111-.71-.054-.995.052-.26.152-.609.463-.646.484-.057 1.046.148 1.526.22.577.088 1.156.159 1.737.212 2.48.226 5.002.19 7.472-.14.45-.06.899-.13 1.345-.21.399-.072.84-.206 1.08.206.166.281.188.657.162.974a.544.544 0 01-.169.364zm-6.159 3.9c-.862.37-1.84.788-3.109.788a5.884 5.884 0 01-1.569-.217l.877 9.004c.065.78.717 1.38 1.5 1.38 0 0 1.243.065 1.658.065.447 0 1.786-.065 1.786-.065.783 0 1.434-.6 1.499-1.38l.94-9.95a3.996 3.996 0 00-1.322-.238c-.826 0-1.491.284-2.26.613z" />
+              </svg>
+            </NavIcon>
           </a>
 
           <button
@@ -1202,8 +1390,10 @@ onUnmounted(() => {
             :title="navCollapsed ? 'Expand navigation' : 'Collapse navigation'"
             :aria-label="navCollapsed ? 'Expand navigation' : 'Collapse navigation'"
           >
-            <IconLayoutSidebarLeftExpand v-if="navCollapsed" :size="18" aria-hidden="true" />
-            <IconLayoutSidebarLeftCollapse v-else :size="18" aria-hidden="true" />
+            <NavIcon :name="navCollapsed ? 'expand' : 'collapse'">
+              <IconLayoutSidebarLeftExpand v-if="navCollapsed" :size="18" aria-hidden="true" />
+              <IconLayoutSidebarLeftCollapse v-else :size="18" aria-hidden="true" />
+            </NavIcon>
           </button>
         </div>
 
@@ -1255,14 +1445,16 @@ onUnmounted(() => {
             <p class="copyable-feedback max-h-60 overflow-y-auto pr-1 text-xs leading-5" :class="toast.title ? 'mt-1' : ''">
               {{ toast.message }}
             </p>
-            <button v-if="toast.undo" :data-undo-id="toast.id" class="toast-action mt-2 px-3 py-1.5 rounded-lg text-xs font-bold" @click="runUndo(toast.id)">{{ toast.undoLabel || "Undo" }}</button>
-            <button
-              v-if="toast.action"
-              @click="dismissToast(toast.id); toast.action.run()"
-              class="toast-action mt-2 px-3 py-1.5 rounded-lg text-xs font-bold"
-            >
-              {{ toast.action.label }}
-            </button>
+            <div v-if="toast.undo || toast.action" class="mt-2 flex flex-wrap gap-2">
+              <button v-if="toast.undo" :data-undo-id="toast.id" class="toast-action px-3 py-1.5 rounded-lg text-xs font-bold" @click="runUndo(toast.id)">{{ toast.undoLabel || "Undo" }}</button>
+              <button
+                v-if="toast.action"
+                @click="dismissToast(toast.id); toast.action.run()"
+                class="toast-action px-3 py-1.5 rounded-lg text-xs font-bold"
+              >
+                {{ toast.action.label }}
+              </button>
+            </div>
           </div>
           <button
             @click="dismissOfferToast(toast.id)"
@@ -1291,6 +1483,7 @@ onUnmounted(() => {
       <UpdateDownloadModal />
       <OnboardingOverlay />
       <ConfirmDialog />
+      <AddGamePartDialog />
       <InstallArchiveModal
         ref="installModal"
         v-model="showInstallModal"
@@ -1300,6 +1493,8 @@ onUnmounted(() => {
         :archive-password="installArchivePassword"
         :another-version="installAnotherVersion"
         :download-version="installVersion"
+        :download-part="installPart"
+        :download-part-current="installPartCurrent"
         :seed="installSeed"
       />
     </main>
@@ -1320,17 +1515,17 @@ onUnmounted(() => {
 }
 
 .toast {
-  background: color-mix(in srgb, var(--bg-surface) 88%, var(--brand) 12%);
-  border: 1px solid var(--brand-deep);
+  background: var(--toast-bg, color-mix(in srgb, var(--bg-surface) 88%, var(--brand) 12%));
+  border: var(--popup-border-width, 1px) solid var(--toast-border, var(--brand-deep));
   color: var(--text-primary);
 }
 .toast--success {
-  background: color-mix(in srgb, var(--bg-surface) 85%, var(--success-text) 15%);
-  border-color: var(--success-border);
+  background: var(--toast-bg, color-mix(in srgb, var(--bg-surface) 85%, var(--success-text) 15%));
+  border-color: var(--toast-success-border, var(--success-border));
 }
 .toast--error {
-  background: color-mix(in srgb, var(--bg-surface) 85%, var(--danger-text) 15%);
-  border-color: var(--danger-border);
+  background: var(--toast-bg, color-mix(in srgb, var(--bg-surface) 85%, var(--danger-text) 15%));
+  border-color: var(--toast-error-border, var(--danger-border));
   color: var(--danger-text);
 }
 
@@ -1348,10 +1543,6 @@ onUnmounted(() => {
   color: var(--text-primary);
 }
 
-.brand-gradient-text {
-  background-image: linear-gradient(to right, var(--brand), var(--brand-deep));
-}
-
 /* The gap between the two page groups. It grows from nothing up to 1.5rem with the free height, so in a short window
    it is gone before any entry is cut off. The negative margin takes back the row gap that the spacer adds. */
 .sidebar-nav {
@@ -1360,26 +1551,32 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 0.25rem;
 }
-.sidebar-nav > .nav-link { flex-shrink: 0; }
+.sidebar-nav--wide { padding-inline: var(--nav-margin); }
+/* The line height is fixed: ten entries just fit a 1280 x 800 screen in TV mode. */
+.sidebar-nav > .nav-entry { flex-shrink: 0; font-size: var(--nav-text-size); line-height: 1.25rem; font-weight: var(--nav-weight); }
+.sidebar-nav > .nav-active { font-weight: var(--nav-active-weight); }
+.sidebar-nav--wide > .nav-entry { padding-inline-start: var(--nav-indent); }
 .nav-group-gap {
-  flex: 1 1 0;
+  flex: 1000 1 0;
   max-height: 1.5rem;
   margin-top: -0.25rem;
 }
 
+/* The row at the bottom. Its first icon stands under the icons of the entries. */
+.footer-block--wide { padding-inline: var(--nav-footer-margin); }
 .nav-link {
   color: var(--text-secondary);
   transition: background-color 0.15s ease, color 0.15s ease;
+  --nav-icon-accent: var(--brand-mark);
+  --nav-icon-ground: var(--bg-surface);
 }
 .nav-link:hover {
-  background: var(--bg-raised);
+  background: var(--nav-hover-bg);
   color: var(--text-primary);
+  --nav-icon-ground: var(--nav-hover-bg);
 }
-.nav-active {
-  background: var(--brand-glow) !important;
-  color: var(--brand-text) !important;
-  font-weight: 600;
-}
+/* A little smaller than in the menu; the margin keeps the button as large as with the line icon. */
+.footer-icon :deep(.nav-icon) { width: 1.25rem; height: 1.25rem; margin: -0.0625rem; }
 
 .app-version { color: var(--text-secondary); word-break: break-all; }
 .app-version-link { transition: color 0.15s ease; }

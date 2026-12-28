@@ -22,11 +22,11 @@ test('optional sites register, inject into existing tabs, and unregister on perm
     await vm.runInContext('siteRegistrationQueue',context);
     assert.deepEqual([...registered.keys()],['wlib-dlsite']);
     assert.equal(injections[0].files.at(-1),'sites/dlsite.js');
-    assert.deepEqual(Array.from(injections[0].files),['store-links.js','widget-placement.js','widget-recheck.js','site-widget.js','sites/dlsite.js']);
+    assert.deepEqual(Array.from(injections[0].files),['store-links.js','page-settings.js','widget-placement.js','widget-recheck.js','site-widget.js','sites/dlsite.js']);
     registered.get('wlib-dlsite').js = ['store-links.js','widget-placement.js','site-widget.js','sites/dlsite.js'];
     listeners.added.forEach(fn=>fn());
     await vm.runInContext('siteRegistrationQueue',context);
-    assert.deepEqual(Array.from(registered.get('wlib-dlsite').js),['store-links.js','widget-placement.js','widget-recheck.js','site-widget.js','sites/dlsite.js']);
+    assert.deepEqual(Array.from(registered.get('wlib-dlsite').js),['store-links.js','page-settings.js','widget-placement.js','widget-recheck.js','site-widget.js','sites/dlsite.js']);
     const current = registered.get('wlib-dlsite');
     current.js = current.js.map(file=>`moz-extension://uuid/${file}`);
     listeners.added.forEach(fn=>fn());
@@ -37,7 +37,13 @@ test('optional sites register, inject into existing tabs, and unregister on perm
     listeners.added.forEach(fn=>fn());
     await vm.runInContext('siteRegistrationQueue',context);
     assert.deepEqual(Array.from(registered.get('wlib-lewdcorner').matches),['https://lewdcorner.com/*']);
-    assert.equal(registered.get('wlib-lewdcorner').js.at(-1),'sites/lewdcorner.js');
+    const lewdcorner = ['store-links.js','page-settings.js','widget-placement.js','widget-recheck.js','site-widget.js','page-marks.js','sites/lewdcorner.js'];
+    assert.deepEqual(Array.from(registered.get('wlib-lewdcorner').js),lewdcorner);
+    // The registration of extension 1.3 is replaced after the update.
+    registered.get('wlib-lewdcorner').js = ['store-links.js','widget-placement.js','widget-recheck.js','site-widget.js','sites/lewdcorner.js'];
+    listeners.added.forEach(fn=>fn());
+    await vm.runInContext('siteRegistrationQueue',context);
+    assert.deepEqual(Array.from(registered.get('wlib-lewdcorner').js),lewdcorner);
     for (const origin of ['https://bzzhr.to/*','https://www.bzzhr.to/*','https://buzzheavier.com/*','https://www.buzzheavier.com/*']) granted.add(origin);
     listeners.added.forEach(fn=>fn());
     await vm.runInContext('siteRegistrationQueue',context);
@@ -96,54 +102,10 @@ test('new sites remain optional and F95 scripts load the shared URL rules first'
         assert.ok(!manifest.host_permissions.includes(origin));
         assert.ok(!manifest.content_scripts.some(script=>script.matches.includes(origin)));
     }
-    assert.deepEqual(manifest.content_scripts[0].js,['store-links.js','widget-placement.js','widget-recheck.js','content.js']);
+    const thread = manifest.content_scripts.find(script=>script.js.includes('content.js'));
+    assert.deepEqual(thread.matches,['*://f95zone.to/threads/*']);
+    assert.deepEqual(thread.js,['store-links.js','page-settings.js','widget-placement.js','widget-recheck.js','content.js']);
     assert.ok(manifest.web_accessible_resources[0].resources.includes('arrow-right.svg'));
-});
-
-test('LewdCorner latest-updates badges sit on the card image, once, and follow page changes', async () => {
-    const makeNode = (extra = {}) => {
-        const node = {children:[], classList:{names:new Set(),add(name){this.names.add(name);}}, isConnected:true,
-            append(child){child.parent = node; node.children.push(child);},
-            remove(){if (node.parent) node.parent.children = node.parent.children.filter(child=>child!==node);},
-            querySelector(selector){
-                if (selector === '.lcCardMedia') return node.media || null;
-                if (selector === '.wlib-library-badge') return [node, ...(node.media ? [node.media] : [])]
-                    .flatMap(owner=>owner.children).find(child=>child.className === 'wlib-library-badge') || null;
-                return null;
-            }, ...extra};
-        return node;
-    };
-    const tile = id => { const media = makeNode(); const card = makeNode({dataset:{cardId:id}, media}); card.append(media); return card; };
-    let tiles = [tile('25455'), tile('25456'), tile('not-a-number')];
-    let observerCallback = null; const calls = [];
-    const timers = [];
-    const context = vm.createContext({
-        location:{pathname:'/latest-updates/'},
-        setTimeout:fn=>timers.push(fn),
-        MutationObserver:class { constructor(fn){observerCallback = fn;} observe(){} },
-        document:{querySelectorAll:()=>tiles, createElement:()=>makeNode({dataset:{}})},
-        chrome:{runtime:{lastError:null, sendMessage(message, reply){
-            calls.push(Array.from(message.threadIds));
-            reply({success:true, matches:{'https://lewdcorner.com/threads/25455/':{}, 'https://lewdcorner.com/threads/7/':{}}});
-        }}},
-        globalThis:{},
-    });
-    vm.runInContext(readFileSync(path.join(__dirname,'../extension/sites/lewdcorner.js'),'utf8'),context);
-    assert.deepEqual(calls,[['25455','25456']]);
-    const badges = card => card.media.children.filter(child=>child.className === 'wlib-library-badge');
-    assert.equal(badges(tiles[0]).length,1);
-    assert.equal(tiles[0].children.filter(child=>child.className === 'wlib-library-badge').length,0);
-    assert.equal(tiles[0].classList.names.has('wlib-badge-host'),false);
-    assert.equal(badges(tiles[1]).length,0);
-    // A mutation with no new cards checks nothing again and adds no second badge.
-    observerCallback(); timers.shift()();
-    assert.equal(calls.length,1);
-    assert.equal(badges(tiles[0]).length,1);
-    // The page swaps in the next page's cards: one batched check for them.
-    tiles = [tile('7'), tile('8')];
-    observerCallback(); timers.shift()();
-    assert.deepEqual(calls[1],['7','8']);
-    assert.equal(badges(tiles[0]).length,1);
 });
 
 test('LewdCorner thread widget sends the cover and the full-size screenshot URLs', () => {
@@ -216,8 +178,35 @@ test('widget sizes are fixed px, so the host root font size does not change them
     const widths = [...css.matchAll(/--wlib-widget-width:\s*([^;]+);/g)].map(match=>match[1]);
     assert.ok(widths.length >= 1);
     widths.forEach(width=>assert.match(width, /^min\(185px,/));
-    const container = css.match(/^\.wlib-add-container \{([\s\S]*?)^\}/m)[1];
-    assert.match(container, /box-shadow: 0 4px 12px rgba\(0, 0, 0, 0\.35\), 0 0 0 1px rgba\(255, 255, 255, 0\.04\) inset;/);
+});
+
+test('the widget and the settings page have the New style: hard edges, no gradient, no blur, no glow', () => {
+    for (const file of ['content.css', 'options.css']) {
+        const css = readFileSync(path.join(__dirname,'../extension',file),'utf8').replace(/\/\*[\s\S]*?\*\//g,'');
+        assert.doesNotMatch(css, /border-radius:\s*[^0\s]|gradient\(|backdrop-filter|text-shadow:\s*[^n\s]/, file);
+        // A ring drawn as an inset shadow marks the user's tag colors.
+        for (const [,shadow] of css.matchAll(/box-shadow:\s*([^;]+);/g)) assert.match(shadow, /^(?:none|inset 0 0 0 1px .*)$/, file);
+    }
+});
+
+test('the logo of the extension is the drawing of the app', () => {
+    const app = readFileSync(path.join(__dirname,'../ui/src/components/AppLogo.vue'),'utf8').split('v-else')[0];
+    const shapes = svg => [...svg.matchAll(/<path[^>]* d="([^"]+)"/g)].map(match=>match[1]);
+    const logo = readFileSync(path.join(__dirname,'../extension/logo.svg'),'utf8');
+    assert.ok(shapes(logo).length > 5);
+    assert.deepEqual(shapes(logo), shapes(app));
+});
+
+test('every file that the manifest and the settings page name is there', () => {
+    const folder = path.join(__dirname,'../extension');
+    const manifest = JSON.parse(readFileSync(path.join(folder,'manifest.json'),'utf8'));
+    const page = readFileSync(path.join(folder,'options.html'),'utf8');
+    const files = [...Object.values(manifest.icons), ...Object.values(manifest.action.default_icon), ...manifest.web_accessible_resources[0].resources,
+        ...[...page.matchAll(/(?:src|href)="([^"]+)"/g)].map(match=>match[1])];
+    for (const file of files) assert.ok(readFileSync(path.join(folder,file)).length, file);
+    // A site can only load what the manifest lists.
+    const code = ['content.js','site-widget.js','widget-placement.js'].map(file=>readFileSync(path.join(folder,file),'utf8')).join('\n');
+    for (const [file] of code.matchAll(/[\w-]+\.(?:svg|png|woff2)/g)) assert.ok(manifest.web_accessible_resources[0].resources.includes(file), file);
 });
 
 test('a LewdCorner batch answer without matches is a failed check, not an empty library', async () => {
@@ -242,62 +231,33 @@ test('a LewdCorner batch answer without matches is a failed check, not an empty 
     assert.deepEqual(JSON.parse(JSON.stringify(await ask())),{success:true,matches:{[lc]:4}});
 });
 
-test('a failed LewdCorner library lookup keeps the badge and checks again', async () => {
-    // An older app answers a failed lookup without `matches`; this one adds `lookup_failed`.
-    for (const failure of [
-        {exists:false,app_version:'0.0.1'},
-        {exists:false,app_version:'0.0.1',error:'wLib could not check the library. Try again.',error_code:'lookup_failed'},
+test('the store widget shows the play status in the words of the app', async () => {
+    const makeNode = () => ({
+        children:[], dataset:{}, textContent:'', className:'', classList:{add(){},remove(){},toggle(){}},
+        append(...nodes){this.children.push(...nodes);}, replaceChildren(...nodes){this.children = nodes;},
+        setAttribute(){}, addEventListener(){}, querySelectorAll:()=>[],
+    });
+    const find = (node, name) => String(node.className).split(' ').includes(name)
+        ? node : (node.children || []).map(child=>find(child,name)).find(Boolean);
+    const source = readFileSync(path.join(__dirname,'../extension/site-widget.js'),'utf8');
+    for (const [answer, text, tone] of [
+        [{playStatus:'Completed',playStatusLabel:'Finished'},'Finished','completed'],
+        [{playStatus:'Completed'},'Completed','completed'],
+        [{playStatus:'Completed',playStatusLabel:'  '},'Completed','completed'],
+        [{playStatus:'Completed',playStatusLabel:'Finished',wishlisted:true},'Wishlisted','not-started'],
     ]) {
-        const makeNode = (extra = {}) => {
-            const node = {children:[], classList:{add(){}}, isConnected:true, dataset:{},
-                append(child){child.parent = node; node.children.push(child);},
-                remove(){if (node.parent) node.parent.children = node.parent.children.filter(child=>child!==node);},
-                querySelector(selector){
-                    if (selector === '.lcCardMedia') return node.media || null;
-                    if (selector === '.wlib-library-badge') return [node, ...(node.media ? [node.media] : [])]
-                        .flatMap(owner=>owner.children).find(child=>child.className === 'wlib-library-badge') || null;
-                    return null;
-                }, ...extra};
-            return node;
-        };
-        const media = makeNode();
-        const card = makeNode({dataset:{cardId:'25455'}, media});
-        card.append(media);
-        media.append(makeNode({className:'wlib-library-badge', dataset:{wlibId:'25455'}}));
-        const lc = 'https://lewdcorner.com/threads/25455/';
-        // The real background worker answers the page, so the server's answer goes the whole way.
-        let background, body = failure;
-        const worker = vm.createContext({console,AbortController,setTimeout,clearTimeout,URL,URLSearchParams,
-            chrome:{runtime:{onMessage:{addListener(fn){background = fn;}}}},
-            fetch:async()=>({ok:true,status:200,json:async()=>body}),
+        const body = makeNode();
+        const context = vm.createContext({
+            location:{href:'https://vndb.org/v1'},
+            document:{title:'Game',body,createElement:makeNode,querySelector:()=>null,getElementById:()=>null},
+            chrome:{runtime:{id:'test',lastError:null,getURL:file=>file,sendMessage:(_message,reply)=>reply({success:true,data:{exists:true,...answer}})}},
         });
-        vm.runInContext(readFileSync(path.join(__dirname,'../extension/background.js'),'utf8'),worker);
-        const timers = [], calls = [];
-        let answered;
-        const page = vm.createContext({
-            location:{pathname:'/latest-updates/'},
-            setTimeout:fn=>{timers.push(fn); return timers.length;},
-            MutationObserver:class { observe(){} },
-            document:{querySelectorAll:()=>[card], createElement:()=>makeNode()},
-            chrome:{runtime:{lastError:null, sendMessage(message, reply){
-                calls.push(message);
-                answered = new Promise(done=>background(message,{},value=>{reply(value); done();}));
-            }}},
-            globalThis:{},
-        });
-        vm.runInContext(readFileSync(path.join(__dirname,'../extension/sites/lewdcorner.js'),'utf8'),page);
-        await answered;
-        const badges = () => media.children.filter(child=>child.className === 'wlib-library-badge');
-        assert.equal(calls.length,1);
-        assert.equal(badges().length,1, 'a failed lookup does not read as "not in the library"');
-        assert.equal(card.dataset.wlibChecked,undefined);
-        assert.equal(timers.length,1, 'a retry is scheduled');
-        body = {exists:false,app_version:'0.0.1',matches:{[lc]:4}};
-        timers.shift()();
-        await answered;
-        assert.equal(calls.length,2);
-        assert.equal(badges().length,1);
-        assert.equal(card.dataset.wlibChecked,'25455');
+        vm.runInContext(source,context);
+        await vm.runInContext('WLibSiteWidget.show({source:"vndb",id:"v1"})',context);
+        await new Promise(resolve=>setImmediate(resolve));
+        const value = find(body,'wlib-play-status');
+        assert.equal(value?.textContent,text);
+        assert.ok(value.className.split(' ').includes(`wlib-play-status--${tone}`),`${text}: ${value.className}`);
     }
 });
 

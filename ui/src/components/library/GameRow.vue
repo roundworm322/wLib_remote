@@ -20,6 +20,7 @@ import CoverPlaceholder from "../CoverPlaceholder.vue";
 import type { GameRecord } from "../../services/api";
 import { resolveDisplayedDevelopmentStatus } from "../../utils/manualDetails";
 import { gameCoverSrc } from "../../utils/gameCover";
+import { moveLabel, queuedGameNote } from "../../utils/gameFiles";
 import {
   formatLastPlayed,
   formatPlaytime,
@@ -41,6 +42,8 @@ const props = defineProps<{
   /** "moving" or "waiting" while the game is in the move queue. */
   moveState?: "" | "moving" | "waiting";
   movePercent?: number;
+  /** The queued job copies the game and keeps its original folder. */
+  moveCopy?: boolean;
   canDownloadUpdate: boolean;
   downloadStatus: string;
   downloadRunning: boolean;
@@ -126,9 +129,9 @@ const onUpdateClick = (event: MouseEvent) => {
             aria-hidden="true"
           ><IconCheck v-if="selected" class="w-3 h-3" stroke-width="3" /></span>
           <span v-if="gameCoverSrc(game)" class="cover-thumb w-8 h-8 shrink-0">
-            <CoverImage :game="game" img-class="w-8 h-8 rounded object-cover" />
+            <CoverImage :game="game" img-class="w-8 h-8 rounded-sm object-cover" />
           </span>
-          <CoverPlaceholder v-else :title="game.title" class="w-8 h-8 rounded shrink-0" />
+          <CoverPlaceholder v-else :title="game.title" class="w-8 h-8 rounded-sm shrink-0" />
           <button
             @click.stop="emit('activate', game, $event)"
             class="row-title-btn truncate text-left font-semibold"
@@ -194,7 +197,7 @@ const onUpdateClick = (event: MouseEvent) => {
       </td>
       <td class="col-status library-table-clip" :title="playStatus.label">
         <div v-if="moveState" class="row-move" role="status">
-          <span class="row-move-label">{{ moveState === "moving" ? `Moving ${movePercent ?? 0}%` : "Waiting" }}</span>
+          <span class="row-move-label">{{ moveLabel(moveState, movePercent ?? 0, !!moveCopy) }}</span>
           <span v-if="moveState === 'moving'" class="row-move-track" aria-hidden="true"><span class="row-move-fill" :style="{ width: `${movePercent ?? 0}%` }"></span></span>
         </div>
         <span
@@ -218,7 +221,7 @@ const onUpdateClick = (event: MouseEvent) => {
             :title="manualStatus.attribution"
           >{{ manualStatus.label }}</span>
           <template v-else>
-            <span v-if="game.thread_completed" class="finished-pill shrink-0" title="Observed from source">Finished</span>
+            <span v-if="game.thread_completed" class="finished-pill shrink-0" title="Observed from source">Completed</span>
             <span v-if="game.thread_onhold === 1" class="onhold-pill shrink-0" title="Observed from source">On hold</span>
             <span v-if="game.thread_abandoned === 1" class="abandoned-pill shrink-0" title="Observed from source">Abandoned</span>
           </template>
@@ -247,7 +250,7 @@ const onUpdateClick = (event: MouseEvent) => {
           <button
             @click.stop="emit('toggle-game', game)"
             :disabled="!!moveState || !!backingUpSaves"
-            :title="moveState ? 'This game is being moved. Wait for the move to finish.' : backingUpSaves ? 'Backing up saves…' : playLabel"
+            :title="moveState ? queuedGameNote(!!moveCopy) : backingUpSaves ? 'Backing up saves…' : playLabel"
             class="play-btn rounded-md"
             :class="[
               !installed ? 'ui-setup-btn row-setup-btn' : running ? 'ui-stop-btn row-play-icon-btn' : 'ui-play-btn row-play-icon-btn',
@@ -276,6 +279,7 @@ const onUpdateClick = (event: MouseEvent) => {
             :aria-label="`Choose launch target for ${game.title}`"
             :title="`Choose launch target for ${game.title}`"
             class="table-target-select"
+            data-page-kept
             @click.stop
             @change="emit('target-select', game, $event)"
           >
@@ -300,7 +304,7 @@ const onUpdateClick = (event: MouseEvent) => {
   gap: 0.2rem;
   background: var(--brand);
   color: var(--on-brand);
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
   padding: 0.15rem 0.35rem;
   font-size: 0.75rem;
   font-weight: 700;
@@ -313,7 +317,7 @@ const onUpdateClick = (event: MouseEvent) => {
   width: 1.25rem;
   height: 1.25rem;
   border: 2px solid var(--brand);
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   background: var(--brand);
   color: var(--on-brand);
 }
@@ -332,7 +336,7 @@ const onUpdateClick = (event: MouseEvent) => {
   display: inline-flex;
   align-items: center;
   border: 1px solid var(--border);
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
   padding: 0.15rem 0.35rem;
   background: var(--bg-raised);
   color: var(--text-primary);
@@ -481,7 +485,7 @@ button:focus-visible {
   border: 1px solid var(--border-hover);
   background: var(--bg-raised);
   color: var(--text-primary);
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   font-size: 0.875rem;
   line-height: 1;
   text-align: center;
@@ -514,7 +518,7 @@ button:focus-visible {
   padding: 0.45rem 0;
   margin: -0.45rem 0;
   border: 0;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   background: transparent;
   cursor: pointer;
   text-align: left;
@@ -534,7 +538,7 @@ button:focus-visible {
   align-items: center;
   gap: 0.25rem;
   padding: 0.15rem 0.4rem 0.15rem 0.25rem;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
   background: var(--success-text);
   color: var(--text-inverse);
   font-size: 0.75rem;
@@ -581,7 +585,7 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
   max-width: 4rem;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-data);
   font-weight: 600;
 }
 .update-marker-status {
@@ -593,7 +597,7 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
 .unplayed-label {
   display: inline-block;
   padding: 2px 6px;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
   background: var(--bg-raised);
   color: var(--text-primary);
   font-size: 0.75rem;
@@ -623,6 +627,6 @@ html[data-input="controller"] .update-marker:focus-visible .update-marker-body {
 }
 .row-move { display: flex; align-items: center; gap: 0.5rem; }
 .row-move-label { font-size: 0.75rem; font-weight: 600; color: var(--brand); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.row-move-track { flex: 1; max-width: 8rem; height: 0.25rem; border-radius: 9999px; background: var(--bg-inset); overflow: hidden; }
+.row-move-track { flex: 1; max-width: 8rem; height: 0.25rem; border-radius: var(--radius-full); background: var(--bg-inset); overflow: hidden; }
 .row-move-fill { display: block; height: 100%; background: var(--brand); transition: width 0.4s ease; }
 </style>

@@ -1,5 +1,6 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
+import { usePageResume } from "../composables/usePageResume";
 import { refreshEventGameIds } from "../utils/libraryRefresh";
 import { useSitesOff } from "../composables/useSitesOff";
 import RowCover from "../components/RowCover.vue";
@@ -8,6 +9,8 @@ import { ref, useTemplateRef, onMounted, onUnmounted, computed, watch, nextTick 
 import { useEventListener } from "../composables/useEventListener";
 import MenuButton, { type MenuButtonItem } from "../components/MenuButton.vue";
 import UpdateSettingsDialog from "../components/UpdateSettingsDialog.vue";
+import ChangelogDialog from "../components/ChangelogDialog.vue";
+import { changelogTarget } from "../utils/gameChangelog";
 import { useRoute, useRouter } from "vue-router";
 import { UPDATE_SETTINGS_HASH } from "../utils/settingsPointers";
 import {
@@ -44,7 +47,7 @@ import { hasCheckSource, updateCheckDescription } from "../utils/gameSources";
 import { hasAvailableUpdate } from "../utils/libraryGames";
 import { getSafeNotesLinkUrl, renderedLinkHref } from "../utils/notesLinks";
 import { gamePage, libraryOpenQuery } from "../utils/storeLinks";
-import { isNewerVersion } from "../utils/appVersion";
+import { APP_RELEASE_EVENT, APP_UPDATE_HASH, isNewerVersion } from "../utils/appVersion";
 import { loadPlatformCapabilities } from "../utils/platformCapabilities";
 import { downloadReviewIds, takeDownloadReview } from "../utils/downloadReview";
 import { bulkDownloadDecision, type HostPlatform } from "../utils/updateDownloads";
@@ -72,7 +75,7 @@ import { useAppUpdate } from "../composables/useAppUpdate";
 import { appUpdateCardView, type AppUpdateAction } from "../utils/appUpdateView";
 import { copyText } from "../utils/copyText";
 import { copyLink } from "../utils/copyLink";
-import type { AppUpdateMethod } from "../services/api";
+import type { AppUpdateMethod, AutoCheckFrequency } from "../services/api";
 import { startPoller, type Poller } from "../utils/polling";
 
 interface AppUpdateState {
@@ -92,6 +95,10 @@ const games = gamesStore.games;
 const markingUpdatedIds = ref(new Set<number>());
 const recheckingIds = ref(new Set<number>());
 const downloadOffers = ref(new Map<number, DownloadOffer>());
+const changelogGame = ref<GameRecord | null>(null);
+const openChangelog = (game: GameRecord) => {
+  changelogGame.value = game;
+};
 
 let offersRequest = 0;
 const loadDownloadOffers = async () => {
@@ -107,9 +114,9 @@ const loadDownloadOffers = async () => {
 };
 
 // The game's download, as a short status that opens the Downloads page.
-const downloadStatus = (gameId: number): string => gameDownloadStatus(updateDownloads.jobFor(gameId));
+const downloadStatus = (gameId: number): string => gameDownloadStatus(updateDownloads.updateJobFor(gameId));
 const hasUnfinishedDownload = (gameId: number): boolean => {
-  const job = updateDownloads.jobFor(gameId);
+  const job = updateDownloads.updateJobFor(gameId);
   return !!job && isUnfinished(job);
 };
 const openDownloads = () => { void router.push("/downloads"); };
@@ -148,7 +155,7 @@ const recheck = async (game: GameRecord) => {
     if (result.note) notify(result.note, "info");
     if (result.newly_abandoned) notify(`${game.title} was abandoned by its developer`, "info");
     if (result.newly_finished) {
-      notify(`${game.title} is finished`, "success");
+      notify(`${game.title} was completed by its developer`, "success");
       return;
     }
     notify(
@@ -223,9 +230,10 @@ const toggleProviderLine = (site: string) => {
   expandedSites.value = next;
 };
 const lastCheckTime = ref("");
-const autoCheckFreq = ref("weekly");
+const autoCheckFreq = ref<AutoCheckFrequency>("weekly");
+// On until the setting is read, so the dialog never flashes a false "off" note.
+const autoCheckCatalog = ref(true);
 const desktopNotifications = ref(true);
-const notificationsAvailable = ref(false);
 const savingNotifications = ref(false);
 const notificationSettingLoaded = ref(false);
 const notificationSettingError = ref("");
@@ -289,13 +297,14 @@ const loadAutoCheckSetting = async () => {
     } else if (s) {
       autoCheckFreq.value = s.frequency || "weekly";
       lastAutoCheck.value = s.last_check || "";
+      autoCheckCatalog.value = s.catalog_enabled;
     }
   } catch (e) {
     console.error("Failed to load auto-check setting", e);
   }
 };
 
-const setFrequency = async (freq: string) => {
+const setFrequency = async (freq: AutoCheckFrequency) => {
   // Restore the previous choice on failure so the selector matches what is saved.
   const previous = autoCheckFreq.value;
   autoCheckFreq.value = freq;
@@ -565,7 +574,7 @@ const applyDownloadReview = async () => {
   const ids = downloadReviewIds(persistedUpdates.value, game => ({
     canDownload: hasDownloadSite(game),
     running: updateDownloads.runningGames.value.includes(game.id),
-    downloadJob: updateDownloads.jobFor(game.id),
+    downloadJob: updateDownloads.updateJobFor(game.id),
   }), review);
   review = undefined;
   if (!ids.size) {
@@ -791,6 +800,13 @@ watch(() => route.hash, (hash) => {
   settingsOpen.value = true;
   void router.replace({ path: "/updates" });
 }, { immediate: true });
+// The tray names a new wLib version and opens its card.
+const appUpdateCard = useTemplateRef<HTMLElement>("appUpdateCard");
+watch([() => route.hash, appUpdateCard], ([hash, card]) => {
+  if (hash !== APP_UPDATE_HASH || route.path !== "/updates" || !card) return;
+  card.scrollIntoView({ block: "nearest" });
+  void router.replace({ path: "/updates" });
+}, { immediate: true, flush: "post" });
 const frequencyLabel = computed(() => autoCheckText(autoCheckFreq.value));
 const hasStatusContent = computed(() =>
   bulkDownloading.value
@@ -996,9 +1012,6 @@ onMounted(() => {
   onWebviewReady(() => void refreshRunningGames(() => api.getRunningGames()));
   onWebviewReady(async () => {
     if (disposed) return;
-    const capabilities = await loadPlatformCapabilities();
-    if (disposed) return;
-    notificationsAvailable.value = capabilities.platform === "linux";
     const settings = loadUpdateSettings();
     void loadAppUpdate();
     const loaded = await loadGames();
@@ -1035,6 +1048,7 @@ onMounted(() => {
 });
 useEventListener(window, "wlib-refresh-library", handleLibraryRefresh);
 useEventListener(window, "wlib-source-health", handleSourceHealthEvent);
+useEventListener(window, APP_RELEASE_EVENT, () => void loadAppUpdate());
 
 onUnmounted(() => {
   disposed = true;
@@ -1046,6 +1060,14 @@ onUnmounted(() => {
   offersRequest++;
   statusRequest++;
   stopPolling();
+});
+
+// A page in the tray may be unloaded (utils/pageResume.ts).
+usePageResume("updates", () => {
+  if (selectedUpdateIds.value.size || review) return "updates are selected";
+  if (bulkBusy.value || bulkDownloading.value || startingCheck.value || markingUpdatedIds.value.size || recheckingIds.value.size) return "the Updates page works";
+  if (needsChoice.value.size) return "downloads need a choice";
+  return settingsOpen.value || changelogGame.value ? "a dialog is open" : "";
 });
 </script>
 
@@ -1113,7 +1135,7 @@ onUnmounted(() => {
     <UpdateSettingsDialog
       v-model="settingsOpen"
       :frequency="autoCheckFreq"
-      :notifications-available="notificationsAvailable"
+      :catalog-enabled="autoCheckCatalog"
       :desktop-notifications="desktopNotifications"
       :notifications-saving="savingNotifications"
       :notifications-loaded="notificationSettingLoaded"
@@ -1121,6 +1143,10 @@ onUnmounted(() => {
       @set-frequency="setFrequency"
       @set-notifications="setDesktopNotifications"
       @retry-notifications="loadUpdateSettings"
+    />
+    <ChangelogDialog
+      :game="changelogGame"
+      @close="changelogGame = null"
     />
 
     <!-- Check status: progress, outcome and errors. Not a live region: the
@@ -1192,11 +1218,11 @@ onUnmounted(() => {
             :aria-valuenow="status.checked"
             :aria-valuetext="`${status.checked} of ${status.total} games checked`"
             data-testid="update-check-progress"
-            class="h-2 rounded-full overflow-hidden"
+            class="h-2 rounded-(--radius-full) overflow-hidden"
             style="background: var(--bg-raised)"
           >
             <div
-              class="check-progress-fill h-full rounded-full"
+              class="check-progress-fill h-full rounded-(--radius-full)"
               :style="{ width: progress + '%' }"
             ></div>
           </div>
@@ -1227,6 +1253,7 @@ onUnmounted(() => {
       <!-- App Update Available (GitHub) -->
       <section
         v-if="appUpdate"
+        ref="appUpdateCard"
         class="rounded-xl p-6 shadow-lg relative overflow-hidden"
         style="
           background: linear-gradient(
@@ -1238,14 +1265,14 @@ onUnmounted(() => {
         "
       >
         <div
-          class="absolute top-0 right-0 w-64 h-64 rounded-full blur-3xl -mr-20 -mt-20 pointer-events-none"
+          class="absolute top-0 right-0 w-64 h-64 rounded-(--radius-full) blur-3xl -mr-20 -mt-20 pointer-events-none"
           style="background: var(--brand-glow)"
         ></div>
 
         <div class="flex flex-wrap items-start justify-between gap-3 mb-4 relative z-10">
           <div>
             <h3
-              class="ui-section-heading text-xl font-bold mb-1"
+              class="ui-section-heading ui-dialog-title ui-dialog-title--large mb-1"
               style="color: var(--text-primary)"
             >
               <IconArrowUp class="ui-section-icon" aria-hidden="true" />
@@ -1319,14 +1346,14 @@ onUnmounted(() => {
             </p>
             <div
               v-if="appUpdateView.progressPercent !== null"
-              class="app-update-bar h-2 rounded-full overflow-hidden"
+              class="app-update-bar h-2 rounded-(--radius-full) overflow-hidden"
               role="progressbar"
               aria-label="Update download"
               :aria-valuenow="appUpdateView.progressPercent"
               aria-valuemin="0"
               aria-valuemax="100"
             >
-              <div class="h-full rounded-full" :style="{ width: `${appUpdateView.progressPercent}%`, background: 'var(--brand)' }"></div>
+              <div class="h-full rounded-(--radius-full)" :style="{ width: `${appUpdateView.progressPercent}%`, background: 'var(--brand)' }"></div>
             </div>
           </div>
           <p v-if="appUpdateView.message" class="text-sm" style="color: var(--text-secondary)" data-testid="app-update-message">
@@ -1393,7 +1420,7 @@ onUnmounted(() => {
 
         <!-- Select all, then the bulk actions for the selected rows. The actions
              wrap as one group; in a narrow window each row of them fills the width. -->
-        <div class="bulk-bar mb-4" data-testid="updates-bulk-bar" @change="cancelReview">
+        <div class="bulk-bar mb-4" data-page-kept data-testid="updates-bulk-bar" @change="cancelReview">
           <label class="bulk-select">
             <input
               type="checkbox"
@@ -1423,7 +1450,7 @@ onUnmounted(() => {
             :data-update-row="game.id"
             class="update-row flex flex-wrap items-center gap-x-3 gap-y-2 py-3"
           >
-            <label class="flex items-center"><input type="checkbox" :aria-label="`Select ${game.title}`" :checked="selectedUpdateIds.has(game.id)" @change="cancelReview(); ($event.target as HTMLInputElement).checked ? selectedUpdateIds.add(game.id) : selectedUpdateIds.delete(game.id)" /></label>
+            <label class="flex items-center" data-page-kept><input type="checkbox" :aria-label="`Select ${game.title}`" :checked="selectedUpdateIds.has(game.id)" @change="cancelReview(); ($event.target as HTMLInputElement).checked ? selectedUpdateIds.add(game.id) : selectedUpdateIds.delete(game.id)" /></label>
             <RowCover :game="game" :title="game.title" />
             <div class="min-w-[10rem] flex-1">
               <p class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-base">
@@ -1448,8 +1475,18 @@ onUnmounted(() => {
               <p v-if="updateTrackingNote(game)" class="text-xs" style="color: var(--text-muted)" data-testid="update-tracking-note">
                 {{ updateTrackingNote(game) }}
               </p>
-              <p class="flex flex-wrap items-center gap-x-2 text-xs" style="color: var(--text-secondary)">
+              <p class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs" style="color: var(--text-secondary)">
                 <span v-if="game.developer" class="truncate">{{ game.developer }}</span>
+                <button
+                  v-if="changelogTarget(game)"
+                  type="button"
+                  class="changelog-row-btn text-xs font-medium rounded-md px-1 py-0.5 shrink-0"
+                  :aria-label="`Changelog for ${game.title}`"
+                  data-testid="update-changelog-btn"
+                  @click="openChangelog(game)"
+                >
+                  Changelog
+                </button>
                 <button
                   v-if="downloadStatus(game.id)"
                   type="button"
@@ -1819,6 +1856,15 @@ onUnmounted(() => {
 .update-entry { color: var(--text-primary); }
 .update-entry:hover { color: var(--brand); }
 .update-entry:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.changelog-row-btn {
+  color: var(--brand);
+  background: transparent;
+}
+.changelog-row-btn:hover {
+  text-decoration: underline;
+  background: var(--bg-inset);
+}
+.changelog-row-btn:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 /* "old →" stays on one line; a long new version wraps under it inside the row. */
 .update-version {
   display: inline-flex;

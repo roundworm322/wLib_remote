@@ -277,7 +277,8 @@ class JobManager:
             return job.status()
 
     def undo(self, job_id: str, body: Mapping[str, object]) -> dict[str, object]:
-        """undo_placement() for a placed job; returns {"kept_new"}.
+        """undo_placement() for a placed job; returns {"kept_new",
+        "prefix_settings"}.
 
         `discard`: the install was cancelled, so delete the new version too;
         then `kept_new` is the folder it is still in, or ""."""
@@ -324,7 +325,10 @@ class JobManager:
             ):
                 kept_new = ""
         self.downloads.install_ended(placed.archive_path, installed=False)
-        result: dict[str, object] = {"kept_new": kept_new}
+        result: dict[str, object] = {
+            "kept_new": kept_new,
+            "prefix_settings": placed.prefixes.get("moved") or {},
+        }
         self._end(job, protocol.STATE_UNDONE, result=result)
         return result
 
@@ -426,7 +430,7 @@ class JobManager:
         library_folder = optional_text(body, "library_folder")
         source_kind = optional_text(body, "source_kind") or "archive"
         upload = optional_text(body, "upload")
-        if source_kind not in ("archive", "folder"):
+        if source_kind not in ("archive", "folder", "file"):
             raise bad_request("Unknown source_kind.")
         if source_kind == "folder" and not self.downloads.in_torrents(archive_path):
             raise refused("Only folders of the worker's own torrents can be installed.")
@@ -938,7 +942,7 @@ def _check_upload(
 ) -> None:
     """A copied archive must sit in a copy folder directly in the library folder."""
     if (
-        source_kind != "archive"
+        source_kind == "folder"
         or not _upload_name_ok(upload, protocol.real(library_folder))
         or not os.path.isdir(upload)
         or os.path.islink(upload)

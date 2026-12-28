@@ -30,6 +30,7 @@ import {
   f95UrlError,
   findExistingGame,
   findMatchingTitles,
+  hasThread,
 } from "./addGameForm.ts";
 
 test("f95ThreadId reads F95Zone thread URLs only", () => {
@@ -227,6 +228,7 @@ test("catalogFilledNames lists only the fields that changed", () => {
 
 test("addGameLookupText says what the lookup did", () => {
   assert.equal(addGameLookupText(null), "");
+  assert.equal(addGameLookupText(null, true, ["tags", "cover", "rating"]), "Filled tags, cover and rating from the catalog.");
   assert.equal(addGameLookupText({ state: "looking" }), "Looking up the thread…");
   assert.equal(
     addGameLookupText({ state: "found", filled: ["title", "developer", "tags", "cover"], engine: "RPGM", version: "1.07" }),
@@ -272,7 +274,7 @@ test("addedGameMessage names the game, the wishlist and what hides it", () => {
 test("threadStateFacts uses the Library card words in card order", () => {
   assert.deepEqual(threadStateFacts({}), []);
   assert.deepEqual(threadStateFacts({ completed: false, onhold: false, abandoned: false }), []);
-  assert.deepEqual(threadStateFacts({ completed: true }).map((fact) => fact.label), ["Finished"]);
+  assert.deepEqual(threadStateFacts({ completed: true }).map((fact) => fact.label), ["Completed"]);
   assert.deepEqual(
     threadStateFacts({ completed: true, onhold: true, abandoned: true }).map((fact) => fact.tone),
     ["finished", "onhold", "abandoned"],
@@ -351,4 +353,21 @@ test("a missing collection shows at the Collections group", () => {
     addGameErrorFromResult({ error: "The collections are not valid.", error_code: "invalid_collections" }, {}, []),
     { field: "collections", message: "The collections are not valid." },
   );
+});
+
+test("a duplicate thread offers the file as a part only with an executable", () => {
+  const result = { error_code: "duplicate_url", existing_game_id: 1, existing_title: "The Fiery Scion", same_thread: true };
+  const attempt = { f95_url: "https://f95zone.to/threads/100/", exe_path: "/games/Scion3/Scion.sh" };
+  assert.deepEqual(addGameErrorFromResult(result, attempt, games).partOf, { gameId: 1, title: "The Fiery Scion" });
+  assert.equal(addGameErrorFromResult(result, { ...attempt, exe_path: " " }, games).partOf, undefined);
+  assert.equal(addGameErrorFromResult({ ...result, same_thread: false }, attempt, games).partOf, undefined);
+});
+
+test("a file can be a part only of the game with the same thread", () => {
+  const game = { f95_url: "https://f95zone.to/threads/some-game.123/", lc_url: "https://lewdcorner.com/threads/456/" };
+  assert.equal(hasThread(game, ["f95:123"]), true);
+  assert.equal(hasThread(game, ["dlsite:RJ1", "lc:456"]), true);
+  assert.equal(hasThread(game, ["f95:456", "lc:123", "dlsite:RJ1"]), false);
+  assert.equal(hasThread({ f95_url: "", lc_url: "" }, ["f95:", "lc:"]), false);
+  assert.equal(hasThread(undefined, ["f95:123"]), false);
 });

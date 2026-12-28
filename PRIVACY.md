@@ -1,77 +1,104 @@
 # wLib Privacy Policy
 
-wLib is a desktop app that runs on your computer. The wLib project does not collect, receive, or store any of your data. Its only server builds a public game catalog, described below, and receives nothing from the app.
+wLib is a desktop app that runs on your computer. The wLib project does not collect, receive, or store any of your data. The app has no wLib account, no ads and no usage tracking.
 
-**What wLib stores on your computer.** Your game library, settings, and app data stay in wLib's data folder on your machine (`~/.local/share/wLib` on Linux, `%LOCALAPPDATA%\wLib` on Windows). That folder also holds local-only save backups, attached PDFs, local cover images, cached remote cover images, sandbox storage, the downloaded game catalog and its optional data, the main window's last size and position, diagnostics logs, and the app log. Inside `wlib.db`, wLib also keeps device-local version history (`game_version_events`: when a game version was installed, kept, added, made default, or removed on this computer). The interface's page cache, and a small file that names the wLib build that filled it, are in the cache folder (`~/.cache/wlib-bin` on Linux, `%LOCALAPPDATA%\wLib\cache` on Windows). If you choose a custom **In-app download folder** in Settings, wLib also writes in-app download files and torrent data inside a `wLib downloads` subfolder there. All of these files and device-local records stay on your computer and are never included in JSON exports or sync.
+- Your library stays on your computer, unless you turn on sync.
+- wLib contacts game sites to find updates, covers and downloads. Like any website you visit, they see your IP address.
+- You can turn off each site, or stop all automatic game requests with **Local only**.
 
-**Screenshot links.** If you add a screenshot URL, wLib saves it with the game and includes it in library backups and sync. Viewing the game can contact the image host. Disabling a site blocks its recognized image hosts. Links to independent image hosts can still load.
+## What stays on your computer
 
-**Personal bookmarks.** If you save a personal bookmark for a game, wLib stores its label and full `http://` or `https://` address (including query strings and fragments) with the game and includes it in library backups and sync. Avoid storing private tokens or signed download URLs as bookmarks. wLib never contacts, fetches, previews, or scrapes bookmark addresses automatically — a bookmark opens only in your external browser when you choose it, and raw bookmark addresses are kept out of diagnostics.
+wLib keeps your library, settings, play history, covers, save backups and logs in its data folder: `~/.local/share/wLib` on Linux, `%LOCALAPPDATA%\wLib` on Windows. Mods and lists of installed files are in the game folders. wLib uploads none of these files. If you turn on [Library sync](#library-sync), it sends only the details listed there.
 
-**Download queue.** wLib can keep a resolved Pixeldrain or MEGA address with a queued download so it can start or resume after a restart. The queue and these addresses stay on this device and are excluded from logs, diagnostics, backups, exports and sync. F95Zone, LewdCorner and Ryuugames download links and the browser's User-Agent stay in memory. A queued DLsite download keeps only the work number (for example `RJ01234567`) and its DLsite folder name; wLib reads the file links again when the download starts.
+- **Your own folders.** You can choose other folders for the data, save backups and downloads. If another program syncs or shares such a folder, that program's rules apply. Save backup folders show your computer's name and game titles.
+- **Backup files.** A backup that you export can hold your library, notes, play history, settings, folder paths and launch commands. It never holds your sign-ins.
+- **Stats** are worked out on your computer and sent to nobody.
+- **Notifications** can show game titles, also on the Windows lock screen. You can turn them off.
 
-**DLsite account (optional).** In Settings → Downloads you can sign in to DLsite so wLib can list and download the works you bought. You sign in on DLsite's own page in a wLib window that keeps nothing on disk; wLib never sees your password. After the sign-in, wLib keeps the DLsite session cookies and the window's User-Agent in its local database (as plain text, like the other sign-ins in that file). It sends these cookies only to `dlsite.com` hosts (`www.dlsite.com` and `play.dlsite.com`), one request at a time, at least one second apart; a download that DLsite sends on to its file servers gets no cookie. When you read your purchases, wLib keeps the list (work numbers, titles, circle, genres, dates and the number of files of each work) in a local `dlsite_purchases` table, so you can choose what to import. The session and the purchase list stay on this device: they are never included in logs, diagnostics, backups, exports or sync. Games you import are ordinary library games with a DLsite store link, and those sync like other games. **Sign out** deletes the session and the purchase list from this device; you can also end the session on DLsite.
+## Sign-ins
 
-**Game mods.** Mods you add to a game are kept in a `.wlib-mods` folder inside that game's folder, with the mod list and the game files a mod replaces. wLib also keeps a short list of mod changes in progress, `mod-changes.json`, in its data folder, so it can undo a change that a crash stopped. Mods, the mod list and these files stay on this device. They are never included in logs, diagnostics, backups, exports or sync.
+All of these are optional. wLib keeps them as plain text in its local database, and they are never part of backups, sync or diagnostics.
 
-**Remote worker (optional).** You can run wLib's remote worker on your own NAS or server (see `worker/README.md`). It is off until you paste its connection code in Settings → Remote worker, and it takes requests only from your devices. It contacts other servers only for downloads you start there: the file host, or a torrent's tracker and peers, from the worker's own address. **Local only** covers those downloads too: starting or resuming one asks you first, while one the worker already has goes on. Other requests to the worker stay on your own network and are sent under **Local only** as well. Nothing goes to the wLib project.
+| Account | What wLib keeps |
+| --- | --- |
+| DLsite | Session cookies and the list of works you bought. You sign in on DLsite's own page, so wLib never sees your password. |
+| MEGA | The session and your email address, not your password. |
+| Pixeldrain | Your API key and username. |
+| RPDL | Your username, password and session token. |
+| Dropbox, Google Drive | A sync token. |
+
+Each sign-in is sent only to its own service. Signing out deletes it from your computer.
+
+Other users of your computer normally cannot read this database. If you move the data folder to a drive that cannot limit files to one user, such as exFAT, they may be able to. wLib tells you before it moves.
+
+**F95Zone and LewdCorner:** wLib has no sign-in for these. When a page needs one, the wLib browser extension loads the page in your browser, where you are signed in, and passes it to wLib. wLib never gets your password or cookies. The extension works only on F95Zone and the sites you turn on, and sends what it reads only to wLib on your own computer.
+
+## Who wLib contacts
+
+Everyone in this table sees your IP address. Nobody in it gets your library, but a site can tell which of its games wLib asks about.
+
+| Who | When | What they get | How to stop it |
+| --- | --- | --- | --- |
+| wLib's game catalog, hosted by Cloudflare ([privacy](https://www.cloudflare.com/privacypolicy/)) | At start, then at most every 6 hours | wLib's version, and which catalog version you have | Settings → Sources → Game catalog |
+| F95Zone, LewdCorner | Update checks, game details, changelogs, covers, download links | Thread numbers or addresses | Settings → Sources → Sites |
+| VNDB ([privacy](https://vndb.org/d17)), Steam ([privacy](https://store.steampowered.com/privacy_agreement/)), Ryuugames | Update checks for games linked to them | Game or post numbers | Settings → Sources → Sites |
+| DLsite | When you read or download your purchases | Your DLsite session and work numbers | Sign out |
+| Sites that host covers and screenshots, also ones you add yourself | When wLib shows or saves a picture | The picture's address | Turn off the site. Pictures on independent image hosts can still load. |
+| Pixeldrain, MEGA, Buzzheavier | When you download from them | The file's address, and your sign-in if you added one | Use another download |
+| RPDL (torrent site) | When you open the download window of a game, also without an RPDL account | The game's title, sometimes its developer | **Local only** |
+| RPDL torrents | When you download or seed one | Your RPDL sign-in. **Other people in the torrent can see your IP address.** | Use another download, or stop seeding |
+| GitHub | At start and once a day, to look for a new wLib version | Nothing about you or your library | No switch |
+| GitHub and the makers of tools such as Proton, NW.js or EasyRPG Player | When you install a tool, open the tools of a Unity game or the list of NW.js versions, or update wLib | Nothing about you or your library | Do not use these |
+
+wLib's own server only builds the public game catalog. The app never contacts it.
+
+**Local only** (Settings → Sources → Network) stops automatic requests to game sites and the catalog, and pauses automatic downloads and seeding. When you ask for something online, wLib asks you first. Update checks for wLib itself and library sync go on.
+
+**On a new install,** wLib contacts no game site or catalog until you leave the setup step where you choose your sites, or finish or skip setup.
+
+Links you open in your browser, and games you launch, use the network on their own.
+
+## Remote worker (optional)
+
+You can run wLib's remote worker on your own NAS or server (see `worker/README.md`). It is off until you paste its connection code in Settings → Remote worker, and it takes requests only from your devices. It contacts other servers only for downloads you start there: the file host, or a torrent's tracker and peers, from the worker's own address. **Local only** covers those downloads too: starting or resuming one asks you first, while one the worker already has goes on. Other requests to the worker stay on your own network and are sent under **Local only** as well. Nothing goes to the wLib project.
 
 - *On this device.* wLib keeps the worker's address, its token and its certificate fingerprint in its local database (as plain text, like the other sign-ins in that file), the list of folders it served when last reached, and a `nas-installs.json` file in its data folder for installs that run on the worker while wLib is closed. None of these are included in diagnostics, backups, exports or sync, and the token never in logs; wLib's log on this device can name the worker's address and folders when something fails.
 - *Sent to your worker,* only over your own network and, with the worker's own certificate, encrypted (wLib checks the certificate against the fingerprint from the code): the token with every request; for an install, the archive's path, your library folders and downloads folder, the game's title, version, creator and engine, your folder naming pattern, this device's operating system, and the archive's password; for an update also the game's launch targets and the paths of all your other games (launch files, save folders and Wine prefixes), so nothing they need is deleted; for moves, deletes and Storage, the folders' paths; for a download on the worker, the game's title, version and thread links, the archive's password, the file-host link with your browser's User-Agent and, for a torrent, the `.torrent` with your RPDL passkey, and your Pixeldrain key or MEGA session when the host needs one; for mods, the operation and the mod files; and, so your other devices can launch what this one installed, each installed game's F95Zone or LewdCorner thread number, launch file path and version.
 - *Kept on the worker,* in files only the worker's user can read: its token and certificate key in its state folder; records of installs (for up to 7 days after they end) in a `.wlib-worker` folder inside each library folder; download records with their file-host links (dropped once the file is there) and archive passwords (until the download is installed or removed), and `.torrent` files with your RPDL passkey in its downloads folder. Readable by whoever can read the library: records of unfinished mod changes in a game's `.wlib-mods` folder, and the shared list of installed games (`.wlib-installed.json`). Pixeldrain keys and MEGA sessions are used from memory and never written. The worker's log can name games, folders and files, for example when something fails, but never a request body (so never a password or account), and logs the connection code at the first start of each container (not at a restart), unless you turn that off. With `WLIB_WORKER_REDACT_LOGS=true` its log names no game, folder, file, address or link, and never the code.
 - *The token is the key.* Anyone with the token, or the connection code that carries it, who can also reach the worker over your network, can install, change and delete games in the folders the worker serves. The worker listens only where you publish its port, normally one address on your home network, so the token alone does not open it to the internet. Make a new one with `python -m worker code --new` if it got somewhere it should not be. To stop using the worker, turn it off in Settings → Remote worker; **Enter by hand** there, then **Clear** next to the token, deletes the token from this device.
 
-**EasyRPG Player (optional).** When you choose **Install** under EasyRPG Player in Settings, wLib downloads one fixed version of the player from `easyrpg.org`, checks its SHA-256 checksum and keeps it in the `easyrpg` folder of wLib's data folder. Nothing is downloaded until you choose it.
+## Library sync
 
-**Install recipes.** Recipes you make or import are stored in the `recipes` folder of wLib's data folder and stay on this device: they are not in backups, sync files or diagnostics. When you export a recipe, the file holds the mod file names, sizes and checksums, where the files go, and the game's title, site identities and version. It holds no game or mod files.
+Sync is off until you turn it on. wLib then writes one file, `wlib-library.json`, to the place you choose:
 
-**Launch commands.** Commands you set to run before a game starts or after it closes run on your computer only. Backups carry them; when a backup brings in a changed command, wLib does not run it until you allow it.
-
-**Library sync (optional).** If you turn on sync, wLib writes one library file, `wlib-library.json`, to the place you choose:
-
-- **A folder:** wLib writes the file to that folder and keeps a `wlib-library.json.bak` copy of the previous version. Whatever program syncs that folder (for example Syncthing, MEGA, Dropbox, or Google Drive) handles it under that program's own privacy policy.
-- **Dropbox:** wLib asks for access only to its own app folder, `/Apps/wLib`, and reads and writes only that file. wLib cannot see any other files in your Dropbox. Data goes directly between your computer and Dropbox, under [Dropbox's privacy policy](https://www.dropbox.com/privacy).
+- **A folder:** wLib also keeps a copy of the previous version there. The program that syncs the folder, such as Syncthing, handles the files under its own privacy policy.
+- **Dropbox:** wLib asks for access only to its own app folder, `/Apps/wLib`. It cannot see any other files in your Dropbox. Data goes directly to Dropbox, under [Dropbox's privacy policy](https://www.dropbox.com/privacy).
 - **Google Drive:** wLib asks for one Google permission, access to its own hidden app data folder in your Drive (the `drive.appdata` scope), and reads and writes only that file there. wLib cannot see or change any other file in your Drive, and the file does not appear in My Drive. Data goes directly between your computer and Google, under [Google's privacy policy](https://policies.google.com/privacy). wLib's use of information received from Google APIs adheres to the [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy), including the Limited Use requirements. wLib uses that access only to sync your library, does not transfer it to anyone, and does not use it for advertising.
 
-The sync file contains your game list (titles, developers, tags, F95Zone thread links, store links, personal bookmarks, versions including the finished, skipped and last-played versions, cover and screenshot links), your play status, favorites, ratings, notes, collections, playtime and journal sessions, and general wLib settings. It also contains your computer's name, so you can see which machine synced last. It does not contain file paths, launch settings, login sessions, passwords, save backups, local cover files, or attached PDFs.
+**In the file:**
 
-**Encryption.** You can protect the sync file with a passphrase. wLib then encrypts it on your computer before writing it, so the folder, Dropbox, or Google Drive only holds encrypted data. wLib cannot recover a forgotten passphrase.
+- your games with their details, site links, screenshot links and personal bookmarks (full addresses, so do not save private links there)
+- your play status, ratings, notes, collections, playtime and play sessions, also of games you removed
+- your Discover choices: hidden games, developers and tags, saved searches, your taste, and which new games you marked as seen
+- general settings, and your computer's name
 
-**Credentials.** The Dropbox or Google refresh token and the encryption key are stored only in wLib's local database on your computer. A token is never sent anywhere except to Dropbox or Google, to sign in and to keep the connection alive. Signing in to Google also shows wLib your Google account email address, which it displays in the sync settings and does not send anywhere.
+**Not in the file:** file paths, launch commands, sign-ins, passwords, save backups, cover files and PDFs.
 
-**Disconnecting.** Use "Disconnect" in wLib's sync settings, or remove wLib under Dropbox > Settings > Connected apps, or under Google Account > Security > Third-party apps & services. Disconnecting removes the token from your computer and asks Dropbox or Google to revoke it. The sync file stays where it is until you delete it.
+**Encryption.** You can protect the file with a passphrase. wLib then encrypts it before it leaves your computer. wLib cannot recover a forgotten passphrase.
 
-**Device network policy.** In Settings → Sources you can choose different sites for this device. The override replaces the synchronized list here until you turn it off. Your stored links stay intact. The override and **Local only** stay on this computer and are excluded from both backup and sync.
+**Credentials.** The Dropbox or Google token and the encryption key are stored only in wLib's local database on your computer. A token is sent only to Dropbox or Google. Signing in to Google also shows wLib your Google account email address, which it displays in the sync settings and does not send anywhere.
 
-**Local only** stops automatic game requests from startup. It covers catalog and game update checks, account and LC Plus refreshes, metadata lookups, remote covers, screenshots and web previews. It also pauses unattended downloads, retries and torrent sharing. You can still use cached media, search the installed catalog, edit games and launch them.
+**Disconnecting.** Use **Disconnect** in wLib's sync settings, or remove wLib in your Dropbox or Google account. Disconnecting in wLib deletes the token from your computer and asks Dropbox or Google to revoke it. The sync file stays where it is until you delete it.
 
-**First start.** On a new install, wLib sends no automatic game request, the catalog included, until you leave the Information sources step of setup with Next, or finish or skip setup. Your choices there (the catalog, the sites, the device override and **Local only**) are saved first; if a save fails, setup stays open and nothing is sent. Then wLib checks the saved choices again and starts a catalog check only if the catalog is on and **Local only** is off. If you upgrade with no setup in progress, you get a short introduction and keep your settings, even if your library is empty. wLib also stores, on this computer only, whether you dismissed that introduction.
+## Delete your data
 
-When you request an online action for an enabled site, wLib asks for permission first. Cancel sends no request. Approval applies only to that action and expires when it finishes, fails or wLib closes. It cannot enable disabled sites, automatic retries or seeding.
+- **A removed game:** wLib keeps its play history, in case you add the game again. **Forget** on the Stats page deletes it, also on your synced computers at their next sync. Older backups and sync copies still hold it until you delete them.
+- **Everything:** turn off **Start wLib when I log in**, then delete wLib's data folder, its cache (`~/.cache/wlib-bin` on Linux), and the folders you chose for save backups and downloads.
 
-App updates, configured library sync, links you open in an external browser and the network access of launched games keep their own controls.
+## Logs and bug reports
 
-**Game catalog (on by default).** The wLib project builds a catalog of games from public pages and APIs of F95Zone, DLsite, Ryuugames, VNDB, Steam, itch.io and Anime-Sharing on its own server, and publishes it as a file on Cloudflare R2 at `wlib-db.thekirin.net`. At startup (when **Local only** is off and setup no longer waits for your choices), and at most every 6 hours or when you choose "Check now", wLib downloads a small manifest from that address. When the catalog needs updating, wLib downloads either a smaller patch for the installed version or the full catalog. The patch URL can indicate which public catalog version you have. If the patch fails, wLib can request the full catalog once during the same check. These are plain downloads: they carry no query parameters, cookies, account data or library data, only a user agent with wLib's version. Cloudflare sees your IP address, as with any download, under [Cloudflare's privacy policy](https://www.cloudflare.com/privacypolicy/). The app never contacts the project's server. The catalog is stored as `catalog.db` in wLib's data folder and is never exported, synced or backed up. Turning on **Local only** stops automatic manifest checks without deleting an installed catalog copy; turning the catalog off in Settings → Game catalog still deletes the local copy. VNDB data is available under the Open Database License. The catalog adds no new image host for community listings: Ryuugames covers, also those from a post's featured image, are on `www.ryuugames.com`, and Anime-Sharing preview images are not collected. They can be added only after a documented check, and this notice will name their host before wLib loads any of them; **Local only** would stop them too.
+wLib writes its logs only on your computer. The **Diagnostics** page can make a report for you to copy into a bug report. It holds versions, folder paths, the status of each site and the number of games, and it hides your login name in paths. Nothing is sent automatically.
 
-**Optional catalog data (off by default).** If you enable **Download optional catalog data** in Settings → Sources → Game catalog, wLib can download a list of public store image links (itch.io screenshots, DLsite sample images, Steam screenshots and artwork, VNDB screenshots) and public VNDB release facts (languages, engines, publishers, release types) when it checks the catalog. It requests the same files for everyone with that catalog version. Each request goes to the catalog host without query parameters, cookies, account data or library data. wLib checks each file’s size and checksum, reuses unchanged files and stores them in the `catalog-packages` folder on this device. The files stay out of exports, sync and backups. Displaying a screenshot contacts the image host. **Local only** stops automatic downloads. You can allow a one-time catalog check. Turning off optional data, choosing **Remove**, cleaning it on the Storage page or turning off the catalog deletes the optional files.
+## Contact
 
-**Store artwork.** The screenshot gallery and cover picker load Steam, VNDB, itch.io and DLsite previews through a local address on this computer (`127.0.0.1`). wLib checks the site settings, **Local only** and your content choices before serving each image, including previews held in memory. Redirects must stay on the same store’s approved image hosts. The preview cache clears when wLib closes. A cover used in your library can also have a device-local copy in the cover cache.
-
-**Show mature store artwork** and **Show unclassified store artwork** in Settings → Sources → Store artwork apply only to this device. wLib skips hidden store images. Backups and sync include gallery sources, their order and the selected remote cover. Local cover files, cached images and temporary signed artwork URLs stay on this device.
-
-**VNDB and Steam values (on by default).** During an update check, wLib asks VNDB's public API (`api.vndb.org`) for the title, cover, description, rating and Completed or Cancelled status of games with a VNDB link, and Steam's public store API (`api.steampowered.com`) for the title, cover, description, rating and tags of games with a Steam link. The requests carry only VNDB IDs or Steam app numbers and a user agent with wLib's version: no account, key, cookie or other library data. wLib reads each game's link at most once in 20 hours (a single-game check of a VNDB game reads it again), sends one request at a time with up to 100 VNDB IDs or 200 Steam apps in it, and stops for the rest of the check when the site asks it to slow down. VNDB sees your IP address under [VNDB's privacy policy](https://vndb.org/d17), and Steam under [Valve's privacy policy](https://store.steampowered.com/privacy_agreement/). To stop these requests, turn off VNDB or Steam in Settings → Sources, or turn off the link in the game's Sources section. The values are stored in wLib's local database.
-
-**Other network requests.** wLib contacts F95Zone to check game versions and thread details and download game cover images, and Ryuugames (`www.ryuugames.com`, its public WordPress API) to check the version of games that use a Ryuugames link and to list a post's download buttons, and checks GitHub for a newer version of itself when you ask. Ryuugames requests carry only post numbers and a user agent with wLib's version, one request at a time, at least two seconds apart; wLib sends no form or button click to Ryuugames, and a Ryuugames download button opens the post in your browser. When you ask it to, it also downloads runtimes and tools such as Proton, RPG Maker RTP, Cheat Engine, or Sandboxie-Plus from their publishers or GitHub releases. In the Tools tab of a Windows Unity game, the Decensor card reads the newest release information of `trimmerpop/SW_Decensor` and `ManlyMarco/UniversalUnityDemosaics` from the GitHub API, and downloads a pack from that release only when you install it; the pack archive is kept in the `bepinex-cache` folder of the app data. These requests send no library data. The interface loads its fonts and other assets from the app bundle and makes no requests to font or CDN hosts.
-
-**wLib updates.** When you choose **Update now** on the Updates page, wLib downloads the new release file and the `SHA256SUMS.txt` checksum file from the wLib GitHub releases (`github.com/kirin-3/wLib`), the same files the release page offers. The request sends no library data. wLib checks the file against the checksum and deletes it when it does not match. The files stay on your computer and are never exported, synced or backed up:
-
-- **AppImage:** the download is a hidden `.wlib-update-<version>.part` file next to your AppImage, which then replaces the AppImage at the same path.
-- **Windows portable ZIP:** the ZIP is in `%LOCALAPPDATA%\wLib\cache\wLib\app-update`, and the new version is unpacked next to your wLib folder as `<wLib folder>.update`. The old version is kept as `<wLib folder>.old` until the next start, so a failed update can go back to it.
-- **Windows MSI:** the installer and its log are in `%LOCALAPPDATA%\wLib\cache\wLib\app-update`.
-- **deb and rpm:** the package goes to your Downloads folder, so your installer app can read it. wLib deletes it when the new version is installed.
-
-wLib also writes two small files in its data folder, `app-update-pending.json` (a Windows update that finishes after wLib closes) and `app-update-result.json` (the result of that step). At the next start, wLib reads them, shows a failed update once, and removes them and any update files it no longer needs.
-
-**Diagnostics.** wLib writes logs locally. The **Diagnostics** page can build a report on request and copy it for a bug report; it replaces your home folder and login name in paths and includes app/OS versions, paths, database size, and game count. Nothing is sent automatically.
-
-**Contact.** Questions or concerns: open an issue at https://github.com/kirin-3/wLib/issues.
+Questions or concerns: open an issue at https://github.com/kirin-3/wLib/issues.

@@ -6,6 +6,9 @@ export type ToastType = "info" | "success" | "error";
 export interface ToastAction {
   label: string;
   run: () => void;
+  /** Set when the button only opens this page. Such a notice can come back after
+   *  the page was unloaded in the tray. */
+  route?: string | undefined;
 }
 
 export interface Toast {
@@ -19,10 +22,16 @@ export interface Toast {
   undo?: (() => Promise<void>) | undefined;
   /** The undo button's label; "Undo" when unset. */
   undoLabel?: string | undefined;
+  /** With a controller, a new Undo button takes the focus. True when the page places the focus itself. */
+  keepFocus?: boolean | undefined;
   onExpire?: (() => void | Promise<void>) | undefined;
   timeoutMs?: number | undefined;
   held?: boolean | undefined;
 }
+
+/** Whether a notice can come back on a page that loads again (utils/pageAppState.ts). */
+export const toastComesBack = (toast: Toast): boolean =>
+  !toast.undo && !toast.onExpire && (!toast.action || !!toast.action.route);
 
 export const toasts = reactive<Toast[]>([]);
 let nextToastId = 1;
@@ -45,9 +54,24 @@ export const dismissToast = (id: number): void => {
   if (toast?.onExpire) void toast.onExpire();
 };
 
+// Nobody can read a notice of a hidden page (minimized or in the tray), so its
+// time stops. An offer that does something when it ends keeps its time.
+const pageHidden = (): boolean => typeof document !== "undefined" && document.visibilityState === "hidden";
+const waitsForPage = (toast: Toast | undefined): boolean => !!toast && !toast.undo && !toast.onExpire;
+
 const startToastTimer = (id: number, durationMs: number): void => {
   clearToastTimer(id);
+  if (pageHidden() && waitsForPage(toasts.find((toast) => toast.id === id))) return;
   toastTimers.set(id, setTimeout(() => dismissToast(id), durationMs));
+};
+
+/** The page was hidden or shown: a shown notice gets its whole time. */
+export const followPageVisibility = (): void => {
+  for (const toast of toasts) {
+    if (toast.timeoutMs === undefined || toast.held || !waitsForPage(toast)) continue;
+    if (pageHidden()) clearToastTimer(toast.id);
+    else startToastTimer(toast.id, toast.timeoutMs);
+  }
 };
 
 // "Stopped" and "resumed" for the same game: only the last one is true. The
@@ -65,6 +89,14 @@ export const setToastHeld = (id: number, held: boolean): void => {
   else startToastTimer(id, toast.timeoutMs);
 };
 
+/** Gives a notice without a timer one after all. */
+export const closeToastIn = (id: number, timeoutMs: number): void => {
+  const toast = toasts.find((item) => item.id === id);
+  if (!toast || toast.timeoutMs !== undefined) return;
+  toast.timeoutMs = timeoutMs;
+  startToastTimer(id, timeoutMs);
+};
+
 export const notifyUndo = (
   message: string,
   undo: () => Promise<void>,
@@ -74,8 +106,12 @@ export const notifyUndo = (
     timeoutMs?: number;
     /** The undo button's label, for example "Cancel". */
     undoLabel?: string;
+    /** Optional secondary action shown next to Undo (for example "Skip v0.9"). */
+    action?: ToastAction;
     /** Closes an open toast with the same key, for example "update-checks:12". */
     key?: string;
+    /** Leaves the focus of a controller user where the page puts it. */
+    keepFocus?: boolean;
   } = {},
 ): number => {
   closeToastsWithKey(options.key);
@@ -87,8 +123,10 @@ export const notifyUndo = (
     type: "success",
     title: "",
     message,
+    action: options.action,
     undo,
     undoLabel: options.undoLabel,
+    keepFocus: options.keepFocus,
     onExpire: options.onExpire,
     timeoutMs,
     held: false,
@@ -124,7 +162,11 @@ export const notify = (
   type: ToastType = "info",
   title = "",
   action?: ToastAction,
-  options: { key?: string } = {},
+  options: {
+    key?: string;
+    /** No timer: it stays until the user closes it, as an error does. */
+    stays?: boolean;
+  } = {},
 ): number => {
   closeToastsWithKey(options.key);
   const duplicate = toasts.findIndex((toast) =>
@@ -134,7 +176,7 @@ export const notify = (
     if (replaced) clearToastTimer(replaced.id);
   }
   const id = nextToastId++;
-  const timeoutMs = type === "error" ? undefined : action ? ACTION_TOAST_MS : PLAIN_TOAST_MS;
+  const timeoutMs = type === "error" || options.stays ? undefined : action ? ACTION_TOAST_MS : PLAIN_TOAST_MS;
   toasts.push({ id, key: options.key, type, title, message, action, timeoutMs, held: false });
   if (timeoutMs !== undefined) startToastTimer(id, timeoutMs);
   return id;

@@ -6,11 +6,13 @@
  */
 
 import type { DiagnosticsRendering, GraphicsFallback, GraphicsRendering } from "../utils/renderingMode";
-import type { LaunchMode } from "../utils/launchMode";
+import type { LaunchMode, TargetLaunchMode } from "../utils/launchMode";
 import type { GallerySourceId } from "../utils/galleryChoice";
 import { LibraryChangeCollector, changedGameIds, libraryRefreshEvent } from "../utils/libraryRefresh";
+import type { GamesListAnswer } from "../utils/gamesStore";
 import { createSharedRequest, shouldInvalidateSharedSettings } from "../utils/sharedRequest";
 import { trackUiWork } from "../utils/uiBusy";
+import type { PageState } from "../utils/pageResume";
 import { confirmAction } from "../utils/confirm";
 import {
   declinedNetworkResult,
@@ -28,7 +30,7 @@ import type { DevelopmentStatus, TranslationStatus } from "../utils/manualDetail
 export type { DevelopmentStatus, TranslationStatus } from "../utils/manualDetails";
 import type { LockableField } from "../utils/metadataLocks";
 export type { LockableField } from "../utils/metadataLocks";
-export type { LaunchMode } from "../utils/launchMode";
+export type { LaunchMode, TargetLaunchMode } from "../utils/launchMode";
 export { CONSERVATIVE_PLATFORM_CAPABILITIES } from "../utils/platformPolicy";
 
 type ApiInvoker = (...args: unknown[]) => Promise<unknown> | unknown;
@@ -57,6 +59,8 @@ export interface GameScreenshot {
   credits?: GallerySourceId[] | undefined;
   content?: ArtworkContent | undefined;
   personal?: boolean | undefined;
+  /** Only your own images: the id that moving and removing take. */
+  item?: string | undefined;
   width?: number | undefined;
   height?: number | undefined;
 }
@@ -101,6 +105,18 @@ export interface GameScreenshotsResponse extends ApiBasicResponse {
   restricted?: boolean;
 }
 
+/** The new gallery after adding, moving or removing your own screenshots. */
+export interface OwnScreenshotsResponse extends GameScreenshotsResponse {
+  /** The picker was closed without a choice; no gallery comes with it. */
+  cancelled?: boolean;
+  /** The `item` ids of the new images. */
+  added?: string[];
+  /** Images that were not added; the code `limit` marks those that did not fit. */
+  refused?: { name: string; reason: string; code?: string }[];
+  /** The place a removed image had, for `restoreGameScreenshot`. */
+  position?: number;
+}
+
 export interface GameGalleryChoiceResponse extends GameScreenshotsResponse {
   changed?: boolean;
   undo_token?: string;
@@ -143,6 +159,33 @@ export interface GameCoverCandidatesResponse extends ApiBasicResponse {
   error_code?: string;
 }
 
+/** Settings → Advanced, "When I close the window" (core/app_close.py). */
+/** Why wLib cannot start at login; "" when it can. */
+export type LoginEntryReason = "" | "tray" | "source" | "environment" | "path" | "unsupported";
+
+export interface LoginEntryState {
+  enabled: boolean;
+  reason: LoginEntryReason;
+  /** Another copy of wLib starts at login. */
+  other_copy: boolean;
+  tray_available: boolean;
+}
+
+export type CloseBehavior = "ask" | "finish" | "tray" | "quit";
+export type CloseRequestAnswer = "keep" | "quit" | "cancel";
+
+/** Work that quitting would stop (core/running_work.py). */
+export interface CloseWorkItem {
+  kind: "download" | "files" | "import" | "game" | "ui";
+  /** For `files`: "install", "move", "uninstall", "tool" or "saves". */
+  job: string;
+  count: number;
+  /** The names of the games, as far as known. */
+  titles: string[];
+  /** For `download`: how many start over when wLib quits. */
+  restarts: number;
+}
+
 export interface ApiErrorResult {
   success: false;
   error: string;
@@ -160,10 +203,11 @@ export interface ApiBasicResponse {
 
 export type { NativeDropKind, NativeDropTarget } from "../utils/nativeDrop";
 
-/** `use_native_drop`: the path a target may open, or a staged cover. */
-export interface NativeDropUseResponse extends ApiBasicResponse {
+/** `use_native_drop`: the path a target may open, or a staged image. Several
+ * images on an open game answer `screenshots`, with the new gallery. */
+export interface NativeDropUseResponse extends ApiBasicResponse, Partial<Omit<OwnScreenshotsResponse, keyof ApiBasicResponse>> {
   cancelled?: boolean;
-  kind?: NativeDropKind;
+  kind?: NativeDropKind | "screenshots";
   path?: string;
   name?: string;
   stage_id?: string;
@@ -317,6 +361,59 @@ export interface EasyRpgInstallStatus {
   path: string;
 }
 
+/** A script of the RPG Maker Linux runner that can load at the start (core/runner_scripts.py). */
+export type RunnerScriptId = "cheat_menu" | "cheat_buttons" | "message_skip" | "text_hooker" | "save_slots";
+
+/** What the runner options of a game can do. Without targets: about the runner alone. */
+export interface RunnerOptionsRequest {
+  /** The default target first, each with the launch mode in effect. */
+  targets?: { exe_path: string; launch_mode: string }[];
+  auto_inject_ce?: boolean;
+  custom_prefix?: string;
+  proton_version?: string;
+  sandboxed?: boolean;
+}
+
+export interface RunnerOptions {
+  success: boolean;
+  error?: string;
+  engine: "mv" | "mz" | "";
+  runner_available: boolean;
+  /** At least one MV or MZ target starts with the runner. */
+  uses_runner: boolean;
+  scripts: { id: RunnerScriptId; available: boolean }[];
+  default_scripts: RunnerScriptId[];
+  /** Installed NW.js versions, newest first. The first one is the default. */
+  versions: string[];
+  /** Why this computer cannot download versions, or "". */
+  download_error: string;
+}
+
+export interface InstalledNwjsVersion {
+  version: string;
+  sdk: boolean;
+  size: number;
+  /** How many games chose it. */
+  games: number;
+}
+
+export interface AvailableNwjsVersion {
+  version: string;
+  date: string;
+  chromium: string;
+}
+
+export interface NwjsDownloadStatus {
+  success?: boolean;
+  state: "idle" | "running" | "done" | "cancelled" | "error";
+  version: string;
+  stage: string;
+  done: number;
+  total: number;
+  cancelling: boolean;
+  error: string;
+}
+
 export interface ApiSuccessResponse {
   success: true;
 }
@@ -336,6 +433,8 @@ export interface AddGameResponse extends ApiBasicResponse {
   /** The existing game when `error_code` is `duplicate_url`. */
   existing_game_id?: number | undefined;
   existing_title?: string | undefined;
+  /** The existing game has the same F95 or LC thread, not only a store link. */
+  same_thread?: boolean | undefined;
   /** Candidate bookmark returned when `error_code` is `unknown_site`. */
   bookmark_candidate?: BookmarkCandidate | undefined;
   /** The missing collection when `error_code` is `unknown_collection`. */
@@ -349,6 +448,10 @@ export interface UpdateGameResponse extends ApiBasicResponse {
   skipped_version?: string;
   update_checks_off?: boolean;
   bookmark_candidate?: BookmarkCandidate | undefined;
+  /** The other library game that has the thread (`duplicate_url`). */
+  existing_game_id?: number | undefined;
+  existing_title?: string | undefined;
+  same_thread?: boolean | undefined;
 }
 
 export type ManualLinkKind =
@@ -382,6 +485,7 @@ export interface CatalogMatchSelection {
 }
 
 export interface ImportGameInput extends GameGuess {
+  developer?: string;
   catalog_match?: CatalogMatchSelection;
 
   f95_url?: string | undefined;
@@ -393,10 +497,58 @@ export interface InspectGamePathResponse extends ApiBasicResponse, Partial<GameG
 
 export interface ScannedGame extends GameGuess {
   in_library: boolean;
+  /** The folder below the scanned folder that holds the game. */
+  folder: string;
+  /** A library game is a copy of this folder in a library folder. */
+  copy_in_library?: boolean;
+  // The fields below come only with a folder pattern.
+  developer?: string;
+  /** False when the values are guessed as without a pattern. */
+  fits_pattern?: boolean;
+  /** The folder name that names the game, or "" for the folder of the launch file. */
+  match_folder?: string;
+  /** Another row of the scan is a newer version of the same game. */
+  older_version?: boolean;
+}
+
+/** A game that Import folder added, with the path it was found at. */
+export interface AddedImportGame {
+  id: number;
+  exe_path: string;
+}
+
+export interface ImportGamesResult {
+  added: number;
+  errors: string[];
+  games: AddedImportGame[];
+}
+
+export interface ImportCopyItem {
+  game_id: number;
+  folder: string;
+  /** The launch file of the scan. A game that starts another file is not copied. */
+  exe_path: string;
+}
+
+export interface ImportCopyFolder {
+  folder: string;
+  /** Why the folder cannot be copied, or "". */
+  problem: string;
+  size_bytes: number | null;
+}
+
+/** `folders` has the order of the request. */
+export interface ImportCopyPlanResponse extends ApiBasicResponse {
+  folders?: ImportCopyFolder[];
+  free_bytes?: number | null;
 }
 
 export interface ScanGamesFolderResponse extends ApiBasicResponse {
   games?: ScannedGame[];
+  /** The scanned folder as an absolute path, for planImportCopy and startGameCopy. */
+  root?: string;
+  /** The scan with a pattern stopped, because the folder holds too many folders. */
+  limit_reached?: boolean;
 }
 
 export interface ExtensionSyncStatus extends ApiBasicResponse {
@@ -549,6 +701,8 @@ export interface GameMod {
   added_at: string;
   note: GameModNote | null;
   shares: GameModShare[];
+  /** A game update made the mod from files the user had put into the game. */
+  added_by_hand?: boolean;
   /** The mod was added from a file whose size and SHA-256 wLib recorded. */
   has_source_hash?: boolean;
   /** The install recipe that added the mod. */
@@ -840,17 +994,18 @@ export interface UpdateStatusResponse extends ApiBasicResponse {
   source_failures?: CheckSourceFailure[];
   delay_seconds: number;
   refresh_info?: boolean;
+  /** Whether takeAbandonedNotices() has something to give. */
+  abandoned_notices?: boolean;
 }
+
+/** "catalog" sends no check to the sites: updates come from the game catalog. */
+export type AutoCheckFrequency = "start" | "daily" | "weekly" | "monthly" | "catalog" | "off";
 
 export interface AutoCheckSettingResponse extends ApiBasicResponse {
-  frequency: string;
+  frequency: AutoCheckFrequency;
   last_check: string;
-}
-
-export interface MaybeAutoCheckResponse {
-  triggered: boolean;
-  result?: BulkUpdateStartResponse;
-  reason?: string;
+  /** Whether the game catalog is on here; "catalog" finds nothing without it. */
+  catalog_enabled: boolean;
 }
 
 // done/total are bytes while downloading; total is 0 when the size is unknown.
@@ -1091,6 +1246,7 @@ export interface UninstallGamesResponse extends ApiBasicResponse {
 }
 export interface MoveSummary {
   moved: number;
+  copied: number;
   skipped: number;
   cancelled: number;
   failed: number;
@@ -1110,6 +1266,8 @@ export interface MoveStatus extends ApiBasicResponse {
   running: boolean;
   current: MoveCurrent | null;
   waiting: number[];
+  /** Of the current and waiting games, those that a folder import copies. */
+  copies: number[];
   /** "Moving position of total". */
   position: number;
   total: number;
@@ -1120,7 +1278,8 @@ export interface StartMoveResponse extends ApiBasicResponse {
   queued?: number[];
 }
 
-export type OldVersionChoice = "remove" | "keep" | "leave";
+export type UpdateOldVersionSetting = "remove" | "try" | "keep";
+export type OldVersionChoice = UpdateOldVersionSetting | "leave";
 
 export interface PruneVersionPreview {
   id: number;
@@ -1128,11 +1287,16 @@ export interface PruneVersionPreview {
   version: string;
   exe_path: string;
   install_root: string;
+  is_update_trial?: boolean;
 }
 
 interface InstallModeOptions {
-  mode?: "new" | "update" | "version";
+  mode?: "new" | "update" | "version" | "part";
   version_name?: string;
+  /** The part (season, episode) of the new files: the name of a new part, or the part that an update brings. */
+  part_name?: string;
+  /** The name of the installed part, when the default target has none yet. */
+  installed_part_name?: string;
 }
 
 export interface InstallDestinationOptions extends InstallModeOptions {
@@ -1158,8 +1322,27 @@ export interface InstallDestinationResponse {
   engine_pending: boolean;
   can_keep_old_version?: boolean;
   mismatched_mods?: UpdateModMismatch[];
+  /** Why the names of a new part cannot be used, or "". */
+  part_name_problem?: string;
 }
 
+/** What the install dialog preselects for a file (`plan_part_install()`). */
+export interface PartInstallPlan {
+  mode: "new" | "update" | "part" | "ask";
+  /** Why nothing is preselected. */
+  reason: "" | "installed_unknown" | "file_unnamed";
+  /** The additional target to update; null is the default target. */
+  target_id: number | null;
+  name: string;
+  installed_name: string;
+  installed_name_required: boolean;
+  make_default: boolean;
+}
+
+/** What the install dialog installs from. */
+export type InstallSourceKind = "archive" | "folder" | "file";
+/** Hint codes from `core/single_file.py`. */
+export type SourceHint = "installer" | "self_extractor" | "needs_files";
 export interface ArchiveInspectResponse extends ApiBasicResponse {
   success: boolean;
   title?: string;
@@ -1173,6 +1356,7 @@ export interface ArchiveInspectResponse extends ApiBasicResponse {
   removable?: boolean;
   remove_reason?: string;
   can_keep_old_version?: boolean;
+  old_version_default?: UpdateOldVersionSetting;
   prune_versions?: PruneVersionPreview[];
   mismatched_mods?: UpdateModMismatch[];
   library_folder?: string;
@@ -1183,18 +1367,37 @@ export interface ArchiveInspectResponse extends ApiBasicResponse {
   suggested_library_folder?: string;
   downloaded_by_wlib?: boolean;
   browser_file?: boolean;
-  /** "folder" when the source is a game folder downloaded by a torrent. */
-  source_kind?: "archive" | "folder";
+  /** "folder" is a game folder downloaded by a torrent, "file" one launch file. */
+  source_kind?: InstallSourceKind;
+  /** Why a single file may not be the whole game (`utils/installArchive.ts` has the sentences). */
+  source_hints?: SourceHint[];
   /** The source lies in wLib's torrent staging area. */
   torrent_source?: boolean;
   /** Its torrent is still sharing the files, so install copies them and keeps them. */
   torrent_seeding?: boolean;
   /** Only the remote worker sees the file (its downloads or inbox folders). */
   on_nas?: boolean;
+  /** The version in the name of a file the user chose; "" for a wLib download. */
+  file_version?: string;
+  latest_version?: string;
+  /** The part that the download or the file name names, or "". */
+  part_name?: string;
+  part_current?: boolean;
+  part_plan?: PartInstallPlan;
 }
 
 export interface UpdateMirror { link_id: string; host: string; label: string; part: string; split: boolean; /** True when wLib can download it itself (the backend decides: host, link form, split parts). */ in_app: boolean }
-export interface UpdateBuild { label: string; section: string; platform: string; kind: string; mirrors: UpdateMirror[] }
+export interface UpdateBuild {
+  label: string;
+  section: string;
+  platform: string;
+  kind: string;
+  /** The game part this build is ("Season 2"); empty when the thread has one part only. */
+  part?: string | undefined;
+  /** The part has the thread's current release. */
+  part_current?: boolean | undefined;
+  mirrors: UpdateMirror[];
+}
 /** A provider with builds, in provider order (design D5). */
 export type DownloadSite = "f95" | "lc" | "dlsite" | "ryuugames";
 /**
@@ -1228,6 +1431,23 @@ export interface DownloadRanking {
   purchases_from: "game" | "global" | "default";
 }
 export interface DownloadReview { code: Exclude<DownloadReviewCode, "">; message: string }
+export type ChangelogSite = "f95" | "lc";
+export interface GameChangelogEntry {
+  version: string;
+  text: string;
+}
+export interface GameChangelogView {
+  shown: GameChangelogEntry[];
+  older: GameChangelogEntry[];
+  notes: string[];
+  truncated: boolean;
+}
+export interface GameChangelogResponse extends ApiBasicResponse {
+  site?: ChangelogSite;
+  installed?: string;
+  latest?: string;
+  changelog?: GameChangelogView | null;
+}
 export interface UpdateDownloadLinks extends ApiBasicResponse {
   site?: DownloadSite;
   sites?: DownloadSiteOption[];
@@ -1237,6 +1457,7 @@ export interface UpdateDownloadLinks extends ApiBasicResponse {
   version?: string;
   archive_password?: string;
   builds?: UpdateBuild[];
+  changelog?: GameChangelogView | null;
 }
 export interface UpdateDownloadJob {
   job_id: string;
@@ -1277,7 +1498,7 @@ export interface UpdateDownloadJob {
 export type DownloadQueueState = "preparing" | "queued" | "retry_wait" | "held" | "running" | "paused" | "attention" | "ready";
 /** Failure codes from core/downloads/failures.py; the UI owns the words. */
 export type DownloadFailureCode =
-  | "network" | "removed" | "quota" | "challenge" | "invalid" | "disk" | "write" | "download_root_missing" | "sign_in"
+  | "network" | "removed" | "quota" | "challenge" | "invalid" | "file_type" | "disk" | "write" | "download_root_missing" | "sign_in"
   | "extension" | "needs_browser" | "check_timeout" | "permission" | "mirror_gone" | "no_file" | "engine" | "unknown";
 export interface DownloadJobDetails {
   /** Worker step: resolving, needs_user, downloading, verifying, fetching, paused, done, ... */
@@ -1303,7 +1524,7 @@ export interface DownloadJobDetails {
   candidate?: string;
   detection_disabled?: boolean;
 }
-export interface DownloadJobSource { site?: DownloadSite; label?: string; section?: string; platform?: string; host?: string; part?: string; rpdl_id?: number; archive_password?: string; /** "mod": a mod download (Mods tab), added as a mod when it is ready. */ purpose?: "mod"; /** Another device started it on the NAS. */ adopted?: boolean }
+export interface DownloadJobSource { site?: DownloadSite; label?: string; section?: string; platform?: string; host?: string; part?: string; rpdl_id?: number; archive_password?: string; /** "mod": a mod download (Mods tab), added as a mod when it is ready. */ purpose?: "mod"; /** The part of the game (season, episode); `part` is the piece of a split archive. */ game_part?: string; /** The part has the thread's current release. */ game_part_current?: boolean; /** Another device started it on the NAS. */ adopted?: boolean }
 export interface DownloadQueueJob {
   job_id: string;
   kind: "host" | "torrent" | "browser";
@@ -1311,6 +1532,8 @@ export interface DownloadQueueJob {
   on_nas?: boolean;
   game_id: number;
   game_wishlisted?: boolean;
+  /** The download is a part that the installed game does not have. */
+  installs_part?: boolean;
   title: string;
   version: string;
   state: DownloadQueueState;
@@ -1384,6 +1607,12 @@ export interface DownloadQueueStatus extends ApiBasicResponse {
 }
 
 export interface ArchiveInstallOptions extends InstallModeOptions {
+  site_tags?: string[] | undefined;
+  cleared_fields?: AddGameExtra["cleared_fields"];
+  /** `part_name` has the thread's current release. */
+  part_current?: boolean | undefined;
+  /** Start the new part with Play. */
+  make_default?: boolean | undefined;
   expected_destination?: string | undefined;
   dropped_cover_stage?: string | undefined;
   ownership?: GameOwnership | undefined;
@@ -1415,11 +1644,31 @@ export interface ArchiveInstallOptions extends InstallModeOptions {
   old_version?: OldVersionChoice | undefined;
   delete_archive?: boolean | undefined;
   /** "folder" installs a game folder from a finished torrent; archive_path then names that folder. */
-  source_kind?: "archive" | "folder" | undefined;
+  source_kind?: InstallSourceKind | undefined;
   /** Launch file inside the archive, chosen by the user when an update found none. */
   exe_relpath?: string | undefined;
   /** Optional archive password for encrypted archives; never stored. */
   archive_password?: string | undefined;
+  /** `false` does not keep the files the user added to the replaced version. */
+  keep_added_files?: boolean | undefined;
+}
+
+/** Files the user added to or changed in the folder that an update replaces. */
+export interface AddedGameFilesResponse extends ApiBasicResponse {
+  success: boolean;
+  /** `no_list`: added files cannot be detected; `unavailable`: the folder could not be checked. */
+  status: "ok" | "no_list" | "unavailable";
+  timed_out: boolean;
+  /** The replaced target has a Mods tab, which can hold the files. */
+  can_keep: boolean;
+  /** Added files that can be kept, and their size. Each list holds at most 200 paths. */
+  count: number;
+  size: number;
+  files: string[];
+  changed_count: number;
+  changed: string[];
+  not_kept_count: number;
+  not_kept: string[];
 }
 
 export interface ArchiveInstallResponse extends ApiBasicResponse {
@@ -1443,6 +1692,10 @@ export interface ArchiveInstallResponse extends ApiBasicResponse {
   /** Mods that moved into the new version (all off), and how many of them were on. */
   mods_moved?: number;
   mods_turned_off?: number;
+  /** Added files that are now a mod (off), its name, and why they could not be kept. */
+  added_files_kept?: number;
+  added_files_mod?: string;
+  added_files_error?: string;
 }
 
 export interface ArchiveInstallStatus {
@@ -1576,7 +1829,8 @@ export interface DownloadOffersResponse extends ApiBasicResponse {
   offers?: DownloadOffer[];
 }
 
-export type LaunchTargetVersionKind = "" | "kept" | "installed";
+/** `part` is a part of the game (season, episode); `label` is its name. */
+export type LaunchTargetVersionKind = "" | "kept" | "installed" | "part";
 
 export interface LaunchTarget {
   id: number;
@@ -1587,8 +1841,19 @@ export interface LaunchTarget {
   version?: string;
   install_root?: string;
   version_kind?: LaunchTargetVersionKind;
+  trial_root?: string;
+  trial_seconds?: number;
+  /** The target's own launch mode (Linux); empty follows the game's. */
+  launch_mode?: TargetLaunchMode;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface UpdateTrial {
+  target_id: number;
+  version: string;
+  old_version: string;
+  old_label: string;
 }
 
 export interface LaunchTargetRootResponse extends ApiBasicResponse {
@@ -1613,6 +1878,24 @@ export interface MakeVersionDefaultResponse extends ApiBasicResponse {
   target?: LaunchTarget;
   targets?: LaunchTarget[];
   relocated_targets?: number;
+  /** The kind that the new default had, and the name of the old default. */
+  previous_kind?: LaunchTargetVersionKind;
+  previous_default_label?: string;
+}
+
+/** An executable on disk that becomes a part of a library game. */
+export interface GamePartFields {
+  name: string;
+  exe_path: string;
+  version?: string;
+  /** For a default target without a name. */
+  installed_name?: string;
+}
+
+export interface AddGamePartResponse extends ApiBasicResponse {
+  success: boolean;
+  /** With `installed_name_required`: the suggested name of the installed part. */
+  installed_name?: string;
 }
 
 export interface GameAttachment {
@@ -1665,6 +1948,8 @@ export interface LibraryBackupCounts {
   matched_games: number;
   new_games: number;
   ambiguous_games: number;
+  /** Removed games whose play history the file holds. */
+  removed_games?: number;
   warnings: number;
 }
 
@@ -1924,7 +2209,79 @@ export interface GameSavesResponse extends ApiBasicResponse {
   effective: string;
   effective_exists: boolean;
   backups: GameSaveBackup[];
+  /** False when the chosen save backup folder is missing: `backups` is empty then. */
+  backups_available: boolean;
   keep: SaveBackupKeep;
+  /** The limit for automatic backups (kind "session"). */
+  auto_keep: SaveBackupKeep;
+  /** "Back up saves after playing" is on. */
+  auto_backup: boolean;
+}
+
+/** What a change of the save backup folder means; `count` backups move. */
+export interface SaveBackupMovePlan extends ApiBasicResponse {
+  /** The checked folder; empty means the data folder. */
+  folder: string;
+  /** The folder is already in use. */
+  same: boolean;
+  /** False: the folder in use is missing, so its backups cannot be moved. */
+  available: boolean;
+  count: number;
+  bytes: number;
+}
+
+export interface SaveBackupMoveStatus extends ApiBasicResponse {
+  running: boolean;
+  /** "checking", "copying", "cleaning", "undoing" or "recovering"; "" when idle. */
+  phase: string;
+  /** Bytes. */
+  done: number;
+  total: number;
+  can_cancel: boolean;
+  /** How the last move of this session ended; "" when none ran. */
+  result: "" | "done" | "cancelled" | "failed";
+  error: string;
+  /** Some old copies are still there; the next start deletes them. */
+  pending: boolean;
+  /** Counts the moves of this session; 0 when none ran. */
+  number: number;
+  /** The folder that the last move was asked to use. */
+  wanted: string;
+  /** The folder in use now; empty means the data folder. */
+  folder: string;
+  available: boolean;
+}
+
+/** Where wLib keeps its data, and how the last change of it ended. */
+export interface DataFolderInfo extends ApiBasicResponse {
+  path: string;
+  default_path: string;
+  is_default: boolean;
+  /** WLIB_DATA_DIR sets the folder, so it cannot be changed. */
+  override: boolean;
+  /** "" when there is nothing (more) to tell. */
+  result: "" | "done" | "used" | "failed" | "cancelled";
+  error: string;
+  /** The folder that the last change asked for. */
+  wanted: string;
+  /** The other folder, and files in it that wLib could not delete. */
+  left_in: string;
+  left: string[];
+  left_count: number;
+  /** Another wLib used the library in `left_in`, so wLib leaves all of it there. */
+  left_kept: boolean;
+}
+
+/** What a change of the data folder does. */
+export interface DataFolderPlan extends ApiBasicResponse {
+  /** "same": in use already. "use": a library is there. "move": the data moves. */
+  action: "same" | "use" | "move";
+  /** The final path; it can be a new `wLib` folder in the chosen one. */
+  target: string;
+  bytes: number;
+  free: number;
+  /** Other users of the computer may be able to read the files there. */
+  exposed: boolean;
 }
 
 export interface GameSaveFolderResponse extends ApiBasicResponse {
@@ -2206,6 +2563,10 @@ export interface GameRecord {
   launch_commands_review?: number | boolean;
   /** EasyRPG Player for RPG Maker 2000/2003: "" host default, "on", "off". */
   easyrpg_mode?: string;
+  /** Scripts of the RPG Maker Linux runner: "" default, "none", or ids with commas. */
+  runner_scripts?: string;
+  /** NW.js version for the RPG Maker Linux runner; "" is the newest installed one. */
+  nwjs_version?: string;
   cover_image_path?: string;
   cover_local?: string | null;
   cover_local_url?: string;
@@ -2244,7 +2605,11 @@ export interface GameRecord {
   status?: string;
   play_status?: string;
   finished_version?: string;
+  /** When the game was set to Completed; "" when it is not known. */
+  completed_at?: string;
   last_played_version?: string;
+  /** Device-local: the installed version that synced computers share while the files here are of `version`; else null. */
+  synced_version?: string | null;
   skipped_version?: string;
   update_checks_off?: boolean;
   /** When a check of this device last read the version, and when one last failed (UTC, "" never). */
@@ -2266,7 +2631,11 @@ export interface GameRecord {
   save_path_override?: string;
   /** Name of the default launch target; empty shows "Default". */
   default_target_label?: string;
+  /** Version of the default target. It differs from `version` when the default is a part that does not hold the installed release. */
+  default_target_version?: string;
   launch_mode?: LaunchMode;
+  /** The default target's own launch mode (Linux); empty follows `launch_mode`. */
+  default_launch_mode?: TargetLaunchMode;
   is_favorite?: boolean;
   rating_graphics?: number;
   rating_story?: number;
@@ -2279,6 +2648,7 @@ export interface GameRecord {
   thread_onhold?: number | null;
   thread_abandoned?: number | null;
   launch_targets?: LaunchTarget[];
+  update_trial?: UpdateTrial | null;
   // Decoded collection membership; names always match the collection list.
   collections?: string[];
   // Remote screenshot URLs collected from the thread starter post.
@@ -2287,6 +2657,98 @@ export interface GameRecord {
   progress?: string;
   // F95 metadata is still being fetched in the background after adding.
   metadata_pending?: boolean;
+}
+
+export type StatsPeriodKind = "month" | "year" | "all";
+/** `game_id` is null for a removed game. */
+export interface StatsGameRef {
+  game_id: number | null;
+  title: string;
+  removed: boolean;
+}
+export interface StatsRankedGame extends StatsGameRef {
+  seconds: number;
+}
+export interface StatsTag {
+  name: string;
+  seconds: number;
+  /** Shares go from 0 to 1. */
+  share: number;
+  library_share: number;
+  played_games: number;
+  in_library: boolean;
+}
+/** Days are "2027-03-04" on the clock where the game was played. */
+export interface StatsDay {
+  date: string;
+  seconds: number;
+}
+export interface StatsStreak {
+  days: number;
+  start: string;
+  end: string;
+}
+/** `month` is "2027-03". */
+export interface StatsMonth {
+  month: string;
+  seconds: number;
+}
+export type StatsBadgeId =
+  | "time_well_spent" | "around_the_block" | "going_steady" | "regular" | "one_more_scene"
+  | "night_owl" | "happy_ending" | "patch_notes_fan" | "old_flame" | "backlog_buster";
+/** Time values are in seconds. `level` 0 is not earned. */
+export interface StatsBadge {
+  id: StatsBadgeId;
+  levels: number[];
+  value: number;
+  level: number;
+}
+export interface StatsRemovedGame {
+  uid: string;
+  title: string;
+  seconds: number;
+  removed_at: string;
+}
+export interface StatsRecap {
+  finished: boolean;
+  seconds: number;
+  seconds_before: number | null;
+  top_games: StatsRankedGame[];
+  tags: StatsTag[];
+  first_played: StatsGameRef[];
+  completed: StatsGameRef[];
+  longest_streak: StatsStreak | null;
+  busiest_month: StatsMonth | null;
+}
+/** The numbers of a period (core/play_stats.py). Library, badges and removed games are the same for every period. */
+export interface PlayStats {
+  success: true;
+  period: { kind: StatsPeriodKind; year: number; month: number };
+  today: string;
+  first_month: string;
+  played_ever: boolean;
+  totals: { seconds: number; sessions: number; games: number; completed: number; undated_seconds: number };
+  calendar: { start: string; end: string; days: StatsDay[] };
+  games: StatsRankedGame[];
+  tags: { top: StatsTag[]; standout: StatsTag[]; games_missing: number };
+  records: {
+    longest_session: (StatsRankedGame & { date: string }) | null;
+    longest_streak: StatsStreak | null;
+    best_day: StatsDay | null;
+    busiest_month: StatsMonth | null;
+    /** Only for All time. */
+    current_streak: number | null;
+  };
+  recap: StatsRecap | null;
+  library: {
+    games: number;
+    installed: number;
+    wishlisted: number;
+    never_played: number;
+    statuses: { status: string; games: number }[];
+  };
+  badges: StatsBadge[];
+  removed: StatsRemovedGame[];
 }
 
 export interface PlaySession {
@@ -2454,6 +2916,7 @@ export interface SettingsPayload extends Partial<GamescopeSettings> {
   easyrpg_player_path?: string;
   easyrpg_rtp_2000?: string;
   easyrpg_rtp_2003?: string;
+  rpgmaker_runner_scripts?: string;
   pre_launch_command?: string;
   post_exit_command?: string;
   game_display_server?: DisplayServer;
@@ -2462,9 +2925,16 @@ export interface SettingsPayload extends Partial<GamescopeSettings> {
   html_builtin_player?: boolean;
   web_player_devtools?: boolean;
   sandbox_new_games?: boolean;
+  block_network_new_games?: boolean;
   sandboxie_custom_path?: string;
   locale_emulator_path?: string;
   update_notifications?: boolean;
+  /** Device-local: what closing the window does. */
+  close_behavior?: CloseBehavior;
+  /** Device-local: no sleep while a download runs. */
+  keep_awake_downloads?: boolean;
+  /** Desktop notifications about downloads. In backups and sync. */
+  download_notifications?: boolean;
   torrent_seed_mode?: TorrentSeedMode;
   torrent_seed_ratio?: number | string;
   torrent_seed_hours?: number | string;
@@ -2477,6 +2947,8 @@ export interface SettingsPayload extends Partial<GamescopeSettings> {
   torrent_watch_folder?: string;
   torrent_export_warning_accepted?: boolean;
   custom_play_statuses?: string[];
+  /** The list `custom_play_statuses` was made from: what a sync changed since then stays. */
+  custom_play_statuses_known?: string[];
   collections?: string[];
   new_game_collection?: string;
   library_filter_presets?: LibraryFilterPreset[];
@@ -2494,10 +2966,16 @@ export interface SettingsPayload extends Partial<GamescopeSettings> {
   download_detection_enabled?: boolean;
   storage_recount_after_changes?: boolean;
   save_backup_keep?: SaveBackupKeep;
+  /** Back up saves when a game closes (off by default). In backups and sync. */
+  auto_backup_saves?: boolean;
+  /** How many automatic save backups to keep per game ("all" or 1-99, default 5). In backups and sync. */
+  auto_save_backup_keep?: SaveBackupKeep;
   /** Back up saves before launching a different version of a game. In backups and sync. */
   backup_saves_on_version_switch?: boolean;
   /** Device-local: how many kept previous versions to retain per game ("all" or 1-99). */
   previous_versions_keep?: SaveBackupKeep;
+  /** Device-local: preselected old-version choice in Install Update ("remove", "try", or "keep"). */
+  update_old_version?: UpdateOldVersionSetting;
   catalog_enabled?: boolean;
   /** Device-local: download optional catalog packages (gallery references). */
   catalog_optional_data?: boolean;
@@ -2511,6 +2989,8 @@ export interface SettingsPayload extends Partial<GamescopeSettings> {
   local_only?: boolean;
   /** "Add tags from LC, DLsite, VNDB, Steam and itch.io". In backups and sync. */
   source_tags_enabled?: boolean;
+  /** The Stats page, and keeping the play history of removed games (on by default). In backups and sync. */
+  stats_enabled?: boolean;
   /** Device-local store artwork content switches. */
   artwork_show_mature?: boolean;
   artwork_show_unclassified?: boolean;
@@ -2697,6 +3177,8 @@ export interface RpgmPluginEntry {
   // true when the engine loads this entry (on, and not a duplicate)
   loaded: boolean;
   can_enable: boolean;
+  // true when wLib added this plugin to this game and its file still matches
+  added?: boolean;
   // loaded MZ plugins that declare this one with @base
   needed_by: string[];
   issues: RpgmPluginIssue[];
@@ -2709,6 +3191,95 @@ export interface RpgmPluginsBackup {
   reason: string;
 }
 
+export interface RpgmShelfPlugin {
+  name: string;
+  sha256: string;
+  size: number;
+  description: string;
+  targets: string[];
+  added_at: string;
+}
+
+export interface RpgmPluginsShelf {
+  available: boolean;
+  reason: string;
+  plugins: RpgmShelfPlugin[];
+}
+
+export interface RpgmPluginAddAgainItem {
+  name: string;
+  description: string;
+  enabled: boolean;
+  targets: string[];
+}
+
+export type RpgmPluginSource = { path: string } | { shelf: string };
+
+export type RpgmPluginPreviewWarningCode =
+  | "wrong_engine"
+  | "no_target_mz"
+  | "missing_dependency"
+  | "no_header"
+  | "not_utf8"
+  | "fixed_name_mismatch";
+
+export interface RpgmPluginPreviewWarning {
+  code: RpgmPluginPreviewWarningCode;
+  target?: string;
+  names?: string[];
+}
+
+export type RpgmPluginBlockerCode =
+  | "invalid_name"
+  | "already_in_list"
+  | "file_conflict"
+  | "shelf_unavailable";
+
+export interface RpgmPluginBlocker {
+  code: RpgmPluginBlockerCode;
+  message: string;
+}
+
+export interface RpgmPluginShelfConflict {
+  name: string;
+  sha256: string;
+  size: number;
+}
+
+export interface RpgmPluginInspectResponse extends ApiBasicResponse {
+  name?: string;
+  suggested_name?: string;
+  suggested_from_fixed?: boolean;
+  file_stem?: string;
+  sha256?: string;
+  size?: number;
+  description?: string;
+  targets?: string[];
+  param_count?: number;
+  fixed_names?: string[];
+  engine?: RpgmPluginEngine;
+  revision?: string;
+  has_backup?: boolean;
+  existing_identical?: boolean;
+  shelf_conflict?: RpgmPluginShelfConflict | null;
+  warnings?: RpgmPluginPreviewWarning[];
+  blockers?: RpgmPluginBlocker[];
+  can_add?: boolean;
+}
+
+export interface RpgmPluginAddOptions {
+  name: string;
+  sha256: string;
+  revision: string;
+  replace_shelf?: boolean;
+}
+
+export interface RpgmPluginAddAgainResultItem {
+  name: string;
+  added: boolean;
+  error: string;
+}
+
 export interface RpgmPluginsState extends ApiBasicResponse {
   engine?: RpgmPluginEngine;
   readable?: boolean;
@@ -2717,6 +3288,18 @@ export interface RpgmPluginsState extends ApiBasicResponse {
   revision?: string;
   entries?: RpgmPluginEntry[];
   backup?: RpgmPluginsBackup;
+  restore_removes?: string[];
+  add_again?: RpgmPluginAddAgainItem[];
+  shelf?: RpgmPluginsShelf;
+}
+
+export interface RpgmPluginsAddAgainResponse extends RpgmPluginsState {
+  results?: RpgmPluginAddAgainResultItem[];
+}
+
+export interface RpgmPluginShelfDeleteResponse extends ApiBasicResponse {
+  deleted?: boolean;
+  shelf?: RpgmPluginsShelf;
 }
 
 export interface GameToolsResponse extends ApiBasicResponse {
@@ -2783,6 +3366,8 @@ export interface SettingsResponse extends GamescopeSettings {
   /** RTP folders for EasyRPG; empty 2003 uses the default Wine prefix's RTP. Path settings. */
   easyrpg_rtp_2000: string;
   easyrpg_rtp_2003: string;
+  /** Runner scripts for games without their own choice: "" never set, "none", or ids with commas. */
+  rpgmaker_runner_scripts: string;
   /** Host commands for every game: Before runs first, After runs last. In backups, not sync. */
   pre_launch_command: string;
   post_exit_command: string;
@@ -2795,6 +3380,8 @@ export interface SettingsResponse extends GamescopeSettings {
   /** F12 DevTools in the built-in player; applies to the next launch. In backups and sync. */
   web_player_devtools: boolean;
   sandbox_new_games: boolean;
+  /** New games start with No internet on (on Windows, only when sandboxed). In backups and sync. */
+  block_network_new_games: boolean;
   sandboxie_custom_path: string;
   /** Saved LEProc.exe path; empty uses auto-detection. Device-local path setting. */
   locale_emulator_path: string;
@@ -2821,6 +3408,14 @@ export interface SettingsResponse extends GamescopeSettings {
   torrent_export_warning_accepted: boolean;
   tag_colors: Record<string, string>;
   update_notifications?: boolean;
+  /** Device-local: what closing the window does. */
+  close_behavior: CloseBehavior;
+  /** Read-only: this desktop has a tray for "Always keep in the tray". */
+  tray_available: boolean;
+  /** Device-local: no sleep while a download runs. */
+  keep_awake_downloads: boolean;
+  /** Desktop notifications about downloads. In backups and sync. */
+  download_notifications: boolean;
   custom_play_statuses: string[];
   collections: string[];
   /** The manual collection that new games join; "" for none. In backups and sync. */
@@ -2843,10 +3438,19 @@ export interface SettingsResponse extends GamescopeSettings {
   download_detection_enabled: boolean;
   storage_recount_after_changes: boolean;
   save_backup_keep: SaveBackupKeep;
+  /** Back up saves when a game closes (off by default). In backups and sync. */
+  auto_backup_saves: boolean;
+  /** How many automatic save backups to keep per game ("all" or 1-99, default 5). In backups and sync. */
+  auto_save_backup_keep: SaveBackupKeep;
+  /** Device-local, read-only here: startSaveBackupMove() changes it. Empty means the data folder. */
+  save_backup_folder: string;
+  save_backup_folder_available: boolean;
   /** Back up saves before launching a different version of a game (on by default). In backups and sync. */
   backup_saves_on_version_switch: boolean;
   /** Device-local: how many kept previous versions to retain per game ("all" or 1-99, default 1). */
   previous_versions_keep: SaveBackupKeep;
+  /** Device-local: preselected old-version choice in Install Update ("remove", "try", or "keep", default "remove"). */
+  update_old_version: UpdateOldVersionSetting;
   providers: SourceProvider[];
   catalog_enabled: boolean;
   catalog_optional_data: boolean;
@@ -2862,6 +3466,10 @@ export interface SettingsResponse extends GamescopeSettings {
   local_only: boolean;
   /** "Add tags from LC, DLsite, VNDB, Steam and itch.io" (on by default). In backups and sync. */
   source_tags_enabled: boolean;
+  /** The Stats page, and keeping the play history of removed games (on by default). In backups and sync. */
+  stats_enabled: boolean;
+  /** Removed games with a kept play history, for the question that turns Stats off. */
+  removed_games_count: number;
   /** Device-local: show store artwork classed as mature (on by default). */
   artwork_show_mature: boolean;
   /** Device-local: show store artwork with no class (on by default). */
@@ -2910,6 +3518,8 @@ export interface StorageCategoryReport {
   bytes: number;
   files: number;
   percent: number;
+  /** The folder was not available during the scan: the size is unknown, not 0. */
+  unavailable?: boolean;
 }
 
 export interface StorageGameParts {
@@ -2921,7 +3531,7 @@ export interface StorageGameParts {
 }
 
 export interface StorageGameRow {
-  versions?: { target_id: number; label: string; root: string; nested: string; bytes: number }[];
+  versions?: { target_id: number; label: string; root: string; nested: string; bytes: number; /** A season or episode of the game, not another version. */ part?: boolean }[];
   game_id: number;
   title: string;
   root: string;
@@ -3104,7 +3714,7 @@ export interface OnboardingReleaseHoldResponse extends ApiBasicResponse {
 }
 
 export type DiscoverSite = "f95" | "lc" | "dlsite" | "vndb" | "ryuugames" | "steam" | "itch" | "animesharing";
-export type DiscoverSort = "updated" | "rating" | "released" | "title";
+export type DiscoverSort = "updated" | "rating" | "released" | "added" | "title" | "for_you";
 export type DiscoverStatus = "ongoing" | "completed" | "onhold" | "abandoned";
 
 export interface DiscoverLibraryMark {
@@ -3708,6 +4318,146 @@ export interface GameSourceListingsResponse extends ApiBasicResponse {
   providers?: SourceListingProvider[];
 }
 
+export type DiscoverHiddenKind = "game" | "developer" | "tag";
+
+export interface DiscoverHiddenGame {
+  title: string;
+  /** `site:id` of each listing the card showed when it was hidden. */
+  ids: string[];
+}
+
+/** The Hidden list of Discover; the newest entries are last. */
+export interface DiscoverHiddenList {
+  games: DiscoverHiddenGame[];
+  developers: string[];
+  tags: string[];
+}
+
+export type DiscoverHiddenEntry = DiscoverHiddenGame | string;
+
+/** One entry that hides a game; `kind` and `value` are what `unhideInDiscover` takes. */
+export interface DiscoverHiddenReason {
+  kind: DiscoverHiddenKind;
+  value: string;
+  label: string;
+}
+
+export interface DiscoverHiddenResponse extends ApiBasicResponse {
+  hidden?: DiscoverHiddenList;
+}
+
+export interface DiscoverHideResponse extends DiscoverHiddenResponse {
+  /** The stored entry; the one already on the list when `added` is false. */
+  entry?: DiscoverHiddenEntry;
+  added?: boolean;
+  /** How many catalog games the entry matches. */
+  matched?: number;
+}
+
+export interface DiscoverUnhideResponse extends DiscoverHiddenResponse {
+  /** null when the entry was not on the list. */
+  removed?: DiscoverHiddenEntry | null;
+}
+
+export type DiscoverSavedFilterValue = string | number | boolean | string[];
+
+export interface DiscoverSavedSearch {
+  name: string;
+  search: string;
+  /** Fields of `DiscoverViewState`; can hold values that only a newer wLib knows. */
+  filters: Record<string, DiscoverSavedFilterValue>;
+}
+
+/** The saved searches of Discover, in the order they were saved. */
+export interface DiscoverSavedSearches {
+  searches: DiscoverSavedSearch[];
+  /** The name of one of them, or "". */
+  default: string;
+}
+
+export interface DiscoverSearchesResponse extends ApiBasicResponse {
+  /** What is stored now, also after a refused change. */
+  saved?: DiscoverSavedSearches;
+}
+
+export interface DiscoverSearchDeleteResponse extends DiscoverSearchesResponse {
+  removed?: DiscoverSavedSearch;
+  index?: number;
+  was_default?: boolean;
+}
+
+export interface DiscoverDeveloperOption {
+  name: string;
+  count: number;
+}
+
+export interface DiscoverDevelopersResponse extends ApiBasicResponse {
+  developers?: DiscoverDeveloperOption[];
+}
+
+/** Tags that the user boosted or ignored for "For you"; the newest are last. */
+export interface DiscoverTasteChoices {
+  boost: string[];
+  ignore: string[];
+}
+
+export type DiscoverTasteChoice = "boost" | "ignore" | "normal";
+
+export interface DiscoverTasteTag {
+  key: string;
+  name: string;
+  /** 0 to 1; the strongest tag has 1. */
+  strength: number;
+}
+
+export interface DiscoverTasteResponse extends ApiBasicResponse {
+  /** What is stored now, also after a refused change. */
+  taste?: DiscoverTasteChoices;
+}
+
+export interface DiscoverTasteOverview extends DiscoverTasteResponse {
+  /** The strongest first, then every other changed tag. No hidden tag. */
+  tags?: DiscoverTasteTag[];
+  /** Games of the user that have tags. */
+  games?: number;
+  /** False with too few games and no boosted tag: nothing is ranked. */
+  enough?: boolean;
+}
+
+export interface DiscoverTasteResetResponse extends DiscoverTasteResponse {
+  /** What `restoreDiscoverTaste` takes for the Undo. */
+  removed?: DiscoverTasteChoices;
+}
+
+/**
+ * The dates of the new games (UTC times): games added after `since` are new,
+ * and `until` is the newest date of the catalog. Both "" without dates.
+ */
+export interface DiscoverAdded {
+  since: string;
+  until: string;
+  /** Whether the whole catalog has a new game, also a hidden one. */
+  any: boolean;
+}
+
+export interface DiscoverSeenResponse extends ApiBasicResponse {
+  /** The seen date now. */
+  since?: string;
+  /** After a mark: the date before, for the Undo; "" for none. */
+  previous?: string;
+  /** After a mark: how many games, without those of the Hidden list. */
+  count?: number;
+}
+
+/** Why "For you" shows a game. */
+export interface DiscoverReason {
+  kind: "liked" | "played" | "developer" | "tags";
+  /** The user's game; "" for `tags`. */
+  title: string;
+  /** Tag names, the one that counts most first; only for `tags`. */
+  tags: string[];
+}
+
 export interface DiscoverCard {
   key: string;
   title: string;
@@ -3738,7 +4488,13 @@ export interface DiscoverCard {
   released_at: string;
   /** Unix seconds; 0 when unknown. */
   updated_ts: number;
+  /** When the catalog first saw the game (UTC time), or "". */
+  added_at: string;
   library: DiscoverLibraryMark | null;
+  /** Why the Hidden list leaves this game out; only on a game it matches. */
+  hidden?: DiscoverHiddenReason[];
+  /** Only under "For you", on a game that fits the user's taste. */
+  reason?: DiscoverReason;
 }
 
 export interface DiscoverQuery {
@@ -3750,10 +4506,22 @@ export interface DiscoverQuery {
   tag_match?: "all" | "any";
   statuses?: DiscoverStatus[];
   engines?: string[];
+  /** Names of DISCOVER_LANGUAGES: games available in any of them. */
+  languages?: string[];
+  /** With a language: also the games without a known language. */
+  unknown_language?: boolean;
+  /** Whole developer names of any enabled listing; case, accents and punctuation do not count. */
+  developers?: string[];
   /** One of the rating steps 3.5, 4.0 or 4.5. */
   min_rating?: number | null;
   hide_library?: boolean;
+  /** Only games added since the user last marked all as seen. */
+  new_only?: boolean;
+  /** Include the games of the Hidden list, with their reasons. */
+  show_hidden?: boolean;
   sort?: DiscoverSort;
+  /** "For you" only: the `ranking` of an earlier answer keeps its order. */
+  ranking?: string;
   offset?: number;
   limit?: number;
 }
@@ -3763,6 +4531,8 @@ export interface DiscoverStatusResponse extends ApiBasicResponse {
   installed?: boolean;
   ready?: boolean;
   building?: boolean;
+  /** Whether the catalog says when it added its games. */
+  dates?: boolean;
   built_at?: string | null;
 }
 
@@ -3772,16 +4542,32 @@ export interface DiscoverTagOption {
   count: number;
 }
 
+export interface DiscoverLanguageOption {
+  name: string;
+  count: number;
+}
+
 export interface DiscoverFiltersResponse extends ApiBasicResponse {
   tags?: DiscoverTagOption[];
   engines?: { name: string; count: number }[];
   statuses?: { key: DiscoverStatus; count: number }[];
+  /** The most common first. */
+  languages?: DiscoverLanguageOption[];
+  unknown_language_count?: number;
 }
 
 export interface DiscoverSearchResponse extends ApiBasicResponse {
   games?: DiscoverCard[];
+  /** The games to show: without the hidden ones unless `show_hidden` is on. */
   total?: number;
+  /** How many matching games are on the Hidden list. */
+  hidden_total?: number;
   next_offset?: number | null;
+  added?: DiscoverAdded;
+  /** "For you" only: the token of the order. */
+  ranking?: string;
+  /** "For you" only: false while wLib does not know the user's taste. */
+  enough?: boolean;
 }
 
 export interface DiscoverEntry {
@@ -3807,9 +4593,10 @@ export interface DiscoverGameDetails extends Omit<DiscoverCard, "sites"> {
   /** Download is offered when available; `reason` explains a disabled one. */
   /**
    * Offered when a provider offers a build (`_download_state()`): `site` is
-   * that provider and `identity` the one identity Download saves.
+   * that provider and `identities` what Download saves for a new game (both
+   * forum threads, or one other identity).
    */
-  download: { available: boolean; reason: string; site?: string; identity?: string };
+  download: { available: boolean; reason: string; site?: string; identities?: string[] };
   /** Identities Wishlist can save (`key` is `site:id`), in site order. */
   identities?: GameMatchIdentity[];
   /** The identity Wishlist saves by default ("" for none). */
@@ -3918,8 +4705,16 @@ export interface AddGameExtra {
   request_id?: string | undefined;
   /** `site:id` keys the user chose in the shared input; each must still be allowed. */
   entered_identities?: string[] | undefined;
+  site_tags?: string[] | undefined;
   /** The ticked collections, only when they differ from the collection for new games. */
   collections?: string[] | undefined;
+}
+
+export interface AddGameValuesResponse {
+  success: boolean;
+  values?: Partial<Record<"title" | "developer" | "engine" | "coverImage" | "tags" | "rating", string>>;
+  error?: string;
+  error_code?: string;
 }
 
 /** How the shared Add game input was read (`lookup_add_game_input`). */
@@ -4208,7 +5003,20 @@ class ApiService {
 
   isWebview: boolean;
   _mockWarnings: Set<string>;
+  /** Calls that have no answer yet. */
+  pendingCalls = 0;
   async invoke<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
+    // These two tell the backend about the page itself.
+    if (method === "report_page_state" || method === "set_window_focused") return this.send<T>(method, args);
+    this.pendingCalls++;
+    try {
+      return await this.send<T>(method, args);
+    } finally {
+      this.pendingCalls--;
+    }
+  }
+
+  private async send<T>(method: string, args: unknown[]): Promise<T> {
     if (shouldInvalidateSharedSettings(method)) {
       this.settingsRead.invalidate();
     }
@@ -4241,8 +5049,33 @@ class ApiService {
     return this.invoke<GameScreenshotsResponse>("get_game_screenshots", gameId);
   }
 
-  async getGames(): Promise<GameRecord[]> {
-    return this.invoke<GameRecord[]>("get_games");
+  /** Pick image files and copy them to the game's own screenshots. */
+  async chooseGameScreenshots(gameId: number): Promise<OwnScreenshotsResponse> {
+    return this.invokeLibraryChange("choose_game_screenshots", gameId);
+  }
+
+  /** Add one pasted image, as base64 without a `data:` prefix. */
+  async addGameScreenshot(gameId: number, data: string): Promise<OwnScreenshotsResponse> {
+    return this.invokeLibraryChange("add_game_screenshot", gameId, data);
+  }
+
+  /** Save the order of your own images; `items` names every one the last answer had. */
+  async arrangeGameScreenshots(gameId: number, items: string[]): Promise<OwnScreenshotsResponse> {
+    return this.invokeLibraryChange("arrange_game_screenshots", gameId, items);
+  }
+
+  async removeGameScreenshot(gameId: number, item: string): Promise<OwnScreenshotsResponse> {
+    return this.invokeLibraryChange("remove_game_screenshot", gameId, item);
+  }
+
+  /** Undo of a removed link: put this one link back at its place. */
+  async restoreGameScreenshot(gameId: number, url: string, position: number): Promise<OwnScreenshotsResponse> {
+    return this.invokeLibraryChange("restore_game_screenshot", gameId, url, position);
+  }
+
+  /** The library list; `known` is the revision of the list the page has ("" for none). */
+  async getGames(known: string): Promise<GameRecord[] | GamesListAnswer<GameRecord>> {
+    return this.invoke<GameRecord[] | GamesListAnswer<GameRecord>>("get_games", known);
   }
 
   /** Records of some games for a partial refresh; `missing` lists ids that no longer exist. At most 500 ids. */
@@ -4273,7 +5106,10 @@ class ApiService {
   }
 
   async useNativeDrop(token: string, target: NativeDropTarget, gameId: number | null = null): Promise<NativeDropUseResponse> {
-    return this.invoke<NativeDropUseResponse>("use_native_drop", token, target, gameId);
+    const result = await this.invoke<NativeDropUseResponse>("use_native_drop", token, target, gameId);
+    // Several images on an open game are added at once.
+    if (result?.success && result.kind === "screenshots") this.notifyLibraryChange(changedGameIds(result));
+    return result;
   }
 
   async discardNativeDrop(token: string): Promise<ApiBasicResponse> {
@@ -4283,6 +5119,11 @@ class ApiService {
   /** Write a dropped cover that `useNativeDrop` staged. */
   async applyDroppedCover(stageId: string, gameId: number): Promise<ApiBasicResponse & { game?: GameRecord }> {
     return this.invokeLibraryChange("apply_dropped_cover", stageId, gameId);
+  }
+
+  /** Add an image that `useNativeDrop` staged to the game's own screenshots. */
+  async addDroppedScreenshot(stageId: string, gameId: number): Promise<OwnScreenshotsResponse> {
+    return this.invokeLibraryChange("add_dropped_screenshot", stageId, gameId);
   }
 
   async discardDroppedCover(stageId: string): Promise<ApiBasicResponse> {
@@ -4489,7 +5330,8 @@ class ApiService {
           extra.cleared_fields ?? null,
           extra.request_id ?? null,
           extra.entered_identities ?? null,
-          ...(extra.collections ? [extra.dropped_cover_stage || null, extra.collections]
+          ...(extra.site_tags ? [extra.dropped_cover_stage || null, extra.collections ?? null, extra.site_tags]
+            : extra.collections ? [extra.dropped_cover_stage || null, extra.collections]
             : extra.dropped_cover_stage ? [extra.dropped_cover_stage] : []),
         ]
         : catalog_match ? [personal_bookmarks ?? null, catalog_match] :
@@ -4533,17 +5375,19 @@ class ApiService {
     return this.invoke<InspectGamePathResponse>("inspect_game_path", exePath);
   }
 
-  async scanGamesFolder(folder: string): Promise<ScanGamesFolderResponse> {
-    return this.invoke<ScanGamesFolderResponse>("scan_games_folder", folder);
+  /** `pattern`: a folder pattern such as `{creator}/{title}`, or "" to guess from the folder names. */
+  async scanGamesFolder(folder: string, pattern = ""): Promise<ScanGamesFolderResponse> {
+    return this.invoke<ScanGamesFolderResponse>("scan_games_folder", folder, pattern);
   }
 
   // Adds each game without a library refresh per game, then refreshes once.
-  importGames(games: ImportGameInput[]): Promise<{ added: number; errors: string[] }> {
+  importGames(games: ImportGameInput[]): Promise<ImportGamesResult> {
     return trackUiWork(() => this.importGamesNow(games));
   }
 
-  private async importGamesNow(games: ImportGameInput[]): Promise<{ added: number; errors: string[] }> {
+  private async importGamesNow(games: ImportGameInput[]): Promise<ImportGamesResult> {
     let added = 0;
+    const addedGames: AddedImportGame[] = [];
     const errors: string[] = [];
     for (const game of games) {
       try {
@@ -4556,7 +5400,7 @@ class ApiService {
           "",
           "",
           "",
-          "",
+          game.developer || "",
           game.engine,
           false,
           false,
@@ -4570,14 +5414,26 @@ class ApiService {
           // Keep the optional match after the existing add_game arguments.
           ...(game.catalog_match ? ["", "", null, [], null, null, "", "", "", null, game.catalog_match] : []),
         );
-        if (result?.success) added++;
-        else errors.push(`${game.title}: ${result?.error || "Unknown error"}`);
+        if (result?.success) {
+          added++;
+          if (result.id) addedGames.push({ id: result.id, exe_path: game.exe_path });
+        } else errors.push(`${game.title}: ${result?.error || "Unknown error"}`);
       } catch (error) {
         errors.push(`${game.title}: ${String(error)}`);
       }
     }
     if (added) window.dispatchEvent(new Event("wlib-refresh-library"));
-    return { added, errors };
+    return { added, errors, games: addedGames };
+  }
+
+  /** `root` is the scanned folder: a copy keeps the folders that the game has below it. */
+  async planImportCopy(folders: string[], dest: string, root: string): Promise<ImportCopyPlanResponse> {
+    return this.invoke<ImportCopyPlanResponse>("plan_import_copy", folders, dest, root);
+  }
+
+  /** Copies games that Import folder added into a library folder, in the move queue. */
+  async startGameCopy(items: ImportCopyItem[], dest: string, root: string): Promise<StartMoveResponse> {
+    return this.invoke<StartMoveResponse>("start_game_copy", items, dest, root);
   }
 
   async markGameUpdated(game: GameRecord): Promise<ApiBasicResponse> {
@@ -4710,16 +5566,40 @@ class ApiService {
     return this.invoke("set_window_focused", focused, uiBusy);
   }
 
+  /** The question "Keep wLib running?" is on screen; without this wLib quits. */
+  async closeRequestShown(): Promise<ApiBasicResponse> {
+    return this.invoke("close_request_shown");
+  }
+
+  async answerCloseRequest(answer: CloseRequestAnswer, remember: boolean): Promise<ApiBasicResponse> {
+    return this.invoke("answer_close_request", answer, remember);
+  }
+
+  /** Whether the hidden page may be unloaded, and what it needs to come back (utils/pageResume.ts). */
+  async reportPageState(mayUnload: boolean, reason: string, state: PageState): Promise<ApiBasicResponse> {
+    return this.invoke("report_page_state", mayUnload, reason, state);
+  }
+
+  /** `resumed` when this page continues one that was unloaded. */
+  async takePageResume(): Promise<ApiBasicResponse & { resumed: boolean; state: unknown }> {
+    return this.invoke("take_page_resume");
+  }
+
+  /** Whether the system starts this wLib at login. */
+  async getLoginEntry(): Promise<ApiBasicResponse & LoginEntryState> {
+    return this.invoke("get_login_entry");
+  }
+
+  async setLoginEntry(enabled: boolean): Promise<ApiBasicResponse & Partial<LoginEntryState>> {
+    return this.invoke("set_login_entry", enabled);
+  }
+
   async getControllerPresence(): Promise<ApiBasicResponse & { present: boolean | null }> {
     return this.invoke("get_controller_presence");
   }
 
-  async setAutoCheckSetting(frequency: string): Promise<ApiBasicResponse> {
+  async setAutoCheckSetting(frequency: AutoCheckFrequency): Promise<ApiBasicResponse> {
     return this.invoke<ApiBasicResponse>("set_auto_check_setting", frequency);
-  }
-
-  async maybeAutoCheck(): Promise<MaybeAutoCheckResponse> {
-    return this.invoke<MaybeAutoCheckResponse>("maybe_auto_check");
   }
 
   async launchGame(
@@ -4856,6 +5736,49 @@ class ApiService {
 
   async restoreRpgmPlugins(gameId: number, revision: string, replaceChanged: boolean, targetId?: number): Promise<RpgmPluginsState> {
     return this.invoke<RpgmPluginsState>("restore_rpgm_plugins", gameId, revision, replaceChanged, targetId ?? null);
+  }
+
+  async browseRpgmPluginFile(startPath?: string): Promise<string> {
+    return this.invoke<string>("browse_rpgm_plugin_file", startPath ?? "");
+  }
+
+  async inspectRpgmPlugin(
+    gameId: number,
+    source: RpgmPluginSource,
+    name?: string | null,
+    targetId?: number,
+  ): Promise<RpgmPluginInspectResponse> {
+    return this.invoke<RpgmPluginInspectResponse>("inspect_rpgm_plugin", gameId, source, name ?? null, targetId ?? null);
+  }
+
+  async addRpgmPlugin(
+    gameId: number,
+    source: RpgmPluginSource,
+    options: RpgmPluginAddOptions,
+    targetId?: number,
+  ): Promise<RpgmPluginsState> {
+    return this.invoke<RpgmPluginsState>("add_rpgm_plugin", gameId, source, options, targetId ?? null);
+  }
+
+  async addRpgmPluginsAgain(gameId: number, revision: string, targetId?: number): Promise<RpgmPluginsAddAgainResponse> {
+    return this.invoke<RpgmPluginsAddAgainResponse>("add_rpgm_plugins_again", gameId, revision, targetId ?? null);
+  }
+
+  async removeRpgmPlugin(
+    gameId: number,
+    index: number,
+    revision: string,
+    targetId?: number,
+  ): Promise<RpgmPluginsState> {
+    return this.invoke<RpgmPluginsState>("remove_rpgm_plugin", gameId, index, revision, targetId ?? null);
+  }
+
+  async dismissRpgmPlugins(gameId: number, targetId?: number): Promise<RpgmPluginsState> {
+    return this.invoke<RpgmPluginsState>("dismiss_rpgm_plugins", gameId, targetId ?? null);
+  }
+
+  async deleteShelfRpgmPlugin(name: string): Promise<RpgmPluginShelfDeleteResponse> {
+    return this.invoke<RpgmPluginShelfDeleteResponse>("delete_shelf_rpgm_plugin", name);
   }
 
   async getGameToolStatus(gameId: number, targetId?: number): Promise<GameToolStatus> {
@@ -5084,7 +6007,7 @@ class ApiService {
     fields: Partial<
       Pick<
         LaunchTarget,
-        "label" | "exe_path" | "sort_order" | "version" | "version_kind" | "install_root"
+        "label" | "exe_path" | "sort_order" | "version" | "version_kind" | "install_root" | "launch_mode"
       >
     > & { not_a_version?: boolean },
   ): Promise<LaunchTargetResponse> {
@@ -5109,9 +6032,28 @@ class ApiService {
   async makeVersionDefault(
     game_id: number,
     target_id: number,
+    /** Undo sends back what the first reply said, so both targets are as before. */
+    previous: { kind: LaunchTargetVersionKind; defaultLabel: string } | null = null,
   ): Promise<MakeVersionDefaultResponse> {
     return this.invokeLibraryChange<MakeVersionDefaultResponse>(
       "make_version_default",
+      game_id,
+      target_id,
+      ...(previous ? [previous.kind, previous.defaultLabel] : []),
+    );
+  }
+
+  /** Adds an executable on disk to a library game as a part. Changes no files. */
+  async addGamePart(game_id: number, fields: GamePartFields): Promise<AddGamePartResponse> {
+    return this.invokeLibraryChange<AddGamePartResponse>("add_game_part", game_id, fields);
+  }
+
+  async closeUpdateTrial(
+    game_id: number,
+    target_id: number,
+  ): Promise<LaunchTargetResponse> {
+    return this.invokeLibraryChange<LaunchTargetResponse>(
+      "close_update_trial",
       game_id,
       target_id,
     );
@@ -5274,6 +6216,89 @@ class ApiService {
     return this.invoke<DiscoverSearchResponse>("search_discover", query);
   }
 
+  async getDiscoverHidden(): Promise<DiscoverHiddenResponse> {
+    return this.invoke<DiscoverHiddenResponse>("get_discover_hidden");
+  }
+
+  /** `value` is a card key, a developer name or a tag name. */
+  async hideInDiscover(kind: DiscoverHiddenKind, value: string): Promise<DiscoverHideResponse> {
+    return this.invoke<DiscoverHideResponse>("hide_in_discover", kind, value);
+  }
+
+  /** `value` is one of a game's listing IDs, a developer name or a tag name. */
+  async unhideInDiscover(kind: DiscoverHiddenKind, value: string): Promise<DiscoverUnhideResponse> {
+    return this.invoke<DiscoverUnhideResponse>("unhide_in_discover", kind, value);
+  }
+
+  /** Undo of a removal: puts the entry back as it was. */
+  async restoreDiscoverHidden(kind: DiscoverHiddenKind, entry: DiscoverHiddenEntry): Promise<DiscoverHideResponse> {
+    return this.invoke<DiscoverHideResponse>("restore_discover_hidden", kind, entry);
+  }
+
+  async getDiscoverSearches(): Promise<DiscoverSearchesResponse> {
+    return this.invoke<DiscoverSearchesResponse>("get_discover_searches");
+  }
+
+  /** "create" refuses a used name (`name_in_use`); "update" needs one that exists. */
+  async saveDiscoverSearch(
+    name: string,
+    search: string,
+    filters: Record<string, DiscoverSavedFilterValue>,
+    mode: "create" | "replace" | "update",
+  ): Promise<DiscoverSearchesResponse> {
+    return this.invoke<DiscoverSearchesResponse>("save_discover_search", name, search, filters, mode);
+  }
+
+  async renameDiscoverSearch(name: string, newName: string): Promise<DiscoverSearchesResponse> {
+    return this.invoke<DiscoverSearchesResponse>("rename_discover_search", name, newName);
+  }
+
+  async deleteDiscoverSearch(name: string): Promise<DiscoverSearchDeleteResponse> {
+    return this.invoke<DiscoverSearchDeleteResponse>("delete_discover_search", name);
+  }
+
+  /** Undo of a delete, with what the delete returned. */
+  async restoreDiscoverSearch(entry: DiscoverSavedSearch, index: number, wasDefault: boolean): Promise<DiscoverSearchesResponse> {
+    return this.invoke<DiscoverSearchesResponse>("restore_discover_search", entry, index, wasDefault);
+  }
+
+  /** A blank name leaves no default. */
+  async setDefaultDiscoverSearch(name: string): Promise<DiscoverSearchesResponse> {
+    return this.invoke<DiscoverSearchesResponse>("set_default_discover_search", name);
+  }
+
+  /** The taste behind "For you": the choices and the strongest tags. */
+  async getDiscoverTaste(): Promise<DiscoverTasteOverview> {
+    return this.invoke<DiscoverTasteOverview>("get_discover_taste");
+  }
+
+  async setDiscoverTaste(tag: string, choice: DiscoverTasteChoice): Promise<DiscoverTasteResponse> {
+    return this.invoke<DiscoverTasteResponse>("set_discover_taste", tag, choice);
+  }
+
+  async resetDiscoverTaste(): Promise<DiscoverTasteResetResponse> {
+    return this.invoke<DiscoverTasteResetResponse>("reset_discover_taste");
+  }
+
+  /** Undo of a reset; choices made since then win. */
+  async restoreDiscoverTaste(taste: DiscoverTasteChoices): Promise<DiscoverTasteResponse> {
+    return this.invoke<DiscoverTasteResponse>("restore_discover_taste", taste);
+  }
+
+  /** Mark all games added up to `until` (`added.until` of a search) as seen. */
+  async markDiscoverSeen(until: string): Promise<DiscoverSeenResponse> {
+    return this.invoke<DiscoverSeenResponse>("mark_discover_seen", until);
+  }
+
+  /** Undo of a mark, with its `since` and `previous`. */
+  async restoreDiscoverSeen(until: string, previous: string): Promise<DiscoverSeenResponse> {
+    return this.invoke<DiscoverSeenResponse>("restore_discover_seen", until, previous);
+  }
+
+  async searchDiscoverDevelopers(text: string): Promise<DiscoverDevelopersResponse> {
+    return this.invoke<DiscoverDevelopersResponse>("search_discover_developers", text);
+  }
+
   async getDiscoverGame(key: string): Promise<DiscoverGameResponse> {
     return this.invoke<DiscoverGameResponse>("get_discover_game", key);
   }
@@ -5294,6 +6319,10 @@ class ApiService {
   /** Removes a game Discover added for a download that never started; the backend decides. */
   async discardDiscoverGame(gameId: number): Promise<DiscoverDiscardResponse> {
     return this.invoke<DiscoverDiscardResponse>("discard_discover_game", gameId);
+  }
+
+  async getAddGameValues(identities: string[]): Promise<AddGameValuesResponse> {
+    return this.invoke<AddGameValuesResponse>("get_add_game_values", identities);
   }
 
   /** Reads the shared Add game input from local data: links, work codes or a title search. */
@@ -5540,8 +6569,9 @@ class ApiService {
     return this.invoke<string>("browse_directory", startPath);
   }
 
-  async browseArchiveFile(startPath = ""): Promise<string> {
-    return this.invoke<string>("browse_archive_file", startPath);
+  /** `gameFiles` also lists single game files: for installs, never for mods. */
+  async browseArchiveFile(startPath = "", gameFiles = false): Promise<string> {
+    return this.invoke<string>("browse_archive_file", startPath, gameFiles);
   }
 
   async lookupLcPartner(url: string): Promise<LewdCornerPartner> {
@@ -5588,6 +6618,9 @@ class ApiService {
 
   async getUpdateDownloadLinks(gameId: number, site: DownloadSite | "" = ""): Promise<UpdateDownloadLinks> {
     return this.invokeNetwork<UpdateDownloadLinks>("get_update_download_links", "download link check", [gameId, site]);
+  }
+  async getGameChangelog(gameId: number, site: ChangelogSite): Promise<GameChangelogResponse> {
+    return this.invokeNetwork<GameChangelogResponse>("get_game_changelog", "changelog read", [gameId, site]);
   }
   async closeUpdateDownloadLinks(gameId: number): Promise<ApiBasicResponse> {
     return this.invoke<ApiBasicResponse>("close_update_download_links", gameId);
@@ -5664,8 +6697,13 @@ class ApiService {
     return this.invoke<ApiBasicResponse>("reopen_browser_download", jobId);
   }
 
-  async inspectArchive(archivePath: string, gameId: number | null = null, targetId: number | null = null, libraryFolder: string | null = null): Promise<ArchiveInspectResponse> {
-    return this.invoke<ArchiveInspectResponse>("inspect_archive", archivePath, gameId, targetId, libraryFolder);
+  /** `part` and `partCurrent` come from the download; without them the file name is read. */
+  async inspectArchive(archivePath: string, gameId: number | null = null, targetId: number | null = null, libraryFolder: string | null = null, part: string | null = null, partCurrent: boolean | null = null): Promise<ArchiveInspectResponse> {
+    return this.invoke<ArchiveInspectResponse>("inspect_archive", archivePath, gameId, targetId, libraryFolder, part, partCurrent);
+  }
+
+  async getAddedGameFiles(gameId: number, targetId: number | null = null): Promise<AddedGameFilesResponse> {
+    return this.invoke<AddedGameFilesResponse>("get_added_game_files", gameId, targetId);
   }
 
   async installArchive(options: ArchiveInstallOptions): Promise<ArchiveInstallResponse> {
@@ -5783,6 +6821,37 @@ class ApiService {
     return this.invoke<EasyRpgInstallStatus>("get_easyrpg_install_status");
   }
 
+  async getRpgmakerRunnerOptions(request: RunnerOptionsRequest = {}): Promise<RunnerOptions> {
+    return this.invoke<RunnerOptions>("get_rpgmaker_runner_options", request);
+  }
+
+  async getNwjsVersions(): Promise<ApiBasicResponse & { versions?: InstalledNwjsVersion[] }> {
+    return this.invoke("get_nwjs_versions");
+  }
+
+  /** Asks nwjs.io for the versions to download. Only on the user's click. */
+  async getNwjsDownloads(): Promise<ApiBasicResponse & { versions?: AvailableNwjsVersion[] }> {
+    return this.invoke("get_nwjs_downloads");
+  }
+
+  /** Downloads in the background; the version becomes the choice of the game. */
+  async downloadNwjsVersion(version: string, gameId: number): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("download_nwjs_version", version, gameId);
+  }
+
+  async getNwjsDownloadStatus(): Promise<NwjsDownloadStatus> {
+    return this.invoke<NwjsDownloadStatus>("get_nwjs_download_status");
+  }
+
+  async cancelNwjsDownload(): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("cancel_nwjs_download");
+  }
+
+  /** `games`: how many went back to the default. */
+  async removeNwjsVersion(version: string): Promise<ApiBasicResponse & { games?: number }> {
+    return this.invokeLibraryChange("remove_nwjs_version", version);
+  }
+
   async getRpgmakerRunnerInstallStatus(): Promise<RpgmakerRunnerInstallStatus> {
     return this.invoke<RpgmakerRunnerInstallStatus>("get_rpgmaker_runner_install_status");
   }
@@ -5831,6 +6900,11 @@ class ApiService {
 
   async check_app_updates(): Promise<AppUpdateResponse> {
     return this.invoke<AppUpdateResponse>("check_app_updates");
+  }
+
+  /** The release that wLib knows about, without a request; no version when it knows none. */
+  async getKnownAppRelease(): Promise<AppUpdateResponse> {
+    return this.invoke<AppUpdateResponse>("get_known_app_release");
   }
 
   async get_app_version(): Promise<AppVersionResponse> {
@@ -5941,8 +7015,58 @@ class ApiService {
     return this.invoke<RpgmSaveWriteResponse | ApiErrorResult>("write_rpgm_save", gameId, file, patches, size, mtimeNs, revision);
   }
 
+  async getDataFolder(): Promise<DataFolderInfo | ApiErrorResult> {
+    return this.invoke<DataFolderInfo | ApiErrorResult>("get_data_folder");
+  }
+
+  /** Checks a new data folder; "" is the default one. Changes nothing. */
+  async planDataFolderChange(folder: string): Promise<DataFolderPlan | ApiErrorResult> {
+    return this.invoke<DataFolderPlan | ApiErrorResult>("plan_data_folder_change", folder);
+  }
+
+  /** Closes wLib and changes the folder as the user confirmed it. */
+  async startDataFolderChange(folder: string, action: string, target: string): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("start_data_folder_change", folder, action, target);
+  }
+
+  async acknowledgeDataFolderResult(): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("acknowledge_data_folder_result");
+  }
+
+  /** Checks a new save backup folder and counts the backups that would move. Changes nothing. */
+  async planSaveBackupMove(folder: string): Promise<SaveBackupMovePlan | ApiErrorResult> {
+    return this.invoke<SaveBackupMovePlan | ApiErrorResult>("plan_save_backup_move", folder);
+  }
+
+  /** Changes the save backup folder and moves the backups in the background; poll the status. */
+  async startSaveBackupMove(folder: string, withoutMoving = false): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("start_save_backup_move", folder, withoutMoving);
+  }
+
+  async getSaveBackupMoveStatus(): Promise<SaveBackupMoveStatus | ApiErrorResult> {
+    return this.invoke<SaveBackupMoveStatus | ApiErrorResult>("get_save_backup_move_status");
+  }
+
+  async cancelSaveBackupMove(): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("cancel_save_backup_move");
+  }
+
   async openGameSaveBackup(gameId: number, backupName: string): Promise<ApiBasicResponse> {
     return this.invoke<ApiBasicResponse>("open_game_save_backup", gameId, backupName);
+  }
+
+  /** The numbers of the Stats page. `error_code` "stats_off": Stats is turned off. */
+  async getPlayStats(kind: StatsPeriodKind, year: number, month: number): Promise<PlayStats | ApiErrorResult> {
+    return this.invoke<PlayStats | ApiErrorResult>("get_play_stats", kind, year, month);
+  }
+
+  /** Deletes the kept play history of a removed game for good. */
+  async forgetRemovedGame(uid: string): Promise<ApiBasicResponse> {
+    return this.invoke<ApiBasicResponse>("forget_removed_game", uid);
+  }
+
+  async forgetRemovedGames(): Promise<ApiBasicResponse & { forgotten?: number }> {
+    return this.invoke<ApiBasicResponse & { forgotten?: number }>("forget_removed_games");
   }
 
   async getStorageState(): Promise<StorageStateResponse> {

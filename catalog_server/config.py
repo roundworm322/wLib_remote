@@ -47,8 +47,9 @@ DAILY_WINDOW = 86400.0
 SITE_LIMITS: dict[str, SiteLimits] = {
     "f95": SiteLimits(min_delay=3.0, budget=70, window=3600.0, background_budget=10),
     # Thread pages, outside the feed's limit. About 100 threads change per day,
-    # and F95 redirects to /quick-check/ after 300 thread pages in a UTC day.
-    # Cap both lanes together at 280 per 24 hours; 7/h backfill (~168/day max)
+    # and F95 redirects accounts it has not allowed to /quick-check/ after 300
+    # thread pages in a UTC day (still so for the builder on 2026-12-26). Cap
+    # both lanes together at 280 per 24 hours; 7/h backfill (~168/day max)
     # leaves room for changed threads.
     "f95_threads": SiteLimits(
         min_delay=5.0,

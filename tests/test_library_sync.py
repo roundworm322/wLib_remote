@@ -1180,6 +1180,30 @@ def test_folder_write_survives_unsupported_flock(tmp_path, monkeypatch):
     assert (tmp_path / "wlib-library.json").read_bytes() == b"data"
 
 
+@pytest.mark.parametrize("lock", ["none", "refused"])
+def test_folder_write_without_a_lock_file_still_checks_the_revision(
+    tmp_path, monkeypatch, lock
+):
+    import core.library_sync as library_sync
+
+    def no_flock(*_args):
+        raise OSError(95, "Operation not supported")
+
+    # Windows has no fcntl; some network drives refuse the lock.
+    without = types.SimpleNamespace(flock=no_flock, LOCK_EX=2, LOCK_UN=8)
+    monkeypatch.setattr(
+        library_sync, "_fcntl_module", None if lock == "none" else without
+    )
+    location = FolderLocation(str(tmp_path))
+    first = location.write(b"one", None)
+    with pytest.raises(SyncConflict):
+        location.write(b"other", None)
+    assert location.write(b"two", first) == location.revision()
+    with pytest.raises(SyncConflict):
+        location.write(b"three", first)
+    assert (tmp_path / "wlib-library.json").read_bytes() == b"two"
+
+
 def test_merge_once_triggers_on_pull_and_records_ambiguous():
     pulled = False
 
@@ -1515,7 +1539,7 @@ def test_gdrive_404_outside_file_request_is_request_failed(monkeypatch):
     assert exc.value.error_code == "gdrive_request_failed"
 
 
-def test_journal_push_pull_replaces_matched_sessions_and_skip_marks_local_change():
+def test_journal_push_pull_combines_matched_sessions_and_skip_marks_local_change():
     location = MemoryLocation()
     sync = manager(location)
     game_id = database.add_game("Journal", "/game", version="0.7")
@@ -1532,13 +1556,16 @@ def test_journal_push_pull_replaces_matched_sessions_and_skip_marks_local_change
     pushed = json.loads(location.data)
     assert pushed["games"][0]["user_state"]["skipped_version"] == "0.8"
     state = pushed["games"][0]["user_state"]
-    state["play_sessions"] *= 2
+    added = {**state["play_sessions"][0], "started_at": "2026-01-01T10:00:00+00:00"}
+    state["play_sessions"] = [added]
     state["last_played_version"] = "0.6"
     pushed["sync"]["modified_at"] = "2099-01-01T00:00:00Z"
     location.change(pushed)
     assert sync.run()["state"] == "idle"
+    # Both sides' sessions, although the file has only the other one.
     assert len(database.get_play_sessions(game_id)) == 2
     assert database.get_all_games()[0]["last_played_version"] == "0.6"
+    assert database.get_all_games()[0]["playtime_seconds"] == 600
 
 
 def test_save_path_override_never_syncs_and_survives_a_pull(tmp_path, monkeypatch):
@@ -1613,6 +1640,11 @@ def test_auto_push_due_waits_for_quiet_but_not_for_a_future_change_time():
     database.add_game("Clock", "/clock.exe")
     assert sync.run()["state"] == "idle"
 
+    # A change that is already in the file is not pushed again.
+    database.update_setting("sync_local_modified_at", "2000-01-01T00:00:00Z")
+    assert not sync.local_changed()
+    assert sync._auto_push_due() is False
+
     database.update_setting("sync_last_synced_at", "2000-01-01T00:00:00Z")
     database.update_setting("sync_local_modified_at", utc_now())
     assert sync.local_changed()
@@ -1623,6 +1655,45 @@ def test_auto_push_due_waits_for_quiet_but_not_for_a_future_change_time():
     database.update_setting("sync_local_modified_at", "2099-01-01T00:00:00Z")
     assert timestamp(database.get_setting("sync_local_modified_at")) > time.time()
     assert sync._auto_push_due() is True
+
+
+@pytest.mark.parametrize(
+    ("local", "remote", "asks"),
+    [
+        (0, 0, False),
+        (1, 0, True),
+        (9, 1, False),
+        (10, 4, True),
+        (10, 5, False),
+        (11, 5, True),
+    ],
+)
+def test_a_file_that_removes_most_games_needs_a_choice(local, remote, asks):
+    for number in range(local):
+        database.add_game(f"Game {number}", "")
+    backup = {"games": [{}] * remote}
+    assert SyncManager._removes_most_games(backup) is asks
+    # A damaged list counts as no games.
+    assert SyncManager._removes_most_games({"games": "x" * local}) is (local > 0)
+
+
+@pytest.mark.parametrize(
+    ("pending", "expected"),
+    [
+        ({"modified_at": "2026-10-09T10:00:00Z", "device": "here"}, True),
+        # Another device's file can have the same change time.
+        ({"modified_at": "2026-10-09T10:00:00Z", "device": "other"}, False),
+        ({"modified_at": "2026-10-09T09:00:00Z", "device": "here"}, False),
+        ([], False),
+        (None, False),
+    ],
+)
+def test_only_the_upload_of_this_device_is_adopted(pending, expected):
+    database.update_setting(
+        "sync_pending_push", "broken" if pending is None else json.dumps(pending)
+    )
+    remote = {"modified_at": "2026-10-09T10:00:00Z", "device": "here"}
+    assert manager(MemoryLocation())._is_unconfirmed_push(remote) is expected
 
 
 def test_reselecting_the_same_folder_keeps_sync_state(tmp_path):
@@ -2208,7 +2279,9 @@ def test_folder_sync_matches_lc_thread_between_devices(tmp_path, monkeypatch):
     local_db = database.DB_PATH
     local_id = database.add_game("Local title", "/local.sh", lc_url=lc)
     local_uid = database.get_game(local_id)["sync_uid"]
-    database.update_setting("lc_feed_read_at", "2026-11-01T00:00:00Z")
+    cursors = ("lc_feed_read_at", "lc_feed_read_at_ai", "lc_feed_read_at_ai_plus")
+    for key in cursors:
+        database.update_setting(key, "2026-11-01T00:00:00Z")
     monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "other-device.db"))
     database.init_db()
     remote_id = database.add_game("Other title", "", lc_url=lc, lc_mode="off")
@@ -2221,7 +2294,8 @@ def test_folder_sync_matches_lc_thread_between_devices(tmp_path, monkeypatch):
         "latest_site": "lc",
     }
     database.update_game(remote_id, versions)
-    database.update_setting("lc_feed_read_at", versions["lc_latest_at"])
+    for key in cursors:
+        database.update_setting(key, versions["lc_latest_at"])
     remote_uid = database.get_game(remote_id)["sync_uid"]
     assert remote_uid != local_uid
     backup = build_sync_backup(utc_now(), "other-device")
@@ -2230,8 +2304,8 @@ def test_folder_sync_matches_lc_thread_between_devices(tmp_path, monkeypatch):
     assert sync.run()["state"] == "needs_choice"
     assert sync.run("merge-once")["state"] == "idle"
     assert len(database.get_all_games()) == 1
-    assert "lc_feed_read_at" not in backup["settings"]["general"]
-    assert database.get_setting("lc_feed_read_at") == "2026-11-01T00:00:00Z"
+    assert "lc_feed_read_at" not in json.dumps(backup)
+    assert {database.get_setting(key) for key in cursors} == {"2026-11-01T00:00:00Z"}
     assert {key: database.get_game(local_id)[key] for key in versions} == versions
     assert database.get_game(local_id)["lc_mode"] == "off"
     assert database.get_game(local_id)["exe_path"] == "/local.sh"
@@ -3003,3 +3077,274 @@ def test_new_game_collection_syncs_between_data_directories(tmp_path, monkeypatc
     sync("b")
     assert database.get_setting("sync_last_device") == "older-device"
     assert database.get_new_game_collection() == "Inbox"
+
+
+def test_hidden_list_syncs_between_data_directories(tmp_path, monkeypatch):
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    db_a, db_b = tmp_path / "a" / "wlib.db", tmp_path / "b" / "wlib.db"
+    db_a.parent.mkdir()
+    db_b.parent.mkdir()
+
+    def hidden(developers, tags=()):
+        return {"games": [], "developers": list(developers), "tags": list(tags)}
+
+    def save(value):
+        database.update_setting("discover_hidden", json.dumps(value))
+
+    def read():
+        return json.loads(database.get_setting("discover_hidden"))
+
+    monkeypatch.setattr(database, "DB_PATH", str(db_a))
+    database.init_db()
+    database.add_game("Alpha", "/a/alpha.exe")
+    save(hidden(["Studio A"], ["netorare"]))
+    a = SyncManager()
+    a.set_folder(str(folder))
+    a.run()
+
+    # A first sync that merges keeps the entries of both devices.
+    monkeypatch.setattr(database, "DB_PATH", str(db_b))
+    database.init_db()
+    database.add_game("Beta", "/b/beta.exe")
+    save(hidden(["Studio B"]))
+    b = SyncManager()
+    b.set_folder(str(folder))
+    assert b.run()["state"] == "needs_choice"
+    assert b.run("merge-once")["state"] == "idle"
+    assert read() == hidden(["Studio B", "Studio A"], ["netorare"])
+
+    # A newer file replaces the list: a removal and an emptied list arrive.
+    monkeypatch.setattr(database, "DB_PATH", str(db_a))
+    a.run()
+    assert read() == hidden(["Studio B", "Studio A"], ["netorare"])
+    for value in (hidden(["Studio B", "Studio A"]), hidden([])):
+        save(value)
+        a.run()
+        monkeypatch.setattr(database, "DB_PATH", str(db_b))
+        assert b.run()["state"] == "idle"
+        assert read() == value
+        monkeypatch.setattr(database, "DB_PATH", str(db_a))
+
+
+def test_saved_searches_sync_between_data_directories(tmp_path, monkeypatch):
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    db_a, db_b = tmp_path / "a" / "wlib.db", tmp_path / "b" / "wlib.db"
+    db_a.parent.mkdir()
+    db_b.parent.mkdir()
+    key = "discover_saved_searches"
+
+    def searches(*names, default=""):
+        return {
+            "searches": [
+                {"name": name, "search": name, "filters": {"includeSites": ["newsite"]}}
+                for name in names
+            ],
+            "default": default,
+        }
+
+    def save(value):
+        database.update_setting(key, json.dumps(value))
+
+    def read():
+        return json.loads(database.get_setting(key))
+
+    monkeypatch.setattr(database, "DB_PATH", str(db_a))
+    database.init_db()
+    database.add_game("Alpha", "/a/alpha.exe")
+    save(searches("My VNs", "Sandbox", default="Sandbox"))
+    a = SyncManager()
+    a.set_folder(str(folder))
+    a.run()
+
+    # A first sync that merges keeps the saved searches of both devices.
+    monkeypatch.setattr(database, "DB_PATH", str(db_b))
+    database.init_db()
+    database.add_game("Beta", "/b/beta.exe")
+    save(searches("Local"))
+    b = SyncManager()
+    b.set_folder(str(folder))
+    assert b.run()["state"] == "needs_choice"
+    assert b.run("merge-once")["state"] == "idle"
+    both = searches("Local", "My VNs", "Sandbox", default="Sandbox")
+    assert read() == both
+
+    # A newer file replaces them: a deletion and an emptied list arrive.
+    monkeypatch.setattr(database, "DB_PATH", str(db_a))
+    a.run()
+    assert read() == both
+    for value in (searches("Local", "My VNs", default="Local"), searches()):
+        save(value)
+        a.run()
+        monkeypatch.setattr(database, "DB_PATH", str(db_b))
+        assert b.run()["state"] == "idle"
+        assert read() == value
+        monkeypatch.setattr(database, "DB_PATH", str(db_a))
+
+    # A newer file of an older wLib has no key: nothing changes.
+    kept = searches("Kept", default="Kept")
+    save(kept)
+    a.run()
+    payload = build_sync_backup("2099-01-01T00:00:00Z", "older-device")
+    del payload["settings"]["general"][key]
+    (sync_file,) = folder.glob("*.json")
+    sync_file.write_text(json.dumps(payload), encoding="utf-8")
+    a.run()
+    assert database.get_setting("sync_last_device") == "older-device"
+    assert read() == kept
+
+
+def test_taste_choices_sync_between_data_directories(tmp_path, monkeypatch):
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    db_a, db_b = tmp_path / "a" / "wlib.db", tmp_path / "b" / "wlib.db"
+    db_a.parent.mkdir()
+    db_b.parent.mkdir()
+    key = "discover_taste"
+
+    def save(boost, ignore):
+        database.update_setting(key, json.dumps({"boost": boost, "ignore": ignore}))
+
+    def read():
+        taste = json.loads(database.get_setting(key))
+        return taste["boost"], taste["ignore"]
+
+    monkeypatch.setattr(database, "DB_PATH", str(db_a))
+    database.init_db()
+    database.add_game("Alpha", "/a/alpha.exe")
+    save(["strategy"], ["sandbox"])
+    a = SyncManager()
+    a.set_folder(str(folder))
+    a.run()
+
+    # A first sync that merges keeps the choices of both devices.
+    monkeypatch.setattr(database, "DB_PATH", str(db_b))
+    database.init_db()
+    database.add_game("Beta", "/b/beta.exe")
+    save(["sandbox"], [])
+    b = SyncManager()
+    b.set_folder(str(folder))
+    assert b.run()["state"] == "needs_choice"
+    assert b.run("merge-once")["state"] == "idle"
+    assert read() == (["sandbox", "strategy"], [])
+
+    # A newer file replaces them: a removal and emptied lists arrive.
+    monkeypatch.setattr(database, "DB_PATH", str(db_a))
+    a.run()
+    assert read() == (["sandbox", "strategy"], [])
+    for value in ((["strategy"], ["puzzle"]), ([], [])):
+        save(*value)
+        a.run()
+        monkeypatch.setattr(database, "DB_PATH", str(db_b))
+        assert b.run()["state"] == "idle"
+        assert read() == value
+        monkeypatch.setattr(database, "DB_PATH", str(db_a))
+
+    # A newer file of an older wLib has no key: nothing changes.
+    save(["strategy"], [])
+    a.run()
+    payload = build_sync_backup("2099-01-01T00:00:00Z", "older-device")
+    del payload["settings"]["general"][key]
+    (sync_file,) = folder.glob("*.json")
+    sync_file.write_text(json.dumps(payload), encoding="utf-8")
+    a.run()
+    assert database.get_setting("sync_last_device") == "older-device"
+    assert read() == (["strategy"], [])
+
+
+def test_the_seen_date_syncs_between_data_directories(tmp_path, monkeypatch):
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    db_a, db_b = tmp_path / "a" / "wlib.db", tmp_path / "b" / "wlib.db"
+    db_a.parent.mkdir()
+    db_b.parent.mkdir()
+    key = "discover_seen_until"
+    day_1, day_2, day_3, start = (f"2026-12-{day}T06:00:22Z" for day in range(10, 14))
+
+    def on(db):
+        monkeypatch.setattr(database, "DB_PATH", str(db))
+
+    def read():
+        return database.get_setting(key)
+
+    on(db_a)
+    database.init_db()
+    database.add_game("Alpha", "/a/alpha.exe")
+    database.update_setting(key, day_1)
+    a = SyncManager()
+    a.set_folder(str(folder))
+    a.run()
+
+    # A fresh device has only a start date, which is later: it takes the date
+    # of the other device and sends nothing of its own.
+    on(db_b)
+    database.init_db()
+    database.update_setting("discover_seen_start", start)
+    b = SyncManager()
+    b.set_folder(str(folder))
+    assert b.run()["state"] == "idle"
+    assert read() == day_1
+    database.add_game("Beta", "/b/beta.exe")
+    assert b.run()["state"] == "idle"
+    for file in folder.rglob("*.json"):
+        text = file.read_text(encoding="utf-8")
+        assert "discover_seen_start" not in text and start not in text
+    on(db_a)
+    assert a.run()["state"] == "idle"
+    assert read() == day_1
+
+    # Marked on A: B follows.
+    database.update_setting(key, day_3)
+    a.run()
+    on(db_b)
+    assert b.run()["state"] == "idle"
+    assert read() == day_3
+    assert database.get_setting("discover_seen_start") == start
+
+    # A newer file with an earlier date, or without one, changes nothing.
+    on(db_a)
+    for year, name, general in (
+        (2098, "early", {key: day_2}),
+        (2099, "older-wlib", {}),
+    ):
+        payload = build_sync_backup(f"{year}-01-01T00:00:00Z", name)
+        del payload["settings"]["general"][key]
+        payload["settings"]["general"].update(general)
+        (sync_file,) = folder.glob("*.json")
+        sync_file.write_text(json.dumps(payload), encoding="utf-8")
+        a.run()
+        assert database.get_setting("sync_last_device") == name
+        assert read() == day_3
+
+
+def test_a_sync_from_another_device_keeps_added_screenshot_files(tmp_path, monkeypatch):
+    """A pull brings the other device's links; the files stay between them."""
+    from core.library_backup import apply_library_backup, build_sync_backup
+    from core.user_screenshots import add_images, arrange, own_items
+
+    a, b, c = (f"https://img.example/{letter}.png" for letter in "abc")
+    home = database.DB_PATH
+    database.init_db()
+    game_id = database.add_game("Own", "")
+    assert game_id is not None
+    database.update_game(game_id, {"user_screenshots": [a, b]})
+    first = build_sync_backup("2026-12-16T10:00:00Z", "device-a")
+
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "other.db"))
+    database.init_db()
+    _ = apply_library_backup(first, {"sections": ["metadata", "user_state"]}, sync=True)
+    [other] = database.get_all_games()
+    database.update_game(int(str(other["id"])), {"user_screenshots": [c, b, a]})
+    second = build_sync_backup("2026-12-17T10:00:00Z", "device-b")
+
+    monkeypatch.setattr(database, "DB_PATH", home)
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+    [item] = add_images(game_id, [("shot", png)]).added
+    arrange(game_id, [a, item, b], ())
+    _ = apply_library_backup(
+        second, {"sections": ["metadata", "user_state"]}, mirror=True, sync=True
+    )
+    stored = database.get_own_screenshots(game_id)
+    assert stored is not None
+    assert [own.item_id for own in own_items(game_id, *stored)] == [c, item, b, a]

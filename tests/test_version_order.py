@@ -21,6 +21,8 @@ def test_same_version(a, b, expected):
 @pytest.mark.parametrize(("a", "b", "expected"), CASES["compare_versions"])
 def test_compare_versions(a, b, expected):
     assert compare_versions(a, b) == expected
+    # The other way around, and no order stays no order.
+    assert compare_versions(b, a) == (None if expected is None else -expected)
 
 
 def test_compare_versions_with_very_long_segments():
@@ -38,6 +40,7 @@ def test_compare_versions_with_very_long_segments():
         ("1.2.1", "1.3.0", None, True),
         ("v1.1a/UNCEN 3.1", "1.1a(UNCEN 3.1) Final", None, False),
         ("0.8k", "0.75", None, True),
+        *CASES["has_update"],
     ],
 )
 def test_has_update(installed, latest, skipped, expected):

@@ -440,9 +440,9 @@ def test_gui_thread_relay_runs_callback_on_gui_thread(
 
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtCore import QCoreApplication
-    from PyQt6.QtGui import QGuiApplication
+    from PyQt6.QtWidgets import QApplication
 
-    app = QCoreApplication.instance() or QGuiApplication([])
+    app = QCoreApplication.instance() or QApplication([])
     assert app is not None
     received: list[tuple[str, bool]] = []
     relay = web_player.gui_thread_relay(
@@ -458,3 +458,92 @@ def test_gui_thread_relay_runs_callback_on_gui_thread(
     while not received and time.monotonic() < deadline:
         app.processEvents()
     assert received == [("/exports", True)]
+
+
+def test_detection():
+    assert web_player.detection_action(1, "false") == "retry"
+    assert web_player.detection_action(59, None) == "retry"
+    assert web_player.detection_action(60, "false") == "stop"
+    assert web_player.detection_action(60, "true") == "enable"
+
+
+@pytest.mark.parametrize(
+    "editor,tools,sizes",
+    [
+        (None, None, [1280]),
+        (True, None, [900, 380]),
+        (None, True, [768, 512]),
+        (True, True, [388, 380, 512]),
+        (False, True, [768, 380, 512]),
+        (True, False, [900, 380, 512]),
+        (False, False, [1280, 380, 512]),
+        (None, False, [1280, 512]),
+        (False, None, [1280, 380]),
+    ],
+)
+def test_pane_sizes(editor, tools, sizes):
+    assert web_player.pane_sizes(1280, editor, tools) == sizes
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no SIGTERM")
+@pytest.mark.parametrize("dialog", [False, True])
+def test_sigterm_ends_the_event_loop_like_a_closed_window(dialog: bool) -> None:
+    # What runs after app.exec() writes the game's storage, so the signal must
+    # reach it, also while a dialog has an event loop of its own.
+    code = f"""
+import os, signal, threading
+from PyQt6.QtCore import QTimer
+from PyQt6.QtWidgets import QApplication, QDialog, QWidget
+from core.web_player import quit_on_sigterm
+app = QApplication([])
+window = QWidget()
+window.show()
+if {dialog}:
+    QTimer.singleShot(0, lambda: QDialog(window).exec())
+writer = quit_on_sigterm(app)
+# From a thread, while the loop waits: no Qt event wakes it.
+threading.Timer(0.5, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+code = app.exec()
+os.kill(os.getpid(), signal.SIGTERM)
+print("storage written", code, window.isVisible())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        cwd=REPO,
+    )
+    assert result.stdout.strip() == "storage written 0 False", result.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs an offscreen WebEngine")
+def test_a_game_closes_the_player_with_its_own_exit_button(tmp_path: Path) -> None:
+    env = {
+        **os.environ,
+        "QT_QPA_PLATFORM": "offscreen",
+        "QTWEBENGINE_DISABLE_SANDBOX": "1",
+        "QTWEBENGINE_CHROMIUM_FLAGS": "--disable-gpu",
+    }
+    probe = subprocess.run(
+        [sys.executable, "-c", "import PyQt6.QtWebEngineWidgets"],
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+    if probe.returncode:
+        pytest.skip("Qt WebEngine cannot load here (missing system libraries)")
+    page = tmp_path / "index.html"
+    page.write_text("<script>setTimeout(() => window.close(), 200)</script>")
+    player = [sys.executable, "main.py", "--play-web", "--root", str(tmp_path)]
+    result = subprocess.run(
+        [*player, "--entry", page.name, "--profile", str(tmp_path / "profile")],
+        capture_output=True,
+        timeout=60,
+        check=False,
+        env=env,
+        cwd=REPO,
+    )
+    assert result.returncode == 0

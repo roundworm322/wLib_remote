@@ -11,6 +11,7 @@ import {
   addTagCsv,
   findLinksDisabledReason,
   launchModeApplicable,
+  noInternetOnDisabledReason,
   removeTagCsv,
   type FindLinksCatalogState,
 } from "../utils/bulkActions";
@@ -33,7 +34,7 @@ const props = defineProps<{
   tagSuggestions: string[];
   seriesSuggestions?: string[] | undefined;
   runningIds: ReadonlySet<number>;
-  showRuntime: boolean;
+  platform: string;
   busy: boolean;
   checking: boolean;
   savesBusy: boolean;
@@ -65,11 +66,13 @@ const engineInput = ref("");
 const seriesInput = ref("");
 const triggers = new Map<MenuId, HTMLElement>();
 
+const hasRuntimeMenu = computed(() => props.platform === "linux" || props.platform === "windows");
+const isLinux = computed(() => props.platform === "linux");
 const menus = computed<{ id: MenuId; label: string }[]>(() => [
   { id: "status", label: "Status" },
   { id: "collections", label: "Collections" },
   { id: "updates", label: "Updates" },
-  ...(props.showRuntime ? [{ id: "runtime" as const, label: "Runtime" }] : []),
+  ...(hasRuntimeMenu.value ? [{ id: "runtime" as const, label: "Runtime" }] : []),
   { id: "metadata", label: "Metadata" },
   { id: "maintenance", label: "Maintenance" },
 ]);
@@ -246,6 +249,8 @@ const launchModeDisabled = (mode: string) => !props.games.some((game) => launchM
 const canResumeCount = computed(() => props.games.filter(game => game.update_checks_off).length);
 const sandboxOnCount = computed(() => props.games.filter((game) => !game.sandbox_enabled).length);
 const sandboxOffCount = computed(() => props.games.filter((game) => game.sandbox_enabled).length);
+const noInternetOnReason = computed(() => noInternetOnDisabledReason(props.games, props.platform));
+const noInternetOffCount = computed(() => props.games.filter((game) => game.block_network).length);
 const savesDisabledReason = computed(() => (props.savesBusy ? "A save backup is running" : ""));
 const infoReason = computed(() => {
   if (!props.eligibleF95Refreshes) return "Selected games have no F95 thread";
@@ -334,17 +339,19 @@ const sitesOff = useSitesOff();
           <BulkMenuItem :reason="unavailable(!canResumeCount && 'Update checks are on for all selected games')" @select="run('resume-checks')">Resume update checks ({{ canResumeCount }})</BulkMenuItem>
         </template>
 
-        <!-- Runtime (Linux only) -->
+        <!-- Runtime (Linux and Windows) -->
         <template v-else-if="openMenu === 'runtime'">
-          <template v-if="subView === 'launch-mode'">
+          <template v-if="isLinux && subView === 'launch-mode'">
             <button role="menuitem" class="bulk-back" @click="subView = ''"><IconChevronLeft class="ui-action-icon" aria-hidden="true" />Back</button>
             <BulkMenuItem v-for="mode in launchModes" :key="mode.value" :reason="unavailable(launchModeDisabled(mode.value) && 'Selected games are already in this mode or running')" @select="run('launch-mode', mode.value)">{{ mode.label }}</BulkMenuItem>
           </template>
           <template v-else>
-            <BulkMenuItem :reason="unavailable()" @select="closeMenu(false); emit('wine')">Set Wine/Proton…</BulkMenuItem>
-            <BulkMenuItem :reason="unavailable()" @select="enterSubView('launch-mode')"><span>Set launch mode…</span><IconChevronRight class="ui-action-icon" aria-hidden="true" /></BulkMenuItem>
+            <BulkMenuItem v-if="isLinux" :reason="unavailable()" @select="closeMenu(false); emit('wine')">Set Wine/Proton…</BulkMenuItem>
+            <BulkMenuItem v-if="isLinux" :reason="unavailable()" @select="enterSubView('launch-mode')"><span>Set launch mode…</span><IconChevronRight class="ui-action-icon" aria-hidden="true" /></BulkMenuItem>
             <BulkMenuItem :reason="unavailable(!sandboxOnCount && 'All selected games are already sandboxed')" @select="run('sandbox-on')">Sandbox on</BulkMenuItem>
             <BulkMenuItem :reason="unavailable(!sandboxOffCount && 'No selected game is sandboxed')" @select="run('sandbox-off')">Sandbox off</BulkMenuItem>
+            <BulkMenuItem :reason="unavailable(noInternetOnReason)" @select="run('no-internet-on')">No internet on</BulkMenuItem>
+            <BulkMenuItem :reason="unavailable(!noInternetOffCount && 'No selected game has No internet on')" @select="run('no-internet-off')">No internet off</BulkMenuItem>
           </template>
         </template>
 
@@ -418,17 +425,17 @@ const sitesOff = useSitesOff();
 </template>
 
 <style scoped>
-.bulk-bar { position: sticky; bottom: 0; z-index: 40; background: var(--bg-surface); border: 1px solid var(--border-hover); box-shadow: var(--shadow-modal); }
+.bulk-bar { position: sticky; bottom: 0; z-index: 40; background: var(--bg-surface); border: var(--popup-border-width, 1px) solid var(--popup-border, var(--border-hover)); box-shadow: var(--shadow-modal); }
 .bulk-bar--compact { padding: 0.5rem; }
 .bulk-bar--compact .bulk-count { flex: 1; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 0.375rem; }
 .bulk-bar--compact .bulk-hidden-note { font-size: 0.75rem; }
 .bulk-count { margin-right: 0.25rem; color: var(--text-primary); font-variant-numeric: tabular-nums; }
 .bulk-divider { width: 1px; height: 1.375rem; margin-inline: 0.125rem; background: var(--border); flex-shrink: 0; }
 .bulk-hidden-note { font-weight: 500; color: var(--text-secondary); }
-.bulk-btn { min-width: 2.25rem; min-height: 2.25rem; background: var(--bg-raised); color: var(--text-primary); border: 1px solid var(--border); }
+.bulk-btn { min-width: 2.25rem; min-height: 2.25rem; background: var(--quiet-button-bg, var(--bg-raised)); color: var(--text-primary); border: var(--button-border-width) solid var(--quiet-button-border, var(--border)); }
 /* Disabled: flat, muted text and a dashed edge (DESIGN.md), never faded. */
 .bulk-btn:disabled { background: var(--bg-raised); color: var(--text-muted); border-color: transparent; outline: 1px dashed var(--border-hover); outline-offset: -1px; cursor: not-allowed; }
-.bulk-btn[aria-expanded="true"] { background: var(--bg-overlay); border-color: var(--border-hover); }
+.bulk-btn[aria-expanded="true"] { background: var(--quiet-button-hover-bg, var(--bg-overlay)); border-color: var(--button-hover-border, var(--border-hover)); color: var(--button-hover-text, var(--text-primary)); }
 .bulk-danger { background: transparent; color: var(--danger-text); border-color: var(--danger-border); }
 .bulk-danger:hover:not(:disabled) { background: var(--danger-bg); border-color: var(--danger-text); }
 .bulk-remove-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-left: auto; }
@@ -439,11 +446,11 @@ const sitesOff = useSitesOff();
   width: 15rem; max-width: calc(var(--app-vw) - 16px); max-height: min(calc(var(--app-vh) * 0.6), calc(var(--app-vh) - 16px)); overflow-y: auto;
   display: flex; flex-direction: column; gap: 2px; padding: 0.4rem;
   background: var(--bg-surface); color: var(--text-primary);
-  border: 1px solid var(--border-hover); border-radius: 0.625rem; box-shadow: var(--shadow-modal);
+  border: var(--popup-border-width, 1px) solid var(--popup-border, var(--border-hover)); border-radius: var(--radius-chip); box-shadow: var(--shadow-modal);
 }
 .bulk-menu-panel [role="menuitem"] {
   flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
-  width: 100%; min-height: 2.25rem; padding: 0.45rem 0.5rem; border-radius: 0.25rem; text-align: left; font-size: 0.8125rem;
+  width: 100%; min-height: 2.25rem; padding: 0.45rem 0.5rem; border-radius: var(--radius-sm); text-align: left; font-size: 0.8125rem;
   background: transparent; color: inherit;
 }
 .bulk-menu-panel [role="menuitem"]:hover:not([aria-disabled="true"]) { background: var(--bg-raised); }
@@ -458,7 +465,7 @@ const sitesOff = useSitesOff();
 .bulk-menu-panel hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; }
 .bulk-field { display: flex; flex-direction: column; gap: 4px; font-size: 0.75rem; color: var(--text-muted); padding: 0.25rem 0.5rem; }
 .bulk-field input, .bulk-field select {
-  width: 100%; min-height: 2.25rem; background: var(--bg-inset); border: 1px solid var(--border); border-radius: 0.25rem;
+  width: 100%; min-height: 2.25rem; background: var(--bg-inset); border: 1px solid var(--border); border-radius: var(--radius-sm);
   padding: 0.4rem 0.5rem; color: var(--text-primary); font-size: 0.8125rem;
 }
 .bulk-field input:focus-visible, .bulk-field select:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }

@@ -10,6 +10,7 @@ import {
   matchesMinRatingFilter,
   matchesSourceFilter,
   matchesTagFilter,
+  tagFilterLabel,
   matchesThreadStateFilter,
   OWNERSHIP_LABELS,
   type GameOwnership,
@@ -83,6 +84,7 @@ export type FilterableGame = Pick<
   | 'skipped_version'
   | 'last_played_version'
   | 'finished_version'
+  | 'synced_version'
   | 'last_played'
   | 'play_status'
   | 'update_checks_off'
@@ -205,8 +207,8 @@ export function activeFilterChips(input: FilterChipInput): FilterChip[] {
   for (const value of input.excludedSources ?? []) addNot('source', 'Source', value, input.sourceLabels[value] || value);
   for (const value of input.engines) add('engine', 'Engine', value);
   for (const value of input.excludedEngines ?? []) addNot('engine', 'Engine', value);
-  for (const value of input.tags) add('tag', tagTitle, value);
-  for (const value of input.excludedTags ?? []) addNot('tag', 'Tag', value);
+  for (const value of input.tags) add('tag', tagTitle, value, tagFilterLabel(value));
+  for (const value of input.excludedTags ?? []) addNot('tag', 'Tag', value, tagFilterLabel(value));
   for (const value of input.series ?? []) add('series', 'Series', value, seriesFilterLabel(value));
   for (const value of input.excludedSeries ?? []) addNot('series', 'Series', value, seriesFilterLabel(value));
   if (input.collection !== 'All') add('collection', 'Quick filter', input.collection);

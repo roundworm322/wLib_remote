@@ -16,10 +16,10 @@ import time
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast, override
+from typing import TYPE_CHECKING, cast, override
 from urllib.parse import urlsplit
 
-from core import lewdcorner, ui_events
+from core import lewdcorner, main_window, ui_events
 from collections.abc import Callable, Mapping
 
 from core.api import APP_VERSION
@@ -70,17 +70,6 @@ DATABASE_READY_TIMEOUT = 8.0
 
 window_ref: Window | None = None
 api_ref: Api | None = None
-window_minimized = threading.Event()
-
-
-class ExtensionWindow(Protocol):
-    on_top: bool
-
-
-class _ShowableWindow(Protocol):
-    def show(self) -> None: ...
-
-    def restore(self) -> None: ...
 
 
 # Extension error codes of an LC screenshot fetch that LC's own answer caused;
@@ -369,9 +358,56 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
             payload["wishlisted"] = is_game_wishlisted(matching_game)
             play_status = matching_game.get("play_status")
             if isinstance(play_status, str) and play_status.strip():
+                from core.database import play_status_label
+
                 payload["playStatus"] = play_status.strip()
+                # The name this app shows, so the widget uses the same word.
+                payload["playStatusLabel"] = play_status_label(play_status.strip())
 
         return payload
+
+    def _versions(self) -> dict[str, object]:
+        """The app version, and the extension version the app has installed."""
+        versions: dict[str, object] = {"app_version": APP_VERSION}
+        sync_api = getattr(getattr(self, "server", None), "sync_api", None)
+        if sync_api is None:
+            sync_api = api_ref
+        if sync_api is not None:
+            try:
+                sync_status = sync_api.get_startup_extension_sync_status()
+                installed_version = sync_status.get("installed_version")
+                if sync_status.get("success") and installed_version:
+                    versions["extension_version"] = installed_version
+            except Exception:
+                pass
+        return versions
+
+    def _page_marks(self) -> tuple[int, dict[str, object]]:
+        """Status and answer of `POST /api/page-marks` for a paired caller."""
+        from core.page_marks import parse_threads
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            threads = parse_threads(
+                cast(object, json.loads(self.rfile.read(max(length, 0))))
+            )
+        except (ValueError, RecursionError) as exc:
+            error = "Request body must be JSON"
+            if type(exc) is ValueError:
+                error = str(exc) or error
+            return 400, {"success": False, "error": error}
+        if not self._wait_for_database() or api_ref is None:
+            return 503, {"success": False, "error": "Application is not ready"}
+        try:
+            marks = api_ref.get_page_marks(threads)
+        except Exception:
+            _log.exception("Could not look up the page marks")
+            return 500, {
+                "success": False,
+                "error": "wLib could not check the library. Try again.",
+                "error_code": "lookup_failed",
+            }
+        return 200, {"success": True, **marks, **self._versions()}
 
     def _prepare_game_payload(self, raw: object) -> dict[str, object]:
         from core.game_lookup import (
@@ -783,6 +819,30 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         _ = self.wfile.write(data)
 
+    def _serve_user_screenshot(self, address: str) -> None:
+        """A file the user added to a game, by its exact random name.
+
+        A name never gets other content, so the page may keep it for long.
+        There is no listing (core/user_screenshots.py checks both parts)."""
+        from core.game_covers import COVER_TYPES
+        from core.user_screenshots import served_file
+
+        path = served_file(address)
+        try:
+            if path is None:
+                raise FileNotFoundError
+            data = path.read_bytes()
+        except OSError:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", COVER_TYPES[path.suffix[1:]])
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "private, max-age=31536000, immutable")
+        self.end_headers()
+        _ = self.wfile.write(data)
+
     def _serve_artwork(self, key: str) -> None:
         """A store image by the key a bridge answer handed out.
 
@@ -851,6 +911,12 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "private, max-age=31536000, immutable")
             self.end_headers()
             _ = self.wfile.write(data)
+            return
+
+        if _urlparse(self.path).path.startswith("/user-screenshots/"):
+            self._serve_user_screenshot(
+                _urlparse(self.path).path.removeprefix("/user-screenshots/")
+            )
             return
 
         if _urlparse(self.path).path.startswith("/artwork/"):
@@ -951,18 +1017,7 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
                             error_code="lookup_failed",
                         )
 
-            check_payload["app_version"] = APP_VERSION
-            sync_api = getattr(getattr(self, "server", None), "sync_api", None)
-            if sync_api is None:
-                sync_api = api_ref
-            if sync_api is not None:
-                try:
-                    sync_status = sync_api.get_startup_extension_sync_status()
-                    installed_version = sync_status.get("installed_version")
-                    if sync_status.get("success") and installed_version:
-                        check_payload["extension_version"] = installed_version
-                except Exception:
-                    pass
+            check_payload.update(self._versions())
 
             self.send_response(200)
             self._send_cors_headers(allowed_origin)
@@ -1011,9 +1066,11 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
 
             success = True
             error_message = ""
-            if window_ref:
+            if window_ref and query.get("hidden"):
+                # A start at login while wLib runs: it leaves the window alone.
+                pass
+            elif window_ref:
                 try:
-                    active_window = cast(ExtensionWindow, window_ref)
                     if game_url:
                         matching_game = (
                             self._find_matching_game(game_url, query.get("id", []))
@@ -1029,16 +1086,7 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
                             if isinstance(resolved_f95_url, str) and resolved_f95_url:
                                 resolved_url = resolved_f95_url
 
-                    # Raising alone leaves a minimized or hidden window where
-                    # it is; bring it back first.
-                    try:
-                        cast(_ShowableWindow, cast(object, active_window)).show()
-                        if window_minimized.is_set():
-                            cast(_ShowableWindow, cast(object, active_window)).restore()
-                    except Exception:
-                        pass
-                    active_window.on_top = True
-                    active_window.on_top = False
+                    main_window.show_main_window(window_ref)
                     # Tell the frontend to open the edit modal for this game
                     if resolved_url:
                         open_detail: dict[str, object] = {"url": str(resolved_url)}
@@ -1147,6 +1195,7 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
             "/api/wishlist",
             "/api/add",
             "/api/thread-links",
+            "/api/page-marks",
         ) and not self._require_pairing(allowed_origin):
             return
         if self.path == "/api/runner-event":
@@ -1181,14 +1230,18 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
                         {"error": str(payload.get("error") or "Launch failed")},
                     )
                 elif payload.get("state") == "warning":
-                    # An After exit command of a runner launch failed.
-                    ui_events.post_event(
-                        "wlib-launch-command-warning",
-                        {
-                            "gameId": ended_id if isinstance(ended_id, int) else None,
-                            "error": str(payload.get("error") or ""),
-                        },
-                    )
+                    # An After exit command or the automatic save backup of a
+                    # runner launch failed.
+                    warning: dict[str, object] = {
+                        "gameId": ended_id if isinstance(ended_id, int) else None,
+                        "error": str(payload.get("error") or ""),
+                    }
+                    if payload.get("saveBackup") is True:
+                        ui_events.post_event(
+                            "wlib-save-backup", {**warning, "success": False}
+                        )
+                    else:
+                        ui_events.post_event("wlib-launch-command-warning", warning)
                 runner_ok = True
                 runner_status = 200
             except (ValueError, TypeError, OSError):
@@ -1405,6 +1458,13 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             _ = self.wfile.write(json.dumps(response).encode())
+        elif self.path == "/api/page-marks":
+            status, response = self._page_marks()
+            self.send_response(status)
+            self._send_cors_headers(allowed_origin)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            _ = self.wfile.write(json.dumps(response).encode())
         elif self.path == "/api/thread-links":
             status = 200
             response = {"success": True}
@@ -1450,6 +1510,11 @@ class ExtensionRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
 
+# serve_forever() of the standard library looks every half second whether it
+# must stop, which wakes an idle wLib twice a second.
+STOP_CHECK_SECONDS = 3600.0
+
+
 class ExtensionServer(ThreadingHTTPServer):
     # The port doubles as the single-instance lock. Windows SO_REUSEADDR would
     # let a second wLib bind it while the first is still listening.
@@ -1457,6 +1522,26 @@ class ExtensionServer(ThreadingHTTPServer):
     sync_api: Api | None = None
     # Set by main() while Api() has not run init_db() yet.
     database_ready: threading.Event | None = None
+
+    @override
+    def serve_forever(self, poll_interval: float = STOP_CHECK_SECONDS) -> None:
+        super().serve_forever(poll_interval)
+
+    @override
+    def shutdown(self) -> None:
+        """Stop serve_forever(), which looks for the request only when a
+        connection comes or its long wait ends."""
+        stopping = threading.Thread(target=super().shutdown, daemon=True)
+        stopping.start()
+        while stopping.is_alive():
+            try:
+                with socket.create_connection(
+                    ("127.0.0.1", self.server_port), timeout=1
+                ):
+                    pass
+            except OSError:
+                pass
+            stopping.join(0.05)
 
 
 def bind_extension_server() -> ThreadingHTTPServer | None:

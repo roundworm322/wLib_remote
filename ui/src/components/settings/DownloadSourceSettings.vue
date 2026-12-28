@@ -5,6 +5,7 @@
      purchase switch at once; both offer Undo. A change never turns a site on
      and never changes queued downloads. -->
 <script setup lang="ts">
+import { usePageHold } from "../../composables/usePageResume";
 import { computed, ref } from "vue";
 import { api, type DownloadPolicy, type DownloadPolicyResponse, type DownloadSite } from "../../services/api";
 import { useSaveStatus } from "../../composables/useSaveStatus";
@@ -130,6 +131,8 @@ const resetAll = async () => {
   await focusIfLost(() => document.querySelector<HTMLElement>("#download-sources .settings-group-toggle"));
   if (previous) notifyUndo("Download sources are automatic again.", undo(previous));
 };
+
+usePageHold(() => (open.value && draftChanged.value ? "a download order is not saved" : ""));
 </script>
 
 <template>
@@ -138,7 +141,7 @@ const resetAll = async () => {
     <template #actions>
       <button v-if="custom" type="button" class="ui-card-btn" data-testid="download-sources-reset" aria-label="Reset to automatic: Download sources"
         :disabled="busy" @click="resetAll">Reset to automatic</button>
-      <SettingsHelpLink page="Updates-and-Downloads" anchor="choose-where-downloads-come-from" />
+      <SettingsHelpLink page="Downloads" anchor="choose-where-downloads-come-from" />
     </template>
     <template #description>
       Choose which site the download list and Download selected use first. A game's own choice comes first. wLib still

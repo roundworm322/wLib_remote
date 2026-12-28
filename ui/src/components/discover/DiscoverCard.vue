@@ -2,17 +2,20 @@
 <script setup lang="ts">
 // One Discover card: the cover (loaded only near the screen), title, developer,
 // engine and version, the game's status and age ("3d ago": the last update, or
-// the release under "Latest release"), one source cluster ("F95Zone +3"; the
+// the release under "Latest release", or the time the catalog added it under
+// "Recently added"), one source cluster ("F95Zone +3"; the
 // preview lists every site) and the library marker. Emits the card on
 // activation, and on a menu request, so the parent can bind one handler for
 // every card.
 import { computed, onUnmounted, ref, watch, type ComponentPublicInstance } from "vue";
-import { IconBookmarkFilled, IconCalendar, IconRefresh, IconStarFilled } from "@tabler/icons-vue";
+import { IconBookmarkFilled, IconCalendar, IconCalendarPlus, IconEyeOff, IconRefresh, IconStarFilled } from "@tabler/icons-vue";
 import CoverPlaceholder from "../CoverPlaceholder.vue";
 import type { DiscoverCard, DiscoverSort } from "../../services/api";
 import { discoverCoverUrl, discoverSiteNames, discoverSourceSummary, discoverStatusLabel } from "../../utils/discoverView";
 import { DISCOVER_LIBRARY_LABELS } from "../../utils/discoverActions";
 import { discoverCardDate } from "../../utils/discoverFacts";
+import { hiddenReasonText } from "../../utils/discoverHidden";
+import { reasonText } from "../../utils/discoverTaste";
 
 // `sort` is the order the cards are in: it picks the date the card shows.
 const props = defineProps<{ card: DiscoverCard; primary: boolean; sort: DiscoverSort }>();
@@ -72,10 +75,18 @@ const rating = computed(() => {
     : ", review count not known yet";
   return { text, title: text + how };
 });
+// "Show hidden" is on: why the Hidden list leaves this game out.
+const hiddenBy = computed(() => (props.card.hidden?.length ? hiddenReasonText(props.card.hidden) : ""));
+// Under "For you": why the game is here. Every card keeps the line, also an
+// empty one, so all rows have one height.
+const forYou = computed(() => props.sort === "for_you");
+const reason = computed(() => (forYou.value ? reasonText(props.card.reason) : ""));
 const label = computed(() =>
   [
     props.card.title,
+    hiddenBy.value && `Hidden: ${hiddenBy.value}`,
     props.card.developer && `by ${props.card.developer}`,
+    reason.value,
     status.value,
     date.value?.spoken,
     props.card.engine,
@@ -99,6 +110,7 @@ const openMenu = (event: MouseEvent | KeyboardEvent) => {
   <button
     type="button"
     class="discover-card ui-cover-card text-left flex flex-col"
+    :class="{ 'discover-card--hidden': hiddenBy }"
     :data-discover-key="card.key"
     :data-controller-primary="primary ? '' : undefined"
     :aria-label="label"
@@ -107,7 +119,7 @@ const openMenu = (event: MouseEvent | KeyboardEvent) => {
     @keydown="openMenu"
   >
     <div class="discover-card-cover ui-cover-frame w-full aspect-[16/9] overflow-hidden">
-      <CoverPlaceholder v-if="!covered || !cover" :title="card.title" class="absolute inset-0" />
+      <CoverPlaceholder v-if="!covered || !cover" :title="card.title" class="discover-card-placeholder absolute inset-0" />
       <img
         v-if="cover"
         :ref="checkCached"
@@ -133,20 +145,26 @@ const openMenu = (event: MouseEvent | KeyboardEvent) => {
         <IconStarFilled class="w-3 h-3" aria-hidden="true" />
         {{ card.score.toFixed(1) }}
       </span>
+      <span v-if="hiddenBy" class="discover-hidden-label absolute bottom-2 left-2" :title="`Hidden: ${hiddenBy}`">
+        <IconEyeOff class="w-3 h-3 shrink-0" aria-hidden="true" />
+        <span class="truncate">Hidden: {{ hiddenBy }}</span>
+      </span>
     </div>
     <div class="ui-cover-card-text w-full flex flex-col min-w-0 flex-1">
-      <div class="discover-card-text flex flex-col gap-1">
+      <div class="discover-card-text flex flex-col gap-1" :class="{ 'discover-card-text--reason': forYou }">
         <p class="text-sm font-semibold leading-snug line-clamp-2">{{ card.title }}</p>
         <p class="discover-card-meta text-xs">
           <span v-if="card.developer" class="discover-card-dev">{{ card.developer }}</span>
           <span v-if="card.engine" class="shrink-0">{{ card.engine }}</span>
           <span v-if="card.version" class="discover-card-version">{{ card.version }}</span>
         </p>
+        <p v-if="forYou" class="discover-card-reason text-xs" :title="reason || undefined">{{ reason }}</p>
       </div>
       <div class="discover-card-foot mt-auto pt-1.5" aria-hidden="true">
         <span v-if="status" class="discover-status" :data-status="card.status">{{ status }}</span>
         <span v-if="date" class="discover-age" :title="date.full">
           <IconCalendar v-if="date.kind === 'released'" class="discover-age-icon" aria-hidden="true" />
+          <IconCalendarPlus v-else-if="date.kind === 'added'" class="discover-age-icon" aria-hidden="true" />
           <IconRefresh v-else class="discover-age-icon" aria-hidden="true" />
           {{ date.value }}<span class="discover-age-suffix">{{ date.suffix }}</span>
         </span>
@@ -183,7 +201,7 @@ const openMenu = (event: MouseEvent | KeyboardEvent) => {
   display: inline-flex;
   align-items: center;
   gap: 0.25rem;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
   padding: 0.125rem 0.375rem;
   font-size: 0.75rem;
   font-weight: 700;
@@ -198,20 +216,52 @@ const openMenu = (event: MouseEvent | KeyboardEvent) => {
    fell to about 3.5:1. At 88% the yellow keeps 9:1 and white 13:1 on any cover. */
 .discover-marker[data-state="wishlisted"],
 .discover-rating {
-  background: rgb(15 15 20 / 0.88);
+  background: var(--cover-badge-bg);
   border: 1px solid var(--overlay-border);
 }
 .discover-marker[data-state="wishlisted"] {
   color: var(--overlay-control-text);
 }
 .discover-rating {
-  color: #facc15;
+  color: var(--cover-rating);
   font-variant-numeric: tabular-nums;
+}
+/* A hidden game while "Show hidden" is on: only the cover is dimmed, so every
+   text keeps its contrast, and a label on the cover names the reason. */
+.discover-card--hidden .discover-card-placeholder,
+.discover-card--hidden .discover-card-image--loaded {
+  opacity: 0.3;
+  filter: grayscale(1);
+}
+.discover-hidden-label {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  max-width: calc(100% - 1rem);
+  border: 1px solid var(--overlay-border);
+  border-radius: var(--radius-sm);
+  padding: 0.125rem 0.375rem;
+  background: var(--cover-badge-bg);
+  color: var(--overlay-control-text);
+  font-size: 0.75rem;
+  font-weight: 700;
+  line-height: 1.2;
 }
 /* Room for two title lines and the meta line on every card, so the windowed
    grid measures one row height; a one-line title leaves the space below. */
 .discover-card-text {
   min-height: calc(2 * 1.375 * 0.875rem + 0.25rem + 1rem);
+}
+.discover-card-text--reason {
+  min-height: calc(2 * 1.375 * 0.875rem + 0.5rem + 2rem);
+}
+.discover-card-reason {
+  min-height: 1rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-weight: 600;
 }
 .discover-card-meta {
   display: flex;
@@ -248,7 +298,7 @@ const openMenu = (event: MouseEvent | KeyboardEvent) => {
   display: inline-flex;
   align-items: center;
   border: 1px solid var(--border);
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
   padding: 0.15rem 0.4rem;
   background: var(--bg-raised);
   color: var(--text-secondary);

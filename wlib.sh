@@ -5,6 +5,15 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
+# Where wLib keeps its data when the user chose nothing. The folder that the
+# user chose in Settings is read by wLib itself (core/data_folder.py).
+DEFAULT_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/wLib"
+# Same fallback as get_base_data_dir(): keep a pre-XDG library. Resolve before
+# the mkdir below, or creating the XDG folder would hide the existing library.
+if [ ! -d "$DEFAULT_DATA_DIR" ] && [ -d "$HOME/.local/share/wLib" ]; then
+    DEFAULT_DATA_DIR="$HOME/.local/share/wLib"
+fi
+export WLIB_DEFAULT_DATA_DIR="$DEFAULT_DATA_DIR"
 if [ -n "${WLIB_DATA_DIR:-}" ]; then
     DATA_DIR="$WLIB_DATA_DIR"
     # Match get_data_dir(): expand a leading ~ before using the path.
@@ -12,15 +21,12 @@ if [ -n "${WLIB_DATA_DIR:-}" ]; then
         "~") DATA_DIR="$HOME" ;;
         "~/"*) DATA_DIR="$HOME/${DATA_DIR#\~/}" ;;
     esac
+    # Only the user's own value, never the default: wLib must see the difference.
+    export WLIB_DATA_DIR="$DATA_DIR"
 else
-    DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/wLib"
-    # Same fallback as get_data_dir(): keep a pre-XDG library. Resolve before the
-    # mkdir below, or creating the XDG folder would hide the existing library.
-    if [ ! -d "$DATA_DIR" ] && [ -d "$HOME/.local/share/wLib" ]; then
-        DATA_DIR="$HOME/.local/share/wLib"
-    fi
+    unset WLIB_DATA_DIR
+    DATA_DIR="$DEFAULT_DATA_DIR"
 fi
-export WLIB_DATA_DIR="$DATA_DIR"
 mkdir -p "$DATA_DIR"
 
 if [ -w "$SCRIPT_DIR" ]; then
@@ -69,17 +75,21 @@ if [ ! -f "$VENV_DIR/.deps_installed" ] || [ pyproject.toml -nt "$VENV_DIR/.deps
         > "$VENV_DIR/requirements.txt"
     if ! pip install --quiet -r "$VENV_DIR/requirements.txt"; then
         echo "❌ Error: Failed to install Python dependencies."
-        echo "   If PyGObject or PyQt failed to build, you may be missing system UI headers."
-        echo "   Please install them via your distribution's package manager:"
-        echo ""
-        echo "   Ubuntu/Debian: sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 python3-pyqt6"
-        echo "   Fedora/RHEL:   sudo dnf install python3-gobject gtk3 python3-qt6"
-        echo "   Arch/Manjaro:  sudo pacman -S python-gobject gtk3 python-pyqt6"
-        echo ""
+        echo "   The pip message above names the package that failed."
+        echo "   Check your internet connection. If pip found no matching version,"
+        echo "   install Python 3.12, delete $VENV_DIR and start wLib again."
         exit 1
     fi
 
     touch "$VENV_DIR/.deps_installed"
+fi
+
+# PyPI has no libtorrent for Python 3.14. The distribution's own package works
+# too, because the venv sees the system packages.
+if ! python -c 'import importlib.util, sys; sys.exit(importlib.util.find_spec("libtorrent") is None)'; then
+    echo "ℹ️  Torrent downloads are off: libtorrent is missing. Everything else works."
+    echo "   Install your distribution's libtorrent package for Python, or install"
+    echo "   Python 3.12 or 3.13, delete $VENV_DIR and start wLib again."
 fi
 
 # Build the frontend when it is missing or older than its sources (after a

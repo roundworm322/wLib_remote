@@ -17,21 +17,23 @@ import os
 import time
 from collections.abc import Mapping
 
-from core.archive_formats import archive_suffix
+from core.archive_formats import archive_suffix, single_file_suffix
 from core.archive_install import (
-    UNSUPPORTED_FORMAT_MESSAGE,
     ArchiveInstallError,
     PlacedInstall,
     archive_format,
     check_volume_set,
     detect_archive_tool,
+    single_file_problem,
 )
 from core.archive_volumes import VolumeSet, volume_set
 from core.downloads.roots import SUBFOLDER
 from core.remote.protocol import real, within
+from core.single_file import source_hints
 from worker.common import (
     WorkerConfig,
     bad_request,
+    optional_text,
     refused,
 )
 from worker.downloads import Downloads
@@ -42,7 +44,8 @@ LIST_LIMIT = 1000
 
 
 def list_archives(config: WorkerConfig) -> dict[str, object]:
-    """Archives in the inbox folders, one entry per archive (first part only)."""
+    """Archives in the inbox folders, one entry per archive (first part only),
+    and the games that are one launch file."""
     archives: list[dict[str, object]] = []
     listed: set[str] = set()  # One inbox folder may lie inside another.
     for folder in config.inboxes():
@@ -96,6 +99,10 @@ def _archive_files(
             and not (d == "torrents" and os.path.basename(current) == SUBFOLDER)
             and not os.path.islink(os.path.join(current, d))
         ]
+        # Deeper in an inbox folder, a program is part of an unpacked game.
+        in_downloads = folder == config.downloads and within(
+            current, [os.path.join(folder, SUBFOLDER)]
+        )
         # The parts of an archive share their name up to the first dot. Looking
         # for them among all files each time takes minutes in a big folder.
         alike: dict[str, list[str]] = {}
@@ -107,7 +114,8 @@ def _archive_files(
                 continue
             siblings = alike[name.lower().split(".", 1)[0]]
             volumes = volume_set(path, siblings=siblings)
-            if archive_suffix(name) or volumes is not None:
+            single = (depth == 0 or in_downloads) and single_file_suffix(name)
+            if archive_suffix(name) or volumes is not None or single:
                 found.append((path, volumes))
     return found
 
@@ -138,6 +146,9 @@ def inspect(
         }
     if not os.path.isfile(path):
         return {"success": False, "error": "Archive file was not found."}
+    downloaded = not torrent["torrent_source"] and within(
+        path, [str(root) for root in downloads.roots()]
+    )
     entry_path = path
     volumes = volume_set(path)
     if volumes is not None and not config.readable(volumes.parts):
@@ -149,7 +160,21 @@ def inspect(
             return {"success": False, "error": str(exc), "error_code": "parts_missing"}
         entry_path = volumes.first
     if archive_format(entry_path) not in ("zip", "7z", "rar", "tar"):
-        return {"success": False, "error": UNSUPPORTED_FORMAT_MESSAGE}
+        # The game runs on the device that asks, not here.
+        problem = single_file_problem(
+            entry_path, optional_text(body, "platform") or None
+        )
+        if problem:
+            return {"success": False, "error": problem, "error_code": "file_type"}
+        return {
+            "success": True,
+            "source_kind": "file",
+            "source_hints": source_hints(entry_path),
+            "entry_path": entry_path,
+            "tool_error": "",
+            "downloaded": downloaded,
+            **torrent,
+        }
     served_library = library_folder if within(library_folder, config.served()) else ""
     _tool, tool_error = detect_archive_tool(entry_path, library_folder=served_library)
     return {
@@ -157,8 +182,7 @@ def inspect(
         "source_kind": "archive",
         "entry_path": entry_path,
         "tool_error": tool_error or "",
-        "downloaded": not torrent["torrent_source"]
-        and within(path, [str(root) for root in downloads.roots()]),
+        "downloaded": downloaded,
         **torrent,
     }
 

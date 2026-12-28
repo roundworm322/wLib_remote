@@ -87,7 +87,7 @@ const stop = async () => {
           <div class="flex gap-4">
             <span class="media-icon" aria-hidden="true"><IconMovie class="w-5 h-5" /></span>
             <div class="min-w-0 pt-1">
-              <h3 id="web-media-title" class="text-lg font-bold" style="color: var(--text-primary)">{{ title }}</h3>
+              <h3 id="web-media-title" class="ui-dialog-title" style="color: var(--text-primary)">{{ title }}</h3>
               <p v-if="game" class="mt-1 text-sm truncate" style="color: var(--text-secondary)">{{ game.title }}</p>
             </div>
           </div>
@@ -122,7 +122,7 @@ const stop = async () => {
 
           <template v-else>
             <p class="text-sm" style="color: var(--text-secondary)">{{ progressText(status) }}<span v-if="status?.failed">, {{ status.failed }} failed</span></p>
-            <div class="media-bar h-2 rounded-full overflow-hidden" role="progressbar" :aria-valuenow="progressPercent(status)" aria-valuemin="0" aria-valuemax="100">
+            <div class="media-bar h-2 rounded-(--radius-full) overflow-hidden" role="progressbar" :aria-valuenow="progressPercent(status)" aria-valuemin="0" aria-valuemax="100">
               <div class="media-bar-fill h-full" :style="{ width: `${progressPercent(status)}%` }"></div>
             </div>
             <p v-if="running && status?.current" class="font-mono text-xs break-all" style="color: var(--text-muted)">{{ status.current }}</p>
@@ -134,10 +134,10 @@ const stop = async () => {
 
         <div class="px-6 py-4 flex flex-wrap items-center justify-end gap-3" style="border-top: 1px solid var(--border); background: var(--bg-inset)">
           <template v-if="step === 'choices'">
-            <button class="media-cancel px-5 py-2.5 rounded-lg text-sm font-medium" @click="close">Cancel</button>
+            <button class="ui-cancel-btn media-cancel px-5 py-2.5 rounded-lg text-sm" @click="close">Cancel</button>
           </template>
           <template v-else-if="step === 'confirm'">
-            <button class="media-cancel px-5 py-2.5 rounded-lg text-sm font-medium" @click="step = 'choices'">Back</button>
+            <button class="ui-cancel-btn media-cancel px-5 py-2.5 rounded-lg text-sm" @click="step = 'choices'">Back</button>
             <button class="ui-danger-btn ui-btn-solid px-5 py-2.5 rounded-lg text-sm font-bold" :disabled="busy" @click="confirmConvert">Replace and convert</button>
           </template>
           <template v-else>
@@ -151,26 +151,24 @@ const stop = async () => {
 </template>
 
 <style scoped>
-.media-dialog { background: var(--bg-surface); border: 1px solid var(--border); box-shadow: var(--shadow-modal); }
-.media-icon { display: inline-flex; align-items: center; justify-content: center; width: 2.5rem; height: 2.5rem; flex-shrink: 0; border-radius: 9999px; background: var(--brand-glow); color: var(--brand); }
+.media-dialog { background: var(--bg-surface); border: var(--popup-border-width, 1px) solid var(--popup-border, var(--border)); box-shadow: var(--shadow-modal); }
+.media-icon { display: inline-flex; align-items: center; justify-content: center; width: 2.5rem; height: 2.5rem; flex-shrink: 0; border-radius: var(--radius-full); background: var(--brand-glow); color: var(--brand); }
 .media-note { background: var(--bg-inset); border: 1px solid var(--border); }
-.media-code { background: var(--bg-overlay); color: var(--text-primary); border-radius: 0.375rem; padding: 0.375rem 0.5rem; }
+.media-code { background: var(--bg-overlay); color: var(--text-primary); border-radius: var(--radius-md); padding: 0.375rem 0.5rem; }
 .media-warning { background: var(--danger-bg); border: 1px solid var(--danger-border); color: var(--danger-text); }
 .media-reason { color: var(--danger-text); }
 .media-bar { background: var(--bg-inset); border: 1px solid var(--border); }
 .media-bar-fill { background: var(--brand); transition: width 0.3s ease; }
 .media-options { display: grid; gap: 0.5rem; }
-.media-option { display: block; width: 100%; text-align: left; padding: 0.75rem 1rem; border-radius: 0.5rem; border: 1px solid var(--border); background: var(--bg-inset); color: var(--text-primary); font-size: 0.875rem; }
+.media-option { display: block; width: 100%; text-align: left; padding: 0.75rem 1rem; border-radius: var(--radius-lg); border: 1px solid var(--border); background: var(--bg-inset); color: var(--text-primary); font-size: 0.875rem; }
 .media-option:hover:not(:disabled) { border-color: var(--border-hover); background: var(--bg-raised); }
 .media-option:disabled { opacity: 0.5; cursor: not-allowed; }
 .media-option:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 .media-option span { display: block; margin-top: 0.25rem; color: var(--text-secondary); font-size: 0.8125rem; }
-.media-cancel { color: var(--text-secondary); }
-.media-cancel:hover { color: var(--text-primary); background: var(--bg-overlay); }
-.media-secondary { color: var(--text-primary); border: 1px solid var(--border); }
+.media-secondary { color: var(--text-primary); border: var(--button-border-width) solid var(--quiet-button-border, var(--border)); }
 .media-secondary:hover:not(:disabled) { background: var(--bg-overlay); }
 .media-primary { background: var(--brand); color: var(--on-brand); box-shadow: var(--shadow-brand); }
 .media-primary:hover:not(:disabled) { filter: brightness(1.08); }
 .media-secondary:disabled, .media-primary:disabled { opacity: 0.5; cursor: not-allowed; }
-.media-cancel:focus-visible, .media-secondary:focus-visible, .media-primary:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--brand-glow); }
+.media-cancel:focus-visible, .media-secondary:focus-visible, .media-primary:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus-ring); }
 </style>

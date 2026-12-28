@@ -7,21 +7,29 @@ import secrets
 import sqlite3
 from collections.abc import Collection, Mapping
 from contextlib import closing, suppress
+from datetime import date
 from typing import Literal, cast
 
 from core.source_choices import sites_off
 from core import (
     catalog_discover,
     database,
+    discover_hidden,
+    discover_seen,
+    discover_taste,
     f95zone,
     game_lookup,
     game_match,
     match_selection,
     lewdcorner,
+    page_marks,
 )
 from core.api_mixins.library import LibraryMixin
 from core.api_mixins.types import MigrateUndoSnapshot
-from core.catalog_discover import LibraryIdentity
+from core.bridge_exposure import python_only
+from core.catalog_discover import DiscoverQuery, LibraryIdentity, RankingInputs
+from core.discover_hidden import HiddenList
+from core.discover_taste import TasteChoices
 from core.match_review import game_revision, rejected_keys
 from core.sources.base import THREAD_COLUMNS, SourceRef
 from core.sources.identity import (
@@ -59,17 +67,50 @@ class DiscoverMixin(LibraryMixin):
         except sqlite3.Error:
             return []
 
+    @staticmethod
+    def _discover_hidden_list() -> HiddenList:
+        """The stored Hidden list, never one from the page."""
+        return discover_hidden.stored(
+            database.get_setting(database.DISCOVER_HIDDEN_SETTING)
+        )
+
+    @staticmethod
+    def _discover_taste_choices() -> TasteChoices:
+        return discover_taste.stored(
+            database.get_setting(database.DISCOVER_TASTE_SETTING)
+        )
+
+    @staticmethod
+    def _discover_seen_date(newest: str) -> str:
+        """Games added after this date are new; `newest` is the index's date."""
+        return discover_seen.effective(
+            database.get_setting(database.DISCOVER_SEEN_UNTIL_SETTING),
+            database.get_setting(database.DISCOVER_SEEN_START_SETTING),
+            newest,
+        )
+
+    @python_only
+    def get_page_marks(self, threads: list[page_marks.Thread]) -> dict[str, object]:
+        """The icons and tag colors of one site page, for the browser extension."""
+        ready = self._discover_unavailable() is None
+        return page_marks.page_marks(
+            threads, self.discover_index.path if ready else None
+        )
+
     def get_discover_status(self) -> dict[str, object]:
         enabled = self._catalog_enabled()
         installed = bool(enabled and self.catalog.installed_sha256())
         index = self.discover_index
+        ready = installed and index.ready()
         return {
             "success": True,
             "enabled": enabled,
             "installed": installed,
-            "ready": installed and index.ready(),
+            "ready": ready,
             "building": installed and (index.building or not index.ready()),
             "error": index.error,
+            # Whether the catalog says since when it has its games.
+            "dates": ready and bool(catalog_discover.added_until(index.path)),
             "built_at": self.catalog.status().get("built_at") if installed else None,
         }
 
@@ -94,15 +135,103 @@ class DiscoverMixin(LibraryMixin):
         if off:
             query.include_sites = [s for s in query.include_sites if s not in off]
             query.exclude_sites = sorted({*query.exclude_sites, *off})
+        raw = cast(dict[str, object], params) if isinstance(params, dict) else {}
         try:
+            # Read before the search: when a newer index replaces this one in
+            # between, its games stay new after "Mark all as seen".
+            until = catalog_discover.added_until(self.discover_index.path)
+            since = self._discover_seen_date(until)
+            if raw.get("new_only") is True and until:
+                query.added_after = since
+            if query.sort == catalog_discover.ADDED and not until:
+                query.sort = "updated"
+            added: dict[str, object] = {
+                "since": since if until else "",
+                "until": until,
+                "any": bool(until)
+                and catalog_discover.has_new_games(self.discover_index.path, since),
+            }
+            if query.sort == catalog_discover.FOR_YOU:
+                return {
+                    **self._search_for_you(query, raw.get("ranking")),
+                    "added": added,
+                }
             return {
                 "success": True,
+                "added": added,
                 **catalog_discover.search(
-                    self.discover_index.path, query, self._library_identities()
+                    self.discover_index.path,
+                    query,
+                    self._library_identities(),
+                    hidden=self._discover_hidden_list(),
                 ),
             }
         except (sqlite3.Error, OSError) as exc:
             return {"success": False, "error": str(exc) or "Could not read the catalog"}
+
+    def _search_for_you(self, query: DiscoverQuery, token: object) -> dict[str, object]:
+        """One page of "For you", with `ranking` (the token of the order) and
+        `enough` (whether the taste is known).
+
+        A known token keeps its order, whatever happened to the library since.
+        Else the order follows the taste of now.
+        """
+        path = self.discover_index.path
+        # Read before the ranking: an index replaced meanwhile drops it.
+        stat = path.stat()
+        games = database.get_library_signals()
+        inputs = RankingInputs(
+            (stat.st_mtime_ns, stat.st_size),
+            games,
+            self._discover_taste_choices(),
+            date.today().isoformat(),
+        )
+        kept = self._for_you_rankings.find(token, inputs)
+        if kept:
+            token, ranking = kept
+        else:
+            ranking = catalog_discover.rank_for_you(path, games, inputs.choices)
+            token = self._for_you_rankings.add(inputs, ranking)
+        return {
+            "success": True,
+            **catalog_discover.search(
+                path,
+                query,
+                catalog_discover.signal_identities(games),
+                hidden=self._discover_hidden_list(),
+                ranking=ranking,
+            ),
+            "ranking": token,
+            "enough": ranking.taste.enough,
+        }
+
+    def get_add_game_values(self, identities: object = None) -> dict[str, object]:
+        """Preview selected store links without saving or contacting a site."""
+        from core.sources.service import preview_source_values
+        from core.store_links import StoreLink, link_from_id
+
+        invalid: dict[str, object] = {
+            "success": False,
+            "error": "Choose valid store links.",
+            "error_code": "invalid_identities",
+        }
+        if (
+            not isinstance(identities, list)
+            or len(cast(list[object], identities)) > 100
+        ):
+            return invalid
+        links: list[StoreLink] = []
+        for key in cast(list[object], identities):
+            if not isinstance(key, str) or len(key) > 300:
+                return invalid
+            site, _, external_id = key.partition(":")
+            if site not in {"dlsite", "vndb", "steam", "itch", "ryuugames"}:
+                return invalid
+            link = link_from_id(site, external_id)
+            if not link or link["id"] != external_id:
+                return invalid
+            links.append(link)
+        return {"success": True, "values": preview_source_values(links)}
 
     def lookup_add_game_input(self, query: object = "") -> dict[str, object]:
         """Read the shared Add game input from local data only.
@@ -142,11 +271,13 @@ class DiscoverMixin(LibraryMixin):
                 "error_code": "catalog_error",
             }
 
-    def _discover_card(self, key: object) -> dict[str, object] | None:
+    def _discover_card(
+        self, key: object, hidden: HiddenList | None = None
+    ) -> dict[str, object] | None:
         if not isinstance(key, str) or not key or len(key) > 200:
             return None
         return catalog_discover.game_card(
-            self.discover_index.path, key, self._library_identities()
+            self.discover_index.path, key, self._library_identities(), hidden=hidden
         )
 
     @staticmethod
@@ -156,9 +287,11 @@ class DiscoverMixin(LibraryMixin):
         The first provider in provider order that would offer a build once
         the game holds that identity: an F95 thread, an LC thread (a Premium
         one only with LC Plus), a DLsite work the stored account bought (a
-        purchase read on this device) or a Ryuugames post. `identity` is the
-        one identity Download saves, so a non-forum build adds no forum
-        partner. Without one, `reason` says why ("Needs LC Plus") or is "".
+        purchase read on this device) or a Ryuugames post. `identities` are
+        what Download saves: every forum thread that offers a build, so the
+        build picker has both sites, else the one other identity, so a
+        non-forum build adds no forum partner. Without one, `reason` says why
+        ("Needs LC Plus") or is "".
         """
         from core.sources.issues import owned_dlsite_worknos
         from core.update_downloads import download_sites
@@ -202,6 +335,7 @@ class DiscoverMixin(LibraryMixin):
             return {"available": False, "reason": reason}
 
         f95_url, lc_url, links = match_selection.discover_card_links(card)
+        offered: list[dict[str, str]] = []
         for item in match_selection.match_identities(f95_url, lc_url, links):
             site = item["site"]
             if site in off:
@@ -216,19 +350,23 @@ class DiscoverMixin(LibraryMixin):
                     continue
             elif site not in ("f95", "ryuugames"):
                 continue
-            return {
-                "available": True,
-                "reason": "",
-                "site": site,
-                "identity": item["key"],
-            }
-        return {"available": False, "reason": reason}
+            offered.append(item)
+        if not offered:
+            return {"available": False, "reason": reason}
+        threads = [item for item in offered if item["site"] in THREAD_COLUMNS]
+        saved = threads or offered[:1]
+        return {
+            "available": True,
+            "reason": "",
+            "site": saved[0]["site"],
+            "identities": [item["key"] for item in saved],
+        }
 
     def get_discover_game(self, key: object = "") -> dict[str, object]:
         if problem := self._discover_unavailable():
             return problem
         try:
-            card = self._discover_card(key)
+            card = self._discover_card(key, self._discover_hidden_list())
             if card is None:
                 return {
                     "success": False,

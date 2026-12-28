@@ -1,5 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <script setup lang="ts">
+import { useKeptValue, usePageResume } from "../composables/usePageResume";
+import { keepValue } from "../utils/pageResume";
 import { useFieldAutosave } from "../composables/useFieldAutosave";
 import { useGamescopeSettings } from "../composables/useGamescopeSettings";
 import { useOnboarding } from "../composables/useOnboarding";
@@ -24,7 +26,9 @@ import { runnerLabel, isRunnerPath, optionalToolsSummary, windowsReadiness, type
 import { useSaveStatus } from "../composables/useSaveStatus";
 import { settingsLoadSignal } from "../composables/useSettingsGroupLoad";
 import { repeatChange, saveErrorText } from "../utils/saveError";
-import type { LcPlusMode, LcPlusStatus, SettingsPayload, SourceProvider } from "../services/api";
+import { CLOSE_BEHAVIOR_EVENT, CLOSE_BEHAVIOR_OPTIONS, noTrayText, normalizeCloseBehavior } from "../utils/closeRequest";
+import { loginEntryNotes, loginSwitchDisabled } from "../utils/loginEntry";
+import type { CloseBehavior, LcPlusMode, LcPlusStatus, LoginEntryState, SettingsPayload, SourceProvider } from "../services/api";
 import { lcPlusCheckedAt, lcPlusCheckReason, lcPlusDetectedText } from "../utils/lewdcorner";
 import { mergeSettingsFields } from "../utils/settingsMerge";
 import { readPresetsForSave, type CollectionTabKind, type LibraryFilterPreset } from "../utils/libraryViewState";
@@ -35,16 +39,18 @@ import { siteHealthStatusLine } from "../utils/sourceHealth";
 import { sectionScope } from "../utils/settingsScope";
 import { loadingSummary, sitesSummary as sitesSummaryOf } from "../utils/settingsSummary";
 import { setNetworkPolicy } from "../composables/useSitesOff";
+import { saveStatsEnabled, setStatsEnabled, statsEnabled, turnStatsOff } from "../composables/useStatsEnabled";
 import { effectiveSourcesOff } from "../utils/networkPolicy";
+import { buttonPreference, buttonStyle, setButtonPreference } from "../utils/controllerButtons";
 import { gamingMode, setTvPreference, tvModeActive, tvPreference } from "../utils/tvMode";
 import { folderSpaceText } from "../utils/installArchive";
 import { DEFAULT_FOLDER_PATTERN, folderPatternError, folderPatternExample } from "../utils/folderPattern";
 import { formatSize } from "../utils/torrentDownloads";
 import type { LibraryFolder, SourceHealthRow } from "../services/api";
-import { computed, reactive, ref, useTemplateRef, onMounted, onUnmounted, watch, nextTick, provide } from "vue";
+import { onScopeDispose, computed, reactive, ref, useTemplateRef, onMounted, onUnmounted, watch, nextTick, provide } from "vue";
 import { onBeforeRouteLeave, useRoute } from "vue-router";
 import { settingsDisclosures, settingsVisibleRows } from "../utils/settingsVisibility";
-import { parseBackupLimit } from "../utils/gameSaves";
+import { KEEP_PRESETS, parseBackupLimit } from "../utils/gameSaves";
 import { matchPointers } from "../utils/settingsPointers";
 import { matchSettings, settingsSearchTerms, type SettingsSearchSection } from "../utils/settingsSearch";
 import { pickActiveSection } from "../utils/settingsNav";
@@ -89,6 +95,8 @@ import {
   type AccentPreference,
   type AccentPreset,
 } from "../utils/accentPreference";
+import { setSidebarGirl, sidebarGirl } from "../utils/sidebarGirl";
+import { setStylePreference, STYLE_OPTIONS, stylePreference } from "../utils/stylePreference";
 import {
   isDarkTheme,
   setThemePreference,
@@ -123,6 +131,10 @@ import PathText from "../components/PathText.vue";
 import CompanionToolsSettings from "../components/CompanionToolsSettings.vue";
 import LaunchCommandSettings from "../components/settings/LaunchCommandSettings.vue";
 import EasyRpgSettings from "../components/settings/EasyRpgSettings.vue";
+import RunnerScriptsSetting from "../components/settings/RunnerScriptsSetting.vue";
+import AutoSaveBackupSettings from "../components/settings/AutoSaveBackupSettings.vue";
+import SaveBackupFolderSetting from "../components/settings/SaveBackupFolderSetting.vue";
+import DataFolderSetting from "../components/settings/DataFolderSetting.vue";
 import SandboxSettings from "../components/SandboxSettings.vue";
 import LocaleEmulatorSettings from "../components/LocaleEmulatorSettings.vue";
 import UmuSettings from "../components/UmuSettings.vue";
@@ -153,7 +165,8 @@ const statusError = ref("");
 // Collections apply immediately through their own API.
 const collectionList = ref<string[]>([]);
 const smartCollectionList = ref<LibraryFilterPreset[]>([]);
-const smartCollectionsLoaded = ref(false);
+// Counts the changes of these two lists, so a slower read never puts an old list back.
+let listChanges = 0;
 const newCollectionName = ref("");
 // "Add new games to": one manual collection, "" for None. Rename and delete follow it, as in the backend.
 const newGameCollection = ref("");
@@ -241,6 +254,25 @@ const saveSourceTags = async (event: Event) => {
   sourceTagsSaving.value = true;
   if (!(await saveNow(sourceTagsStatus, { source_tags_enabled: sourceTagsEnabled.value }, repeatChange(event, saveSourceTags)))) sourceTagsEnabled.value = previous;
   sourceTagsSaving.value = false;
+};
+// The Stats page. Turning it off asks first (composables/useStatsEnabled.ts).
+const statsStatus = useSaveStatus();
+const statsBusy = ref(false);
+const changeStats = async (event: Event) => {
+  const box = event.target as HTMLInputElement;
+  const save = (work: () => Promise<void>): Promise<boolean> => statsStatus.run(work, () => save(work));
+  statsBusy.value = true;
+  try {
+    if (box.checked) await save(() => saveStatsEnabled(true));
+    else await turnStatsOff(save);
+  } catch (error) {
+    statsStatus.fail(errorReason(error));
+  } finally {
+    statsBusy.value = false;
+    // Cancelled or not saved: the switch shows what is true.
+    box.checked = statsEnabled.value;
+    void focusIfLost(() => box);
+  }
 };
 // Store artwork content switches (device-local, on by default): a hidden
 // class is never requested, a cached copy included.
@@ -533,6 +565,67 @@ const saveGraphicsRendering = async (event: Event) => {
     graphicsRendering.value = previous;
   }
 };
+// What closing the window does (core/app_close.py), device-local.
+const closeBehavior = ref<CloseBehavior>("ask");
+const trayAvailable = ref(true);
+const noTray = computed(() => noTrayText(trayAvailable.value, closeBehavior.value));
+const closeBehaviorStatus = useSaveStatus();
+const saveCloseBehavior = async (event: Event) => {
+  const value = normalizeCloseBehavior((event.target as HTMLSelectElement).value);
+  const previous = closeBehavior.value;
+  closeBehavior.value = value;
+  if (!(await saveNow(closeBehaviorStatus, { close_behavior: value }, repeatChange(event, saveCloseBehavior)))) closeBehavior.value = previous;
+};
+useEventListener(window, CLOSE_BEHAVIOR_EVENT, (event: Event) => {
+  closeBehavior.value = normalizeCloseBehavior((event as CustomEvent<unknown>).detail);
+});
+// "Start wLib when I log in": the system holds the state (core/login_entry.py).
+const loginEntry = ref<LoginEntryState | null>(null);
+const loginEntryStatus = useSaveStatus();
+const loginNotes = computed(() => loginEntryNotes(loginEntry.value, closeBehavior.value));
+const applyLoginEntry = (state: LoginEntryState) => {
+  loginEntry.value = state;
+  // A tray can appear while wLib runs.
+  trayAvailable.value = state.tray_available;
+};
+const loginEntrySaving = () => loginEntryStatus.state.value === "saving";
+const loadLoginEntry = async () => {
+  if (loginEntrySaving()) return;
+  try {
+    const result = await api.getLoginEntry();
+    if (result.success !== false && !loginEntrySaving()) applyLoginEntry(result);
+  } catch (e) {
+    console.error("Could not read the login entry", e);
+  }
+};
+const saveLoginEntry = async (event: Event) => {
+  const input = event.target as HTMLInputElement;
+  const enabled = input.checked;
+  const saved = await loginEntryStatus.run(async () => {
+    const result = await api.setLoginEntry(enabled);
+    if (result.success === false) throw new Error(result.error || "Unknown error");
+  }, repeatChange(event, saveLoginEntry));
+  await loadLoginEntry();
+  if (!saved) input.checked = loginEntry.value?.enabled === true;
+};
+onMounted(() => { void loadLoginEntry(); });
+// The user may come back from the autostart settings or the Task Manager.
+useEventListener(window, "focus", () => { void loadLoginEntry(); });
+// Desktop notifications about downloads (synced) and no sleep while one runs (device-local).
+const downloadNotifications = ref(true);
+const downloadNotificationsStatus = useSaveStatus();
+const saveDownloadNotifications = async (event: Event) => {
+  const value = (event.target as HTMLInputElement).checked;
+  downloadNotifications.value = value;
+  if (!(await saveNow(downloadNotificationsStatus, { download_notifications: value }, repeatChange(event, saveDownloadNotifications)))) downloadNotifications.value = !value;
+};
+const keepAwakeDownloads = ref(false);
+const keepAwakeStatus = useSaveStatus();
+const saveKeepAwakeDownloads = async (event: Event) => {
+  const value = (event.target as HTMLInputElement).checked;
+  keepAwakeDownloads.value = value;
+  if (!(await saveNow(keepAwakeStatus, { keep_awake_downloads: value }, repeatChange(event, saveKeepAwakeDownloads)))) keepAwakeDownloads.value = !value;
+};
 // Device-local browser choice and private-window switch for links (core/browsers.py).
 const linkBrowser = ref("");
 const linkBrowserName = ref("");
@@ -647,7 +740,6 @@ const openPrefixTool = async (tool: "winecfg" | "winetricks") => {
   } catch (error) { notifyError(errorReason(error), `Could not open ${tool === "winecfg" ? "Winecfg" : "Winetricks"}`); }
 };
 // Save backups to keep per game: a preset, or "custom" with its own number.
-const KEEP_PRESETS = [1, 3, 5, 10, 20];
 const keepChoice = ref("all");
 const savedKeep = ref<SaveBackupKeep>("all");
 const keepCustom = ref("");
@@ -668,6 +760,10 @@ const prevKeepCancel = useTemplateRef<HTMLButtonElement>("prevKeepCancel");
 const prevKeepSelect = useTemplateRef<HTMLSelectElement>("prevKeepSelect");
 const savingPrevKeep = ref(false);
 const prevKeepStatus = useSaveStatus();
+// Preselected old-version choice in Install update (device-local).
+const updateOldVersion = ref<"remove" | "try" | "keep">("remove");
+const savingUpdateOldVersion = ref(false);
+const updateOldVersionStatus = useSaveStatus();
 const savingLogging = ref(false);
 const loggingStatus = useSaveStatus();
 const protonDownload = ref<ProtonDownloadStatus | null>(null);
@@ -1076,6 +1172,28 @@ const onPrevKeepCustom = (event: Event) => {
   if (value !== null) void persistPrevKeep(value);
 };
 
+const persistUpdateOldVersion = async (raw: "remove" | "try" | "keep", previous: "remove" | "try" | "keep") => {
+  if (savingUpdateOldVersion.value) return;
+  updateOldVersion.value = raw;
+  savingUpdateOldVersion.value = true;
+  const saved = await saveNow(updateOldVersionStatus, { update_old_version: raw }, () =>
+    persistUpdateOldVersion(raw, previous),
+  );
+  savingUpdateOldVersion.value = false;
+  if (saved) {
+    persistedGeneration++;
+  } else {
+    updateOldVersion.value = previous;
+  }
+};
+
+const onUpdateOldVersionChange = (event: Event) => {
+  if (savingUpdateOldVersion.value) return;
+  const raw = (event.target as HTMLSelectElement).value;
+  if (raw !== "remove" && raw !== "try" && raw !== "keep") return;
+  void persistUpdateOldVersion(raw, updateOldVersion.value);
+};
+
 const applySettings = (data: SettingsResponse) => {
   siteProviders.value = [...(data.providers || [])];
   if (!siteSaving.value) {
@@ -1093,12 +1211,13 @@ const applySettings = (data: SettingsResponse) => {
   syncUiNetworkPolicy();
   for (const { key } of lcSettings) if (!lcSaving[key]) lcValues[key] = !!data[key];
   if (!sourceTagsSaving.value) sourceTagsEnabled.value = data.source_tags_enabled !== false;
+  if (!statsBusy.value) setStatsEnabled(data.stats_enabled !== false);
   for (const key of artworkKeys) if (!artworkSaving[key]) artworkValues[key] = data[key] !== false;
   if (!lcPlusSaving.value) applyLcPlus(data);
   customStatuses.value = [...(data.custom_play_statuses || [])];
   collectionList.value = [...(data.collections || [])];
   smartCollectionList.value = [...(data.library_filter_presets || [])];
-  smartCollectionsLoaded.value = true;
+  listChanges++;
   if (newGameCollectionStatus.state.value !== "saving") newGameCollection.value = data.new_game_collection || "";
   urmPath.value = data.urm_rpa_path || "";
   protonPath.value = data.proton_path || "";
@@ -1130,6 +1249,10 @@ const applySettings = (data: SettingsResponse) => {
   }
   if (graphicsRenderingStatus.state.value !== "saving") graphicsRendering.value = normalizeGraphicsRendering(data.graphics_rendering);
   graphicsFallback.value = normalizeGraphicsFallback(data.graphics_fallback);
+  if (closeBehaviorStatus.state.value !== "saving") closeBehavior.value = normalizeCloseBehavior(data.close_behavior);
+  trayAvailable.value = data.tray_available !== false;
+  if (downloadNotificationsStatus.state.value !== "saving") downloadNotifications.value = data.download_notifications !== false;
+  if (keepAwakeStatus.state.value !== "saving") keepAwakeDownloads.value = data.keep_awake_downloads === true;
   if (linkBrowserStatus.state.value !== "saving") {
     linkBrowser.value = data.link_browser || "";
     linkBrowserName.value = data.link_browser_name || "";
@@ -1149,6 +1272,10 @@ const applySettings = (data: SettingsResponse) => {
       (savedPrevKeep.value === "all" || prevKeepCustom.value !== String(savedPrevKeep.value) || prevKeepInput.value === document.activeElement);
     savedPrevKeep.value = data.previous_versions_keep ?? 1;
     if (!editing) resetPrevKeep();
+  }
+  if (!savingUpdateOldVersion.value) {
+    const val = data.update_old_version;
+    updateOldVersion.value = val === "try" || val === "keep" ? val : "remove";
   }
   savedValues.value = formValues();
 };
@@ -1197,6 +1324,12 @@ const applyFormValues = (values: ReturnType<typeof formValues>) => {
   downloadPauseOnBattery.value = values.downloadPauseOnBattery;
 };
 
+// The stored statuses that the list on this page was made from. A save sends them
+// too, so a status that a sync brought meanwhile is not removed with its games.
+let knownStatuses: string[] = [];
+const statusesUnchanged = () => JSON.stringify(customStatuses.value) === JSON.stringify(savedValues.value.customStatuses);
+const noteKnownStatuses = () => { if (statusesUnchanged()) knownStatuses = [...customStatuses.value]; };
+
 // Coalesce overlapping reads while preserving focused and subsequently edited fields.
 let persistedRead: Promise<SettingsResponse | null> | null = null;
 let persistedGeneration = 0;
@@ -1218,6 +1351,7 @@ const reloadPersisted = async (submitted: ReturnType<typeof formValues>) => {
   const focused = (document.activeElement as HTMLElement | null)?.dataset.settingsField as keyof typeof current | undefined;
   applySettings(data);
   applyFormValues(mergeSettingsFields(formValues(), current, submitted, focused));
+  noteKnownStatuses();
   return data;
 };
 
@@ -1230,6 +1364,7 @@ const themeOptions: { value: ThemePreference; label: string }[] = [
 
 // Swatch colors mirror the preset values in style.css for each theme.
 const accentOptions: { value: AccentPreset; label: string; dark: string; light: string }[] = [
+  { value: "pink", label: "Pink", dark: "#ff4f93", light: "#c01a5e" },
   { value: "magenta", label: "Magenta", dark: "#d152d1", light: "#b93ab9" },
   { value: "violet", label: "Violet", dark: "#a78bfa", light: "#7c3aed" },
   { value: "blue", label: "Blue", dark: "#60a5fa", light: "#2563eb" },
@@ -1254,7 +1389,7 @@ const onAccentKey = (event: KeyboardEvent, index: number) => {
 
 const isCustomAccent = computed(() => accentPreference.value.startsWith("#"));
 // Keeps the picker's last color while a preset is selected.
-const customAccentColor = ref("#d152d1");
+const customAccentColor = ref("#ff4f93");
 watch(
   accentPreference,
   (value) => {
@@ -1353,6 +1488,7 @@ const loadSettings = async () => {
     applySettings(data);
     resetAutosaveBaselines();
     applyFormValues(mergeSettingsFields(formValues(), current, beforeLoad));
+    noteKnownStatuses();
     settingsLoadBaseline.value = null;
     settingsLoadError.value = "";
     await loadRunningGames(protonStatus);
@@ -1735,7 +1871,7 @@ const libraryValue = computed({
 });
 const makeField = <T,>(value: import("vue").Ref<T>, payload: (value: T) => SettingsPayload,
   keys: (keyof ReturnType<typeof formValues>)[], canonical: (values: ReturnType<typeof formValues>) => T,
-  after?: () => Promise<void>, validate?: (value: T) => string) => useFieldAutosave({
+  after?: () => Promise<void>, validate?: (value: T) => string, onSaved?: (value: T) => void) => useFieldAutosave({
   value,
   validate: (submitted) => validate?.(submitted) || undefined,
   enabled: () => settingsLoaded.value && !settingsLoading.value && !settingsLoadError.value,
@@ -1747,6 +1883,7 @@ const makeField = <T,>(value: import("vue").Ref<T>, payload: (value: T) => Setti
     const result = await api.saveSettings(body);
     if (!result?.success) throw new Error(result?.error || "Could not save setting.");
     persistedGeneration++;
+    onSaved?.(submitted);
     const persisted = await reloadPersisted(baseline);
     if (body.library_folders && persisted.library_folders.length < body.library_folders.length) {
       notifyError("A duplicate folder was removed: that folder is already a library folder.");
@@ -1770,7 +1907,8 @@ const savedPatternError = computed(() =>
   settingsLoaded.value && libraryFolderPattern.value === savedValues.value.libraryFolderPattern ? folderPatternError(libraryFolderPattern.value, true) : "");
 const downloadsSave = makeField(downloadsFolder, value => ({ downloads_folder: value }), ["downloadsFolder"], values => values.downloadsFolder);
 const inAppDownloadsSave = makeField(inAppDownloadFolder, value => ({ in_app_download_folder: value }), ["inAppDownloadFolder"], values => values.inAppDownloadFolder);
-const statusesSave = makeField(customStatuses, value => ({ custom_play_statuses: value }), ["customStatuses"], values => values.customStatuses);
+const statusesSave = makeField(customStatuses, value => ({ custom_play_statuses: value, custom_play_statuses_known: knownStatuses }), ["customStatuses"], values => values.customStatuses,
+  undefined, undefined, value => { knownStatuses = [...value]; });
 const detectionSave = makeField(downloadDetectionEnabled, value => ({ download_detection_enabled: value }), ["downloadDetectionEnabled"], values => values.downloadDetectionEnabled);
 const storageRecountSave = makeField(storageRecountAfterChanges, value => ({ storage_recount_after_changes: value }), ["storageRecountAfterChanges"], values => values.storageRecountAfterChanges);
 const limitSave = makeField(downloadLimitKib, value => ({ download_limit_kib: clampLimitKib(value) }), ["downloadLimitKib"], values => values.downloadLimitKib);
@@ -1815,7 +1953,7 @@ watch([protonPath, prefixPath], () => {
 
 const addStatus = () => {
   const name = newStatus.value.trim();
-  statusError.value = validateCustomPlayStatuses([...customStatuses.value, name]);
+  statusError.value = validateCustomPlayStatuses([...customStatuses.value, name], customStatuses.value);
   if (statusError.value) return;
   customStatuses.value = [...customStatuses.value, name];
   newStatus.value = "";
@@ -1860,8 +1998,35 @@ const focusAfterCollectionRemoval = (kind: CollectionTabKind, index: number) =>
   focusAfterRemoval(() => settingsRoot.value, `[data-collection-row="${kind}"] [data-collection-remove]`, index, "#settings-new-collection");
 
 const applyCollectionsResult = (result: CollectionsResponse) => {
-  if (result.collections) collectionList.value = [...result.collections];
+  if (!result.collections) return;
+  listChanges++;
+  collectionList.value = [...result.collections];
 };
+const setSmartCollections = (presets: LibraryFilterPreset[]) => {
+  listChanges++;
+  smartCollectionList.value = presets;
+};
+
+// A sync or an import can change these lists while the page is open. Text that is
+// being typed is kept apart from them, and a status change that is not saved stays.
+const refreshLists = async () => {
+  if (!settingsLoaded.value || settingsLoading.value || settingsLoadError.value) return;
+  const changes = ++listChanges;
+  const data = await api.getSettings().catch(() => null);
+  if (!data || pageDisposed || changes !== listChanges) return;
+  collectionList.value = [...(data.collections || [])];
+  smartCollectionList.value = [...(data.library_filter_presets || [])];
+  if (newGameCollectionStatus.state.value !== "saving") newGameCollection.value = data.new_game_collection || "";
+  const renaming = renamingCollection.value;
+  if (renaming && collectionIndex(renaming.kind, renaming.name) === -1) renamingCollection.value = null;
+  // A running save reads the statuses again when it ends.
+  if (statusesSave.state.value === "saving" || !statusesUnchanged()) return;
+  customStatuses.value = [...(data.custom_play_statuses || [])];
+  savedValues.value = { ...savedValues.value, customStatuses: [...customStatuses.value] };
+  statusesSave.resetSaved(customStatuses.value);
+  noteKnownStatuses();
+};
+useEventListener(window, "wlib-refresh-library", () => { void refreshLists(); });
 
 const saveNewGameCollection = async (event: Event) => {
   const value = (event.target as HTMLSelectElement).value;
@@ -1910,12 +2075,12 @@ const cancelCollectionRename = () => {
   if (target) closeCollectionRename(collectionIndex(target.kind, target.name));
 };
 
-const ensureSmartCollectionsLoaded = async (): Promise<boolean> => {
-  if (smartCollectionsLoaded.value) return true;
+// The whole list is saved, so each change starts from the stored one: a sync may
+// have brought, changed or removed a smart collection since this page read it.
+const readSmartCollections = async (): Promise<boolean> => {
   const loaded = await readPresetsForSave(() => api.getSettings(), smartCollectionList.value, false);
   if (!loaded.loaded) return false;
-  smartCollectionList.value = loaded.presets;
-  smartCollectionsLoaded.value = true;
+  setSmartCollections(loaded.presets);
   return true;
 };
 
@@ -1948,13 +2113,15 @@ const commitCollectionRename = async () => {
     return;
   }
   if (kind === "smart") {
-    const error = validateSmartRename(oldName, newName);
-    if (error) {
-      collectionError.value = error;
+    if (!(await readSmartCollections())) {
+      collectionError.value = "Could not load smart collections. Try again.";
       return;
     }
-    if (!(await ensureSmartCollectionsLoaded())) {
-      collectionError.value = "Could not load smart collections. Try again.";
+    const error = collectionIndex("smart", oldName) === -1
+      ? `The smart collection '${oldName}' no longer exists`
+      : validateSmartRename(oldName, newName);
+    if (error) {
+      collectionError.value = error;
       return;
     }
     const oldKey = oldName.toLowerCase();
@@ -1967,7 +2134,7 @@ const commitCollectionRename = async () => {
       return;
     }
     const index = collectionIndex("smart", oldName);
-    smartCollectionList.value = next;
+    setSmartCollections(next);
     closeCollectionRename(index);
     return;
   }
@@ -2007,7 +2174,7 @@ const moveCollection = async (name: string, offset: -1 | 1) => {
 };
 
 const moveSmartCollection = async (name: string, offset: -1 | 1) => {
-  if (!(await ensureSmartCollectionsLoaded())) {
+  if (!(await readSmartCollections())) {
     collectionError.value = "Could not load smart collections. Try again.";
     return;
   }
@@ -2025,7 +2192,7 @@ const moveSmartCollection = async (name: string, offset: -1 | 1) => {
     collectionError.value = result.error || "Could not move the smart collection.";
     return;
   }
-  smartCollectionList.value = next;
+  setSmartCollections(next);
   collectionError.value = "";
   await focusMove("smart", target, offset);
 };
@@ -2067,7 +2234,7 @@ const removeSmartCollection = async (name: string) => {
   ) {
     return;
   }
-  if (!(await ensureSmartCollectionsLoaded())) {
+  if (!(await readSmartCollections())) {
     collectionError.value = "Could not load smart collections. Try again.";
     return;
   }
@@ -2079,7 +2246,7 @@ const removeSmartCollection = async (name: string) => {
     return;
   }
   const index = collectionIndex("smart", name);
-  smartCollectionList.value = next;
+  setSmartCollections(next);
   collectionError.value = "";
   await focusAfterCollectionRemoval("smart", index);
 };
@@ -2093,7 +2260,7 @@ const narrowBar = useTemplateRef<HTMLElement>("narrowBar");
 const narrowBarHeight = () => (narrowBar.value?.getClientRects().length ? narrowBar.value.getBoundingClientRect().height : 0);
 const searchQuery = ref("");
 // Settings that live on other pages. Only a search shows them.
-const pointers = computed(() => matchPointers(searchQuery.value, platformCapabilities.value.platform));
+const pointers = computed(() => matchPointers(searchQuery.value));
 const visibleRows = ref<Set<string> | null>(null);
 provide(settingsVisibleRows, visibleRows);
 // Search temporarily opens matching groups. User toggles during a search last until the next query.
@@ -2564,6 +2731,16 @@ const browseUrm = async () => {
   const path = await api.browseUrmFile(urmPath.value);
   if (path) { urmPath.value = path; void urmSave.commit(); }
 };
+
+// A page in the tray may be unloaded (utils/pageResume.ts). Fields and failed
+// saves hold it by themselves (data-save-state, data-saves-itself, data-draft).
+usePageResume("settings", () => (renameCollectionDraft.value || newStatus.value || newCollectionName.value ? "Settings has unsaved input" : ""));
+useKeptValue("settings.search", searchQuery);
+onScopeDispose(keepValue({
+  key: "settings.groups",
+  read: () => [...openGroups],
+  write: (value) => { for (const id of Array.isArray(value) ? value : []) if (typeof id === "string") openGroups.add(id); },
+}));
 </script>
 
 <template>
@@ -2607,20 +2784,20 @@ const browseUrm = async () => {
     <div class="lg:grid lg:grid-cols-[13rem_minmax(0,1fr)] lg:gap-8 lg:items-start">
       <aside data-settings-sticky class="hidden lg:block sticky top-4 space-y-3" aria-label="Settings navigation">
         <label class="block text-sm" for="settings-search-desktop">Search settings</label>
-        <input id="settings-search-desktop" ref="desktopSearch" v-model="searchQuery" type="search" class="settings-input w-full" placeholder="Try “dark mode”" />
+        <input id="settings-search-desktop" ref="desktopSearch" v-model="searchQuery" data-page-kept type="search" class="settings-input w-full" placeholder="Try “dark mode”" />
         <div role="status" v-show="hiddenErrors.length">
           <button type="button" class="ui-card-btn ui-card-btn--link" @click="reviewHiddenError">
             Review unsaved edits ({{ hiddenErrors.length }})
           </button>
         </div>
         <nav v-if="shownSections.length" data-settings-nav aria-label="Settings sections" class="flex flex-col gap-1">
-          <button v-for="section in shownSections" :key="section.id" :data-section-id="section.id" type="button" class="settings-nav-item text-left rounded-lg px-3 py-2 text-sm" :class="{ 'settings-nav-active': activeSection === section.id }" :aria-current="activeSection === section.id ? 'location' : undefined" @click="scrollToSection(section.id, $event.detail === 0)">{{ section.title }}</button>
+          <button v-for="section in shownSections" :key="section.id" :data-section-id="section.id" type="button" class="nav-entry settings-nav-item text-left rounded-lg px-3 py-2 text-sm" :class="{ 'settings-nav-active': activeSection === section.id }" :aria-current="activeSection === section.id ? 'location' : undefined" @click="scrollToSection(section.id, $event.detail === 0)">{{ section.title }}</button>
         </nav>
       </aside>
       <div data-settings-content class="min-w-0 w-full">
         <div ref="narrowBar" data-settings-sticky class="settings-narrow-bar lg:hidden flex flex-col gap-2 sm:flex-row sm:flex-wrap" role="search" aria-label="Settings search and sections">
           <label class="sr-only" for="settings-search-mobile">Search settings</label>
-          <input id="settings-search-mobile" ref="mobileSearch" v-model="searchQuery" type="search" class="settings-input w-full min-w-0 sm:flex-1" placeholder="Search settings" />
+          <input id="settings-search-mobile" ref="mobileSearch" v-model="searchQuery" data-page-kept type="search" class="settings-input w-full min-w-0 sm:flex-1" placeholder="Search settings" />
           <div role="status" v-show="hiddenErrors.length">
             <button type="button" class="ui-card-btn ui-card-btn--link" @click="reviewHiddenError">
               Review unsaved edits ({{ hiddenErrors.length }})
@@ -2628,7 +2805,7 @@ const browseUrm = async () => {
           </div>
           <template v-if="shownSections.length">
             <label class="sr-only" for="settings-section-select">Section</label>
-            <select id="settings-section-select" class="settings-input w-full sm:w-52 sm:shrink-0" :value="activeSection" @keydown="onSectionKey" @change="scrollToSection(($event.target as HTMLSelectElement).value)">
+            <select id="settings-section-select" data-page-kept class="settings-input w-full sm:w-52 sm:shrink-0" :value="activeSection" @keydown="onSectionKey" @change="scrollToSection(($event.target as HTMLSelectElement).value)">
               <option v-for="section in shownSections" :key="section.id" :value="section.id">{{ section.title }}</option>
             </select>
           </template>
@@ -2730,6 +2907,7 @@ const browseUrm = async () => {
               <input
                 id="settings-new-status"
                 v-model="newStatus"
+                data-draft
                 @input="statusError = ''"
                 :disabled="!!settingsLoadError || settingsLoading"
                 @keydown.enter.prevent="addStatus"
@@ -2768,6 +2946,7 @@ const browseUrm = async () => {
                 <input
                   id="settings-new-collection"
                   v-model="newCollectionName"
+                  data-draft
                   @keydown.enter.prevent="addCollection"
                   type="text"
                   class="settings-input"
@@ -2839,7 +3018,7 @@ const browseUrm = async () => {
                   <label for="settings-new-game-collection" class="settings-field-label">Add new games to</label>
                   <FieldSaveFeedback part="status" :state="newGameCollectionStatus.state.value" :error="newGameCollectionStatus.error.value" />
                 </div>
-                <select id="settings-new-game-collection" class="settings-input w-full" :value="newGameCollection"
+                <select id="settings-new-game-collection" data-saves-itself class="settings-input w-full" :value="newGameCollection"
                   :aria-invalid="newGameCollectionStatus.error.value ? 'true' : undefined" aria-describedby="settings-new-game-collection-help"
                   :disabled="!!settingsLoadError || settingsLoading" @change="saveNewGameCollection">
                   <option value="">None</option>
@@ -2926,7 +3105,7 @@ const browseUrm = async () => {
 
         <SettingRow data-settings-row="general-static-1" data-settings-bound v-show="settingsRowVisible('general-static-1')"
           label="Save backups to keep per game" control-id="save-backup-keep"
-          help="After a new backup succeeds, wLib deletes older backups beyond this limit."
+          help="After a new backup succeeds, wLib deletes older backups beyond this limit. Automatic backups have their own limit below."
           :save-state="keepStatus.state.value" :save-error="keepStatus.error.value" :save-retry="keepStatus.retry.value">
           <select
             id="save-backup-keep" ref="keepSelect"
@@ -2967,6 +3146,8 @@ const browseUrm = async () => {
           </template>
         </SettingRow>
 
+        <AutoSaveBackupSettings />
+
         <SettingRow
           data-settings-row="general-backup-saves-version-switch"
           data-settings-bound
@@ -2990,6 +3171,33 @@ const browseUrm = async () => {
             />
             <div class="ui-toggle"></div>
           </label>
+        </SettingRow>
+
+        <SaveBackupFolderSetting />
+
+        <SettingRow
+          data-settings-row="general-update-old-version"
+          data-settings-bound
+          data-keywords="update old version keep try rollback remove previous"
+          v-show="settingsRowVisible('general-update-old-version')"
+          label="Old version after an update"
+          control-id="update-old-version"
+          help="Preselects what to do with the previous version in the Install update window. You can still change it for each update."
+          :save-state="updateOldVersionStatus.state.value"
+          :save-error="updateOldVersionStatus.error.value"
+          :save-retry="updateOldVersionStatus.retry.value"
+        >
+          <select
+            id="update-old-version"
+            :value="updateOldVersion"
+            :disabled="savingUpdateOldVersion"
+            @change="onUpdateOldVersionChange"
+            class="settings-input"
+          >
+            <option value="remove">Remove it</option>
+            <option value="try">Keep it until I've tried the new version</option>
+            <option value="keep">Keep it as a previous version</option>
+          </select>
         </SettingRow>
 
         <SettingRow
@@ -3074,6 +3282,27 @@ const browseUrm = async () => {
             <div class="ui-toggle"></div>
           </label>
         </SettingRow>
+
+        <SettingRow id="stats" data-settings-row="general-stats" data-settings-bound
+          data-keywords="stats statistics playtime sessions tags badges achievements recap history privacy forget removed games"
+          v-show="settingsRowVisible('general-stats')"
+          label="Stats" control-id="settings-stats"
+          help="Shows the Stats page with your playtime, tags and badges, and keeps the play history of games that you remove. wLib works it out on this computer and sends it to nobody. Off hides the page; sessions are still recorded for the Journal."
+          :save-state="statsStatus.state.value" :save-error="statsStatus.error.value" :save-retry="statsStatus.retry.value">
+          <label class="relative inline-flex items-center cursor-pointer shrink-0">
+            <input
+              id="settings-stats"
+              type="checkbox"
+              role="switch"
+              :checked="statsEnabled"
+              :disabled="settingsLoading || !!settingsLoadError || statsBusy"
+              class="sr-only peer"
+              aria-label="Stats"
+              @change="changeStats"
+            />
+            <div class="ui-toggle"></div>
+          </label>
+        </SettingRow>
       </section>
 
       <section v-show="sectionVisible('downloads')" id="downloads" class="settings-card rounded-xl p-6 space-y-5">
@@ -3083,7 +3312,7 @@ const browseUrm = async () => {
             Downloads
           </h3>
           <SettingsScopeMark :scope="sectionScope('downloads')" />
-          <SettingsHelpLink page="Updates-and-Downloads" />
+          <SettingsHelpLink page="Downloads" anchor="download-settings" />
         </div>
 
         <SettingRow data-settings-row="library-downloads-static-3" data-settings-bound v-show="settingsRowVisible('library-downloads-static-3')"
@@ -3163,7 +3392,7 @@ const browseUrm = async () => {
                   <label for="settings-download-limit" class="settings-field-label">Speed limit (KiB/s, 0 for no limit)</label>
                   <FieldSaveFeedback part="status" :state="limitSave.state.value" :error="limitSave.error.value" />
                 </div>
-                <input id="settings-download-limit" :aria-invalid="limitSave.error.value ? 'true' : undefined" v-model.number="downloadLimitKib" type="number" min="0" step="64" class="settings-input w-full" aria-describedby="settings-download-limit-size" :disabled="!!settingsLoadError || settingsLoading" @change="downloadLimitKib = clampLimitKib(downloadLimitKib); limitSave.commit()" />
+                <input id="settings-download-limit" data-saves-itself :aria-invalid="limitSave.error.value ? 'true' : undefined" v-model.number="downloadLimitKib" type="number" min="0" step="64" class="settings-input w-full" aria-describedby="settings-download-limit-size" :disabled="!!settingsLoadError || settingsLoading" @change="downloadLimitKib = clampLimitKib(downloadLimitKib); limitSave.commit()" />
                 <p id="settings-download-limit-size" class="text-xs" style="color: var(--text-muted)" data-testid="settings-download-limit-size">{{ limitInMebibytes(downloadLimitKib) }}. 1024 KiB/s is 1 MiB/s.</p>
                 <FieldSaveFeedback part="error" :state="limitSave.state.value" :error="limitSave.error.value" :retry="limitSave.retry.value" subject="Speed limit" />
               </div>
@@ -3172,7 +3401,7 @@ const browseUrm = async () => {
                   <label for="settings-download-slots" class="settings-field-label">Downloads at the same time</label>
                   <FieldSaveFeedback part="status" :state="slotsSave.state.value" :error="slotsSave.error.value" />
                 </div>
-                <select id="settings-download-slots" :aria-invalid="slotsSave.error.value ? 'true' : undefined" v-model.number="downloadMaxActive" class="settings-input w-full" :disabled="!!settingsLoadError || settingsLoading" @change="slotsSave.commit()">
+                <select id="settings-download-slots" data-saves-itself :aria-invalid="slotsSave.error.value ? 'true' : undefined" v-model.number="downloadMaxActive" class="settings-input w-full" :disabled="!!settingsLoadError || settingsLoading" @change="slotsSave.commit()">
                   <option v-for="count in MAX_ACTIVE_DOWNLOADS" :key="count" :value="count">{{ count }}</option>
                 </select>
                 <FieldSaveFeedback part="error" :state="slotsSave.state.value" :error="slotsSave.error.value" :retry="slotsSave.retry.value" subject="Downloads at the same time" />
@@ -3184,7 +3413,7 @@ const browseUrm = async () => {
                 <span class="flex items-center gap-3">
                   <FieldSaveFeedback part="status" class="save-status-slot" :state="playingSave.state.value" :error="playingSave.error.value" />
                   <span class="relative inline-flex">
-                    <input v-model="downloadPauseWhilePlaying" type="checkbox" role="switch" class="sr-only peer" aria-label="Pause downloads while a game runs" :aria-invalid="playingSave.error.value ? 'true' : undefined" :disabled="!!settingsLoadError || settingsLoading" @change="playingSave.commit()" />
+                    <input v-model="downloadPauseWhilePlaying" data-saves-itself type="checkbox" role="switch" class="sr-only peer" aria-label="Pause downloads while a game runs" :aria-invalid="playingSave.error.value ? 'true' : undefined" :disabled="!!settingsLoadError || settingsLoading" @change="playingSave.commit()" />
                     <span class="ui-toggle"></span>
                   </span>
                 </span>
@@ -3197,7 +3426,7 @@ const browseUrm = async () => {
                 <span class="flex items-center gap-3">
                   <FieldSaveFeedback part="status" class="save-status-slot" :state="batterySave.state.value" :error="batterySave.error.value" />
                   <span class="relative inline-flex">
-                    <input v-model="downloadPauseOnBattery" type="checkbox" role="switch" class="sr-only peer" aria-label="Pause downloads on battery power" :aria-invalid="batterySave.error.value ? 'true' : undefined" :disabled="!!settingsLoadError || settingsLoading" @change="batterySave.commit()" />
+                    <input v-model="downloadPauseOnBattery" data-saves-itself type="checkbox" role="switch" class="sr-only peer" aria-label="Pause downloads on battery power" :aria-invalid="batterySave.error.value ? 'true' : undefined" :disabled="!!settingsLoadError || settingsLoading" @change="batterySave.commit()" />
                     <span class="ui-toggle"></span>
                   </span>
                 </span>
@@ -3205,6 +3434,30 @@ const browseUrm = async () => {
               <FieldSaveFeedback part="error" :state="batterySave.state.value" :error="batterySave.error.value" :retry="batterySave.retry.value" subject="Pause downloads on battery power" />
             </div>
           </div>
+        </SettingRow>
+
+        <SettingRow data-settings-row="downloads-notifications" data-settings-bound data-keywords="desktop notification finished ready popup background"
+          v-show="settingsRowVisible('downloads-notifications')"
+          label="Download notifications" control-id="settings-download-notifications"
+          help="Show a desktop notification when a download is ready or needs you while you are not looking at wLib."
+          :save-state="downloadNotificationsStatus.state.value" :save-error="downloadNotificationsStatus.error.value" :save-retry="downloadNotificationsStatus.retry.value">
+          <label class="relative inline-flex items-center cursor-pointer shrink-0">
+            <input id="settings-download-notifications" type="checkbox" role="switch" class="sr-only peer" aria-label="Download notifications"
+              :checked="downloadNotifications" :disabled="!!settingsLoadError || settingsLoading" @change="saveDownloadNotifications" />
+            <div class="ui-toggle"></div>
+          </label>
+        </SettingRow>
+
+        <SettingRow data-settings-row="downloads-keep-awake" data-settings-bound data-keywords="sleep suspend standby power idle"
+          v-show="settingsRowVisible('downloads-keep-awake')"
+          label="Keep the computer awake while downloading" control-id="settings-keep-awake"
+          help="The screen still turns off, and you can still put the computer to sleep yourself. Does nothing on battery power."
+          :save-state="keepAwakeStatus.state.value" :save-error="keepAwakeStatus.error.value" :save-retry="keepAwakeStatus.retry.value">
+          <label class="relative inline-flex items-center cursor-pointer shrink-0">
+            <input id="settings-keep-awake" type="checkbox" role="switch" class="sr-only peer" aria-label="Keep the computer awake while downloading"
+              :checked="keepAwakeDownloads" :disabled="!!settingsLoadError || settingsLoading" @change="saveKeepAwakeDownloads" />
+            <div class="ui-toggle"></div>
+          </label>
         </SettingRow>
 
         <DownloadSourceSettings />
@@ -3262,9 +3515,9 @@ const browseUrm = async () => {
                   {{ formatSize(protonDownload.done) }}
                 </span>
               </div>
-              <div class="w-full rounded-full h-1.5 overflow-hidden" style="background: var(--bg-raised)">
+              <div class="w-full rounded-(--radius-full) h-1.5 overflow-hidden" style="background: var(--bg-raised)">
                 <div
-                  class="h-1.5 rounded-full transition-all duration-300"
+                  class="h-1.5 rounded-(--radius-full) transition-all duration-300"
                   :class="{ 'animate-pulse': !protonDownload.total }"
                   style="background: var(--brand)"
                   :style="{
@@ -3472,6 +3725,10 @@ const browseUrm = async () => {
             </div>
           </SettingRow>
 
+          <RunnerScriptsSetting v-if="platformCapabilities.rpgmaker_linux" data-settings-row="rpgmaker-runner-scripts" data-settings-bound
+            data-keywords="rpg maker rpgm mv mz cheat menu message skip text hooker clipboard save slots f10" v-show="settingsRowVisible('rpgmaker-runner-scripts')"
+            :available="rpgmakerLinuxRunnerAvailable" />
+
           <!-- Wine installers (Linux only) -->
           <div data-settings-row="tools-static-0" data-keywords="rpg maker rpgm winetricks" data-settings-bound v-show="settingsRowVisible('tools-static-0')" v-if="supportsLinuxRuntimes" class="space-y-5">
             <!-- Winetricks -->
@@ -3529,9 +3786,9 @@ const browseUrm = async () => {
                 </div>
               </div>
               <div v-if="installingDeps && depsProgress.total > 0" class="mt-3 ml-11">
-                <div class="w-full rounded-full h-1.5 overflow-hidden" style="background: var(--bg-surface)">
+                <div class="w-full rounded-(--radius-full) h-1.5 overflow-hidden" style="background: var(--bg-surface)">
                   <div
-                    class="h-1.5 rounded-full transition-all duration-500"
+                    class="h-1.5 rounded-(--radius-full) transition-all duration-500"
                     style="background: var(--brand)"
                     :style="{ width: (depsProgress.done / depsProgress.total) * 100 + '%' }"
                   ></div>
@@ -3588,9 +3845,9 @@ const browseUrm = async () => {
                 </div>
               </div>
               <div v-if="installingRtps && rtpProgress.total > 0" class="mt-3 ml-11">
-                <div class="w-full rounded-full h-1.5 overflow-hidden" style="background: var(--bg-surface)">
+                <div class="w-full rounded-(--radius-full) h-1.5 overflow-hidden" style="background: var(--bg-surface)">
                   <div
-                    class="h-1.5 rounded-full transition-all duration-500"
+                    class="h-1.5 rounded-(--radius-full) transition-all duration-500"
                     style="background: var(--brand)"
                     :style="{ width: (rtpProgress.done / rtpProgress.total) * 100 + '%' }"
                   ></div>
@@ -3697,7 +3954,7 @@ const browseUrm = async () => {
                   <span class="flex items-center gap-3">
                     <FieldSaveFeedback part="status" class="save-status-slot" :state="performanceToolStatus[tool].state.value" :error="performanceToolStatus[tool].error.value" />
                     <label class="relative inline-flex items-center shrink-0" :class="performanceTools[tool] ? 'cursor-pointer' : 'cursor-not-allowed'">
-                      <input :id="`settings-${tool}`" :aria-describedby="`settings-${tool}-help`" type="checkbox" role="switch" :aria-label="tool === 'gamemode' ? 'GameMode' : 'MangoHud'" :aria-invalid="performanceToolStatus[tool].error.value ? 'true' : undefined" class="sr-only peer" :checked="tool === 'gamemode' ? gamemodeEnabled : mangohudEnabled" :disabled="!performanceTools[tool]" @change="savePerformanceTool(tool, $event)" />
+                      <input :id="`settings-${tool}`" data-saves-itself :aria-describedby="`settings-${tool}-help`" type="checkbox" role="switch" :aria-label="tool === 'gamemode' ? 'GameMode' : 'MangoHud'" :aria-invalid="performanceToolStatus[tool].error.value ? 'true' : undefined" class="sr-only peer" :checked="tool === 'gamemode' ? gamemodeEnabled : mangohudEnabled" :disabled="!performanceTools[tool]" @change="savePerformanceTool(tool, $event)" />
                       <div class="ui-toggle"></div>
                     </label>
                   </span>
@@ -3909,7 +4166,7 @@ const browseUrm = async () => {
         </SettingsGroup>
 
         <SettingsGroup id="source-sites" title="Sites" :summary="sitesSummary.text" :attention="sitesSummary.attention">
-          <template #actions><SettingsHelpLink page="Getting-Started" anchor="sources" /></template>
+          <template #actions><SettingsHelpLink page="Sources-and-Metadata" anchor="choose-your-sites" /></template>
           <p class="text-xs" style="color: var(--text-muted)">
             A site that is off gives no values, versions or downloads to any game. Its links stay on your games, so turning it on again uses them at once.
           </p>
@@ -3941,7 +4198,7 @@ const browseUrm = async () => {
         </SettingsGroup>
 
         <SettingsGroup v-if="lcSiteOn" id="lewdcorner" title="LewdCorner">
-          <template #actions><SettingsHelpLink page="Getting-Started" anchor="lewdcorner" /></template>
+          <template #actions><SettingsHelpLink page="Sources-and-Metadata" anchor="lewdcorner" /></template>
           <SettingRow v-for="{ key, label, description } in lcSettings" :key="key"
             :data-settings-row="key" data-settings-bound data-keywords="lewdcorner thread lc plus premium"
             v-show="settingsRowVisible(key)"
@@ -4007,7 +4264,7 @@ const browseUrm = async () => {
         <TrackingSettings />
 
         <SettingsGroup id="source-tags" title="Tags">
-          <template #actions><SettingsHelpLink page="Getting-Started" anchor="tags" /></template>
+          <template #actions><SettingsHelpLink page="Tags-and-Covers" anchor="tags" /></template>
           <SettingRow data-settings-row="source_tags_enabled" data-settings-bound data-keywords="tags genres dlsite vndb steam itch lewdcorner lc merge sources"
             v-show="settingsRowVisible('source_tags_enabled')" data-testid="settings-source-tags"
             label="Add tags from LC, DLsite, VNDB, Steam and itch.io" label-id="settings-source_tags_enabled-label" control-id="settings-source_tags_enabled"
@@ -4030,7 +4287,7 @@ const browseUrm = async () => {
         </SettingsGroup>
 
         <SettingsGroup id="artwork-content" title="Store artwork">
-          <template #actions><SettingsHelpLink page="Getting-Started" anchor="screenshots-and-covers" /></template>
+          <template #actions><SettingsHelpLink page="Tags-and-Covers" anchor="hide-mature-store-images" /></template>
           <SettingRow data-settings-row="artwork_show_mature" data-settings-bound
             data-keywords="artwork screenshots covers gallery mature adult nsfw steam vndb content images hide"
             v-show="settingsRowVisible('artwork_show_mature')" data-testid="settings-artwork-mature"
@@ -4085,6 +4342,31 @@ const browseUrm = async () => {
           <SettingsScopeMark :scope="sectionScope('appearance')" />
         </div>
 
+        <SettingRow data-settings-row="appearance-static-8" data-keywords="old new look design skin logo font retro" data-settings-bound v-show="settingsRowVisible('appearance-static-8')"
+          label="Style" help="Classic is the look wLib had before.">
+          <div class="motion-toggle">
+            <button
+              v-for="option in STYLE_OPTIONS"
+              :key="option.value"
+              type="button"
+              class="motion-option"
+              :aria-pressed="stylePreference === option.value"
+              @click="setStylePreference(option.value)"
+            >
+              <IconCheck v-if="stylePreference === option.value" class="motion-option-check" aria-hidden="true" />{{ option.label }}
+            </button>
+          </div>
+        </SettingRow>
+
+        <SettingRow v-if="stylePreference === 'ink'" data-settings-row="appearance-static-9" data-keywords="girl mascot character sidebar picture art" data-settings-bound v-show="settingsRowVisible('appearance-static-9')"
+          label="Girl in the sidebar" control-id="settings-sidebar-girl" help="Shows the girl from wlib.app under the menu. She hides when the window is too short or the sidebar is collapsed.">
+          <label class="relative inline-flex items-center cursor-pointer shrink-0">
+            <input id="settings-sidebar-girl" data-saves-itself type="checkbox" role="switch" class="sr-only peer" aria-label="Girl in the sidebar" :checked="sidebarGirl"
+              @change="setSidebarGirl(($event.target as HTMLInputElement).checked)" />
+            <div class="ui-toggle"></div>
+          </label>
+        </SettingRow>
+
         <SettingRow data-settings-row="appearance-static-0" data-keywords="dark light system mode" data-settings-bound v-show="settingsRowVisible('appearance-static-0')"
           label="Theme" help="System follows your desktop's light or dark setting.">
           <div class="motion-toggle">
@@ -4129,6 +4411,7 @@ const browseUrm = async () => {
             <input
               type="color"
               class="accent-color-input"
+              data-saves-itself
               :value="customAccentColor"
               :aria-label="isCustomAccent ? 'Custom color (selected)' : 'Custom color'"
               @input="onAccentColorInput($event, false)"
@@ -4156,15 +4439,29 @@ const browseUrm = async () => {
         <SettingRow data-settings-row="appearance-static-3" data-keywords="controller gamepad joystick steam deck big picture couch" data-settings-bound v-show="settingsRowVisible('appearance-static-3')"
           label="TV mode" control-id="tv-mode">
           <template #help>Larger controls for a TV or Steam Deck. While on, it uses 150% in place of Interface scale.<span v-if="tvPreference === 'auto'" class="block mt-0.5" data-testid="tv-mode-state">{{ gamingMode ? 'On now: Steam Gaming Mode is running.' : 'Off now. Auto turns it on in Steam Gaming Mode.' }}</span></template>
-          <select id="tv-mode" class="settings-input" :value="tvPreference" @change="setTvPreference(($event.target as HTMLSelectElement).value)">
+          <select id="tv-mode" data-saves-itself class="settings-input" :value="tvPreference" @change="setTvPreference(($event.target as HTMLSelectElement).value)">
             <option value="auto">Auto</option><option value="on">On</option><option value="off">Off</option>
+          </select>
+        </SettingRow>
+
+        <SettingRow data-settings-row="appearance-static-7" data-keywords="controller gamepad joystick button hints xbox playstation ps4 ps5 dualsense dualshock steam input" data-settings-bound v-show="settingsRowVisible('appearance-static-7')"
+          label="Controller buttons" control-id="controller-buttons">
+          <template #help>
+            The button names in the controller hints. What each button does stays the same.
+            <span v-if="buttonPreference === 'auto'" class="block mt-0.5">
+              Auto follows the last controller you used. Showing {{ buttonStyle === 'playstation' ? 'PlayStation' : 'Xbox' }} buttons now.
+              If Steam Input makes your PlayStation controller look like an Xbox one, choose PlayStation.
+            </span>
+          </template>
+          <select id="controller-buttons" data-saves-itself class="settings-input" :value="buttonPreference" @change="setButtonPreference(($event.target as HTMLSelectElement).value)">
+            <option value="auto">Auto</option><option value="xbox">Xbox</option><option value="playstation">PlayStation</option>
           </select>
         </SettingRow>
 
         <SettingRow data-settings-row="appearance-static-4" data-settings-bound v-show="settingsRowVisible('appearance-static-4')"
           label="Interface scale" control-id="interface-scale">
           <template #help>Zooms the whole window, images included.<span v-if="tvModeActive" class="block mt-0.5">TV mode is on, so 150% is used now.</span></template>
-          <select id="interface-scale" class="settings-input"
+          <select id="interface-scale" data-saves-itself class="settings-input"
             :value="interfaceScale" @change="setInterfaceScale(($event.target as HTMLSelectElement).value)">
             <option v-for="option in INTERFACE_SCALE_OPTIONS" :key="option" :value="option">{{ option }}%</option>
           </select>
@@ -4174,7 +4471,7 @@ const browseUrm = async () => {
         <SettingRow data-settings-row="appearance-static-5" data-settings-bound v-show="settingsRowVisible('appearance-static-5')"
           label="Animations" control-id="settings-animations" help="Turn non-essential UI motion on or off. Loading indicators stay visible either way.">
           <label class="relative inline-flex items-center cursor-pointer shrink-0">
-            <input id="settings-animations" type="checkbox" role="switch" class="sr-only peer" aria-label="Animations" :checked="motionEnabled"
+            <input id="settings-animations" data-saves-itself type="checkbox" role="switch" class="sr-only peer" aria-label="Animations" :checked="motionEnabled"
               @change="saveMotionPreference(($event.target as HTMLInputElement).checked)" />
             <div class="ui-toggle"></div>
           </label>
@@ -4212,6 +4509,47 @@ const browseUrm = async () => {
           <SettingsScopeMark :scope="sectionScope('advanced')" />
           <SettingsHelpLink page="Troubleshooting" />
         </div>
+
+        <SettingRow data-settings-row="advanced-close-window" data-settings-bound data-keywords="tray background minimize quit exit close button x running icon"
+          v-show="settingsRowVisible('advanced-close-window')"
+          label="When I close the window" control-id="settings-close-behavior"
+          help="Downloads, installs, imports, save backups and games you play count as something running. Paused downloads and torrents that only seed do not."
+          :save-state="closeBehaviorStatus.state.value" :save-error="closeBehaviorStatus.error.value" :save-retry="closeBehaviorStatus.retry.value">
+          <select id="settings-close-behavior" class="settings-input w-full sm:w-auto" :value="closeBehavior"
+            :aria-describedby="noTray ? 'settings-close-behavior-no-tray' : undefined"
+            :disabled="!!settingsLoadError || settingsLoading || closeBehaviorStatus.state.value === 'saving'" @change="saveCloseBehavior">
+            <option v-for="option in CLOSE_BEHAVIOR_OPTIONS" :key="option.value" :value="option.value" :disabled="option.value === 'tray' && !trayAvailable">{{ option.label }}</option>
+          </select>
+          <template v-if="noTray" #after>
+            <p id="settings-close-behavior-no-tray" class="text-xs mt-1" style="color: var(--text-secondary)" data-testid="close-behavior-no-tray">{{ noTray }}</p>
+          </template>
+        </SettingRow>
+
+        <SettingRow v-if="loginEntry?.reason !== 'unsupported'" data-settings-row="advanced-login-entry" data-settings-bound data-keywords="autostart startup boot login log in start automatically hidden tray background task manager"
+          v-show="settingsRowVisible('advanced-login-entry')"
+          label="Start wLib when I log in" control-id="settings-login-entry"
+          help="wLib starts in the tray, without its window, and does its automatic checks there."
+          :save-state="loginEntryStatus.state.value" :save-error="loginEntryStatus.error.value" :save-retry="loginEntryStatus.retry.value">
+          <label class="relative inline-flex items-center cursor-pointer shrink-0">
+            <input
+              id="settings-login-entry"
+              type="checkbox"
+              role="switch"
+              :checked="loginEntry?.enabled === true"
+              :disabled="loginSwitchDisabled(loginEntry) || loginEntryStatus.state.value === 'saving'"
+              :aria-describedby="loginNotes.length ? 'settings-login-entry-notes' : undefined"
+              @change="saveLoginEntry"
+              class="sr-only peer"
+              aria-label="Start wLib when I log in"
+            />
+            <div class="ui-toggle"></div>
+          </label>
+          <template v-if="loginNotes.length" #after>
+            <div id="settings-login-entry-notes" data-testid="login-entry-notes">
+              <p v-for="note in loginNotes" :key="note" class="text-xs mt-1" style="color: var(--text-secondary)">{{ note }}</p>
+            </div>
+          </template>
+        </SettingRow>
 
         <SettingRow data-settings-row="general-static-0" data-settings-bound v-show="settingsRowVisible('general-static-0')"
           label="Enable debug logging" control-id="settings-enable-logging"
@@ -4349,6 +4687,8 @@ const browseUrm = async () => {
           </template>
         </SettingRow>
 
+        <DataFolderSetting />
+
         <SettingRow data-settings-row="library-downloads-static-0" data-settings-bound data-keywords="purge clear" v-show="settingsRowVisible('library-downloads-static-0')"
           :label="`Cover cache: ${coverCache.count ? `${coverCache.count} covers, ${formatSize(coverCache.bytes)}` : 'Empty'}`"
           help="Copies of covers that wLib downloaded.">
@@ -4402,10 +4742,7 @@ const browseUrm = async () => {
 /* No scroll anchoring here: groups that appear after their status loads would move the page on their own.
    A deep link keeps its target at the top itself (pinSection), and needs the scroll position left alone. */
 .settings-page { overflow-anchor: none; --settings-target: 36px; }
-.settings-nav-item { color: var(--text-secondary); }
-.settings-nav-item:hover { color: var(--text-primary); background: var(--bg-raised); }
 /* The current section looks like the current page in the sidebar. */
-.settings-nav-active, .settings-nav-active:hover { color: var(--brand-text); background: var(--brand-glow); font-weight: 600; }
 /* Narrow windows have no section list: search and the section menu stay at the top of the page. */
 .settings-narrow-bar {
   position: sticky;
@@ -4434,7 +4771,7 @@ const browseUrm = async () => {
   min-height: var(--settings-target);
   padding: 0.625rem 1.5rem;
 }
-.settings-pointers li:last-child .settings-pointer { padding-bottom: 1rem; border-radius: 0 0 0.75rem 0.75rem; }
+.settings-pointers li:last-child .settings-pointer { padding-bottom: 1rem; border-radius: 0 0 var(--radius-xl) var(--radius-xl); }
 .settings-pointer:hover { background: var(--bg-raised); }
 .settings-pointer:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
 .settings-pointer-open {
@@ -4462,7 +4799,7 @@ const browseUrm = async () => {
   position: relative;
   width: var(--settings-target);
   height: var(--settings-target);
-  border-radius: 9999px;
+  border-radius: var(--radius-full);
   border: 2px solid transparent;
   cursor: pointer;
   box-shadow: inset 0 0 0 1px var(--overlay-border);
@@ -4504,7 +4841,7 @@ const browseUrm = async () => {
   max-width: 100%;
   padding: 0.25rem;
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   background: var(--bg-raised);
 }
 .motion-option {
@@ -4516,7 +4853,7 @@ const browseUrm = async () => {
   gap: 0.25rem;
   padding: 0.375rem 0.75rem;
   border: 1px solid transparent;
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   font-size: 0.75rem;
   font-weight: 600;
   line-height: 1rem;
@@ -4527,9 +4864,9 @@ const browseUrm = async () => {
 .motion-option:hover:not(:disabled) { color: var(--text-primary); background: var(--surface-hover); }
 .motion-option[aria-pressed="true"],
 .motion-option[aria-pressed="true"]:hover:not(:disabled) {
-  border-color: var(--brand-mark);
-  background: var(--brand-glow);
-  color: var(--text-primary);
+  border-color: var(--selected-border);
+  background: var(--selected-bg);
+  color: var(--selected-text);
 }
 .motion-option:disabled { color: var(--text-muted); cursor: not-allowed; }
 /* Disabled (DESIGN.md): a dashed edge and muted text; the check still shows the choice. */
@@ -4540,10 +4877,10 @@ const browseUrm = async () => {
 }
 
 kbd {
-  font-family: ui-monospace, monospace;
+  font-family: var(--font-data);
   font-size: 0.75rem;
   padding: 0.1rem 0.4rem;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-sm);
   background: var(--bg-overlay);
   border: 1px solid var(--border-hover);
   color: var(--text-primary);
@@ -4584,7 +4921,7 @@ kbd {
   padding: 0.75rem 1.5rem;
   min-height: calc(var(--settings-target) + 1.5rem + 1px);
   border-bottom: 1px solid var(--border);
-  border-radius: calc(0.75rem - 1px) calc(0.75rem - 1px) 0 0;
+  border-radius: calc(var(--radius-xl) - 1px) calc(var(--radius-xl) - 1px) 0 0;
   background: var(--bg-surface);
 }
 .settings-sections > section[id] h3.ui-section-heading {

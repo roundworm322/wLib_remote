@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-const WLIB_UPDATES_PAGE_PATH = '/sam/latest_alpha/';
 const WLIB_THREAD_ROOT_ID = 'wlib-extension-root';
-const WLIB_TILE_BADGE_SELECTOR = '.wlib-library-badge';
 const WLIB_DEFAULT_PLAY_STATUS = 'Not Started';
 const wlibPlacementPromise = globalThis.WLibWidgetPlacement?.load();
-
-function getLogoUrl() {
-    return getAssetUrl('icon.svg');
-}
+// The "wLib widget" switch. While it is off, the thread check still runs, so a
+// library game's store links are saved; only the box is left out.
+let wlibWidgetOn = true;
+let wlibRemoveWidget = null;
 
 function getAssetUrl(filename) {
     if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function') {
@@ -17,14 +15,25 @@ function getAssetUrl(filename) {
     return filename;
 }
 
-function createLogoImage() {
+function createLogoImage(filename) {
     const image = document.createElement('img');
     image.className = 'wlib-logo';
-    image.src = getLogoUrl();
+    image.src = getAssetUrl(filename);
     image.alt = 'wLib';
     image.width = 28;
     image.height = 28;
     image.decoding = 'async';
+    return image;
+}
+
+// The dots behind the logo, only for looks.
+function createDotsImage() {
+    const image = document.createElement('img');
+    image.className = 'wlib-dots';
+    image.src = getAssetUrl('halftone.svg');
+    image.alt = '';
+    image.decoding = 'async';
+    image.setAttribute('aria-hidden', 'true');
     return image;
 }
 
@@ -59,20 +68,6 @@ const WLIB_PLAY_STATUS_TONE_CLASS_MAP = {
     // The play status "Abandoned" was renamed to "Archived"; an older wLib still sends it.
     abandoned: 'wlib-play-status--archived',
 };
-
-const wlibTileCheckCache = new Map();
-const wlibPendingTileChecks = new Set();
-// A failed tile check (wLib closed or still starting) is retried on a timer
-// instead of being cached, backing off so a closed app is not polled hard.
-const WLIB_TILE_RETRY_MIN_MS = 5000;
-const WLIB_TILE_RETRY_MAX_MS = 60000;
-let wlibTileRetryDelay = 0;
-let wlibTileRetryAt = 0;
-let wlibTileRetryTimer = 0;
-
-let wlibLatestAlphaObserver = null;
-let wlibLatestAlphaScanTimer = 0;
-let wlibLatestAlphaHashListenerAttached = false;
 
 function getThreadIdentity(rawUrl = window.location.href) {
     try {
@@ -122,24 +117,20 @@ function isThreadPage() {
     return window.location.pathname.startsWith('/threads/');
 }
 
-function isLatestAlphaPage() {
-    // Tolerate a missing trailing slash: the manifest match
-    // (sam/latest_alpha*) fires for both, and F95 links omit it at times.
-    // window.location.pathname never contains the query string.
-    const canonical = WLIB_UPDATES_PAGE_PATH.replace(/\/+$/, '');
-    return window.location.pathname.replace(/\/+$/, '') === canonical;
-}
-
 function normalizeCheckResult(data) {
     const exists = Boolean(data && typeof data === 'object' && data.exists);
     const playStatus = exists && data && typeof data.playStatus === 'string'
         ? data.playStatus.trim()
+        : '';
+    const playStatusLabel = playStatus && typeof data.playStatusLabel === 'string'
+        ? data.playStatusLabel.trim()
         : '';
 
     return {
         exists,
         canAttachThread: exists && Boolean(data?.canAttachThread),
         playStatus,
+        ...(playStatusLabel ? { playStatusLabel } : {}),
         wishlisted: exists && Boolean(data.wishlisted),
         appOutdated: Boolean(data && typeof data === 'object' && data.appOutdated),
         ...(data && typeof data === 'object' && typeof data.pairingNote === 'string' ? { pairingNote: data.pairingNote } : {}),
@@ -208,13 +199,27 @@ function checkGameInWLib(url, links = []) {
     });
 }
 
+// The icons on this page's links to the game that the widget just changed.
+function refreshPageMarks() {
+    globalThis.WLibPageMarks?.refresh();
+}
+
 function initWLibExtension() {
     if (isThreadPage()) {
-        initThreadPageExtension();
-    }
-
-    if (isLatestAlphaPage()) {
-        initLatestAlphaPageExtension();
+        const pageSettings = globalThis.WLibPageSettings;
+        if (!pageSettings) {
+            initThreadPageExtension();
+        } else {
+            let started = false;
+            pageSettings.follow(({widget}) => {
+                if (started && widget === wlibWidgetOn) return;
+                const first = !started;
+                started = true;
+                wlibWidgetOn = widget;
+                if (widget || first) void initThreadPageExtension();
+                else wlibRemoveWidget?.();
+            });
+        }
     }
 }
 
@@ -236,174 +241,12 @@ async function initThreadPageExtension({statusText = '', checkResult} = {}) {
     gameInfo.wlibReachable = checkResult.reachable;
     gameInfo.failureText = checkResult.failureText;
     gameInfo.playStatus = checkResult.playStatus;
+    gameInfo.playStatusLabel = checkResult.playStatusLabel;
     gameInfo.wishlisted = checkResult.wishlisted;
     gameInfo.appOutdated = checkResult.appOutdated;
     gameInfo.pairingNote = checkResult.pairingNote || '';
     gameInfo.canAttachThread = checkResult.canAttachThread;
     await injectUI(gameInfo, statusText);
-}
-
-function initLatestAlphaPageExtension() {
-    if (!wlibLatestAlphaHashListenerAttached) {
-        window.addEventListener('hashchange', scheduleLatestAlphaTileScan);
-        wlibLatestAlphaHashListenerAttached = true;
-    }
-
-    if (!wlibLatestAlphaObserver) {
-        wlibLatestAlphaObserver = new MutationObserver((mutations) => {
-            if (!isLatestAlphaPage()) {
-                return;
-            }
-
-            const hasRelevantMutation = mutations.some((mutation) => {
-                if (mutation.type === 'childList') {
-                    return mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0;
-                }
-
-                return mutation.type === 'attributes';
-            });
-
-            if (hasRelevantMutation) {
-                scheduleLatestAlphaTileScan();
-            }
-        });
-
-        wlibLatestAlphaObserver.observe(document.body, {
-            childList: true,
-            subtree: true,
-        });
-    }
-
-    scheduleLatestAlphaTileScan();
-}
-
-function scheduleLatestAlphaTileScan() {
-    if (!isLatestAlphaPage()) {
-        return;
-    }
-
-    if (wlibLatestAlphaScanTimer) {
-        window.clearTimeout(wlibLatestAlphaScanTimer);
-    }
-
-    wlibLatestAlphaScanTimer = window.setTimeout(() => {
-        wlibLatestAlphaScanTimer = 0;
-        scanLatestAlphaTiles();
-    }, 60);
-}
-
-function scanLatestAlphaTiles() {
-    if (!isLatestAlphaPage()) {
-        return;
-    }
-
-    const tileLinks = document.querySelectorAll('a.resource-tile_link[href*="/threads/"]');
-    tileLinks.forEach((tileLink) => {
-        processLatestAlphaTile(tileLink);
-    });
-}
-
-function processLatestAlphaTile(tileLink) {
-    if (!(tileLink instanceof HTMLAnchorElement)) {
-        return;
-    }
-
-    const threadIdentity = getThreadIdentity(tileLink.href);
-    if (!threadIdentity.id || !threadIdentity.canonicalUrl) {
-        return;
-    }
-
-    const thumb = tileLink.querySelector('.resource-tile_thumb');
-    if (!(thumb instanceof HTMLElement)) {
-        return;
-    }
-
-    thumb.classList.add('wlib-badge-host');
-    thumb.dataset.wlibThreadUrl = threadIdentity.canonicalUrl;
-
-    const cachedResult = wlibTileCheckCache.get(threadIdentity.canonicalUrl);
-    if (typeof cachedResult === 'boolean') {
-        if (cachedResult) {
-            ensureLibraryBadge(thumb);
-        } else {
-            removeLibraryBadge(thumb);
-        }
-        return;
-    }
-
-    if (wlibPendingTileChecks.has(threadIdentity.canonicalUrl) || Date.now() < wlibTileRetryAt) {
-        return;
-    }
-
-    wlibPendingTileChecks.add(threadIdentity.canonicalUrl);
-    checkGameInWLib(threadIdentity.canonicalUrl)
-        .then((checkResult) => {
-            if (!checkResult.reachable) {
-                scheduleLatestAlphaTileRetry();
-                return;
-            }
-            if (checkResult.pairingNote) {
-                // Not paired yet: wLib tells nothing about the library, so
-                // "not in wLib" must not be cached. Ask again later.
-                scheduleLatestAlphaTileRetry();
-                return;
-            }
-            wlibTileRetryDelay = 0;
-            const existsInWLib = checkResult.exists;
-            wlibTileCheckCache.set(threadIdentity.canonicalUrl, existsInWLib);
-            if (!document.contains(thumb)) {
-                return;
-            }
-
-            if (thumb.dataset.wlibThreadUrl !== threadIdentity.canonicalUrl) {
-                return;
-            }
-
-            if (existsInWLib) {
-                ensureLibraryBadge(thumb);
-            } else {
-                removeLibraryBadge(thumb);
-            }
-        })
-        .finally(() => {
-            wlibPendingTileChecks.delete(threadIdentity.canonicalUrl);
-        });
-}
-
-function scheduleLatestAlphaTileRetry() {
-    // One timer covers every tile that failed in the same scan. After an
-    // extension reload nothing can answer, so stop retrying.
-    if (wlibTileRetryTimer || isExtensionContextInvalidated()) {
-        return;
-    }
-
-    wlibTileRetryDelay = wlibTileRetryDelay
-        ? Math.min(wlibTileRetryDelay * 2, WLIB_TILE_RETRY_MAX_MS)
-        : WLIB_TILE_RETRY_MIN_MS;
-    wlibTileRetryAt = Date.now() + wlibTileRetryDelay;
-    wlibTileRetryTimer = window.setTimeout(() => {
-        wlibTileRetryTimer = 0;
-        wlibTileRetryAt = 0;
-        scheduleLatestAlphaTileScan();
-    }, wlibTileRetryDelay);
-}
-
-function ensureLibraryBadge(thumb) {
-    if (thumb.querySelector(WLIB_TILE_BADGE_SELECTOR)) {
-        return;
-    }
-
-    const badge = document.createElement('div');
-    badge.className = 'wlib-library-badge';
-    badge.textContent = 'In wLib';
-    thumb.appendChild(badge);
-}
-
-function removeLibraryBadge(thumb) {
-    const badge = thumb.querySelector(WLIB_TILE_BADGE_SELECTOR);
-    if (badge) {
-        badge.remove();
-    }
 }
 
 function extractGameInfo() {
@@ -470,7 +313,15 @@ function extractGameInfo() {
 
             if (!info.version) {
                 const bareVersionMatch = fullTitleText.match(/\bv(\d+[\d.]*[a-zA-Z]?)(?:\s|$|\[)/i);
-                if (bareVersionMatch) {
+                // Inside brackets, the version is the whole bracket ("v0.6 Part 2").
+                const position = bareVersionMatch ? bareVersionMatch.index : -1;
+                const versionBracket = [...fullTitleText.matchAll(/\[([^\]]*)\]/g)]
+                    .find((m) => m.index < position && position < m.index + m[0].length);
+                if (versionBracket) {
+                    info.version = versionBracket[1].trim().replace(/^v(?=\d)/i, '');
+                    fullTitleText = fullTitleText.slice(0, versionBracket.index)
+                        + fullTitleText.slice(versionBracket.index + versionBracket[0].length);
+                } else if (bareVersionMatch) {
                     info.version = bareVersionMatch[1].trim();
                     fullTitleText = fullTitleText.replace(bareVersionMatch[0], bareVersionMatch[0].endsWith('[') ? '[' : ' ');
                 }
@@ -630,6 +481,7 @@ function setActionButtonContent(button, label, iconName, variant) {
 }
 
 async function injectUI(gameInfo, statusText) {
+    globalThis.WLibWidgetPlacement?.loadFont?.();
     const container = document.createElement('div');
     container.id = WLIB_THREAD_ROOT_ID;
     container.className = 'wlib-add-container';
@@ -640,7 +492,7 @@ async function injectUI(gameInfo, statusText) {
 
     const brandEl = document.createElement('div');
     brandEl.className = 'wlib-brand';
-    brandEl.appendChild(createLogoImage());
+    brandEl.appendChild(createLogoImage('logo.svg'));
 
     const collapseBtn = document.createElement('button');
     collapseBtn.type = 'button';
@@ -655,7 +507,7 @@ async function injectUI(gameInfo, statusText) {
     const headerActions = document.createElement('div');
     headerActions.className = 'wlib-header-actions';
     headerActions.append(sideBtn, collapseBtn);
-    headerRow.append(brandEl, headerActions);
+    headerRow.append(createDotsImage(), brandEl, headerActions);
 
     const body = document.createElement('div');
     body.className = 'wlib-widget-body';
@@ -690,7 +542,8 @@ async function injectUI(gameInfo, statusText) {
 
         const statusValue = document.createElement('span');
         statusValue.className = `wlib-play-status ${getPlayStatusToneClass(playStatus)}`;
-        statusValue.textContent = playStatus;
+        // The color follows the stored status, the word follows the app.
+        statusValue.textContent = (!gameInfo.wishlisted && gameInfo.playStatusLabel) || playStatus;
 
         statusLine.appendChild(statusValue);
         libraryStatusBlock.appendChild(dividerEl);
@@ -706,7 +559,7 @@ async function injectUI(gameInfo, statusText) {
     collapsedToggle.type = 'button';
     collapsedToggle.className = 'wlib-collapsed-toggle';
     collapsedToggle.setAttribute('aria-label', 'Expand wLib widget');
-    collapsedToggle.appendChild(createLogoImage());
+    collapsedToggle.appendChild(createLogoImage('icon.svg'));
 
     let placement = await wlibPlacementPromise;
     const updatePlacement = next => {
@@ -727,6 +580,7 @@ async function injectUI(gameInfo, statusText) {
         disarmReturnCheck?.();
         stopWatchingPlacement();
         container.remove();
+        if (wlibRemoveWidget === removeWidget) wlibRemoveWidget = null;
     };
 
     btn.addEventListener('click', () => {
@@ -789,6 +643,7 @@ async function injectUI(gameInfo, statusText) {
                         const checkResult = await checkGameInWLib(gameInfo.url, gameInfo.links);
                         if (!checkResult.exists || !container.isConnected || btn.disabled) return false;
                         removeWidget();
+                        refreshPageMarks();
                         await initThreadPageExtension({checkResult});
                         return true;
                     });
@@ -819,6 +674,7 @@ async function injectUI(gameInfo, statusText) {
                 }
                 if (response?.success || response?.error_code === 'duplicate_url') {
                     removeWidget();
+                    refreshPageMarks();
                     void initThreadPageExtension({
                         statusText: response.success ? 'Wishlisted' : 'Already in wLib',
                     });
@@ -844,6 +700,7 @@ async function injectUI(gameInfo, statusText) {
             sendRuntimeMessage({action:'wishlistGameInWLib', payload:gameInfo}, (error, response) => {
                 if (!error && response?.attached) {
                     attachBtn.textContent = 'Thread attached';
+                    refreshPageMarks();
                     statusEl.textContent = 'F95 thread attached to the existing game.';
                 } else {
                     attachBtn.disabled = false;
@@ -879,6 +736,12 @@ async function injectUI(gameInfo, statusText) {
 
     WLibWidgetPlacement.apply(container, placement, {animate: false});
 
+    // The switch can turn off, or another check can show the widget, while this one waited.
+    if (!wlibWidgetOn || document.getElementById(WLIB_THREAD_ROOT_ID)) {
+        stopWatchingPlacement();
+        return;
+    }
+    wlibRemoveWidget = removeWidget;
     document.body.appendChild(container);
 }
 

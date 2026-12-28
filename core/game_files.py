@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Uninstall and move installed games.
+"""Uninstall and move installed games, and copy imported ones.
 
 Root detection, the uninstall and move plans, the trash folder with its
-device-local records, the move engine and the background move queue. The
-bridge methods in `core/api_mixins/library.py` stay thin; the parts that need
-the Api (running games, busy games, saves, the library entry) come in as
-callables.
+device-local records, the move engine with the copies of a folder import, and
+the background queue for both. The bridge methods in
+`core/api_mixins/library.py` stay thin; the parts that need the Api (running
+games, busy games, saves, the library entry) come in as callables.
 """
 
 from __future__ import annotations
@@ -23,9 +23,9 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Literal, cast
 
-from core.game_scan import MOVE_PREFIX, UNINSTALL_PREFIX
+from core.game_scan import MOVE_PREFIX, UNINSTALL_PREFIX, holds_launch_file
 from core.host_platform import is_linux, is_windows
 from core.archive_install import (
     NETWORK_IO_WORKERS,
@@ -48,6 +48,7 @@ from core.archive_install import (
     tree_bytes,
     unique_stamped_path,
 )
+from core.install_prefixes import own_wine_prefixes
 from core.remote import hooks as remote_hooks
 from core.wine_process_names import WINE_BACKGROUND_NAMES
 
@@ -58,6 +59,8 @@ JOBS_FILE = "game-file-jobs.json"
 UNINSTALL_RUNNING = "Close the game before uninstalling it."
 MOVE_RUNNING = "Close the game before moving it."
 MOVING_BUSY = "This game is being moved. Wait for the move to finish."
+COPY_RUNNING = "Close the game before copying it."
+COPYING_BUSY = "This game is being copied. Wait for the copy to finish, or cancel it."
 UNINSTALLING_BUSY = "This game is being uninstalled."
 NOT_INSTALLED = "This game is not installed."
 NOT_FOUND = "Game was not found"
@@ -66,6 +69,11 @@ DEST_IS_ROOT = "The destination is the game's own folder."
 DEST_INSIDE_ROOT = "The destination is inside the game's folder."
 SAME_FOLDER = "The game is already in this folder."
 DEST_MISSING = "The destination folder does not exist."
+COPY_FILES_MISSING = "The game's files were not found in this folder."
+COPY_SHARED_FOLDER = "This is a shared folder, not the folder of one game."
+COPY_IN_LIBRARY = "The game is already in a library folder."
+COPY_INSIDE_GAME = "The copy would go inside another game's folder."
+COPY_PARENT_IS_FILE = "A file has the name of a folder that the copy needs."
 
 
 # ── Device-local job records ──
@@ -471,6 +479,8 @@ class GameRoot:
     covered: bool = False
     # Holds the default folder: actions on the whole game refuse it.
     holds_default: bool = False
+    # A part of the game (season, episode), not another version of it.
+    part: bool = False
 
 
 def game_roots(
@@ -481,7 +491,7 @@ def game_roots(
     target_id: int | None = None,
 ) -> list[GameRoot]:
     """Keep overlapping entries for display, never act on them separately."""
-    from core.database import LaunchTarget, list_game_launch_targets
+    from core.database import LaunchTarget, is_part_target, list_game_launch_targets
 
     root, source = (
         (override, "override")
@@ -509,7 +519,16 @@ def game_roots(
             )
         if override and target_id == target["id"]:
             folder, origin = override, "override"
-        roots.append(GameRoot(folder, origin, exe, target["id"], target["label"]))
+        roots.append(
+            GameRoot(
+                folder,
+                origin,
+                exe,
+                target["id"],
+                target["label"],
+                part=is_part_target(target),
+            )
+        )
     keys = [
         os.path.normcase(real_path(item.root)) if item.root else "" for item in roots
     ]
@@ -599,6 +618,8 @@ def _plan_entry(
         entry["title"] = f"{entry['title']} · {roots[0].label}"
 
     protected = other_game_paths(game_id)
+    # A prefix goes away with the whole game, never with one version of it.
+    own_prefixes = own_wine_prefixes(game) if target_id is not None else []
     main, *versions = [
         _plan_folder(
             game_id,
@@ -610,6 +631,7 @@ def _plan_entry(
             running_reason,
             warning_verb,
             alone=target_id is not None,
+            own_prefixes=own_prefixes,
         )
         for item in roots
     ]
@@ -637,6 +659,7 @@ def _plan_folder(
     warning_verb: str,
     *,
     alone: bool,
+    own_prefixes: Sequence[str] = (),
 ) -> dict[str, object]:
     root, source, exe = selected.root, selected.source, selected.exe
     entry.update(
@@ -644,6 +667,7 @@ def _plan_folder(
         label=selected.label,
         nested=selected.nested,
         covered=selected.covered,
+        part=selected.part,
     )
     # A whole-game action takes a covered version with its outer folder.
     if selected.nested and (alone or selected.holds_default):
@@ -661,6 +685,7 @@ def _plan_folder(
         ctx.downloads_folder,
         protected,
         exe,
+        own_prefixes,
     )
     entry["removable"] = bool(guard["removable"])
     entry["reason"] = str(guard["reason"] or "")
@@ -1046,6 +1071,7 @@ def plan_kept_versions_to_prune(
     limit: int | None,
     *,
     adding: int = 1,
+    open_trial_target_id: int | None = None,
 ) -> list[dict[str, object]]:
     """Oldest `kept` version targets that exceed `limit` (ordered oldest first).
 
@@ -1070,17 +1096,22 @@ def plan_kept_versions_to_prune(
         return []
     planned: list[dict[str, object]] = []
     for target in kept[:overflow]:
+        target_id = int(str(target.get("id") or 0))
         exe = absolute_game_path(target.get("exe_path"))
         root = absolute_game_path(target.get("install_root")) or (
             os.path.dirname(exe) if exe else ""
         )
         planned.append(
             {
-                "id": int(str(target.get("id") or 0)),
+                "id": target_id,
                 "label": str(target.get("label") or ""),
                 "version": str(target.get("version") or ""),
                 "exe_path": str(target.get("exe_path") or ""),
                 "install_root": root,
+                "is_update_trial": bool(
+                    open_trial_target_id is not None
+                    and target_id == open_trial_target_id
+                ),
             }
         )
     return planned
@@ -1140,7 +1171,7 @@ def prune_kept_versions(
 
         current_targets = list_game_launch_targets(game_id)
         protected: list[str] = list(other_games)
-        for column in ("exe_path", "save_path_override", "custom_prefix"):
+        for column in ("exe_path", "save_path_override"):
             val = str(game.get(column) or "").strip()
             if val:
                 protected.append(val)
@@ -1159,6 +1190,7 @@ def prune_kept_versions(
             context.downloads_folder,
             protected,
             exe,
+            own_wine_prefixes(game),
         )
         if not guard.get("removable"):
             reason = str(guard.get("reason") or "This folder cannot be removed.")
@@ -1411,12 +1443,12 @@ def run_uninstall(
                 continue
             reserved = True
             parts = plan_parts(entry)
-            backed_up: set[str] = set()
-            for part in plan_parts(entry, with_covered=True):
-                folder = str(part["saves_folder"])
-                if not backup or not folder or folder in backed_up:
-                    continue
-                backed_up.add(folder)
+            to_back_up: dict[str, dict[str, object]] = {}
+            for part in plan_parts(entry, with_covered=True) if backup else ():
+                if part["saves_folder"]:
+                    _ = to_back_up.setdefault(str(part["saves_folder"]), part)
+            # The current version last: its saves become the newest backup.
+            for folder, part in reversed(to_back_up.items()):
                 save_files = cast(list[str], part["save_files"])
                 if save_files:
                     error = hooks.backup_save_files(game_id, folder, save_files)
@@ -1445,14 +1477,21 @@ def run_uninstall(
                     from core.database import (
                         delete_game_launch_target,
                         get_game_launch_target,
+                        is_part_target,
                     )
 
                     removed_target = get_game_launch_target(target_id)
                     if not delete_game_launch_target(target_id):
                         raise ValueError("Version not found.")
                     if removed_target is not None:
+                        # A part without a version is known by its name.
                         removed_target_version = str(
-                            removed_target.get("version") or ""
+                            removed_target["version"]
+                            or (
+                                removed_target["label"]
+                                if is_part_target(removed_target)
+                                else ""
+                            )
                         )
                 elif remove_from_library:
                     hooks.remove_entry(game_id)
@@ -1496,6 +1535,8 @@ def run_uninstall(
 
 # ── Move ──
 
+JobKind = Literal["move", "copy"]
+
 
 @dataclass
 class MoveJob:
@@ -1503,12 +1544,19 @@ class MoveJob:
     dest_parent: str
     root_override: str = ""
     title: str = ""
+    # A copy of a folder import: the files of `source_root` stay where they are.
+    keep_source: bool = False
+    source_root: str = ""
+
+    @property
+    def kind(self) -> JobKind:
+        return "copy" if self.keep_source else "move"
 
 
 @dataclass
 class MoveOutcome:
-    # moved | skipped | cancelled | failed; "here" only from remote_move: the
-    # worker is away, the move runs on this device with `warning`.
+    # moved | copied | skipped | cancelled | failed; "here" only from remote_move:
+    # the worker is away, the move runs on this device with `warning`.
     status: str
     reason: str = ""
     warning: str = ""
@@ -1540,6 +1588,8 @@ def run_move_job(
     """Validate every folder before moving the first one."""
 
     context = ctx or load_context()
+    if job.keep_source:
+        return _run_copy_job(job, cancel, on_bytes, set_total, hooks, context)
     entries = plan_move(
         [job.game_id],
         job.dest_parent,
@@ -1613,6 +1663,295 @@ RemoteMove = Callable[
 ]
 
 
+def _copy_folder(
+    root: str,
+    final: str,
+    cancel: threading.Event,
+    on_bytes: Callable[[int], None],
+    required: str = "",
+) -> MoveOutcome | None:
+    """Copy `root` to `final`; None when it is there, else why it stopped.
+
+    The files go into a recorded temporary folder beside `final`, which gets
+    the final name only when the copy is complete. A stopped copy is deleted.
+    `required` is a file, relative to `root`, that the copy must hold.
+    """
+    dest = os.path.dirname(final)
+    temp = unique_stamped_path(dest, MOVE_PREFIX)
+    with _record_lock:
+        _active_records.add(temp)
+    add_job("move", temp)
+    renamed = False
+    try:
+        os.mkdir(temp)
+        network = is_network_filesystem(root) or is_network_filesystem(dest)
+        workers = NETWORK_IO_WORKERS if network else 1
+        _ = copy_tree_parallel(root, temp, workers, cancel, on_bytes)
+        if cancel.is_set():
+            raise InstallCancelled()
+        if required and not os.path.isfile(os.path.join(temp, required)):
+            raise ArchiveInstallError(COPY_FILES_MISSING)
+        _copy_folder_meta(root, temp)
+        if os.path.lexists(final):
+            raise ArchiveInstallError(TARGET_EXISTS)
+        os.rename(temp, final)
+        renamed = True
+    except InstallCancelled:
+        _ = remove_tree_collect(temp)
+        return MoveOutcome("cancelled")
+    except (OSError, ArchiveInstallError) as exc:
+        _ = remove_tree_collect(temp)
+        return MoveOutcome("failed", f"Could not copy the game: {exc}")
+    finally:
+        if renamed or not os.path.lexists(temp):
+            remove_job("move", temp)
+        with _record_lock:
+            _active_records.discard(temp)
+    return None
+
+
+# ── Copies of a folder import ──
+
+
+def exe_in_folder(exe: str, folder: str) -> str:
+    """`exe` relative to `folder`, or "" when the folder does not hold it."""
+    if not exe or not folder or not os.path.isfile(exe):
+        return ""
+    exe_real, folder_real = real_path(exe), real_path(folder)
+    if exe_real == folder_real or not is_within_real(exe_real, folder_real):
+        return ""
+    return os.path.relpath(exe_real, folder_real)
+
+
+def game_starts_scanned_file(game_id: int, folder: str, exe_path: str) -> bool:
+    """True when the library game starts `exe_path`, a file inside `folder`.
+
+    An import can join a row to a game that is installed already. That game
+    can start another file of the same folder, and its paths must not change.
+    """
+    from core.database import get_game
+
+    exe = absolute_game_path((get_game(game_id) or {}).get("exe_path"))
+    try:
+        return bool(exe_in_folder(exe, folder)) and os.path.samefile(exe, exe_path)
+    except (OSError, ValueError):
+        return False
+
+
+def import_copy_target(folder: str, root: str, library_folder: str) -> str:
+    """Where a copy of the scanned game folder `folder` goes.
+
+    The copy keeps the path that the folder has below `root`, the scanned
+    folder. Without `root` it keeps only its name. "" when `folder` is not
+    below `root`.
+    """
+    path = os.path.abspath(folder)
+    if not root:
+        return _copy_target(path, library_folder)
+    try:
+        below = os.path.relpath(path, os.path.abspath(root))
+    except ValueError:
+        # Two drives on Windows.
+        return ""
+    if below in (os.curdir, os.pardir) or below.startswith(os.pardir + os.sep):
+        return ""
+    return os.path.join(library_folder, below)
+
+
+def _copy_target(folder: str, dest: str) -> str:
+    # The name in the scanned folder, also when it is a link to the game.
+    return os.path.join(dest, os.path.basename(os.path.abspath(folder)))
+
+
+def _folders_below_library(path: str, library_folders: Sequence[str]) -> list[str]:
+    """`path` and its parent folders up to the library folder that holds it.
+
+    The deepest comes first. The library folder itself is not in the list,
+    and a path outside every library folder gives an empty one.
+    """
+    libraries = {
+        os.path.normcase(os.path.abspath(os.path.expanduser(folder)))
+        for folder in library_folders
+        if folder
+    }
+    found: list[str] = []
+    current = os.path.abspath(path)
+    while os.path.normcase(current) not in libraries:
+        found.append(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            return []
+        current = parent
+    return found
+
+
+def _copy_parent_problem(dest: str, library_folders: Sequence[str]) -> str:
+    """Why the folders above a copy, such as the developer's, cannot hold it."""
+    for path in _folders_below_library(dest, library_folders):
+        if os.path.isdir(path):
+            # The rule of the scan: such a folder is a game.
+            if holds_launch_file(path):
+                return COPY_INSIDE_GAME
+        elif os.path.lexists(path):
+            return COPY_PARENT_IS_FILE
+    return ""
+
+
+def copy_problem(folder: str, dest: str, library_folders: Sequence[str]) -> str:
+    """Why the game folder `folder` cannot be copied into `dest`, or "".
+
+    `dest` is a library folder, or the folder below it that will hold the copy.
+    A copy deletes nothing, so the checks for a removal do not apply here.
+    """
+    if not folder or not os.path.isdir(folder):
+        return COPY_FILES_MISSING
+    folder_real = real_path(folder)
+    libraries = [real_path(path) for path in library_folders if path]
+    shared = [real_path(os.path.expanduser("~")), *libraries]
+    # A drive root is its own parent folder.
+    if os.path.dirname(folder_real) == folder_real or any(
+        is_within_real(path, folder_real) for path in shared
+    ):
+        return COPY_SHARED_FOLDER
+    if any(is_within_real(folder_real, path) for path in libraries):
+        return COPY_IN_LIBRARY
+    if is_within_real(real_path(dest), folder_real):
+        return DEST_INSIDE_ROOT
+    if os.path.lexists(_copy_target(folder, dest)):
+        return TARGET_EXISTS
+    return _copy_parent_problem(dest, library_folders)
+
+
+def plan_import_copy(
+    folders: Sequence[str],
+    library_folder: str,
+    ctx: FilesContext | None = None,
+    root: str = "",
+) -> list[dict[str, object]]:
+    """The size of each folder, or why it cannot be copied.
+
+    `root` is the scanned folder (`import_copy_target()`). The sizes are counted
+    on worker threads, one tree each.
+    """
+    context = ctx or load_context()
+    dest = os.path.abspath(os.path.expanduser(library_folder))
+    targets = [import_copy_target(folder, root, dest) for folder in folders]
+    problems = [
+        copy_problem(folder, os.path.dirname(target), context.library_folders)
+        if target
+        else COPY_FILES_MISSING
+        for folder, target in zip(folders, targets, strict=True)
+    ]
+    sized = [
+        real_path(folder)
+        for folder, problem in zip(folders, problems, strict=True)
+        if not problem
+    ]
+    sizes: list[int] = []
+    if sized:
+        with ThreadPoolExecutor(max_workers=min(4, len(sized))) as pool:
+            sizes = list(pool.map(tree_bytes, sized))
+    counted = iter(sizes)
+    return [
+        {
+            "folder": folder,
+            "problem": problem,
+            "size_bytes": None if problem else next(counted),
+        }
+        for folder, problem in zip(folders, problems, strict=True)
+    ]
+
+
+def _run_copy_job(
+    job: MoveJob,
+    cancel: threading.Event,
+    on_bytes: Callable[[int], None],
+    set_total: Callable[[int], None],
+    hooks: MoveHooks,
+    context: FilesContext,
+) -> MoveOutcome:
+    """Copy an imported game's folder and point the game at the copy.
+
+    The game keeps its original path until the copy is complete, and no file
+    in the original folder is changed.
+    """
+    from core.database import get_game
+
+    game = get_game(job.game_id)
+    if game is None:
+        return MoveOutcome("skipped", NOT_FOUND)
+    job.title = str(game.get("title") or job.title)
+    folder = job.source_root
+    dest = os.path.abspath(os.path.expanduser(job.dest_parent))
+    exe = exe_in_folder(absolute_game_path(game.get("exe_path")), folder)
+    if not exe:
+        return MoveOutcome("skipped", COPY_FILES_MISSING)
+    problem = copy_problem(folder, dest, context.library_folders)
+    if not problem:
+        if hooks.running(job.game_id):
+            problem = COPY_RUNNING
+        else:
+            problem = hooks.busy(job.game_id) or ""
+    if not problem:
+        # A game that writes its saves now would give a mixed copy.
+        names = [user.name for user in folder_users(folder) if user.game]
+        problem = folder_in_use_reason(names) if names else ""
+    if problem:
+        return MoveOutcome("skipped", problem)
+    if cancel.is_set():
+        return MoveOutcome("cancelled")
+    root = real_path(folder)
+    total = tree_bytes(root)
+    set_total(total)
+    # The folders above the copy, such as the developer's, that this job makes.
+    made = [
+        path
+        for path in _folders_below_library(dest, context.library_folders)
+        if not os.path.lexists(path)
+    ]
+    outcome = _copy_imported_game(job, root, dest, exe, total, cancel, on_bytes)
+    if outcome.status != "copied":
+        for path in made:
+            try:
+                os.rmdir(path)
+            except OSError:
+                break  # Never made, or it holds another game now.
+        return outcome
+    hooks.moved(job.game_id)
+    return outcome
+
+
+def _copy_imported_game(
+    job: MoveJob,
+    root: str,
+    dest: str,
+    exe: str,
+    total: int,
+    cancel: threading.Event,
+    on_bytes: Callable[[int], None],
+) -> MoveOutcome:
+    from core.database import repoint_game_paths
+
+    try:
+        # Creates the library folder when it is not there yet, as installs do.
+        os.makedirs(dest, exist_ok=True)
+        ensure_free_space(dest, total)
+    except ArchiveInstallError as exc:
+        return MoveOutcome("skipped", str(exc))
+    except OSError as exc:
+        return MoveOutcome("failed", f"Could not copy the game: {exc}")
+    final = _copy_target(job.source_root, dest)
+    stopped = _copy_folder(root, final, cancel, on_bytes, required=exe)
+    if stopped is not None:
+        return stopped
+    try:
+        _ = repoint_game_paths(job.game_id, root, final)
+    except Exception as exc:
+        _ = remove_tree_collect(final)
+        return MoveOutcome("failed", f"Could not update the game's paths: {exc}")
+    return MoveOutcome("copied")
+
+
 def _move_folder(
     job: MoveJob,
     entry: dict[str, object],
@@ -1683,40 +2022,14 @@ def _move_folder(
             ensure_free_space(dest, size)
         except ArchiveInstallError as exc:
             return MoveOutcome("skipped", str(exc))
-    temp = unique_stamped_path(dest, MOVE_PREFIX)
-    with _record_lock:
-        _active_records.add(temp)
-    add_job("move", temp)
-    renamed = False
+    stopped = _copy_folder(root, final, cancel, on_bytes)
+    if stopped is not None:
+        return stopped
     try:
-        try:
-            os.mkdir(temp)
-            network = is_network_filesystem(root) or is_network_filesystem(dest)
-            workers = NETWORK_IO_WORKERS if network else 1
-            _ = copy_tree_parallel(root, temp, workers, cancel, on_bytes)
-            if cancel.is_set():
-                raise InstallCancelled()
-            _copy_folder_meta(root, temp)
-            if os.path.lexists(final):
-                raise ArchiveInstallError(TARGET_EXISTS)
-            os.rename(temp, final)
-            renamed = True
-        except InstallCancelled:
-            _ = remove_tree_collect(temp)
-            return MoveOutcome("cancelled")
-        except (OSError, ArchiveInstallError) as exc:
-            _ = remove_tree_collect(temp)
-            return MoveOutcome("failed", f"Could not copy the game: {exc}")
-        try:
-            _ = repoint_game_paths(job.game_id, root, final)
-        except Exception as exc:
-            _ = remove_tree_collect(final)
-            return MoveOutcome("failed", f"Could not update the game's paths: {exc}")
-    finally:
-        if renamed or not os.path.lexists(temp):
-            remove_job("move", temp)
-        with _record_lock:
-            _active_records.discard(temp)
+        _ = repoint_game_paths(job.game_id, root, final)
+    except Exception as exc:
+        _ = remove_tree_collect(final)
+        return MoveOutcome("failed", f"Could not update the game's paths: {exc}")
     hooks.moved(job.game_id)
     warning = trash_moved_root(root, context)
     return MoveOutcome("moved", warning=" ".join(w for w in (slow, warning) if w))
@@ -1749,6 +2062,7 @@ MoveRunner = Callable[
 @dataclass
 class _Totals:
     moved: int = 0
+    copied: int = 0
     skipped: int = 0
     cancelled: int = 0
     failed: int = 0
@@ -1762,6 +2076,8 @@ class _Totals:
         self.done += 1
         if outcome.status == "moved":
             self.moved += 1
+        elif outcome.status == "copied":
+            self.copied += 1
         elif outcome.status == "skipped":
             self.skipped += 1
         elif outcome.status == "cancelled":
@@ -1782,7 +2098,7 @@ class _Progress:
 
 
 class MoveQueue:
-    """One worker thread moves the queued games one at a time, in FIFO order."""
+    """One worker thread moves or copies the queued games one at a time, in FIFO order."""
 
     def __init__(
         self,
@@ -1838,6 +2154,24 @@ class MoveQueue:
                 return "waiting"
         return ""
 
+    def busy_reason(self, game_id: int) -> str:
+        """Why a queued game cannot be used now, or ""."""
+        with self._lock:
+            for job in self._jobs_locked():
+                if job.game_id == game_id:
+                    return COPYING_BUSY if job.keep_source else MOVING_BUSY
+        return ""
+
+    def _jobs_locked(self) -> list[MoveJob]:
+        current = [] if self._current is None else [self._current]
+        return [*current, *self._queue]
+
+    def active_ids(self, kind: JobKind) -> set[int]:
+        """The games that move (or are copied) now or wait for it. Unlike
+        `status()`, this leaves the summary for the page."""
+        with self._lock:
+            return {job.game_id for job in self._jobs_locked() if job.kind == kind}
+
     def cancel(self, cancel_all: bool = False) -> None:
         with self._lock:
             if cancel_all:
@@ -1877,6 +2211,7 @@ class MoveQueue:
         if totals.done:
             summary: dict[str, object] = {
                 "moved": totals.moved,
+                "copied": totals.copied,
                 "skipped": totals.skipped,
                 "cancelled": totals.cancelled,
                 "failed": totals.failed,
@@ -1888,7 +2223,7 @@ class MoveQueue:
             if unread is not None:
                 # An earlier batch's summary was not read yet: keep its counts
                 # and its reason.
-                for key in ("moved", "skipped", "cancelled", "failed"):
+                for key in ("moved", "copied", "skipped", "cancelled", "failed"):
                     earlier = unread.get(key)
                     if isinstance(earlier, int):
                         summary[key] = cast(int, summary[key]) + earlier
@@ -1945,6 +2280,10 @@ class MoveQueue:
                 "running": running,
                 "current": None,
                 "waiting": waiting,
+                # Of the current and waiting games, those that are copied.
+                "copies": [
+                    job.game_id for job in self._jobs_locked() if job.keep_source
+                ],
                 "position": self._totals.done + (1 if current is not None else 0),
                 "total": self._totals.done
                 + (1 if current is not None else 0)

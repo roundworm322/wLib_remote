@@ -371,7 +371,7 @@ onMounted(() => {
           v-for="item in externalSources"
           :key="item.id"
           type="button"
-          :class="['backup-tab', externalSource === item.id ? 'backup-tab-active' : '']"
+          :class="['ui-tab backup-tab', externalSource === item.id ? 'backup-tab-active' : '']"
           :disabled="externalImporting"
           @click="externalSource = item.id"
         >
@@ -634,7 +634,7 @@ onMounted(() => {
   border-bottom: 2px solid transparent;
   color: var(--text-secondary);
   font-size: 0.875rem;
-  font-weight: 600;
+  font-weight: var(--tab-weight, 600);
 }
 
 .backup-tab svg,
@@ -645,8 +645,8 @@ onMounted(() => {
 }
 
 .backup-tab-active {
-  color: var(--brand-text);
-  border-color: var(--brand-mark);
+  color: var(--tab-active-text, var(--brand-text));
+  border-color: var(--tab-active-line, var(--brand-mark));
 }
 
 .backup-body {
@@ -688,7 +688,7 @@ onMounted(() => {
   min-width: 0;
   background: var(--bg-raised);
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   padding: 0.625rem 0.75rem;
   color: var(--text-primary);
   font-size: 0.875rem;
@@ -697,7 +697,7 @@ onMounted(() => {
 .backup-input:focus {
   outline: none;
   border-color: var(--brand);
-  box-shadow: 0 0 0 3px var(--brand-glow);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .backup-note,
@@ -707,7 +707,7 @@ onMounted(() => {
   align-items: flex-start;
   gap: 0.55rem;
   border: 1px solid var(--border);
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
   background: var(--bg-raised);
   padding: 0.75rem;
   color: var(--text-secondary);
@@ -738,7 +738,7 @@ onMounted(() => {
   align-items: center;
   padding: 0.75rem;
   border: 1px solid var(--border);
-  border-radius: 0.625rem;
+  border-radius: var(--radius-chip);
   background: var(--bg-inset);
 }
 
@@ -810,7 +810,7 @@ onMounted(() => {
 
 .backup-counts span {
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   padding: 0.35rem 0.55rem;
   color: var(--text-secondary);
   font-size: 0.75rem;
@@ -860,7 +860,7 @@ onMounted(() => {
   gap: 1rem;
   align-items: center;
   justify-content: space-between;
-  border-radius: 0 0 0.75rem 0.75rem;
+  border-radius: 0 0 var(--radius-xl) var(--radius-xl);
 }
 
 .external-import-panel--embedded .backup-footer {
@@ -891,10 +891,10 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   padding: 0.55rem 0.85rem;
   font-size: 0.8125rem;
-  font-weight: 650;
+  font-weight: var(--button-weight, 650);
 }
 
 .backup-primary {

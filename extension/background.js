@@ -62,7 +62,14 @@ async function fetchWLibJson(url, options, timeoutMs = WLIB_REQUEST_TIMEOUT_MS) 
             if (error?.name === "TypeError") error.wlibOffline = true;
             throw error;
         }
-        const data = await response.json();
+        let data;
+        try {
+            data = await response.json();
+        } catch (error) {
+            // An unknown path has no JSON body; its status tells an older wLib.
+            if (error) error.status = response.status;
+            throw error;
+        }
         return { response, data };
     } finally {
         clearTimeout(timer);
@@ -113,10 +120,10 @@ function wlibFailure(action, error) {
 
 // Minimum wLib app version this extension works with. Raise by hand only when
 // the extension starts depending on app behavior older apps lack.
-const MIN_APP_VERSION = "2.0.0";
+const MIN_APP_VERSION = "2.1.0";
 // LewdCorner pages need the first app release with LC thread identity (after
-// 0.4.7); extension 1.3.4 raised both floors to wLib 2.0.0.
-const MIN_LC_APP_VERSION = "2.0.0";
+// 0.4.7); extension 1.4.3 raised both floors to wLib 2.1.0.
+const MIN_LC_APP_VERSION = "2.1.0";
 
 // Compare dot-separated numeric release components, treating missing parts as
 // zero. A leading `v` and any `-suffix` (e.g. `-rc1`) are ignored, so
@@ -154,6 +161,10 @@ function normalizeCheckPayload(data, minimumVersion = MIN_APP_VERSION) {
 
     if (payload.exists && data && typeof data.playStatus === 'string' && data.playStatus.trim()) {
         payload.playStatus = data.playStatus.trim();
+        // The app's name for the status (wLib after 2.0.0).
+        if (typeof data.playStatusLabel === 'string' && data.playStatusLabel.trim()) {
+            payload.playStatusLabel = data.playStatusLabel.trim();
+        }
     }
     if (payload.exists) {
         payload.wishlisted = Boolean(data.wishlisted);
@@ -308,6 +319,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return true;
     }
 
+    if (message.action === "getPageMarks") {
+        fetchWLibJson("http://localhost:8183/api/page-marks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ threads: message.threads }),
+        })
+            .then(result => {
+                const data = readWLibResponse(result);
+                maybeReloadForNewExtensionVersion(data);
+                if (!data.marks || typeof data.marks !== "object" || !data.tags || typeof data.tags !== "object") {
+                    throw new WLibServerError(result.response.status, data);
+                }
+                sendResponse({ success: true, marks: data.marks, tags: data.tags });
+            })
+            .catch(error => {
+                // wLib 2.0.0 and older do not know this path.
+                if (error?.status === 404) sendResponse({ success: false, outdated: true });
+                else sendResponse(wlibFailure(message.action, error));
+            });
+        return true;
+    }
+
     if (message.action === "addGameToWLib") {
         fetchWLibJson("http://localhost:8183/api/add", {
             method: "POST",
@@ -372,7 +405,8 @@ const F95_BATCH_FETCH_RE = /^https:\/\/f95zone\.to\/sam\/checker\.php\?threads=\
 const F95_WATCHED_LIST_RE = /^https:\/\/f95zone\.to\/watched\/threads\?tab=games&unread=0&sort=title&page=([1-9]\d{0,2})$/;
 const F95_BOOKMARK_LIST_RE = /^https:\/\/f95zone\.to\/watched\/threads\?tab=bookmarks&bm=games&sort=title&page=([1-9]\d{0,2})$/;
 const F95_LIST_MAX_PAGE = 200;
-const LC_FETCH_RE = /^https:\/\/lewdcorner\.com\/(?:(?:threads\/\d+\/)|(?:latest-updates\/api\?page=(?:[1-9]|10)&per_page=90&cat=Games&sort=date))$/;
+// Update feed categories: "AI+" only as AI%2B, because a plain + means a space in a query.
+const LC_FETCH_RE = /^https:\/\/lewdcorner\.com\/(?:(?:threads\/\d+\/)|(?:latest-updates\/api\?page=(?:[1-9]|10)&per_page=90&cat=(?:Games|AI|AI%2B)&sort=date))$/;
 const LC_ORIGIN = "https://lewdcorner.com/*";
 // LC attachment images only (covers and screenshots), never proxied or masked links.
 const LC_IMAGE_RE = /^https:\/\/lewdcorner\.com\/attachments\/[^/?#\s]+\.\d+\/$/;
@@ -844,12 +878,12 @@ async function bridgeGetCanFetch(origin = "https://f95zone.to/*") {
 function bridgeGetVersion() {
     try {
         if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.getManifest) {
-            return String(chrome.runtime.getManifest().version || "1.3.4");
+            return String(chrome.runtime.getManifest().version || "1.3.6");
         }
     } catch (error) {
         console.warn("wLib extension: version read failed.", error);
     }
-    return "1.3.4";
+    return "1.3.6";
 }
 
 // Firefox suspends an idle event page after 30 seconds, and WebSocket traffic
@@ -932,6 +966,7 @@ async function bridgeSendHello() {
             f95_user_handoff: true,
             can_open_downloads: true,
             can_fetch_lists: true,
+            can_fetch_lc_ai: true,
             extension_version: bridgeGetVersion(),
             ...capabilities,
         }));
@@ -1164,6 +1199,11 @@ const WLIB_OPTIONAL_SITES = {
     lewdcorner: 'https://lewdcorner.com/*',
     steam: 'https://store.steampowered.com/*',
 };
+// The scripts of a site, in load order. Links and tags are marked on LewdCorner only.
+function siteFiles(site) {
+    return ['store-links.js','page-settings.js','widget-placement.js','widget-recheck.js','site-widget.js',
+        ...(site === 'lewdcorner' ? ['page-marks.js'] : []), `sites/${site}.js`];
+}
 let siteRegistrationQueue = Promise.resolve();
 async function syncSiteScripts() {
     const siteApi = globalThis.browser || chrome;
@@ -1193,7 +1233,7 @@ async function syncSiteScripts() {
         const id = `wlib-${site}`;
         const allowed = await siteApi.permissions.contains({origins:[origin]});
         const existing = registered.find(script => script.id === id);
-        const files = ['store-links.js','widget-placement.js','widget-recheck.js','site-widget.js',`sites/${site}.js`];
+        const files = siteFiles(site);
         // Browsers may report registered paths with a leading slash or as full extension URLs.
         const registeredFiles = (existing?.js || []).map(file => String(file).replace(/^[a-z-]+:\/\/[^/]+\//i,'').replace(/^\//,''));
         const stale = existing && JSON.stringify(registeredFiles) !== JSON.stringify(files);

@@ -2076,6 +2076,7 @@ def test_qt_browse_filters_pass_pywebview_validation(monkeypatch):
     api.browse_runner_file()
     api.browse_backup_file()
     api.browse_archive_file()
+    api.browse_archive_file("", True)
 
     assert recorded
     for file_types in recorded:
@@ -2359,14 +2360,12 @@ def test_sync_extension_files_replaces_outdated_install(monkeypatch, tmp_path):
 
     assert chrome_manifest["version"] == _bundled_extension_version()
     assert "scripts" not in chrome_manifest["background"]
-    assert (
-        "*://f95zone.to/sam/latest_alpha*"
-        in chrome_manifest["content_scripts"][0]["matches"]
-    )
+    assert "https://f95zone.to/*" in chrome_manifest["content_scripts"][0]["matches"]
     assert "checkGameInWLib" in chrome_content
-    assert "resource-tile_link" in chrome_content
-    assert "wlib-library-badge" in chrome_content
-    assert "hashchange" in chrome_content
+    page_marks = (chrome_dir / "page-marks.js").read_text(encoding="utf-8")
+    assert "resource-tile_thumb" in page_marks
+    assert "wlib-library-badge" in page_marks
+    assert (chrome_dir / "page-settings.js").is_file()
     assert (firefox_dir / "wLib.xpi").is_file()
 
 
@@ -3468,6 +3467,30 @@ def test_set_auto_check_frequency_validates_and_keeps_db_writable():
 
     # A bad payload must not leave a write transaction holding the database.
     assert add_game("After invalid frequency", "") is not None
+
+
+@pytest.mark.parametrize(
+    ("chosen", "legacy"),
+    [
+        ("start", "weekly"),
+        ("daily", "weekly"),
+        ("weekly", "weekly"),
+        ("monthly", "monthly"),
+        ("off", "off"),
+    ],
+)
+def test_set_auto_check_frequency_writes_a_value_older_versions_know(chosen, legacy):
+    api = Api()
+    update_setting("auto_update_check", "monthly")
+    assert api.set_auto_check_setting(f" {chosen.title()} ")["success"] is True
+    assert get_setting("auto_update_check") == legacy
+    assert api.get_auto_check_setting()["frequency"] == chosen
+    # An older version turns the checks off in the same database.
+    update_setting("auto_update_check", "off")
+    assert api.get_auto_check_setting()["frequency"] == "off"
+    # The same choice again must clear the value that lost.
+    assert api.set_auto_check_setting("off")["success"] is True
+    assert get_setting("auto_update_check_frequency") in (None, "off")
 
 
 def test_set_auto_check_same_frequency_does_not_bump_sync():
@@ -4591,6 +4614,25 @@ def test_launch_game_reports_launcher_setup_exceptions(monkeypatch):
     assert "Read-only file system" in str(result["error"])
 
 
+def _automatic_check(api: Api, monkeypatch) -> bool:
+    """One tick of the schedule; whether it started a game update check."""
+    monkeypatch.setattr("core.background_schedule.has_network", lambda: True)
+    monkeypatch.setattr(api, "_start_catalog", lambda: False)
+    monkeypatch.setattr(api, "_refresh_app_release", lambda: None)
+    started = []
+    check = api.check_all_updates
+
+    def recorded(**options):
+        started.append(options)
+        return check(**options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "check_all_updates", recorded)
+        api.build_schedule().tick()
+    assert started in ([], [{"automatic": True}])
+    return bool(started)
+
+
 def test_newly_completed_wishlist_notification_and_auto_check_flag(monkeypatch):
     api = Api()
     game_id = add_game("Wishlist", "", f95_url="https://f95zone.to/threads/123/")
@@ -4604,7 +4646,7 @@ def test_newly_completed_wishlist_notification_and_auto_check_flag(monkeypatch):
         return {}
 
     monkeypatch.setattr(api.scraper, "check_versions", check)
-    assert api.maybe_auto_check()["triggered"]
+    assert _automatic_check(api, monkeypatch)
     sender.assert_called_once_with("1 wishlist game completed", "Wishlist")
     sender.reset_mock()
     assert api.check_all_updates(automatic=True)["success"]
@@ -5541,12 +5583,12 @@ def test_bulk_lc_missing_extension_errors_and_automatic_postpone(monkeypatch):
         },
     )
     monkeypatch.setattr("threading.Thread", _InlineThread)
-    assert api.maybe_auto_check()["triggered"]
+    assert _automatic_check(api, monkeypatch)
     automatic = api.get_update_status()
     assert automatic["outcome"] == "completed"
     assert [result["id"] for result in automatic["results"]] == [fresh]
     assert get_setting("last_update_check")
-    assert not api.maybe_auto_check()["triggered"]
+    assert not _automatic_check(api, monkeypatch)
     assert api.check_all_updates()["success"]
     results = {result["id"]: result for result in api.get_update_status()["results"]}
     assert results[fresh]["latest_version"] == "0.6"
@@ -5954,7 +5996,7 @@ def test_automatic_lc_only_plus_without_extension_still_postpones(monkeypatch):
         monkeypatch, available=False, catalog={"5": {"tier": "Premium"}}
     )
     monkeypatch.setattr("threading.Thread", _InlineThread)
-    assert api.maybe_auto_check()["triggered"]
+    assert _automatic_check(api, monkeypatch)
     status = api.get_update_status()
     assert (status["checked"], status["outcome"], status["results"]) == (
         1,
@@ -5962,7 +6004,7 @@ def test_automatic_lc_only_plus_without_extension_still_postpones(monkeypatch):
         [],
     )
     assert get_setting("last_update_check")
-    assert not api.maybe_auto_check()["triggered"]
+    assert not _automatic_check(api, monkeypatch)
     assert fetches == []
 
 
@@ -6707,3 +6749,103 @@ def test_api_version_install_uses_preview_and_requires_name(tmp_path):
     assert result["destination"] == preview["destination"]
     assert list_game_launch_targets(game_id)[0]["version"] == ""
     assert exe.read_text() == "old"
+
+
+# Pickers that take several files (choose_game_screenshots)
+
+
+def _picker_backends(monkeypatch, api, **tools):
+    monkeypatch.setattr("shutil.which", tools.get)
+    monkeypatch.setattr(api, "_desktop_portal_available", lambda _env: True)
+    monkeypatch.setattr(api, "_build_host_open_env", lambda: {})
+    monkeypatch.setattr(api, "_coerce_browse_directory", lambda _path: "/home/tester")
+
+
+def test_linux_pickers_for_several_files(monkeypatch):
+    api = Api()
+    _picker_backends(monkeypatch, api, zenity="/bin/zenity", kdialog="/bin/kdialog")
+    types = ("Images (*.png;*.jpg)",)
+    several = api._build_linux_browse_backends("file", "", types, multiple=True)
+    assert [item["name"] for item in several] == ["portal", "zenity", "kdialog"]
+    for item in several[:2]:
+        assert "--multiple" in item["command"]
+        assert "--separator=\n" in item["command"]
+        assert item["command"][-1] == "--file-filter=Images | *.png *.jpg"
+    assert several[2]["command"] == [
+        "/bin/kdialog",
+        "--multiple",
+        "--separate-output",
+        "--getopenfilename",
+        "/home/tester",
+        "Images (*.png *.jpg)",
+    ]
+    for item in api._build_linux_browse_backends("file", "", types):
+        assert not any("multiple" in part for part in item["command"])
+
+
+@pytest.mark.parametrize("tool", ["zenity", "kdialog"])
+def test_several_picked_files_keep_their_names_and_order(monkeypatch, tool):
+    import subprocess
+
+    api = Api()
+    _picker_backends(monkeypatch, api, **{tool: "/bin/" + tool})
+    names = ["/p/b shot.png", "/p/a|b.png", "/p/line\u2028mark.png"]
+    answers = [(0, "\n".join(names) + "\n"), (0, names[0] + "\n"), (1, "")]
+
+    def run(command, **_kwargs):
+        code, stdout = answers.pop(0)
+        return subprocess.CompletedProcess(command, code, stdout, "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(
+        api, "_browse_qt_dialog", lambda *_a, **_k: pytest.fail("not after an answer")
+    )
+    absolute = [os.path.abspath(name) for name in names]
+    assert api._browse_linux_dialog("file", multiple=True) == absolute
+    assert api._browse_linux_dialog("file", multiple=True) == absolute[:1]
+    assert api._browse_linux_dialog("file", multiple=True) == []
+
+
+def test_several_files_use_the_next_picker_after_a_failed_one(monkeypatch):
+    import subprocess
+
+    api = Api()
+    _picker_backends(monkeypatch, api, zenity="/bin/zenity", kdialog="/bin/kdialog")
+    used = []
+
+    def run(command, **_kwargs):
+        used.append(command[0])
+        failed = command[0] == "/bin/zenity"
+        return subprocess.CompletedProcess(
+            command, 5 if failed else 0, "" if failed else "/p/a.png\n/p/b.png\n", ""
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    picked = api._browse_linux_dialog("file", multiple=True)
+    assert picked == [os.path.abspath("/p/a.png"), os.path.abspath("/p/b.png")]
+    assert used == ["/bin/zenity", "/bin/zenity", "/bin/kdialog"]
+    # Without any picker program the Qt dialog answers.
+    _picker_backends(monkeypatch, api)
+    monkeypatch.setattr(api, "_browse_qt_dialog", lambda *_a, **k: ["/q.png"] * 2)
+    assert api._browse_linux_dialog("file", multiple=True) == ["/q.png"] * 2
+
+
+def test_the_qt_picker_takes_several_files_only_when_asked(monkeypatch):
+    api = Api()
+    asked = []
+
+    class Window:
+        answer = ("/p/a.png", "/p/b|c.png")
+
+        def create_file_dialog(self, _kind, **options):
+            asked.append(options["allow_multiple"])
+            return self.answer
+
+    api.window = Window()
+    several = [os.path.abspath(path) for path in Window.answer]
+    assert api._browse_qt_dialog("file", multiple=True) == several
+    assert api._browse_qt_dialog("file", file_types=("All files (*.*)",)) == several[0]
+    assert asked == [True, False]
+    Window.answer = None
+    assert api._browse_qt_dialog("file", multiple=True) == []
+    assert api._browse_qt_dialog("file") == ""

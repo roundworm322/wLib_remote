@@ -14,7 +14,7 @@ import {
   type RecipePreviewPiece,
 } from "../services/api";
 import { previewCounts, targetLabel, targetText } from "../utils/gameMods";
-import { launchOptionText, launchOptionUsable } from "../utils/recipes";
+import { launchOptionText, launchOptionTicked, launchOptionUsable } from "../utils/recipes";
 import { useModalKeyboard } from "../utils/modalKeyboard";
 import { formatBytes } from "../utils/gameFiles";
 
@@ -59,7 +59,7 @@ const askRoot = computed(() => !props.result?.clear && !notDropIn.value);
 const modFolders = computed(() => props.result?.mod_folders ?? [""]);
 const gameFolders = computed(() => props.result?.game_folders ?? [""]);
 const launchTicked = ref<Record<string, boolean>>(
-  Object.fromEntries((props.recipe?.launch ?? []).map((option) => [option.key, launchOptionUsable(option)])),
+  Object.fromEntries((props.recipe?.launch ?? []).map((option) => [option.key, launchOptionTicked(option)])),
 );
 const canAdd = computed(
   () => !notDropIn.value && !props.adding && !loading.value && Boolean(preview.value?.files) && Boolean(name.value.trim()),
@@ -130,7 +130,7 @@ const applyRecipe = () => {
         data-controller-scroll
       >
         <div class="px-6 pt-6 pb-5 overflow-y-auto min-h-0 space-y-4">
-          <h3 id="mod-preview-title" class="text-lg font-bold flex items-center gap-2" style="color: var(--text-primary)">
+          <h3 id="mod-preview-title" class="ui-dialog-title flex items-center gap-2" style="color: var(--text-primary)">
             <IconPuzzle class="w-5 h-5" aria-hidden="true" />
             {{ recipe ? "Apply recipe" : "Add mod" }}
           </h3>
@@ -145,7 +145,7 @@ const applyRecipe = () => {
                 <p class="text-xs" style="color: var(--text-muted)">{{ piece.file_name }} · {{ targetText(piece.target) }}</p>
                 <p v-for="line in previewCounts(piece)" :key="line" style="color: var(--text-primary)">{{ line }}</p>
                 <p style="color: var(--text-muted)">{{ formatBytes(piece.size) }}</p>
-                <p v-if="piece.case_duplicates.length || piece.compiled_warnings.length" class="mod-warning rounded p-2 text-xs mt-1">
+                <p v-if="piece.case_duplicates.length || piece.compiled_warnings.length" class="mod-warning rounded-sm p-2 text-xs mt-1">
                   {{ piece.case_duplicates.length ? `${piece.case_duplicates.length} files differ only in letter case. ` : "" }}{{ piece.compiled_warnings.length ? `${piece.compiled_warnings.length} compiled Ren'Py files have a script in the game.` : "" }}
                 </p>
               </li>
@@ -261,7 +261,7 @@ const applyRecipe = () => {
 <style scoped>
 .mod-preview {
   background: var(--bg-surface);
-  border: 1px solid var(--border);
+  border: var(--popup-border-width, 1px) solid var(--popup-border, var(--border));
   box-shadow: var(--shadow-modal);
 }
 .mod-counts {

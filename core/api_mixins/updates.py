@@ -3,12 +3,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from contextlib import closing
-from typing import cast
+import threading
+from collections.abc import Mapping
 
 from core import database
 from core.api_mixins.base import ApiBase, UpdateCheckSink, update_check_outcome
+from core.update_frequency import (
+    FREQUENCY_SETTING,
+    LAST_CHECK_SETTING,
+    frequency_settings,
+    parse_frequency,
+    read_frequency,
+)
 
 
 class _SingleCheckProgress:
@@ -245,6 +251,8 @@ class UpdatesMixin(ApiBase):
                 "source_failures": list(getattr(self, "_update_source_failures", [])),
                 "delay_seconds": getattr(self, "_update_delay_seconds", 2),
                 "refresh_info": getattr(self, "_update_refresh_info", False),
+                # Whether take_abandoned_notices() has something to give.
+                "abandoned_notices": bool(self._abandoned_notices),
             }
 
     def get_source_health(self) -> dict[str, object]:
@@ -279,108 +287,45 @@ class UpdatesMixin(ApiBase):
         """Cancel an in-progress bulk update check."""
         with self._update_lock:
             self._update_cancelled: bool = True
+            self._update_cancelled_by_user: bool = True
         return {"success": True}
 
-    def get_auto_check_setting(self) -> dict[str, str]:
-        """Get the auto update check frequency setting."""
-        from core.database import get_connection
-
-        get_connection_fn = get_connection
-
-        with closing(get_connection_fn()) as conn:
-            cursor = conn.cursor()
-            _ = cursor.execute(
-                "SELECT value FROM settings WHERE key = 'auto_update_check'"
-            )
-            row = cast(object, cursor.fetchone())
-            freq = "weekly"
-            if isinstance(row, Sequence) and len(row) > 0 and row[0] is not None:
-                freq = str(row[0])
-            _ = cursor.execute(
-                "SELECT value FROM settings WHERE key = 'last_update_check'"
-            )
-            row2 = cast(object, cursor.fetchone())
-            last = ""
-            if isinstance(row2, Sequence) and len(row2) > 0 and row2[0] is not None:
-                last = str(row2[0])
-        return {"frequency": freq, "last_check": last}
+    def get_auto_check_setting(self) -> dict[str, object]:
+        """The frequency of the automatic check, when a full check last ran, and
+        whether the game catalog is on, which "Catalog only" needs."""
+        return {
+            "frequency": read_frequency(),
+            "last_check": database.get_setting(LAST_CHECK_SETTING) or "",
+            "catalog_enabled": self._catalog_enabled(),
+        }
 
     def set_auto_check_setting(self, frequency: object = "") -> dict[str, object]:
-        """Set auto update check frequency: 'weekly', 'monthly', or 'off'."""
+        """Set the automatic check to one of `update_frequency.FREQUENCIES`.
+
+        "Catalog only" is accepted with the catalog off: the choice syncs, and
+        the catalog switch belongs to one computer.
+        """
         import sqlite3
 
-        from core.database import update_setting
-
-        if not isinstance(frequency, str):
+        chosen = parse_frequency(frequency)
+        if chosen is None:
             return {
                 "success": False,
-                "error": "Frequency must be weekly, monthly or off",
-            }
-        normalized = frequency.strip().lower()
-        if normalized not in {"weekly", "monthly", "off"}:
-            return {
-                "success": False,
-                "error": "Frequency must be weekly, monthly or off",
+                "error": "Frequency must be start, daily, weekly, monthly, "
+                + "catalog or off",
             }
         try:
-            update_setting("auto_update_check", normalized)
+            stored = parse_frequency(database.get_setting(FREQUENCY_SETTING))
+            before = read_frequency()
+            # Choosing what already counts must not bump the sync time.
+            if stored not in (None, chosen) or before != chosen:
+                database.update_settings(frequency_settings(chosen))
         except sqlite3.Error as exc:
             return {
                 "success": False,
                 "error": str(exc) or "Could not save update frequency",
             }
+        if before == "off" and chosen != "off":
+            # No comparison ran while it was off.
+            threading.Thread(target=self._compare_with_catalog, daemon=True).start()
         return {"success": True}
-
-    def maybe_auto_check(self) -> dict[str, object]:
-        """Check if auto update should run based on frequency and last check time."""
-        from datetime import datetime, timedelta
-
-        from core.database import get_connection
-        from core.source_choices import local_only
-
-        if local_only():
-            return {"triggered": False, "reason": "Local only is enabled"}
-
-        get_connection_fn = get_connection
-
-        conn = get_connection_fn()
-        cursor = conn.cursor()
-        _ = cursor.execute("SELECT value FROM settings WHERE key = 'auto_update_check'")
-        row = cast(object, cursor.fetchone())
-        freq = "weekly"
-        if isinstance(row, Sequence) and len(row) > 0 and row[0] is not None:
-            freq = str(row[0])
-
-        if freq == "off":
-            conn.close()
-            return {"triggered": False, "reason": "Auto-check is disabled"}
-
-        _ = cursor.execute("SELECT value FROM settings WHERE key = 'last_update_check'")
-        row2 = cast(object, cursor.fetchone())
-        last_check_str = ""
-        if isinstance(row2, Sequence) and len(row2) > 0 and row2[0] is not None:
-            last_check_str = str(row2[0])
-        conn.close()
-
-        now = datetime.now()
-        should_check = False
-
-        if not last_check_str:
-            should_check = True
-        else:
-            try:
-                last_check = datetime.fromisoformat(last_check_str)
-                if last_check.tzinfo is not None:
-                    last_check = last_check.astimezone().replace(tzinfo=None)
-                if freq == "weekly" and now - last_check > timedelta(weeks=1):
-                    should_check = True
-                elif freq == "monthly" and now - last_check > timedelta(days=30):
-                    should_check = True
-            except ValueError:
-                should_check = True
-
-        if should_check:
-            result = self.check_all_updates(automatic=True)
-            return {"triggered": True, "result": result}
-
-        return {"triggered": False, "reason": f"Last checked: {last_check_str}"}

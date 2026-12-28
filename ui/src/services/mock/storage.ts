@@ -11,6 +11,7 @@ import type {
   StorageReport,
   StorageStateResponse,
 } from "../api";
+import { mockSaveBackupsAvailable } from "./saveBackupsAvailable.ts";
 
 const GB = 1024 * 1024 * 1024;
 const MB = 1024 * 1024;
@@ -40,7 +41,7 @@ const MOCK_ACTION_META: Record<
   save_backups: {
     label: "Old save backups",
     tier: "risky",
-    what_stays: "The newest 3 backups for each game stay.",
+    what_stays: "For each game, the newest 5 automatic backups and the newest 3 other backups stay.",
     warning: "",
   },
   proton_builds: {
@@ -179,7 +180,7 @@ export function buildMockStorageReport(optionalBytes = 0, targets: LaunchTarget[
     // Like the backend: a version inside the default folder counts with it.
     const inside = !!row.root && (root === row.root || root.startsWith(`${row.root}/`));
     const bytes = inside ? 0 : GB;
-    (row.versions ??= []).push({ target_id: t.id, label: t.label, root, nested: inside ? "This folder is inside the default version's folder." : "", bytes });
+    (row.versions ??= []).push({ target_id: t.id, label: t.label, root, nested: inside ? "This folder is inside the default version's folder." : "", bytes, ...(t.version_kind === "part" ? { part: true } : {}) });
     row.parts.game += bytes;
     row.total_bytes += bytes;
   }
@@ -192,11 +193,14 @@ export function buildMockStorageReport(optionalBytes = 0, targets: LaunchTarget[
     { id: "proton_builds", label: "Proton builds", bytes: Math.round(2.4 * GB), files: 9120, percent: 0 },
     { id: "wine_prefixes", label: "Wine prefixes", bytes: Math.round(0.5 * GB), files: 2340, percent: 0 },
     { id: "shared_wine_prefix", label: "Shared Wine prefix", bytes: Math.round(1.2 * GB), files: 4820, percent: 0 },
-    { id: "save_backups", label: "Save backups", bytes: Math.round(0.92 * GB), files: 620, percent: 0 },
+    mockSaveBackupsAvailable()
+      ? { id: "save_backups", label: "Save backups", bytes: Math.round(0.92 * GB), files: 620, percent: 0 }
+      : { id: "save_backups", label: "Save backups", bytes: 0, files: 0, percent: 0, unavailable: true },
     { id: "web_player", label: "Built-in player data", bytes: Math.round(45 * MB), files: 185, percent: 0 },
     { id: "sandboxes", label: "Sandboxes", bytes: Math.round(0.2 * GB), files: 910, percent: 0 },
     { id: "removed_game_data", label: "Data of removed games", bytes: Math.round(380 * MB), files: 1140, percent: 0 },
     { id: "cover_cache", label: "Cover cache", bytes: Math.round(145 * MB), files: 520, percent: 0 },
+    { id: "user_files", label: "Your covers, screenshots and attachments", bytes: Math.round(64 * MB), files: 37, percent: 0 },
     { id: "other_caches", label: "Other caches", bytes: Math.round(210 * MB), files: 430, percent: 0 },
     { id: "catalog", label: "Catalog", bytes: Math.round(88 * MB), files: 2, percent: 0 },
     {

@@ -2,23 +2,31 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import errno
 import json
+import re
 import sqlite3
 import threading
 import time
 from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import os
 from typing import cast
+from core import database
+from core.recommendations import LibraryGame
 from core.database import (
     get_tag_colors,
+    CANONICAL_PLAY_STATUSES,
     DEFAULT_PLAY_STATUS,
+    PLAY_STATUS_LABELS,
     DEFAULT_LAUNCH_MODE,
     RPGMAKER_LINUX_RUNNER_SETTING,
     SYNC_GAME_COLUMNS,
     init_db,
     get_connection,
     add_game,
+    insert_wishlist_game,
     add_game_launch_target,
     delete_game,
     delete_game_launch_target,
@@ -39,6 +47,7 @@ from core.database import (
     update_setting,
     normalize_launch_mode,
     normalize_play_status,
+    play_status_label,
     reorder_game_launch_targets,
     update_custom_play_statuses,
     update_playtime,
@@ -602,6 +611,66 @@ def test_new_games_follow_sandbox_default_with_explicit_override(default):
     assert games["Explicit off"]["sandbox_enabled"] == 0
     update_setting("sandbox_new_games", "false" if default == "true" else "true")
     assert get_all_games() == list(games.values())
+
+
+@pytest.mark.parametrize("default", ["false", "true"])
+def test_new_games_follow_block_network_default_on_linux(default, monkeypatch):
+    monkeypatch.setattr("core.database.is_windows", lambda: False)
+    assert get_setting("block_network_new_games") == "false"
+    update_setting("sandbox_new_games", "false")
+    update_setting("block_network_new_games", default)
+    add_game("Default", "/default")
+    add_game("Explicit on", "/on", block_network=True)
+    add_game("Explicit off", "/off", block_network=False)
+    with closing(get_connection()) as conn:
+        insert_wishlist_game(
+            conn.cursor(),
+            title="Wishlist",
+            f95_url="https://f95zone.to/threads/wish.111/",
+        )
+        conn.commit()
+    games = {game["title"]: game for game in get_all_games()}
+    expected = int(default == "true")
+    assert games["Default"]["sandbox_enabled"] == 0
+    assert games["Default"]["block_network"] == expected
+    assert games["Wishlist"]["sandbox_enabled"] == 0
+    assert games["Wishlist"]["block_network"] == expected
+    assert games["Explicit on"]["block_network"] == 1
+    assert games["Explicit off"]["block_network"] == 0
+    # Changing the default later leaves existing games unchanged.
+    update_setting("block_network_new_games", "false" if default == "true" else "true")
+    assert get_all_games() == list(games.values())
+
+
+@pytest.mark.parametrize("sandbox_default", ["false", "true"])
+def test_new_games_block_network_default_requires_sandbox_on_windows(
+    sandbox_default, monkeypatch
+):
+    monkeypatch.setattr("core.database.is_windows", lambda: True)
+    update_setting("sandbox_new_games", sandbox_default)
+    update_setting("block_network_new_games", "true")
+    add_game("Default", "/default")
+    add_game("Explicit sandbox on", "/sb-on", sandbox_enabled=True)
+    add_game("Explicit sandbox off", "/sb-off", sandbox_enabled=False)
+    add_game("Explicit network on", "/net-on", block_network=True)
+    add_game("Explicit network off", "/net-off", block_network=False)
+    with closing(get_connection()) as conn:
+        insert_wishlist_game(
+            conn.cursor(),
+            title="Wishlist",
+            f95_url="https://f95zone.to/threads/win-wish.222/",
+        )
+        conn.commit()
+    games = {game["title"]: game for game in get_all_games()}
+    expected = int(sandbox_default == "true")
+    assert games["Default"]["sandbox_enabled"] == expected
+    assert games["Default"]["block_network"] == expected
+    assert games["Wishlist"]["sandbox_enabled"] == expected
+    assert games["Wishlist"]["block_network"] == expected
+    assert games["Explicit sandbox on"]["block_network"] == 1
+    assert games["Explicit sandbox off"]["block_network"] == 0
+    assert games["Explicit network on"]["block_network"] == 1
+    assert games["Explicit network off"]["block_network"] == 0
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -2914,6 +2983,84 @@ def test_settings_reject_abandoned_and_archived_as_custom_status_names():
     assert get_custom_play_statuses() == []
 
 
+def test_shown_play_status_names_equal_the_ui_list():
+    source = (
+        Path(__file__).parent.parent / "ui" / "src" / "utils" / "playStatus.ts"
+    ).read_text(encoding="utf-8")
+    block = source.split("export const PLAY_STATUS_LABELS", 1)[1]
+    block = block.split("{", 1)[1].split("};", 1)[0]
+    shown = {
+        (quoted or plain): label
+        for quoted, plain, label in re.findall(
+            r'^\s*(?:"([^"]+)"|(\w+)): "([^"]+)",$', block, re.MULTILINE
+        )
+    }
+    assert shown == PLAY_STATUS_LABELS
+    assert tuple(PLAY_STATUS_LABELS) == CANONICAL_PLAY_STATUSES
+    assert play_status_label("Completed") == "Finished"
+    assert play_status_label("Backlog") == "Backlog"
+
+
+@pytest.mark.schema_fingerprint
+def test_second_start_with_finished_games_runs_no_migration(monkeypatch):
+    init_db()
+    # Read before the replacement below, which would change it.
+    fingerprint = database.schema_fingerprint()
+    game_id = add_game(title="Done", exe_path="")
+    update_game(game_id, {"play_status": "Completed"})
+    calls: list[int] = []
+    monkeypatch.setattr(database, "_migrate_schema", lambda _conn: calls.append(1))
+    monkeypatch.setattr(database, "schema_fingerprint", lambda: fingerprint)
+    init_db()
+    assert calls == []
+    assert get_game(game_id)["play_status"] == "Completed"
+
+
+def test_settings_refuse_the_shown_and_the_stored_name_of_finished():
+    from core.api import Api
+
+    api = Api()
+    result = api.save_settings({"custom_play_statuses": ["finished"]})
+    assert result == {
+        "success": False,
+        "error": "Play status 'finished' already exists",
+    }
+    for name in ("Completed", "completed"):
+        result = api.save_settings({"custom_play_statuses": [name]})
+        assert result == {
+            "success": False,
+            "error": f"Play status '{name}' is reserved",
+        }
+    assert get_custom_play_statuses() == []
+
+
+def test_custom_finished_status_from_an_import_stays_until_removed():
+    from core.api import Api
+
+    api = Api()
+    # An import or sync writes the list without the checks of Settings.
+    update_setting("custom_play_statuses", '["Finished"]')
+    own = add_game(title="Own", exe_path="")
+    update_game(own, {"play_status": "Finished"})
+    built_in = add_game(title="Built-in", exe_path="")
+    update_game(built_in, {"play_status": "Completed"})
+    init_db()
+    assert get_custom_play_statuses() == ["Finished"]
+
+    names = ["Finished", "Backlog"]
+    assert api.save_settings({"custom_play_statuses": names})["success"] is True
+    assert get_custom_play_statuses() == names
+    doubled = api.save_settings({"custom_play_statuses": ["Finished", "finished"]})
+    assert "already exists" in str(doubled["error"])
+    assert get_game(own)["play_status"] == "Finished"
+
+    assert api.save_settings({"custom_play_statuses": ["Backlog"]})["success"] is True
+    assert get_game(own)["play_status"] == "Not Started"
+    assert get_game(built_in)["play_status"] == "Completed"
+    # It is gone now, so the name is taken again.
+    assert api.save_settings({"custom_play_statuses": names})["success"] is False
+
+
 def test_init_db_moves_abandoned_statuses_custom_list_and_presets_to_archived():
     ids = [add_game(title=f"Game {i}", exe_path="") for i in range(4)]
     with closing(get_connection()) as conn:
@@ -3935,3 +4082,170 @@ def test_new_games_join_the_chosen_collection():
     update_setting("new_game_collection", "")
     assert members(add_game("None", "")) == []
     assert sum(g["collections"] == ["Inbox"] for g in get_all_games()) == 3
+
+
+def test_hidden_list_change_marks_a_local_sync_change():
+    from core.database import DISCOVER_HIDDEN_SETTING, modify_setting
+
+    update_setting("sync_local_modified_at", "2000-01-01T00:00:00Z")
+    before, after = modify_setting(DISCOVER_HIDDEN_SETTING, lambda raw: raw)
+    assert before == after
+    assert get_setting("sync_local_modified_at") == "2000-01-01T00:00:00Z"
+    value = '{"games": [], "developers": ["Studio X"], "tags": []}'
+    _ = modify_setting(DISCOVER_HIDDEN_SETTING, lambda _raw: value)
+    assert get_setting("sync_local_modified_at") != "2000-01-01T00:00:00Z"
+
+
+def test_default_part_migration_runs_twice_and_is_device_local():
+    from core.database import SYNC_GAME_COLUMNS, encode_default_part, get_game
+
+    init_db()
+    game_id = add_game("Seasons", "/s1/game.sh", version="S3 v0.19")
+    assert game_id is not None
+    with get_connection() as conn:
+        conn.execute("ALTER TABLE games DROP COLUMN default_part")
+        conn.commit()
+    init_db()
+    init_db()
+    assert get_game(game_id)["default_part"] == ""
+    assert "default_part" not in SYNC_GAME_COLUMNS
+
+    before = get_setting("sync_local_modified_at")
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE games SET default_part = ? WHERE id = ?",
+            (encode_default_part("/s1/game.sh", "0.7"), game_id),
+        )
+        conn.commit()
+    assert get_setting("sync_local_modified_at") == before
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "",
+        "not json",
+        "[]",
+        '{"version": "0.7"}',
+        '{"exe_path": "/other.sh", "version": "0.7"}',
+    ],
+)
+def test_default_part_that_does_not_fit_is_ignored(stored):
+    from core.database import default_target_version
+
+    game = {"exe_path": "/s1/game.sh", "version": "S3 v0.19", "default_part": stored}
+    assert default_target_version(game) == "S3 v0.19"
+
+
+def test_part_kind_is_stored_and_unknown_kinds_read_as_installed():
+    from core.database import is_part_target, normalize_launch_target_version_kind
+
+    assert normalize_launch_target_version_kind("part") == "part"
+    assert normalize_launch_target_version_kind("something new") == "installed"
+    assert is_part_target({"version_kind": "part"}) is True
+    assert is_part_target({"version_kind": "kept"}) is False
+
+
+# --- The library signals of "For you" (add-for-you-sort) ---
+
+
+def test_library_signals_of_a_game():
+    init_db()
+    game_id = add_game(
+        "Liked",
+        "",
+        f95_url="https://f95zone.to/threads/liked.10/",
+        lc_url="https://lewdcorner.com/threads/liked.20/",
+        tags="rpg, my own",
+        developer="Dev",
+    )
+    steam = "https://store.steampowered.com/app/77/"
+    database.add_game_links(game_id, [{"source": "steam", "id": "77", "url": steam}])
+    update_game(
+        game_id,
+        {
+            "is_favorite": True,
+            "rating_story": 5,
+            "rating_gameplay": 4,
+            "play_status": "Completed",
+        },
+    )
+    update_playtime(game_id, 7200)
+    plain = add_game("Plain", "")
+    archived = add_game("Archived", "")
+    update_game(archived, {"play_status": "Archived"})
+    (first, second, third) = database.get_library_signals()
+    assert first.last_played
+    assert replace(first, last_played="") == LibraryGame(
+        id=game_id,
+        title="Liked",
+        tags="rpg, my own",
+        developer="Dev",
+        favorite=True,
+        # Only the rated categories count.
+        rating=4.5,
+        playtime=7200,
+        completed=True,
+        f95_url=first.f95_url,
+        lc_url=first.lc_url,
+        links=(("steam", "77"),),
+    )
+    assert "10" in first.f95_url and "20" in first.lc_url
+    assert second == LibraryGame(id=plain, title="Plain")
+    assert third == LibraryGame(id=archived, title="Archived", archived=True)
+    # A game that was finished once still counts as completed.
+    update_game(game_id, {"play_status": "Playing"})
+    assert database.get_library_signals()[0].completed
+
+
+def test_library_signals_of_removed_games_need_stats():
+    init_db()
+    for number, title in enumerate(("Gone", "Forgotten"), start=1):
+        game_id = add_game(
+            title,
+            "",
+            f95_url=f"https://f95zone.to/threads/{number}/",
+            lc_url=f"https://lewdcorner.com/threads/{number + 10}/",
+            tags="rpg",
+            developer="Dev",
+        )
+        database.add_game_links(
+            game_id,
+            [
+                {
+                    "source": "steam",
+                    "id": str(number),
+                    "url": f"https://store.steampowered.com/app/{number}/",
+                }
+            ],
+        )
+        update_game(game_id, {"play_status": "Completed"})
+        session = start_play_session(game_id, "1.0")
+        record_play_tick(game_id, session, 40 * 3600, True)
+        delete_game(game_id)
+    kept = {game.title: game for game in database.get_library_signals()}
+    assert set(kept) == {"Gone", "Forgotten"}
+    gone = kept["Gone"]
+    assert gone.id < 0 and gone.removed_uid
+    assert len({game.id for game in kept.values()}) == 2
+    assert (gone.tags, gone.developer, gone.playtime) == ("rpg", "Dev", 40 * 3600)
+    assert gone.completed and gone.last_played
+    assert "/1/" in gone.f95_url and "11" in gone.lc_url
+    assert gone.links == (("steam", "1"),)
+
+    assert database.forget_removed_game(kept["Forgotten"].removed_uid)
+    assert [game.title for game in database.get_library_signals()] == ["Gone"]
+
+    library = add_game("Here", "")
+    update_setting(database.STATS_SETTING, "false")
+    assert [game.id for game in database.get_library_signals()] == [library]
+
+
+def test_removed_games_are_not_read_while_stats_is_off(monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise AssertionError("The history of removed games was read")
+
+    init_db()
+    update_setting(database.STATS_SETTING, "false")
+    monkeypatch.setattr(database.play_history, "load_removed", fail)
+    assert database.get_library_signals() == []
