@@ -94,6 +94,17 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: uv run --locked pytest tests/compat
 
+      # A fork does not have wLib's release tags, and pushing one to it would
+      # start a release there.
+      - name: Get the baseline release from wLib
+        if: github.repository != 'kirin-3/wLib'
+        run: |
+          set -euo pipefail
+          tag="$(sed -n 's/^BASELINE_TAG = "\(v[0-9.]*\)"$/\1/p' scripts/compat_tools.py)"
+          [ -n "$tag" ]
+          git rev-parse -q --verify "refs/tags/$tag" >/dev/null ||
+            git fetch --no-tags https://github.com/kirin-3/wLib.git "refs/tags/$tag:refs/tags/$tag"
+
       # New files into the baseline, database downgrade, schema diff and a
       # mixed-version folder sync (backend only, temp HOME, no network).
       - name: This version against the baseline
