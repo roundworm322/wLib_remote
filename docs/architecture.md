@@ -177,7 +177,7 @@ Files are in `core/` unless a path is shown. The bridge method of a feature is i
 
 | Area | Modules |
 |---|---|
-| Remote worker (optional, NAS) | `remote/` (the app's side; `hooks.py` lists where it joins the modules above), `downloads/nas.py`, `api_mixins/remote_worker.py`, and the worker itself in the repository's `worker/`. See [Remote Worker](remote-worker.md) |
+| Remote worker (optional, NAS) | `file_worker.py` (what the modules above ask before file work), `remote/` (the app's side; `api.py` is the bridge the app starts), `downloads/nas.py`, `api_mixins/remote_worker.py`, `api_mixins/remote_work.py`, and the worker itself in the repository's `worker/`. See [Remote Worker](remote-worker.md) |
 
 ### How sources work together
 

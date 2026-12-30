@@ -121,7 +121,7 @@ Every device in the house does step 3 with the same code. The [worker guide](wor
 
 This repository follows [kirin-3/wLib](https://github.com/kirin-3/wLib) and is meant to be offered back to it. All of wLib's features are here, unchanged: the library, Discover, updates and downloads, saves, mods and tools, launching through Wine or Proton, the Steam Deck mode, and sync, except through Google Drive: that needs a key only wLib's own builds have, so use a folder or Dropbox. [wLib's own README](https://github.com/kirin-3/wLib#readme) and [user guide](https://github.com/kirin-3/wLib/wiki) describe them.
 
-- The worker joins wLib's code at a few hooks, and a device without a worker runs wLib's own code paths ([where it joins](docs/remote-worker.md#where-it-joins-wlibs-own-code)).
+- wLib's own code does not import the worker, which joins it at three connection points, and a device without a worker runs wLib's own code paths ([where it joins](docs/remote-worker.md#where-it-joins-wlibs-own-code)).
 - The app and the worker only need to speak the same protocol version; any wLib version that does works with any worker.
 - Releases are numbered on from the wLib release they are based on (1.3.1 was this fork's, on wLib 1.3.0; this one is on wLib 2.1.1), are built by wLib's own release workflow, and update themselves from this repository's releases. They ship wLib's signed browser extension, unchanged.
 
