@@ -20,13 +20,11 @@ import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from typing import Required, TypedDict, Unpack, cast
 
+from core import archive_install
 from core.archive_install import (
     ArchivePasswordRequired,
     build_destination,
-    destination_exists,
     ArchiveInstallError,
-    PlacedInstall,
-    RecordedInstall,
     absolute_game_path,
     gather_install_context,
     in_torrent_area,
@@ -39,6 +37,7 @@ from core.archive_install import (
     save_prefix_settings,
     single_file_name,
 )
+from core.install_steps import PlacedInstall, RecordedInstall
 from core.remote import pending, protocol, upload
 from core.remote.connection import WorkerClient
 from core.remote.settings import (
@@ -77,10 +76,8 @@ class WorkerLost(ArchiveInstallError):
     """The worker stopped answering while this device waited on it."""
 
 
-class InstallContinues(ArchiveInstallError):
+class InstallContinues(archive_install.InstallContinues):
     """The install goes on on the worker; this device finishes it later."""
-
-    error_code: str = "install_continues_on_worker"
 
     def __init__(
         self,
@@ -398,7 +395,9 @@ def _check_before_copying(archive_path: str, args: InstallArgs) -> None:
         # Another device or the NAS may have just removed it.
         refresh_folders([os.path.dirname(destination)])
         if os.path.lexists(destination):
-            raise destination_exists(destination)
+            raise ArchiveInstallError(
+                f"The destination folder already exists: {destination}. Change the version or destination."
+            )
 
 
 def _run_remote(
@@ -751,7 +750,7 @@ def delete_trash_on_worker(trash: str) -> bool:
     try:
         _ = hello(client)
         client.delete_trash(trash)
-    except WorkerError as exc:
+    except Exception as exc:
         _log.info("Deleting %s here: %s", trash, exc)
         return False
     return True

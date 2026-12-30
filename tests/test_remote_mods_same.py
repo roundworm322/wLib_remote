@@ -6,7 +6,7 @@ renamed must not be visible to the app.
 """
 
 import pytest
-from mods_worker import serving
+from mods_worker import app_env, serving
 from test_api_game_mods import *  # noqa: F403
 from test_api_game_mods import env as _local_env
 
@@ -16,7 +16,7 @@ del test_api_start_undoes_a_leftover_change  # noqa: F821
 
 @pytest.fixture(name="env")
 def env(tmp_path, monkeypatch):
-    local = _local_env.__wrapped__(tmp_path, monkeypatch)
+    local = app_env(_local_env, tmp_path, monkeypatch)
     with serving([local[1]]) as jobs:
         yield local
         assert jobs.claims._held == {}

@@ -39,7 +39,7 @@ COPY worker/ /app/worker/
 # The build stops when the image cannot extract an archive wLib installs.
 RUN python -m compileall -q /app/core /app/worker \
     && WLIB_DATA_DIR=/tmp/wlib-build-check python -c "import sys; \
-from core.archive_install import archive_support_gaps as gaps; \
+from worker.archive_tools import archive_support_gaps as gaps; \
 print(*gaps(), sep='\n', file=sys.stderr); sys.exit(1 if gaps() else 0)" \
     && rm -rf /tmp/wlib-build-check
 

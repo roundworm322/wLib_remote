@@ -12,7 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from core.api import Api
+from core.api import Api as OwnApi
+from core.remote.api import RemoteApi as Api
 from core.database import init_db
 from api_patching import patch_api_name
 
@@ -201,11 +202,11 @@ def duplicate_class_names(cls: type) -> list[str]:
 
 
 def test_each_api_name_is_defined_in_one_class():
-    assert duplicate_class_names(Api) == []
+    assert duplicate_class_names(OwnApi) == []
 
 
 def test_duplicate_check_finds_an_override():
-    class _Shadow(Api):
+    class _Shadow(OwnApi):
         def get_games(self) -> list[object]:
             return []
 

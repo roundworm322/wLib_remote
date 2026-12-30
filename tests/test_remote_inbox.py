@@ -184,7 +184,7 @@ def test_inbox_over_http_and_through_the_client(worker, inbox_dir, monkeypatch):
 
 def test_a_mounted_nas_download_is_known_as_one(config, inbox_dir, request):
     """This device sees the file too; only the worker knows where it is from."""
-    from core.api import Api
+    from core.remote.api import RemoteApi as Api
 
     archive = _zip(inbox_dir / "wLib downloads" / "Alpha-1.0.zip")
     plain = _zip(inbox_dir / "Beta-1.0.zip")
@@ -209,7 +209,7 @@ def test_the_workers_tools_extract_what_it_installs(
 ):
     """This device needs no 7-Zip for an install on the NAS."""
     import core.archive_install as ai
-    from core.api import Api
+    from core.remote.api import RemoteApi as Api
 
     archive = tmp_path / "Alpha-1.0.7z"
     archive.write_bytes(b"7z\xbc\xaf\x27\x1c")
@@ -259,7 +259,7 @@ def _use_worker(server, lib):
 def test_dialog_reads_an_archive_this_device_cannot_see(
     worker, inbox_dir, lib, monkeypatch
 ):
-    from core.api import Api
+    from core.remote.api import RemoteApi as Api
     from core.api_mixins import downloads as downloads_mixin
 
     _use_worker(worker, lib)
@@ -287,7 +287,7 @@ def test_dialog_reads_an_archive_this_device_cannot_see(
 
 
 def test_installed_inbox_archive_leaves_the_list(worker, inbox_dir, lib, monkeypatch):
-    from core.api import Api
+    from core.remote.api import RemoteApi as Api
 
     monkeypatch.setattr(Api, "_fetch_added_game_metadata", lambda *_args: None)
     monkeypatch.setattr(remote_installs, "POLL_SECONDS", 0.01)
@@ -310,7 +310,7 @@ def test_installed_inbox_archive_leaves_the_list(worker, inbox_dir, lib, monkeyp
 def test_a_clean_up_the_nas_missed_is_done_when_it_answers(
     worker, inbox_dir, lib, monkeypatch
 ):
-    from core.api import Api
+    from core.remote.api import RemoteApi as Api
     from core.remote import pending, resume
 
     monkeypatch.setattr(Api, "_fetch_added_game_metadata", lambda *_args: None)

@@ -12,7 +12,7 @@ import pytest
 import core.archive_install as ai
 import core.desktop_notify as desktop_notify
 from core import database
-from core.api import Api
+from core.remote.api import RemoteApi as Api
 from core.remote import pending, resume
 
 

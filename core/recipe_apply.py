@@ -15,6 +15,7 @@ import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
+from core.mod_operations import mod_operations
 from core.game_mods import (
     ModError,
     RecipeRef,
@@ -23,7 +24,6 @@ from core.game_mods import (
     staging_dir,
     to_os,
 )
-from core.mod_operations import mod_operations
 from core.recipes import (
     Recipe,
     clean_relative_path,

@@ -168,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         redact.install(os.environ, LOG_FORMAT)
     log = logging.getLogger("wlib.worker")
 
-    from core.archive_install import archive_support_gaps
+    from worker.archive_tools import archive_support_gaps
     from worker.common import (
         UID_HINT,
         WorkerConfig,

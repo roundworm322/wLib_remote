@@ -7,7 +7,7 @@ import threading
 import time
 
 import pytest
-from api_patching import use_remote_hooks
+from api_patching import use_remote_worker
 
 import core.database as database
 import core.storage_usage as storage_usage
@@ -104,7 +104,7 @@ def test_scan_units_in_served_folders_go_to_the_worker(
     monkeypatch.setattr(remote_connection.WorkerClient, "measure", spy)
     progress: list[tuple[int, int]] = []
     budget = MeasureBudget(on_progress=lambda f, b: progress.append((f, b)))
-    use_remote_hooks(monkeypatch)
+    use_remote_worker(monkeypatch)
 
     result = _measure_unit(str(lib / "Game"), budget)
     assert asked == [str(lib / "Game")]
@@ -128,7 +128,7 @@ def test_unreachable_worker_measures_here_and_is_left_alone(lib, monkeypatch):
         return real(client)
 
     monkeypatch.setattr(remote_settings, "hello", counting)
-    use_remote_hooks(monkeypatch)
+    use_remote_worker(monkeypatch)
     for _ in range(3):
         result = _measure_unit(str(lib / "Game"), MeasureBudget())
         assert result == storage_usage.measure(str(lib / "Game"))
@@ -136,7 +136,7 @@ def test_unreachable_worker_measures_here_and_is_left_alone(lib, monkeypatch):
 
 
 def test_no_worker_set_up_measures_here(lib, monkeypatch):
-    use_remote_hooks(monkeypatch)
+    use_remote_worker(monkeypatch)
     assert remote_storage.measure_on_worker(str(lib / "Game"), MeasureBudget()) is None
     assert _measure_unit(str(lib / "Game"), MeasureBudget()) == storage_usage.measure(
         str(lib / "Game")
@@ -144,7 +144,7 @@ def test_no_worker_set_up_measures_here(lib, monkeypatch):
 
 
 def test_cancelled_scan_stops_after_a_worker_measure(monkeypatch):
-    use_remote_hooks(monkeypatch, measure=lambda _p, _b: Measure(1, 1, 0))
+    use_remote_worker(monkeypatch, measure=lambda _p, _b: Measure(1, 1, 0))
     cancel = threading.Event()
     cancel.set()
     with pytest.raises(storage_usage.ScanCancelled):
@@ -157,7 +157,7 @@ def test_hard_links_count_once_per_scan_on_the_worker(lib, worker, monkeypatch):
     other.mkdir()
     os.link(lib / "Game" / "a.bin", other / "a.bin")
     _configure(_url(worker), [str(lib)])
-    use_remote_hooks(monkeypatch)
+    use_remote_worker(monkeypatch)
     budget = MeasureBudget()
     first = _measure_unit(str(lib / "Game"), budget)
     second = _measure_unit(str(other), budget)

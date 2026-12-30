@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import cast
 
-from core.api_mixins.base import ApiBase
+from core.api_mixins.remote_work import RemoteWorkMixin
 from core.remote import connection as remote_connection
 from core.remote import settings as remote_settings
 from core.remote import shares
@@ -33,7 +33,7 @@ def _clean_url(value: str) -> str:
     return value.strip().rstrip("/")
 
 
-class RemoteWorkerMixin(ApiBase):
+class RemoteWorkerMixin(RemoteWorkMixin):
     def list_nas_archives(self) -> dict[str, object]:
         """Archives waiting in the remote worker's inbox folders."""
         from core.remote import installs

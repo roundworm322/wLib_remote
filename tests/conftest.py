@@ -445,3 +445,11 @@ def flatpak_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     spawn.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(host_platform, "is_flatpak", lambda: True)
+
+
+@pytest.fixture(autouse=True)
+def _own_file_worker(monkeypatch):
+    """Each test starts with wLib's own file work; RemoteApi() replaces it."""
+    from core import file_worker
+
+    monkeypatch.setattr(file_worker, "_file_worker", file_worker.FileWorker())

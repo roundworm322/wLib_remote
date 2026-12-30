@@ -31,11 +31,13 @@ def patch_api_name(monkeypatch: pytest.MonkeyPatch, name: str, value: object) ->
         raise AttributeError(f"no {MIXIN_PACKAGE} module has the name {name!r}")
 
 
-def use_remote_hooks(monkeypatch: pytest.MonkeyPatch, **replaced: object) -> None:
-    """Turn on the remote worker's hooks (core/remote/hooks.py), as the app does
-    at start, with the ones in `replaced` in place of its own."""
-    from core.api_mixins import base
-    from core.remote import hooks
+def use_remote_worker(monkeypatch: pytest.MonkeyPatch, **replaced: object) -> None:
+    """Make the remote worker wLib's file worker (core/file_worker.py), as the app
+    does at start, with the methods in `replaced` in place of its own."""
+    from core import file_worker
+    from core.remote.file_worker import RemoteFileWorker
 
-    own = base._remote_hooks()  # pyright: ignore[reportPrivateUsage]
-    monkeypatch.setattr(hooks, "load", lambda: {**own, **replaced})
+    worker = RemoteFileWorker()
+    for name, method in replaced.items():
+        setattr(worker, name, method)
+    monkeypatch.setattr(file_worker, "_file_worker", worker)

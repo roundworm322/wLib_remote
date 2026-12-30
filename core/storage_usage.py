@@ -47,7 +47,7 @@ from core.save_backup_folder import (
     game_id_from_backup_dir,
     is_available,
 )
-from core.remote import hooks as remote_hooks
+from core.file_worker import file_worker
 from core.host_platform import (
     get_data_dir,
     get_default_wine_prefix,
@@ -1068,11 +1068,7 @@ def _measure_unit(unit: ScanUnit, budget: MeasureBudget) -> Measure:
         budget.windows_ids.clear()
         budget.windows_game = game_id
     # None measures it here; a cancelled budget raises ScanCancelled.
-    hook = cast(
-        Callable[[str, MeasureBudget], Measure | None] | None,
-        remote_hooks.find("measure"),
-    )
-    result = hook(unit.path, budget) if hook is not None else None
+    result = cast(Measure | None, file_worker().measure(unit.path, budget))
     if result is None:
         return measure(unit.path, budget)
     budget.check_cancelled()

@@ -134,7 +134,8 @@ if __name__ == "__main__" and "--smoke-test" not in sys.argv:
 
         data_folder_start.run(sys.argv)
 
-from core.api import APP_VERSION, Api  # noqa: E402
+from core.api import APP_VERSION  # noqa: E402
+from core.remote.api import RemoteApi as Api  # noqa: E402
 from core.app_log import setup_app_log  # noqa: E402
 from core.diagnostics import record_renderer_stage  # noqa: E402
 from core import exit_watchdog  # noqa: E402

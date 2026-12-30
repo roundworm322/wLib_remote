@@ -18,10 +18,9 @@ from collections.abc import Callable
 
 from core.archive_install import (
     ArchiveInstallError,
-    PlacedInstall,
-    RecordedInstall,
     install_result,
 )
+from core.install_steps import PlacedInstall, RecordedInstall
 from core.remote import connection as remote_connection
 from core.remote import installs as remote_installs
 from core.remote import settings as remote_settings

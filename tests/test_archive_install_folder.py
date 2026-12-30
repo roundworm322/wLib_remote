@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from core import staging_alive
 from core.archive_install import ArchiveInstallError, in_torrent_area, install_archive
 from core.downloads import torrents
 from core.downloads.torrents import TorrentSupervisor
@@ -477,8 +478,8 @@ def test_move_that_falls_back_to_copy_checks_free_space(tmp_path, env, monkeypat
 def _crashed_staging(ai, lib):
     """A staging folder whose install stopped long ago (its heartbeat is old)."""
     staging = Path(ai.create_staging_dir(str(lib)))
-    marker = str(staging) + ai.STAGING_ALIVE_SUFFIX
-    old = time.time() - ai.STAGING_LIVE_SECONDS - 60
+    marker = str(staging) + staging_alive.STAGING_ALIVE_SUFFIX
+    old = time.time() - staging_alive.STAGING_LIVE_SECONDS - 60
     os.utime(marker, (old, old))
     return staging
 

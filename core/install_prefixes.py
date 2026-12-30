@@ -16,8 +16,6 @@ from typing import cast
 _log = logging.getLogger(__name__)
 
 PREFIX_IN_FOLDER = "The folder contains the Wine prefix that this game uses."
-# The game settings that can point into a prefix.
-PREFIX_SETTINGS = ("custom_prefix", "save_path_override")
 
 
 def _absolute(path: object) -> str:

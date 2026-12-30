@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Literal, cast
 
+from core.file_worker import file_worker
 from core.game_scan import MOVE_PREFIX, UNINSTALL_PREFIX, holds_launch_file
 from core.host_platform import is_linux, is_windows
 from core.archive_install import (
@@ -49,7 +50,6 @@ from core.archive_install import (
     unique_stamped_path,
 )
 from core.install_prefixes import own_wine_prefixes
-from core.remote import hooks as remote_hooks
 from core.wine_process_names import WINE_BACKGROUND_NAMES
 
 _log = logging.getLogger(__name__)
@@ -928,13 +928,9 @@ def _start_recorded_delete(kind: str, path: str) -> None:
         try:
             # True: the worker took it. False: delete it here. None: keep the
             # record for a later start (its folder, but the worker is away).
-            hook = cast(
-                Callable[[str], bool | None] | None,
-                remote_hooks.find("discard_move") if kind == "move" else None,
-            )
-            if hook is not None:
+            if kind == "move":
                 try:
-                    taken = hook(path)
+                    taken = file_worker().discard_move(path)
                 except Exception:
                     _log.exception("The remote worker did not take %s", path)
                     taken = None
@@ -1555,7 +1551,7 @@ class MoveJob:
 
 @dataclass
 class MoveOutcome:
-    # moved | copied | skipped | cancelled | failed; "here" only from remote_move:
+    # moved | copied | skipped | cancelled | failed; "here" only from a file worker:
     # the worker is away, the move runs on this device with `warning`.
     status: str
     reason: str = ""
@@ -1606,14 +1602,11 @@ def run_move_job(
     if cancel.is_set():
         return MoveOutcome("cancelled")
     folders = plan_parts(entry)
-    serves_move = cast(
-        Callable[[str, str], bool] | None, remote_hooks.find("serves_move")
-    )
 
     def size_of(root: str) -> int | None:
-        """None: the remote worker moves the folder, checks its size itself
+        """None: the file worker moves the folder, checks its size itself
         and reports it (add_total)."""
-        if serves_move is not None and serves_move(root, job.dest_parent):
+        if file_worker().serves_move(root, job.dest_parent):
             return None
         return tree_bytes(root)
 
@@ -1645,22 +1638,6 @@ def run_move_job(
         if outcome.warning:
             warnings.append(outcome.warning)
     return MoveOutcome("moved", warning=" ".join(warnings))
-
-
-# Moves a game between folders the remote worker serves, on the worker. None:
-# move it here. Status "here": the same, as the worker is away, with a warning.
-RemoteMove = Callable[
-    [
-        MoveJob,
-        str,
-        str,
-        threading.Event,
-        Callable[[int], None],
-        Callable[[int], None],
-        FilesContext,
-    ],
-    MoveOutcome | None,
-]
 
 
 def _copy_folder(
@@ -2007,8 +1984,10 @@ def _move_folder(
 
     slow = ""
     if size is None:
-        remote_move = cast(RemoteMove, remote_hooks.find("move"))
-        outcome = remote_move(job, root, dest, cancel, on_bytes, add_total, context)
+        outcome = cast(
+            MoveOutcome | None,
+            file_worker().move(job, root, dest, cancel, on_bytes, add_total, context),
+        )
         if outcome is not None and outcome.status != "here":
             if outcome.status == "moved":
                 hooks.moved(job.game_id)

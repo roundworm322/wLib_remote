@@ -35,14 +35,14 @@ from core.archive_install import (
     UPLOAD_PREFIX,
     ArchiveInstallError,
     InstallCancelled,
-    InstallContext,
-    StagingHeartbeat,
     cleanup_staging_dir,
     create_staging_dir,
     ensure_free_space,
     is_network_filesystem,
 )
 from core.archive_volumes import volume_set
+from core.install_steps import InstallContext
+from core.staging_alive import StagingHeartbeat
 from core.remote.protocol import as_dict, str_list, within
 
 COPY_STAGE = "copying to the NAS"

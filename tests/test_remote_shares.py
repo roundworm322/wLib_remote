@@ -4,7 +4,7 @@
 import os
 
 import pytest
-from mods_worker import serving
+from mods_worker import app_env, serving
 from test_api_game_mods import _add, _install
 from test_api_game_mods import env as _local_env
 
@@ -173,7 +173,7 @@ def test_the_worker_finds_only_markers_in_its_folders(tmp_path):
 
 def test_mods_of_a_local_game_at_the_workers_path_stay_here(tmp_path, monkeypatch):
     """The worker has a folder of the same name with other files in it."""
-    api, library, _running = _local_env.__wrapped__(tmp_path, monkeypatch)
+    api, library, _running = app_env(_local_env, tmp_path, monkeypatch)
     game_id, root = _install(library)
     with serving([library]) as jobs:
         real = jobs.locate

@@ -15,6 +15,7 @@ from typing import cast
 
 import pytest
 
+from core import staging_alive
 from core.archive_install import (
     ArchiveInstallError,
     ArchiveSafetyError,
@@ -483,7 +484,6 @@ def test_staging_cleanup_and_stale(tmp_path):
 
 
 def test_staging_in_use_elsewhere_is_left_alone(tmp_path):
-    import core.archive_install as ai
 
     live = tmp_path / ".wlib-staging-live"
     live.mkdir()
@@ -493,7 +493,7 @@ def test_staging_in_use_elsewhere_is_left_alone(tmp_path):
     crashed.mkdir()
     crashed_beat = tmp_path / ".wlib-staging-crashed.alive"
     crashed_beat.write_text("")
-    old = time.time() - ai.STAGING_LIVE_SECONDS - 60
+    old = time.time() - staging_alive.STAGING_LIVE_SECONDS - 60
     os.utime(crashed_beat, (old, old))
     assert cleanup_stale_staging(str(tmp_path)) == 1
     # Another device (or the remote worker) is still extracting here.
@@ -502,13 +502,12 @@ def test_staging_in_use_elsewhere_is_left_alone(tmp_path):
 
 
 def test_install_keeps_its_staging_marked_live(tmp_path, monkeypatch):
-    import core.archive_install as ai
 
-    monkeypatch.setattr(ai, "STAGING_BEAT_SECONDS", 0.05)
+    monkeypatch.setattr(staging_alive, "STAGING_BEAT_SECONDS", 0.05)
     staging = create_staging_dir(str(tmp_path))
-    beat = ai.StagingHeartbeat(staging)
-    marker = staging + ai.STAGING_ALIVE_SUFFIX
-    old = time.time() - ai.STAGING_LIVE_SECONDS - 60
+    beat = staging_alive.StagingHeartbeat(staging)
+    marker = staging + staging_alive.STAGING_ALIVE_SUFFIX
+    old = time.time() - staging_alive.STAGING_LIVE_SECONDS - 60
     os.utime(marker, (old, old))
     deadline = time.monotonic() + 5
     while os.stat(marker).st_mtime < old + 1 and time.monotonic() < deadline:

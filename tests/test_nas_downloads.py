@@ -22,11 +22,10 @@ from core.archive_install import ArchiveInstallError
 from core.downloads import roots, torrents
 from core.downloads.manager import DownloadManager
 from core.downloads import credentials
-from core.downloads.nas import NasWorker
+from core.downloads.nas import NAS_KIND, NasWorker
 from core.downloads.workers import HostContext, TorrentContext
 from core.downloads.queue import (
     ATTENTION,
-    NAS_KIND,
     PAUSED,
     READY,
     RUNNING,

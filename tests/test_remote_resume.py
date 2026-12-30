@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from core import staging_alive
 import core.archive_install as ai
 import core.database as database
 from core.archive_install import ArchiveInstallError, InstallCancelled
@@ -430,11 +431,11 @@ def test_a_worker_keeps_every_saved_installs_copy(tmp_path, lib, monkeypatch):
     records = Path(jobs._records(str(lib)))
     records.mkdir(parents=True)
     copies = []
-    old = time.time() - ai.STAGING_LIVE_SECONDS - 60
+    old = time.time() - staging_alive.STAGING_LIVE_SECONDS - 60
     for name in ("a", "b", "c"):
         copied = upload.copy_archive([_zip(here / f"{name}.zip")], str(lib))
         copied.heartbeat._stop.set()
-        os.utime(copied.folder + ai.STAGING_ALIVE_SUFFIX, (old, old))
+        os.utime(copied.folder + staging_alive.STAGING_ALIVE_SUFFIX, (old, old))
         copies.append(copied.folder)
         record = {"id": name * 32, "folder": str(lib), "upload": copied.folder}
         (records / f"{name * 32}.json").write_text(json.dumps(record))
@@ -454,8 +455,8 @@ def test_a_crashed_copy_in_a_library_inside_the_served_folder_is_swept(tmp_path,
     inner.mkdir()
     copied = upload.copy_archive([_zip(tmp_path / "g.zip")], str(inner))
     copied.heartbeat._stop.set()
-    old = time.time() - ai.STAGING_LIVE_SECONDS - 60
-    os.utime(copied.folder + ai.STAGING_ALIVE_SUFFIX, (old, old))
+    old = time.time() - staging_alive.STAGING_LIVE_SECONDS - 60
+    os.utime(copied.folder + staging_alive.STAGING_ALIVE_SUFFIX, (old, old))
     JobManager(WorkerConfig(folders=[str(lib)])).expire()
     assert _names(inner) == []
 
@@ -467,8 +468,8 @@ def test_crashed_copy_is_swept_once_it_is_not_live(tmp_path, lib, monkeypatch):
     # The device stopped: its heartbeat stops, the folder stays live a while.
     copied.heartbeat._stop.set()
     assert ai.cleanup_stale_staging(str(lib)) == 0
-    marker = copied.folder + ai.STAGING_ALIVE_SUFFIX
-    old = time.time() - ai.STAGING_LIVE_SECONDS - 60
+    marker = copied.folder + staging_alive.STAGING_ALIVE_SUFFIX
+    old = time.time() - staging_alive.STAGING_LIVE_SECONDS - 60
     os.utime(marker, (old, old))
     assert ai.cleanup_stale_staging(str(lib)) == 1
     assert _names(lib) == []
@@ -770,14 +771,17 @@ def test_the_original_is_deleted_when_only_the_cleanup_was_followed(tmp_path):
 
 
 def test_a_game_is_free_when_the_worker_is_turned_off(monkeypatch):
-    from core.api_mixins.base import ApiBase
     from core.remote import settings
+
+    from core.api_mixins.remote_work import RemoteWorkMixin
 
     _ = _pending(game_id=7)
     monkeypatch.setattr(settings, "set_up", lambda: True)
-    assert ApiBase._nas_install_running(7) and not ApiBase._nas_install_running(8)
+    assert RemoteWorkMixin._nas_install_running(
+        7
+    ) and not RemoteWorkMixin._nas_install_running(8)
     monkeypatch.setattr(settings, "set_up", lambda: False)
-    assert not ApiBase._nas_install_running(7)
+    assert not RemoteWorkMixin._nas_install_running(7)
 
 
 @pytest.mark.parametrize("own", [True, False])

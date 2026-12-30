@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from worker import archive_tools
 import core.archive_install as ai
 
 FIXTURES = Path(__file__).parent / "fixtures" / "rar"
@@ -58,7 +59,7 @@ Codecs:
 
 @pytest.fixture(autouse=True)
 def _fresh_codec_cache(monkeypatch):
-    monkeypatch.setattr(ai, "_RAR_CODEC_CACHE", {})
+    monkeypatch.setattr(archive_tools, "_RAR_CODEC_CACHE", {})
 
 
 def _no_flatpak(monkeypatch):
@@ -68,6 +69,7 @@ def _no_flatpak(monkeypatch):
 
 def _which(monkeypatch, mapping):
     monkeypatch.setattr(ai, "host_which", mapping.get)
+    monkeypatch.setattr(archive_tools, "host_which", mapping.get)
 
 
 def _rar_codec(monkeypatch, tools):
@@ -88,7 +90,7 @@ def test_codecs_section_decides_rar(monkeypatch, info, expected):
         return subprocess.CompletedProcess([tool, *args], 0, info, "")
 
     monkeypatch.setattr(ai, "_run_tool", run_tool)
-    assert ai.seven_zip_reads_rar("/usr/bin/7z") is expected
+    assert archive_tools.seven_zip_reads_rar("/usr/bin/7z") is expected
 
 
 def test_codec_check_runs_seven_zip_once_per_tool(monkeypatch):
@@ -99,8 +101,8 @@ def test_codec_check_runs_seven_zip_once_per_tool(monkeypatch):
         return subprocess.CompletedProcess([tool, *args], 0, INFO_WITH_RAR, "")
 
     monkeypatch.setattr(ai, "_run_tool", run_tool)
-    assert ai.seven_zip_reads_rar("/usr/bin/7z")
-    assert ai.seven_zip_reads_rar("/usr/bin/7z")
+    assert archive_tools.seven_zip_reads_rar("/usr/bin/7z")
+    assert archive_tools.seven_zip_reads_rar("/usr/bin/7z")
     assert calls == [("/usr/bin/7z", ["i"])]
 
 
@@ -109,7 +111,7 @@ def test_codec_check_counts_a_tool_that_fails_to_run_as_without(monkeypatch):
         raise OSError("gone")
 
     monkeypatch.setattr(ai, "_run_tool", run_tool)
-    assert not ai.seven_zip_reads_rar("/usr/bin/7z")
+    assert not archive_tools.seven_zip_reads_rar("/usr/bin/7z")
 
 
 def test_rar_prefers_unrar_over_seven_zip_without_the_codec(monkeypatch):
@@ -224,7 +226,7 @@ def test_long_tool_output_is_cut():
 def test_support_gaps_name_rar_without_unrar_or_codec(monkeypatch):
     _which(monkeypatch, {"7z": "/usr/bin/7z"})
     _rar_codec(monkeypatch, set())
-    assert ai.archive_support_gaps() == [
+    assert archive_tools.archive_support_gaps() == [
         ".rar archives: install unrar, or the RAR codec for 7-Zip."
     ]
 
@@ -232,12 +234,12 @@ def test_support_gaps_name_rar_without_unrar_or_codec(monkeypatch):
 def test_support_gaps_empty_with_seven_zip_and_unrar(monkeypatch):
     _which(monkeypatch, {"7z": "/usr/bin/7z", "unrar": "/usr/bin/unrar"})
     _rar_codec(monkeypatch, set())
-    assert ai.archive_support_gaps() == []
+    assert archive_tools.archive_support_gaps() == []
 
 
 def test_support_gaps_without_any_tool(monkeypatch):
     _which(monkeypatch, {})
-    gaps = ai.archive_support_gaps()
+    gaps = archive_tools.archive_support_gaps()
     assert len(gaps) == 2
     assert gaps[0].startswith(".7z archives") and gaps[1].startswith(".rar")
 
@@ -261,7 +263,7 @@ def test_compressed_rar5_installs_with_the_tool_wlib_picks(tmp_path):
     if tool is None:
         pytest.skip(f"no RAR tool: {error}")
     seven_zip = "unrar" not in tool and "bsdtar" not in tool
-    if seven_zip and not ai.seven_zip_reads_rar(tool):
+    if seven_zip and not archive_tools.seven_zip_reads_rar(tool):
         pytest.skip("only a 7-Zip without the RAR codec is installed")
     staging = tmp_path / "staging"
     ai.extract_archive(str(COMPRESSED), str(staging), library_folder=str(tmp_path))
@@ -273,7 +275,7 @@ def test_compressed_rar5_with_each_tool_that_reads_it(tmp_path, name):
     tool = shutil.which(name)
     if tool is None:
         pytest.skip(f"{name} is not installed")
-    if name == "7z" and not ai.seven_zip_reads_rar(tool):
+    if name == "7z" and not archive_tools.seven_zip_reads_rar(tool):
         pytest.skip("this 7z has no RAR codec")
     staging = tmp_path / "staging"
     _ = ai.extract_with_tool(tool, str(COMPRESSED), str(staging))
@@ -284,7 +286,7 @@ def test_seven_zip_without_the_codec_fails_compressed_rar5_briefly(tmp_path):
     tool = _seven_zip()
     if tool is None:
         pytest.skip("7-Zip is not installed")
-    if ai.seven_zip_reads_rar(tool):
+    if archive_tools.seven_zip_reads_rar(tool):
         pytest.skip("this 7-Zip has the RAR codec")
     with pytest.raises(ai.ArchiveInstallError) as failure:
         _ = ai.extract_with_tool(tool, str(COMPRESSED), str(tmp_path / "staging"))
@@ -311,4 +313,4 @@ def test_unrar_free_is_no_unrar(monkeypatch, tmp_path):
         {"unrar": str(tmp_path / "unrar"), "bsdtar": "/usr/bin/bsdtar"},
     )
     assert ai.detect_archive_tool("/g/game.rar") == ("/usr/bin/bsdtar", None)
-    assert any("rar" in gap for gap in ai.archive_support_gaps())
+    assert any("rar" in gap for gap in archive_tools.archive_support_gaps())

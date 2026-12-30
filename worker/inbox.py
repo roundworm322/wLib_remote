@@ -17,10 +17,10 @@ import os
 import time
 from collections.abc import Mapping
 
+from core.install_steps import PlacedInstall
 from core.archive_formats import archive_suffix, single_file_suffix
 from core.archive_install import (
     ArchiveInstallError,
-    PlacedInstall,
     archive_format,
     check_volume_set,
     detect_archive_tool,

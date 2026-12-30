@@ -8,12 +8,12 @@ import time
 import zipfile
 
 import pytest
-from mods_worker import TOKEN, serving
+from mods_worker import TOKEN, app_env, serving
 from test_api_game_mods import _add, _install, _wait, _write
 from test_api_game_mods import env as _local_env
 
 import core.game_mods as gm
-from core.api import Api
+from core.remote.api import RemoteApi as Api
 from core.database import get_setting, update_setting
 from core.remote import settings as remote_settings
 from core.remote import mods as remote_mods
@@ -45,7 +45,7 @@ def _op(client, root, op, args=None, op_id="a" * 32):
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    return _local_env.__wrapped__(tmp_path, monkeypatch)
+    return app_env(_local_env, tmp_path, monkeypatch)
 
 
 @pytest.fixture

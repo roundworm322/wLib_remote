@@ -12,8 +12,9 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from api_patching import use_remote_hooks
+from api_patching import use_remote_worker
 
+from core import staging_alive
 import core.archive_install as ai
 import core.database as database
 from core.archive_install import (
@@ -826,7 +827,7 @@ def test_context_for_update_is_plain_json(lib, inbox):
 
 
 def test_app_install_goes_through_the_worker(lib, inbox, worker, monkeypatch):
-    from core.api import Api
+    from core.remote.api import RemoteApi as Api
     from core.api_mixins.base import (
         SOURCE_TAGS_MERGED_ONCE_SETTING,
         SOURCES_RESOLVED_ONCE_SETTING,
@@ -1098,7 +1099,7 @@ def test_old_versions_are_deleted_on_the_worker(lib, worker_process, monkeypatch
         offered.append((trash, taken))
         return taken
 
-    use_remote_hooks(monkeypatch, delete_trash=offer)
+    use_remote_worker(monkeypatch, delete_trash=offer)
 
     old = lib / "Game-1.0"
     (old / "data").mkdir(parents=True)
@@ -1150,7 +1151,7 @@ def test_trash_is_deleted_here_when_the_worker_is_away(lib, monkeypatch):
             remote_settings.SETTING_TOKEN: TOKEN,
         }
     )
-    use_remote_hooks(monkeypatch)
+    use_remote_worker(monkeypatch)
     old = lib / "Game-1.0"
     old.mkdir()
     assert ai.defer_remove_tree(str(old), str(lib))
@@ -1773,7 +1774,7 @@ def test_the_copied_archive_of_a_waiting_install_is_kept(tmp_path):
         "library_folders": [str(one)],
         "game": {"exe_path": str(two / "G/g.sh")},
     }
-    alive = str(upload) + ai.STAGING_ALIVE_SUFFIX
+    alive = str(upload) + staging_alive.STAGING_ALIVE_SUFFIX
     Path(alive).touch()
     os.utime(alive, (1, 1))
     _write_record(

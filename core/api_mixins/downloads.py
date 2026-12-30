@@ -10,8 +10,9 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Literal, cast
 
+from core.file_worker import file_worker
 from core import database
-from core.api_mixins.base import ApiBase, install_message, normalize_thread_url
+from core.api_mixins.base import ApiBase, normalize_thread_url
 from core.downloads.queue import (
     BROWSER_KIND,
     READY,
@@ -322,7 +323,7 @@ class DownloadsMixin(ApiBase):
     ) -> dict[str, object]:
         """Add the chosen mirror to the download queue (`replaces`: a failed job's id).
 
-        `on_nas`: True on the remote worker, False here, None as set in Settings."""
+        `on_nas`: True with a file worker, False here, None for the default."""
         from core.downloads.transfer import DownloadError
 
         if game_id in self.get_running_games():
@@ -353,9 +354,7 @@ class DownloadsMixin(ApiBase):
     ) -> dict[str, object]:
         """Add a mirror of a mod build to the queue (Mods tab, "Get mod from thread").
 
-        `on_nas` as for start_update_download(), but a mod only goes to the
-        NAS when the game's mods are changed there: the archive would
-        otherwise have to come back here."""
+        `on_nas` as for start_update_download()."""
         from core.downloads.transfer import DownloadError
 
         wanted = self._coerce_db_id(game_id)
@@ -365,19 +364,13 @@ class DownloadsMixin(ApiBase):
         if blocked is not None:
             return blocked
         replaced = replaces if isinstance(replaces, str) and replaces else None
-        there = self._mods_on_nas(wanted)
-        if on_nas is True and not there:
-            return {
-                "success": False,
-                "error": "This game's mods are changed on this device. Choose this device.",
-            }
         try:
             job = self._update_downloads.start(
                 wanted,
                 link_id,
                 replaced,
                 mod=True,
-                on_nas=on_nas if there else False,
+                on_nas=on_nas,
                 allow_network_once=permit,
             )
         except (DownloadError, QueueError) as exc:
@@ -433,7 +426,6 @@ class DownloadsMixin(ApiBase):
             # Local only stops sharing: a suspended torrent is not seeding.
             and job.get("seed_suspended") is not True
         ]
-        seeding.extend(self._nas_downloads.seeding())
         return {"success": True, **status, "seeding": seeding}
 
     def reorder_downloads(self, job_ids: object = None) -> dict[str, object]:
@@ -785,10 +777,9 @@ class DownloadsMixin(ApiBase):
         """Add an RPDL torrent to the download queue (`replaces`: a failed job's id)."""
         from core.downloads import credentials
         from core.downloads.hosts import rpdl
-        from core.downloads.queue import NAS_KIND, QueueError
+        from core.downloads.queue import QueueError
+        from core.downloads.transfer import DownloadError
         from core.downloads.workers import TorrentContext
-        from core.remote.settings import runs_on_worker
-        from core.remote.protocol import WorkerError
 
         coerced_id = self._coerce_db_id(game_id)
         game = database.get_game(coerced_id) if coerced_id is not None else None
@@ -822,22 +813,22 @@ class DownloadsMixin(ApiBase):
         def fetch() -> bytes:
             return self._fetch_checked_rpdl_torrent(wanted_id)
 
+        source: dict[str, object] = {"rpdl_id": wanted_id}
         try:
-            nas = runs_on_worker(on_nas, "", game_id=coerced_id, torrent=True)
-        except WorkerError as exc:
-            return {"success": False, "error": str(exc)}
-        try:
+            elsewhere = file_worker().takes_download(on_nas, "torrent", "", coerced_id)
+            if elsewhere:
+                source["engine"] = "torrent"
             job = self._download_queue.add(
-                NAS_KIND if nas else "torrent",
+                elsewhere or "torrent",
                 coerced_id,
                 str(game.get("title") or ""),
                 version.strip() if isinstance(version, str) else "",
-                {"rpdl_id": wanted_id, **({"engine": "torrent"} if nas else {})},
+                source,
                 TorrentContext(fetch),
                 replaces=replaces if isinstance(replaces, str) and replaces else None,
                 allow_network_once=permit,
             )
-        except QueueError as exc:
+        except (DownloadError, QueueError) as exc:
             return {"success": False, "error": str(exc)}
         _save_wishlist_download_version(job)
         return {"success": True, "job_id": job.id}
@@ -991,15 +982,6 @@ class DownloadsMixin(ApiBase):
 
         if not isinstance(job_id, str) or not isinstance(seed, bool):
             return {"success": False, "error": "Choose Seed or Don't seed"}
-        if self._nas_downloads.answer_seed(job_id, seed):
-            if remember is True:
-                from core.downloads import seeding, torrent_settings
-
-                database.update_setting(
-                    torrent_settings.SEED_MODE_KEY,
-                    seeding.MODE_ALWAYS if seed else seeding.MODE_NEVER,
-                )
-            return {"success": True}
         if not supervisor.answer_seed(job_id, seed, remember is True):
             return {"success": False, "error": "That question was already answered"}
         self._prune_unused_download_roots()
@@ -1008,8 +990,6 @@ class DownloadsMixin(ApiBase):
     def stop_seeding(self, job_id: object = None) -> dict[str, object]:
         from core.downloads.torrents import supervisor
 
-        if isinstance(job_id, str) and self._nas_downloads.stop_seeding(job_id):
-            return {"success": True}
         if not isinstance(job_id, str) or not supervisor.stop_seeding(job_id):
             return {"success": False, "error": "The torrent is not seeding"}
         self._prune_unused_download_roots()
@@ -1260,17 +1240,17 @@ class DownloadsMixin(ApiBase):
         file_source = False
         hints: list[str] = []
         entry_path = archive_path
-        # An archive only the remote worker sees (one of its inbox folders):
-        # the worker reads the file, the rest comes from this database.
+        # An archive that only a file worker sees: it reads the file, and the
+        # rest comes from this database. Or a torrent's folder there, which
+        # this device may see as well.
         on_worker: dict[str, object] | None = None
-        # Or a torrent's folder there, which this device may see as well.
         if archive_path and (
             not os.path.lexists(archive_path)
             or (folder_source and not in_torrent_area(archive_path))
         ):
-            from core.remote.installs import inspect_on_worker
-
-            on_worker = inspect_on_worker(archive_path, library_folder or "")
+            on_worker = file_worker().inspect_archive(
+                archive_path, library_folder or ""
+            )
             if on_worker is not None and not on_worker.get("success"):
                 failure: dict[str, object] = {
                     "success": False,
@@ -1531,13 +1511,9 @@ class DownloadsMixin(ApiBase):
                 entry_path, library_folder=os.path.expanduser(library_folder)
             )
             if tool_error:
-                from core.remote import settings as remote_settings
-
                 files = [old_exe, *(t["exe_path"] for t in own_targets)]
-                if remote_settings.set_up() and not remote_settings.outside_worker(
-                    readable=(), served=[library_folder, *filter(None, files)]
-                ):
-                    tool_error = None  # The worker extracts it, with its own tools.
+                if file_worker().unpacks_in([library_folder, *filter(None, files)]):
+                    tool_error = None
         destination = ""
         if library_folder.strip() and title.strip():
             destination = pattern_destination(
@@ -1575,14 +1551,7 @@ class DownloadsMixin(ApiBase):
                 own_wine_prefixes(old_game),
             )
 
-        from core.remote import installs as remote_installs
-        from core.remote.settings import in_worker_downloads
-
-        # What the worker knows of its own download, when this device sees it.
-        there = on_worker
-        if there is None and in_worker_downloads(archive_path):
-            there = remote_installs.inspect_on_worker(archive_path, "")
-        there = there or {}
+        there = on_worker or file_worker().inspect_download(archive_path)
         if downloaded_by_wlib:
             self._update_downloads.manager.mark_open(archive_path)
         if in_torrents:
@@ -1641,7 +1610,7 @@ class DownloadsMixin(ApiBase):
             or there.get("torrent_seeding") is True,
             "downloaded_by_wlib": downloaded_by_wlib or there.get("downloaded") is True,
             "browser_file": browser_file,
-            # Read by the remote worker: this device does not see the file.
+            # Read by a file worker: this device does not see the file.
             "on_nas": on_worker is not None,
             "title": title,
             "version": version,
@@ -1700,10 +1669,8 @@ class DownloadsMixin(ApiBase):
         ) and self._download_queue.owns_browser_archive(path)
 
     def get_archive_install_status(self) -> dict[str, object]:
-        from core.remote.installs import active as on_worker
-
         with self._status_lock:
-            return {**self._archive_install_status, "on_worker": on_worker()}
+            return dict(self._archive_install_status)
 
     # Stages before the library changes; the install can still be cancelled.
     _CANCELLABLE_INSTALL_STAGES: frozenset[str] = frozenset(
@@ -1717,8 +1684,6 @@ class DownloadsMixin(ApiBase):
             "turning mods off",
             "looking for added files",
             "carrying saves",
-            # An archive on this device going to the NAS (core/remote/upload.py).
-            "copying to the NAS",
         }
     )
 
@@ -1751,6 +1716,10 @@ class DownloadsMixin(ApiBase):
                 and not self._archive_install_cancel.is_set(),
             }
 
+    def _archive_install_begins(self, title: str) -> None:
+        """An install of `title` takes the slot. Called with _status_lock held."""
+        del title
+
     def cancel_archive_install(self) -> dict[str, object]:
         """Stop the running install if the new version has not moved yet."""
         with self._status_lock:
@@ -1778,115 +1747,7 @@ class DownloadsMixin(ApiBase):
     def install_archive(
         self, options: Mapping[str, object] | None = None
     ) -> dict[str, object]:
-        """Blocking install from an archive; the dialog polls status meanwhile.
-
-        The dialog can be closed while it runs (background_archive_install());
-        then a desktop notification says how it ended."""
-        response = self._install_archive(options)
-        with self._status_lock:
-            mine = self._archive_install_thread == threading.get_ident()
-            background = mine and self._archive_install_background
-            if mine:
-                self._archive_install_thread: int | None = None
-                self._archive_install_background: bool = False
-        if background:
-            title = ""
-            if isinstance(options, Mapping):
-                title = str(options.get("title") or "")
-            self._report_background_install(title.strip() or "A game", response)
-        return response
-
-    def background_archive_install(self) -> dict[str, object]:
-        """The install dialog was closed while the install runs: say how it
-        ends with a desktop notification."""
-        with self._status_lock:
-            if not self._archive_install_status.get("running"):
-                return {
-                    "success": False,
-                    "error": "No install is running.",
-                    "error_code": "not_running",
-                }
-            self._archive_install_background = True
-        return {"success": True}
-
-    def get_background_installs(self) -> dict[str, object]:
-        """The installs running while no dialog shows them: one whose dialog
-        was closed, and those the NAS goes on with (core/remote/resume.py).
-
-        Each has `id`, `title`, `game_id`, `on_nas`, `stage`, `done`, `total`
-        `waiting` (it cannot go on now) and `reason` (why; blank when the NAS
-        does not answer)."""
-        from core.remote import installs as remote_installs
-        from core.remote import pending, resume
-        from core.remote.settings import set_up as worker_set_up
-
-        installs: list[dict[str, object]] = []
-        with self._status_lock:
-            status = dict(self._archive_install_status)
-            dialog_thread = self._archive_install_thread
-            if self._archive_install_background and status.get("running"):
-                installs.append(
-                    {
-                        "id": "device",
-                        "title": self._archive_install_title,
-                        "game_id": self._archive_install_game_id,
-                        "on_nas": remote_installs.active(),
-                        "stage": str(status.get("stage") or ""),
-                        "done": status.get("done") or 0,
-                        "total": status.get("total") or 0,
-                        "waiting": False,
-                        "reason": "",
-                    }
-                )
-        try:
-            # With the worker turned off nothing follows them.
-            waiting_on_nas = pending.entries() if worker_set_up() else []
-        except Exception:
-            waiting_on_nas = []
-        for entry in waiting_on_nas:
-            # The dialog's own install: the dialog, or the entry above, shows it.
-            if dialog_thread is not None and pending.claimed_by(entry.job) == (
-                dialog_thread
-            ):
-                continue
-            known = resume.progress(entry.job)
-            installs.append(
-                {
-                    "id": entry.job,
-                    "title": entry.title,
-                    "game_id": entry.game_id,
-                    "on_nas": True,
-                    "stage": str(known.get("stage") or ""),
-                    "done": known.get("done") or 0,
-                    "total": known.get("total") or 0,
-                    "waiting": known.get("waiting") is True,
-                    "reason": str(known.get("reason") or ""),
-                }
-            )
-        return {"success": True, "installs": installs}
-
-    @staticmethod
-    def _report_background_install(title: str, response: Mapping[str, object]) -> None:
-        from core.desktop_notify import send_notification
-
-        if response.get("success"):
-            send_notification(
-                f"{title} is installed",
-                install_message("The install is done.", response),
-            )
-            return
-        code = response.get("error_code")
-        if code in ("install_continues_on_worker", "install_cancelled"):
-            # The NAS reports it when it is done; a cancel needs no message.
-            return
-        send_notification(
-            f"{title} was not installed",
-            str(response.get("error") or "The install failed."),
-        )
-
-    def _install_archive(
-        self, options: Mapping[str, object] | None = None
-    ) -> dict[str, object]:
+        """Blocking install from an archive; the dialog polls status meanwhile."""
         import sqlite3
 
         from core import lewdcorner
@@ -1896,14 +1757,11 @@ class DownloadsMixin(ApiBase):
             ArchivePasswordRequired,
             ArchivePasswordWrong,
             InstallCancelled,
+            InstallContinues,
             NoLauncherChosenError,
             archive_stem,
         )
-        from core.archive_install import install_archive as local_install
-        from core.remote.installs import InstallContinues, installer
-
-        # A worker next to the library does the file work when one is set up.
-        run_install = installer(local_install)
+        from core.archive_install import install_archive as run_install
         from core.database import (
             DEFAULT_LIBRARY_FOLDER_PATTERN,
             find_game_by_f95_url,
@@ -2145,9 +2003,7 @@ class DownloadsMixin(ApiBase):
                 if busy:
                     return {"success": False, "error": busy, "error_code": "game_busy"}
             self._archive_install_game_id = game_id
-            self._archive_install_thread = threading.get_ident()
-            self._archive_install_background = False
-            self._archive_install_title: str = title
+            self._archive_install_begins(title)
             self._archive_install_cancel.clear()
             self._archive_install_status = {
                 "running": True,
@@ -2169,8 +2025,7 @@ class DownloadsMixin(ApiBase):
                         "total": total,
                     }
 
-        # What happens after the install, also when it finishes in the
-        # background (see _after_archive_install()).
+        # What _after_archive_install() needs.
         after: dict[str, object] = {
             "game_id": game_id,
             "archive_path": archive_path,
@@ -2188,7 +2043,9 @@ class DownloadsMixin(ApiBase):
             "thread_states_seen_at": payload.get("thread_states_seen_at"),
         }
         try:
-            result = run_install(
+            result = file_worker().install(
+                run_install,
+                after,
                 archive_path,
                 library_folder=library_folder,
                 pattern=pattern,
@@ -2228,22 +2085,12 @@ class DownloadsMixin(ApiBase):
                 exe_relpath=str(payload.get("exe_relpath") or ""),
                 password=archive_password,
                 keep_added_files=payload.get("keep_added_files") is not False,
-                after=after,
             )
         except InstallContinues as exc:
-            # The NAS goes on with it; core/remote/resume.py adds the game
-            # to the library when it is done.
             self._set_archive_install_status(running=False, stage="on the NAS")
-            from core.remote import resume
-
             if torrent_source:
                 torrent_supervisor.release(archive_path)
-            resume.start()
-            return {
-                "success": False,
-                "error": str(exc),
-                "error_code": InstallContinues.error_code,
-            }
+            return {"success": False, "error": str(exc), "error_code": exc.error_code}
         except InstallCancelled as exc:
             self._set_archive_install_status(running=False, stage="cancelled")
             return {
@@ -2282,9 +2129,6 @@ class DownloadsMixin(ApiBase):
 
         self._set_archive_install_status(running=False, stage="done")
         installed_id = self._after_archive_install(result, after)
-        from core.remote import resume
-
-        resume.start()  # When the NAS still has to remove the old version.
         response: dict[str, object] = {"success": True, **result}
         if isinstance(installed_id, int):
             warning = self._save_dropped_cover(installed_id, after)
@@ -2293,6 +2137,134 @@ class DownloadsMixin(ApiBase):
             # The installed (or new) game; a new game joins the list by id.
             response["changed_game_ids"] = [installed_id]
         return response
+
+    def _after_archive_install(
+        self, result: Mapping[str, object], after: Mapping[str, object]
+    ) -> int | None:
+        """The steps after an install: links, thread state, metadata, refresh.
+
+        `after` is plain data, so an install that ends later can still run
+        them (archive_install.InstallContinues). Returns the installed game's id.
+        """
+        import sqlite3
+
+        from core.downloads.torrents import supervisor as torrent_supervisor
+        from core.store_links import coerce_store_links
+
+        raw_game_id = after.get("game_id")
+        game_id = (
+            raw_game_id
+            if isinstance(raw_game_id, int) and not isinstance(raw_game_id, bool)
+            else None
+        )
+        archive_path = str(after.get("archive_path") or "")
+        f95_url = str(after.get("f95_url") or "")
+        lc_url = str(after.get("lc_url") or "")
+        incoming_links = coerce_store_links(after.get("incoming_links"))
+        if after.get("torrent_source") is True:
+            torrent_supervisor.release(archive_path, installed=True)
+        # An installed download leaves "Ready to install".
+        _ = self._download_queue.installed(archive_path)
+        self._prune_unused_download_roots()
+        installed_id = result.get("game_id")
+        cleared = after.get("cleared_fields")
+        if isinstance(cleared, dict) and cleared and isinstance(installed_id, int):
+            from core.api_mixins.library import (
+                _keep_cleared_fields,  # pyright: ignore[reportPrivateUsage]
+            )
+
+            _keep_cleared_fields(installed_id, cast(dict[str, str], cleared))
+        adding = after.get("adding") is True
+        if (
+            not adding
+            and incoming_links
+            and not f95_url
+            and isinstance(installed_id, int)
+        ):
+            from core.database import replace_game_links
+
+            replace_game_links(installed_id, "page", incoming_links)
+            self.source_resolver.enqueue([installed_id])
+
+        bookmarks = after.get("personal_bookmarks")
+        if game_id is None and bookmarks and isinstance(installed_id, int):
+            _ = database.update_game(installed_id, {"personal_bookmarks": bookmarks})
+
+        if game_id is None and lc_url and isinstance(installed_id, int):
+            from core.database import update_game as update_game_row
+
+            completed = after.get("thread_completed")
+            if isinstance(completed, bool):
+                _ = update_game_row(installed_id, {"thread_completed": completed})
+            from core.database import THREAD_STATES_AT_COLUMN, caller_thread_states
+
+            states = caller_thread_states(
+                after.get("thread_onhold"),
+                after.get("thread_abandoned"),
+                after.get("thread_states_seen_at"),
+                has_f95=bool(f95_url),
+            )
+            if states is not None:
+                _ = update_game_row(
+                    installed_id,
+                    {
+                        "thread_onhold": states[0],
+                        "thread_abandoned": states[1],
+                        THREAD_STATES_AT_COLUMN: states[2],
+                    },
+                )
+            _ = self._fill_thread_details_from_catalog([installed_id])
+            self.source_resolver.enqueue([installed_id])
+
+        # New installs with a thread URL get the same metadata fetch as add_game.
+        if not adding and f95_url and isinstance(installed_id, int):
+            from core.database import update_game
+
+            try:
+                _ = update_game(
+                    installed_id, {"f95_url": f95_url}, f95_post_links=incoming_links
+                )
+            except sqlite3.IntegrityError:
+                pass
+            else:
+                if game_id is None:
+                    with self._metadata_lock:
+                        self._metadata_pending.add(installed_id)
+                    threading.Thread(
+                        target=self._fetch_added_game_metadata,
+                        args=(installed_id, f95_url, True),
+                        daemon=True,
+                    ).start()
+
+        self._refresh_synced_library()
+        if isinstance(installed_id, int):
+            from core.storage_usage import notify_storage_game_changed
+
+            try:
+                pruned = cast(list[dict[str, object]], result.get("pruned_versions"))
+                notify_storage_game_changed(
+                    self,
+                    installed_id,
+                    "update" if game_id is not None else "install",
+                    removed_versions=[int(str(item["id"])) for item in pruned or []],
+                )
+            except Exception as exc:
+                print(
+                    f"[wLib] Failed to update storage report after install {installed_id}: {exc}"
+                )
+        return installed_id if isinstance(installed_id, int) else None
+
+    def _save_dropped_cover(self, game_id: int, after: Mapping[str, object]) -> str:
+        """Give a new game the cover dropped on its draft; why not, or ""."""
+        stage = after.get("dropped_cover_stage")
+        if after.get("game_id") is not None or not stage:
+            return ""
+        from core.native_drop import save_draft_cover
+
+        warning = save_draft_cover(stage, game_id)
+        if not warning:
+            self.cover_cards.wake()
+        return warning
 
     def find_download_offers(self) -> dict[str, object]:
         from core.archive_install import (

@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-from types import SimpleNamespace
 import pytest
 
 from core import database, update_downloads
@@ -143,7 +142,6 @@ def browser_download_api(monkeypatch):
     database.init_db()
     api = Api.__new__(Api)
     api._update_downloads = UpdateDownloads(DownloadManager())
-    api._nas_downloads = SimpleNamespace(seeding=lambda: [])
     queue = DownloadQueue(
         [BrowserWorker()],
         run_thread=False,

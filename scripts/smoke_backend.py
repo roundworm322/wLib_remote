@@ -95,7 +95,7 @@ def main() -> None:
             sys.path.insert(0, str(repo_root))
 
         import main as wlib_main
-        from core.api import Api
+        from core.remote.api import RemoteApi as Api
 
         qt_env = wlib_main.configure_qt_runtime_environment()
         webview_module = wlib_main.load_webview_module()

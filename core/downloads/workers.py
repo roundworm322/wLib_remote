@@ -147,6 +147,9 @@ class BrowserWorker:
         _ = job
         return True
 
+    def installed(self, job_id: str) -> None:
+        del job_id
+
     def unclaimed(self, claimed: set[str]) -> list[QueueJob]:
         _ = claimed
         return []
@@ -347,6 +350,9 @@ class TorrentWorker:
             and self._rpdl_id(job) > 0
             and job.state != READY
         )
+
+    def installed(self, job_id: str) -> None:
+        del job_id
 
     def unclaimed(self, claimed: set[str]) -> list[QueueJob]:
         adopted: list[QueueJob] = []
@@ -678,6 +684,9 @@ class HostWorker:
         self._ensure(job)
         self._note_part(job.id, root, str(job.source.get("part_file") or ""))
         return True
+
+    def installed(self, job_id: str) -> None:
+        del job_id
 
     def unclaimed(self, claimed: set[str]) -> list[QueueJob]:
         del claimed  # File-host jobs exist only as queue rows.

@@ -22,7 +22,7 @@ from core.game_mods import (
     RecoveredChange,
     RootDetection,
 )
-from core.remote import hooks as remote_hooks
+from core.file_worker import file_worker
 
 
 class ModDetails(TypedDict, total=False):
@@ -156,5 +156,5 @@ _LOCAL_OPERATIONS = ModOperations()
 
 
 def mod_operations() -> ModOperations:
-    remote = cast(ModOperations | None, remote_hooks.find("mod_operations"))
-    return remote or _LOCAL_OPERATIONS
+    elsewhere = cast(ModOperations | None, file_worker().mod_operations())
+    return elsewhere or _LOCAL_OPERATIONS

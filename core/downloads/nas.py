@@ -22,7 +22,6 @@ from typing import Protocol, cast, final
 from core.downloads import credentials, failures, roots, torrent_settings
 from core.downloads.manager import DownloadManager, Resolve
 from core.downloads.queue import (
-    NAS_KIND,
     PHASE_DONE,
     PHASE_FAILED,
     PHASE_NEEDS_USER,
@@ -58,6 +57,9 @@ _PHASES = {
 }
 # This row's own bookkeeping, which other devices have no use for.
 _PRIVATE_SOURCE = ("engine", "sent", "adopted")
+
+
+NAS_KIND = "nas"
 
 
 class NasClient(Protocol):

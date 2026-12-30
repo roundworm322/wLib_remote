@@ -24,11 +24,12 @@ from core.host_platform import get_data_subdir
 FOLDER_SETTING = "in_app_download_folder"
 ROOTS_SETTING = "download_roots"
 SUBFOLDER = "wLib downloads"
-# The remote worker's download records in its own such subfolder.
-WORKER_RECORDS = ".wlib-jobs"
 MSG_ROOT_MISSING = "Download folder not available"
 
 _roots_lock = threading.Lock()
+
+# The remote worker's download records in its own such subfolder.
+WORKER_RECORDS = ".wlib-jobs"
 
 # Set only in the remote worker (worker/main.py), which has no settings
 # database: the download roots it uses. None: this device's settings decide.

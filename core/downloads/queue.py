@@ -64,8 +64,6 @@ REASON_LOCAL_ONLY = "local_only"
 REASON_BROWSER_CHECK = "browser_check"
 REASON_BROWSER_DOWNLOAD = "browser_download"
 BROWSER_KIND = "browser"
-# A download the remote worker owns (core/downloads/nas.py).
-NAS_KIND = "nas"
 # A job the user paused while it was still preparing.
 REASON_PREPARING = "preparing"
 
@@ -290,6 +288,10 @@ class Worker(Protocol):
 
     def restore(self, job: QueueJob) -> bool:
         """Re-attach a saved job at startup; False when its data is gone."""
+        ...
+
+    def installed(self, job_id: str) -> None:
+        """An installed download left the queue; only with `runs_elsewhere`."""
         ...
 
     def unclaimed(self, claimed: set[str]) -> list[QueueJob]:
@@ -640,7 +642,7 @@ class DownloadQueue:
     def _sync_workers(self, now: float) -> None:
         for job in self._ordered():
             if self._elsewhere(job):
-                self._sync_nas(job, now)
+                self._sync_elsewhere(job, now)
                 continue
             if job.state in (READY, RETRY_WAIT) or (
                 job.state == ATTENTION and not self._transient_attention(job)
@@ -705,7 +707,7 @@ class DownloadQueue:
 
     # --- downloads the remote worker owns --------------------------------
 
-    def _sync_nas(self, job: QueueJob, now: float) -> None:
+    def _sync_elsewhere(self, job: QueueJob, now: float) -> None:
         """Make the row say what the worker says. Call with the lock held."""
         state, source_changed = self._snapshot(job)
         if state.details.get("gone"):
@@ -738,7 +740,7 @@ class DownloadQueue:
             self._set_state(job, wanted, reason)
             self._save(job, "error_code", "error_text")
 
-    def _start_nas(self, job: QueueJob) -> None:
+    def _start_elsewhere(self, job: QueueJob) -> None:
         """Ask the worker to go on with `job`. Call with the lock held."""
         job.error_code = job.error_text = ""
         self._set_state(job, QUEUED)
@@ -755,7 +757,7 @@ class DownloadQueue:
         else:
             self._worker(job).start(job)
 
-    def _adopt_nas(self, now: float) -> None:
+    def _adopt_elsewhere(self, now: float) -> None:
         """Add rows for downloads that other devices gave the worker."""
         for worker in self._workers.values():
             if not worker.runs_elsewhere:
@@ -1273,7 +1275,7 @@ class DownloadQueue:
             self._permitted_jobs.add(job.id)
         job.user_action = True
         if self._elsewhere(job):
-            self._start_nas(job)
+            self._start_elsewhere(job)
             return "started"
         if job.state == PAUSED and job.reason == REASON_PREPARING:
             self._set_state(job, PREPARING)
@@ -1358,7 +1360,7 @@ class DownloadQueue:
                 self._permitted_jobs.add(job.id)
             job.user_action = True
             if self._elsewhere(job):
-                self._start_nas(job)
+                self._start_elsewhere(job)
             else:
                 self._set_state(
                     job, PREPARING if job.reason == REASON_PREPARING else QUEUED
@@ -1389,7 +1391,7 @@ class DownloadQueue:
                 if allow_network_once:
                     self._permitted_jobs.add(job.id)
                 if self._elsewhere(job):
-                    self._start_nas(job)
+                    self._start_elsewhere(job)
                     continue
                 self._set_state(
                     job, PREPARING if job.reason == REASON_PREPARING else QUEUED
@@ -1419,7 +1421,7 @@ class DownloadQueue:
             job.retries = 0
             job.retry_at = None
             if self._elsewhere(job):
-                self._start_nas(job)
+                self._start_elsewhere(job)
                 self.poke()
                 return True
             # "Continue in browser" gets the new link now, like a new download,
@@ -1540,6 +1542,7 @@ class DownloadQueue:
         if target is None:
             return []
         removed: list[str] = []
+        elsewhere: list[QueueJob] = []
         with self._lock:
             for job in list(self._jobs.values()):
                 if job.state != READY:
@@ -1555,8 +1558,12 @@ class DownloadQueue:
                     _ = self._jobs.pop(job.id, None)
                     self._store.delete(job.id)
                     removed.append(job.id)
+                    if self._elsewhere(job):
+                        elsewhere.append(job)
             if removed:
                 self._renumber()
+        for job in elsewhere:
+            self._worker(job).installed(job.id)
         return removed
 
     def apply_settings(self) -> None:
@@ -1695,10 +1702,10 @@ class DownloadQueue:
         """Read the workers once (without starting anything), for a fresh status."""
         with self._lock:
             now = self._clock()
-            self._adopt_nas(now)
+            self._adopt_elsewhere(now)
             for job in self._ordered():
                 if self._elsewhere(job):
-                    self._sync_nas(job, now)
+                    self._sync_elsewhere(job, now)
                 elif self._stopped(job):
                     # Only paused jobs left means no tick thread to see a late finish.
                     self._finish_if_done(job, now)

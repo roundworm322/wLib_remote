@@ -41,21 +41,18 @@ from typing import cast
 
 from core import archive_install
 from core.archive_install import (
-    STAGING_ALIVE_SUFFIX,
     STAGING_PREFIX,
     UPLOAD_PREFIX,
     ArchiveInstallError,
-    InstallContext,
-    PlacedInstall,
-    RecordedInstall,
-    StagingHeartbeat,
-    archive_support_gaps,
     cleanup_staging_dir,
     finish_install,
     is_trash_name,
     place_files,
     undo_placement,
 )
+from core.install_steps import InstallContext, PlacedInstall, RecordedInstall
+from core.staging_alive import STAGING_ALIVE_SUFFIX, StagingHeartbeat
+from worker.archive_tools import archive_support_gaps
 from core.archive_volumes import volume_set
 from core.game_mods import UpdateCarry
 from core.remote import protocol

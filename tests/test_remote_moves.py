@@ -6,7 +6,7 @@ import threading
 import time
 
 import pytest
-from api_patching import use_remote_hooks
+from api_patching import use_remote_worker
 
 import core.database
 import core.game_files as gf
@@ -34,7 +34,7 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(remote_moves, "POLL_SECONDS", 0.01)
     # App and worker share this process: the app's hook would hand the
     # worker's own trash back to it, which then takes it as already deleting.
-    use_remote_hooks(monkeypatch, delete_trash=lambda _trash: False)
+    use_remote_worker(monkeypatch, delete_trash=lambda _trash: False)
 
 
 @pytest.fixture
