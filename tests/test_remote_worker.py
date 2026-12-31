@@ -201,7 +201,7 @@ def test_remote_update_replaces_the_folder_and_removes_the_old_one(
     assert (lib / "Game" / "Game.exe").read_text() == "v2"
     assert (lib / "Game" / "slot1.sav").read_text() == "save"
     assert not (lib / "Game" / "old.dat").exists()
-    assert _names(lib) == ["Game"]
+    assert _wait_gone_all_but(lib, {"Game"})
     assert not (inbox / "Game-2.0.zip").exists()
     assert (database.get_game(first["game_id"]) or {})["version"] == "2.0"
     # Polling reports the stages it sees; short ones can pass unseen.

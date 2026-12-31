@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Seeing the worker's changes through a network share."""
 
+import os
 import sys
+import tempfile
 
 import pytest
 
@@ -68,3 +70,52 @@ def test_finds_smb_mounts_that_keep_closed_files_open(tmp_path):
 
 def test_without_mountinfo_nothing_is_named(tmp_path):
     assert slow_close_mounts(["/mnt/nas"], mountinfo=str(tmp_path / "none")) == []
+
+
+@pytest.mark.parametrize("ended_by", ["listing", "change"])
+def test_a_mount_that_remembers_a_missing_name_is_asked_again(
+    tmp_path, monkeypatch, ended_by
+):
+    """An NFS mount whose listing has the folder while lstat() says it is not
+    there, because it was asked for before the worker made it."""
+    game = tmp_path / "Game"
+    exe = game / "v2" / "index.html"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("")
+    forgot = []
+    listdir, lexists, remove = os.listdir, os.path.lexists, os.remove
+
+    def stale(path):
+        return not forgot and str(path).startswith(str(exe.parent))
+
+    def listed(path):
+        if stale(path):
+            raise FileNotFoundError(path)
+        names = listdir(path)
+        if ended_by == "listing" and str(path) == str(game):
+            forgot.append(path)
+        return names
+
+    def removed(path):
+        remove(path)
+        if os.path.dirname(path) == str(game):
+            forgot.append(path)
+
+    monkeypatch.setattr(os, "listdir", listed)
+    monkeypatch.setattr(os, "remove", removed)
+    monkeypatch.setattr(os.path, "lexists", lambda p: not stale(p) and lexists(p))
+    slept = []
+    assert wait_until_seen([str(exe.parent), str(exe)], sleep=slept.append)
+    assert slept == [] and len(forgot) >= 1
+    assert listdir(game) == ["v2"]
+
+
+def test_a_folder_that_is_really_missing_is_not_changed(tmp_path, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(tempfile, "mkstemp", lambda **_: pytest.fail("wrote a file"))
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    missing = str(tmp_path / "Game" / "v2")
+    assert not wait_until_seen([missing], timeout=3, sleep=sleep, clock=lambda: now[0])

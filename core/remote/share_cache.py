@@ -9,8 +9,12 @@ for the folder's attributes drops what is remembered when they changed
 
 A mount also remembers for a moment that a name was not there (SMB on Linux,
 with its default actimeo=1: about a second), which asking for the folder does
-not end: wait_until_seen() waits for what the worker made. And a Linux SMB
-mount keeps a file open on the server for a second after it is closed
+not end: wait_until_seen() waits for what the worker made. An NFS 4.2 mount
+was seen to keep that answer for minutes while a listing of the folder had the
+name, so wait_until_seen() lists the folder too, and makes a change in it when
+that is not enough.
+
+A Linux SMB mount keeps a file open on the server for a second after it is closed
 (closetimeo=1), so a file reopened within that second after the worker
 replaced it still reads the old version: slow_close_mounts() finds those
 mounts, for Test connection to name.
@@ -24,10 +28,13 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import cast
+
+from core.remote.protocol import MARKER_PREFIX
 
 _log = logging.getLogger(__name__)
 
@@ -94,6 +101,7 @@ def wait_until_seen(
     made; False (and a log line) when one is still missing after `timeout`."""
     wanted = [path for path in paths if path]
     deadline = clock() + timeout
+    look_again = clock()
     while True:
         missing = [path for path in wanted if not os.path.lexists(path)]
         if not missing:
@@ -101,7 +109,37 @@ def wait_until_seen(
         if clock() >= deadline:
             _log.warning("This device does not see %s yet", ", ".join(missing))
             return False
+        if clock() >= look_again:
+            look_again = clock() + 1
+            for path in missing:
+                _look_again(path)
+            continue
         sleep(0.1)
+
+
+def _look_again(path: str) -> None:
+    """Make a mount forget that `path` (or a folder above it) was missing.
+
+    Listing the folder gives the mount its names again. When the list has the
+    name and asking for it still fails, a change made from this device ends
+    what the mount remembers of the folder: an empty file, removed at once.
+    """
+    parent, name = os.path.split(path)
+    while name:
+        try:
+            names = os.listdir(parent)
+        except OSError:
+            parent, name = os.path.split(parent)
+            continue
+        if name in names and not os.path.lexists(os.path.join(parent, name)):
+            _log.info("%s is listed but not found; asking again", path)
+            try:
+                fd, probe = tempfile.mkstemp(prefix=MARKER_PREFIX, dir=parent)
+                os.close(fd)
+                os.remove(probe)
+            except OSError as exc:
+                _log.debug("Could not refresh %s: %s", parent, exc)
+        return
 
 
 def _unescape(field: str) -> str:
