@@ -36,12 +36,11 @@ from core.archive_install import (
     ArchiveInstallError,
     InstallCancelled,
     cleanup_staging_dir,
-    create_staging_dir,
     ensure_free_space,
     is_network_filesystem,
 )
 from core.archive_volumes import volume_set
-from core.install_steps import InstallContext
+from core.staging_alive import make_marked_folder
 from core.staging_alive import StagingHeartbeat
 from core.remote.protocol import as_dict, str_list, within
 
@@ -87,17 +86,18 @@ def parts_to_copy(
     *,
     archive_path: str,
     library_folder: str,
-    context: InstallContext,
+    exe_paths: Sequence[str],
     source_kind: str,
 ) -> list[str] | None:
     """The archive's parts to copy for an install on the worker that sent
     `info`; [] when it can read the archive itself, None to install here.
 
-    The worker must serve the library folder and the previous version.
+    The worker must serve the library folder and the previous version, whose
+    launch files are `exe_paths`.
     """
     served = str_list(info.get("served_folders"))
     if not within(library_folder, served) or not all(
-        within(path, served, strictly=True) for path in context.exe_paths
+        within(path, served, strictly=True) for path in exe_paths
     ):
         return None
     if source_kind == "folder":
@@ -139,7 +139,11 @@ def copy_archive(
         except Exception:
             pass
     try:
-        folder = create_staging_dir(library_folder, prefix=UPLOAD_PREFIX)
+        base = os.path.abspath(library_folder)
+        os.makedirs(base, exist_ok=True)
+        folder = make_marked_folder(base, UPLOAD_PREFIX)
+        if os.name != "nt":
+            os.chmod(folder, 0o755)  # The worker can be another user.
     except OSError as exc:
         raise ArchiveInstallError(
             f"Could not copy the archive to the NAS: {exc}"

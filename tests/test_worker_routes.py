@@ -23,7 +23,7 @@ def test_routes_are_unique():
         ("GET", "/v1/hello?x=1", (200, [])),
         ("POST", "/v1/jobs/place", (202, [])),
         ("GET", "/v1/jobs/abc", (200, ["abc"])),
-        ("POST", "/v1/jobs/abc/finish", (202, ["abc"])),
+        ("POST", "/v1/jobs/abc/confirm", (200, ["abc"])),
         ("POST", "/v1/moves/discard", (202, [])),
         ("POST", "/v1/moves/m1/commit", (200, ["m1"])),
         ("POST", "/v1/downloads/d1/seed", (200, ["d1", "seed"])),
@@ -38,7 +38,7 @@ def test_requests_reach_their_route(method, path, expected):
     ("method", "path"),
     [
         ("POST", "/v1/hello"),  # wrong method
-        ("GET", "/v1/jobs/abc/finish"),
+        ("GET", "/v1/jobs/abc/confirm"),
         ("POST", "/v1/jobs/abc/explode"),  # unknown action
         ("POST", "/v1/moves/m1/explode"),
         ("POST", "/v1/mods/op/start"),

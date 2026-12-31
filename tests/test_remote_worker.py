@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import sqlite3
 import stat
 import sys
 import threading
@@ -23,13 +24,11 @@ from core.archive_install import (
     ArchivePasswordWrong,
     InstallCancelled,
     NoLauncherChosenError,
-    RecordedInstall,
-    gather_install_context,
     install_archive,
 )
 from core.remote import installs as remote_installs
 from core.remote import settings as remote_settings
-from core.remote import protocol
+from core.remote import library_copy, pending, protocol, resume
 from core.remote.connection import WorkerClient
 from core.remote.installs import install_archive_remote
 from core.remote.protocol import WorkerError
@@ -206,7 +205,7 @@ def test_remote_update_replaces_the_folder_and_removes_the_old_one(
     assert not (inbox / "Game-2.0.zip").exists()
     assert (database.get_game(first["game_id"]) or {})["version"] == "2.0"
     # Polling reports the stages it sees; short ones can pass unseen.
-    assert stages and stages[-1] == "cleaning up"
+    assert stages
 
 
 def test_a_kept_or_added_version_matches_a_local_install(tmp_path, lib, inbox, worker):
@@ -320,7 +319,7 @@ def test_an_update_carries_the_prefix_and_added_files(lib, inbox, worker, monkey
 
     def guarded(*args, **kwargs):
         name = threading.current_thread().name
-        assert not name.startswith(("place-", "finish-")), "the worker read the library"
+        assert not name.startswith("place-"), "the worker read the library"
         return connect(*args, **kwargs)
 
     monkeypatch.setattr(database, "get_connection", guarded)
@@ -424,38 +423,86 @@ def test_cancel_during_extraction_leaves_nothing(
     assert database.get_all_games() == []
 
 
-def test_failed_database_write_undoes_the_update_on_the_worker(
-    tmp_path, lib, inbox, worker, monkeypatch
-):
-    first = install_archive(
+def _update(worker, lib, inbox, first, **options):
+    return install_archive_remote(
+        _client(worker),
+        _zip(inbox / "Game-2.0.zip", {"Game/Game.exe": "v2"}),
+        library_folder=str(lib),
+        pattern=SAME_FOLDER,
+        title="Game",
+        version="2.0",
+        game_id=first["game_id"],
+        sleep=_no_sleep,
+        **options,
+    )
+
+
+def _first(lib, inbox):
+    return install_archive(
         _zip(inbox / "Game-1.0.zip", {"Game/Game.exe": "v1"}),
         library_folder=str(lib),
         pattern=SAME_FOLDER,
         title="Game",
         version="1.0",
     )
+
+
+def test_a_library_that_is_locked_gets_the_install_later(
+    lib, inbox, worker, monkeypatch
+):
+    first = _first(lib, inbox)
+
+    def locked(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(library_copy, "apply", locked)
+        with pytest.raises(remote_installs.InstallContinues, match="is locked"):
+            _ = _update(worker, lib, inbox, first)
+        [entry] = pending.entries()
+        assert resume.step(_client(worker), entry) is False
+    # The old version waits for the library, too.
+    assert (database.get_game(first["game_id"]) or {})["version"] == "1.0"
+    assert (_old_folder(lib) / "Game.exe").read_text() == "v1"
+    [entry] = pending.entries()
+    _ = resume.step(_client(worker), entry)
+    assert pending.entries() == []
+    assert (database.get_game(first["game_id"]) or {})["version"] == "2.0"
+    assert _wait_gone_all_but(lib, {"Game"})
+
+
+def test_a_game_removed_meanwhile_keeps_both_versions(lib, inbox, worker, monkeypatch):
+    first = _first(lib, inbox)
+    see = remote_installs._see_folders
+
+    def removed(*args):
+        _ = database.delete_game(first["game_id"])
+        return see(*args)
+
+    monkeypatch.setattr(remote_installs, "_see_folders", removed)
+    with pytest.raises(ArchiveInstallError, match="not in the library any more"):
+        _ = _update(worker, lib, inbox, first)
+    assert database.get_all_games() == [] and pending.entries() == []
+    assert (_old_folder(lib) / "Game.exe").read_text() == "v1"
+    assert (lib / "Game" / "Game.exe").read_text() == "v2"
+    # The worker freed the folder: the next install can start.
+    assert worker.jobs.claims._held == {}
+
+
+def test_a_failure_on_the_worker_leaves_the_game_as_it_was(
+    lib, inbox, worker, monkeypatch
+):
+    first = _first(lib, inbox)
     before = _hash_walk(lib / "Game")
 
     def fail(*_args, **_kwargs):
-        raise OSError("database is locked")
+        raise OSError("no space left")
 
     monkeypatch.setattr(database, "update_game", fail)
     with pytest.raises(ArchiveInstallError, match="previous version was restored"):
-        _ = install_archive_remote(
-            _client(worker),
-            _zip(inbox / "Game-2.0.zip", {"Game/Game.exe": "v2"}),
-            library_folder=str(lib),
-            pattern=SAME_FOLDER,
-            title="Game",
-            version="2.0",
-            game_id=first["game_id"],
-            sleep=_no_sleep,
-        )
+        _ = _update(worker, lib, inbox, first)
     assert _hash_walk(lib / "Game") == before
     assert (database.get_game(first["game_id"]) or {})["version"] == "1.0"
-    # The worker freed the folder: the next install can start.
-    monkeypatch.undo()
-    assert worker.jobs.hello()["served_folders"] == [str(lib)]
 
 
 @pytest.mark.skipif(os.sep != "/", reason="the worker runs on Linux only")
@@ -600,14 +647,27 @@ def _wait(jobs, job_id, states):
     raise AssertionError(f"job stayed {status['state']}: {status}")
 
 
-def _place_body(archive, library_folder, **extra):
+def _library(folder, *exe_paths, game_id=1, **values):
+    """library_copy.export() of a library with one game, or none."""
+    rows = [
+        {"id": game_id, "title": "Game", "exe_path": str(path), **values}
+        for path in exe_paths
+    ]
+    return {"tables": {"games": rows}, "library_folders": [str(folder)]}
+
+
+def _place_body(archive, library_folder, *, library=None, upload="", **args):
     return {
         "archive_path": str(archive),
-        "library_folder": str(library_folder),
-        "pattern": "{title}",
-        "title": "Game",
-        "context": {"library_folders": [str(library_folder)]},
-        **extra,
+        "platform": args.pop("platform", ""),
+        "upload": str(upload),
+        "args": {
+            "library_folder": str(library_folder),
+            "pattern": "{title}",
+            "title": "Game",
+            **args,
+        },
+        "library": library or _library(library_folder),
     }
 
 
@@ -628,13 +688,13 @@ def test_worker_refuses_paths_outside_its_folders(tmp_path, lib, inbox):
             archive,
             lib,
             game_id=1,
-            context={"game": {"id": 1, "exe_path": str(outside / "Game.exe")}},
+            library=_library(lib, outside / "Game.exe"),
         ),
         _place_body(
             archive,
             lib,
             game_id=1,
-            context={"game": {"id": 1, "exe_path": str(lib / "link" / "Game.exe")}},
+            library=_library(lib, lib / "link" / "Game.exe"),
         ),
     ]
     for body in cases:
@@ -644,6 +704,9 @@ def test_worker_refuses_paths_outside_its_folders(tmp_path, lib, inbox):
     with pytest.raises(JobError) as info:
         _ = jobs.start_place(_place_body(archive, lib, source_kind="folder"))
     assert info.value.code == protocol.CODE_PATH_REFUSED
+    with pytest.raises(JobError) as info:
+        _ = jobs.start_place(_place_body(archive, lib, delete_archive=True))
+    assert info.value.code == protocol.CODE_BAD_REQUEST
     assert _names(lib) == ["link"]
 
 
@@ -658,7 +721,7 @@ def test_the_launch_file_is_picked_for_the_device(lib, inbox, platform, launcher
     job = jobs.start_place(_place_body(archive, lib, platform=platform))
     status = _wait(jobs, job.id, {protocol.STATE_PLACED, protocol.STATE_FAILED})
     assert status["state"] == protocol.STATE_PLACED, status
-    assert status["result"]["exe_path"] == str(lib / "Game" / launcher)
+    assert status["result"]["install"]["exe_path"] == str(lib / "Game" / launcher)
 
 
 def test_the_app_sends_its_platform(lib, inbox, worker, monkeypatch):
@@ -682,9 +745,9 @@ def test_the_app_sends_its_platform(lib, inbox, worker, monkeypatch):
     assert [body.get("platform") for body in sent] == [sys.platform]
 
 
-def test_worker_runs_without_the_database(lib, inbox, monkeypatch):
+def test_worker_runs_without_the_library(lib, inbox, monkeypatch):
     def refuse(*_args, **_kwargs):
-        raise AssertionError("the worker opened the library database")
+        raise AssertionError("the worker opened a library that is not its copy")
 
     monkeypatch.setattr(database, "get_connection", refuse)
     jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
@@ -692,11 +755,12 @@ def test_worker_runs_without_the_database(lib, inbox, monkeypatch):
     status = _wait(jobs, job.id, {protocol.STATE_PLACED, protocol.STATE_FAILED})
     assert status["state"] == protocol.STATE_PLACED, status
     result = status["result"]
-    assert result["exe_path"] == str(lib / "Game" / LAUNCHER)
-
-    recorded = RecordedInstall(game_id=5, exe_path=result["exe_path"])
-    _ = jobs.start_finish(job.id, {"recorded": recorded.to_json()})
-    status = _wait(jobs, job.id, {protocol.STATE_DONE, protocol.STATE_FAILED})
+    assert result["install"]["exe_path"] == str(lib / "Game" / LAUNCHER)
+    [row] = result["changes"]["games"]["insert"]
+    assert row["title"] == "Game" and row["id"] > library_copy.NEW_IDS
+    # Only the record stays until the app confirms.
+    assert [p.suffix for p in _record_dir(lib).iterdir()] == [".json"]
+    status = jobs.confirm(job.id, {"applied": True})
     assert status["state"] == protocol.STATE_DONE, status
 
 
@@ -726,8 +790,8 @@ def test_installs_of_one_game_wait_for_each_other(lib, inbox, monkeypatch):
     assert _wait(jobs, other.id, {protocol.STATE_PLACED})["state"] == "placed"
     assert (lib / "Game" / "Game.exe").is_file()
     assert (lib / "Other" / "Game.exe").is_file()
-    _ = jobs.undo(first.id, {})
-    # An undone new game keeps its files; the claim on the title is gone.
+    _ = jobs.confirm(first.id, {"applied": False})
+    # A refused new game keeps its files; the claim on the title is gone.
     ai.cleanup_staging_dir(str(lib / "Game"))
     again = jobs.start_place(_place_body(_zip(inbox / "b.zip", ENTRIES), lib))
     assert _wait(jobs, again.id, {protocol.STATE_PLACED})["state"] == "placed"
@@ -745,13 +809,10 @@ def test_an_update_claims_the_game_folder_across_titles(lib, inbox, monkeypatch)
     old = lib / "Game"
     old.mkdir()
     (old / "game.sh").write_text("old")
-    context = {
-        "library_folders": [str(lib)],
-        "game": {"exe_path": str(old / "game.sh")},
-    }
+    library = _library(lib, old / "game.sh")
     jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
     first = jobs.start_place(
-        _place_body(_zip(inbox / "a.zip", ENTRIES), lib, game_id=1, context=context)
+        _place_body(_zip(inbox / "a.zip", ENTRIES), lib, game_id=1, library=library)
     )
     # Another device's row for the same game, under another title.
     with pytest.raises(JobError) as info:
@@ -761,7 +822,7 @@ def test_an_update_claims_the_game_folder_across_titles(lib, inbox, monkeypatch)
                 lib,
                 title="Renamed",
                 game_id=7,
-                context=context,
+                library=_library(lib, old / "game.sh", game_id=7),
             )
         )
     assert info.value.code == protocol.CODE_BUSY
@@ -813,17 +874,6 @@ def test_settings_choose_the_worker(monkeypatch):
     assert client is not None and client.base == "http://192.0.2.1:7841"
     chosen = remote_installs.installer(install_archive)
     assert chosen is not install_archive
-
-
-def test_context_for_update_is_plain_json(lib, inbox):
-    first = install_archive(
-        _zip(inbox / "g.zip", ENTRIES),
-        library_folder=str(lib),
-        pattern="{title}",
-        title="Game",
-    )
-    context = gather_install_context(first["game_id"], None)
-    assert context.game and context.game["exe_path"] == first["exe_path"]
 
 
 def test_app_install_goes_through_the_worker(lib, inbox, worker, monkeypatch):
@@ -882,69 +932,108 @@ def test_app_install_goes_through_the_worker(lib, inbox, worker, monkeypatch):
     assert sorted(result["launch_candidates"]) == ["x/a.exe", "y/b.exe"]
 
 
-def test_finish_does_what_it_may_and_keeps_the_rest(tmp_path, lib, inbox):
-    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
-    job = jobs.start_place(_place_body(_zip(inbox / "g.zip", ENTRIES), lib))
-    _ = _wait(jobs, job.id, {protocol.STATE_PLACED})
-    # A launch file outside the served folders: the mods stay where they are
-    # and the finish still runs, so the folder is free again.
-    recorded = RecordedInstall(game_id=1, new_default_exe=str(tmp_path / "x.exe"))
-    _ = jobs.start_finish(job.id, {"recorded": recorded.to_json()})
-    assert _wait(jobs, job.id, {protocol.STATE_DONE})["state"] == "done"
-    second = jobs.start_place(
-        _place_body(_zip(inbox / "h.zip", ENTRIES), lib, title="Other")
-    )
-    assert _wait(jobs, second.id, {protocol.STATE_PLACED})["state"] == "placed"
-
-
-def _update_job(jobs, lib, inbox, now):
+def _update_job(jobs, lib, inbox, **args):
     """A placed in-place update of an installed game (old version 1.0)."""
     old = lib / "Game"
     old.mkdir()
     (old / "game.sh").write_text("old")
-    context = gather_install_context(None, None)
-    context.game = {"exe_path": str(old / "game.sh"), "title": "Game", "version": "1.0"}
-    context.library_folders = [str(lib)]
     body = _place_body(
         _zip(inbox / "g2.zip", {"Game/game.sh": "new"}),
         lib,
-        title="Game",
         version="2.0",
         game_id=1,
-        context=context.to_json(),
+        library=_library(lib, old / "game.sh", version="1.0"),
+        **args,
     )
     job = jobs.start_place(body)
-    status = _wait(jobs, job.id, {protocol.STATE_PLACED})
+    status = _wait(jobs, job.id, {protocol.STATE_PLACED, protocol.STATE_FAILED})
+    assert status["state"] == protocol.STATE_PLACED, status
     return job, status, old
 
 
-@pytest.mark.parametrize("recording", [False, True])
-def test_abandoned_placed_install_is_closed_by_the_worker(lib, inbox, recording):
+def _old_folder(lib):
+    """The replaced version of an in-place update, set aside."""
+    [folder] = lib.glob("Game.wlib-old-*")
+    return folder
+
+
+def test_the_old_version_stays_until_the_app_confirms(lib, inbox):
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    job, status, _old = _update_job(jobs, lib, inbox)
+    assert status["result"]["install"]["removed_old"] is True
+    assert (_old_folder(lib) / "game.sh").read_text() == "old"
+    # Nothing that tidies up takes it meanwhile.
+    jobs.expire()
+    _ = ai.cleanup_stale_staging(str(lib))
+    assert _old_folder(lib).is_dir()
+    ended = jobs.confirm(job.id, {"applied": True, "delete_archive": True})
+    assert ended["result"] == {"kept": [], "note": ""}
+    assert _wait_gone_all_but(lib, {"Game"})
+    assert (lib / "Game" / "game.sh").read_text() == "new"
+    assert not (inbox / "g2.zip").exists()
+    # The answer was lost: asking again changes nothing.
+    assert jobs.confirm(job.id, {"applied": True}) == ended
+    # The folder is free again.
+    jobs.claims.claim("x", [os.path.realpath(lib / "Game")])
+
+
+def test_an_old_version_that_cannot_go_is_reported(lib, inbox, monkeypatch):
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    job, _status, _old = _update_job(jobs, lib, inbox)
+    monkeypatch.setattr(ai, "defer_remove_tree", lambda *_: False)
+    ended = jobs.confirm(job.id, {"applied": True})
+    assert ended["result"]["kept"] == [str(_old_folder(lib))]
+
+
+def test_an_install_the_library_refused_removes_nothing(lib, inbox):
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    job, _status, _old = _update_job(jobs, lib, inbox)
+    ended = jobs.confirm(job.id, {"applied": False, "delete_archive": True})
+    assert ended["state"] == protocol.STATE_FAILED
+    assert ended["error_code"] == protocol.CODE_NOT_APPLIED
+    assert (_old_folder(lib) / "game.sh").read_text() == "old"
+    assert (inbox / "g2.zip").exists()
+    with pytest.raises(JobError) as info:
+        _ = jobs.confirm(job.id, {"applied": True})
+    assert info.value.code == protocol.CODE_WRONG_STATE
+
+
+def test_a_pruned_version_gets_its_name_back(tmp_path, lib):
+    """Its folder has a name that wLib hides until it is deleted."""
+    jobs = JobManager(WorkerConfig(folders=[str(lib)]))
+    hidden = lib / f"{worker_jobs.UNINSTALL_PREFIX}{time.time_ns()}"
+    hidden.mkdir()
+    job = worker_jobs.Job("a" * 32, str(lib), str(tmp_path / "records"))
+    job.state = protocol.STATE_PLACED
+    job.replaced = [[str(hidden), str(lib / "Game-0.9")]]
+    jobs._jobs[job.id] = job
+    _ = jobs.confirm(job.id, {"applied": False})
+    assert _names(lib) == ["Game-0.9"]
+
+
+def test_abandoned_placed_install_is_given_up(lib, inbox):
     now = [1000.0]
     jobs = JobManager(
         WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]), clock=lambda: now[0]
     )
-    job, status, old = _update_job(jobs, lib, inbox, now)
-    assert status["state"] == "placed", status
-    if recording:
-        _ = jobs.recording(job.id)
+    job, _status, _old = _update_job(jobs, lib, inbox)
     now[0] += worker_jobs.PLACED_WAIT_SECONDS + 1
     jobs.expire()
-    end = _wait(jobs, job.id, {protocol.STATE_UNDONE, protocol.STATE_DONE})
-    if recording:
-        # The app may already name the new version: it stays, and so does
-        # every earlier file.
-        assert end["state"] == protocol.STATE_DONE
-        assert "nothing was removed" in str(end["result"]["kept_old_folder_reason"])
-    else:
-        assert end["state"] == protocol.STATE_UNDONE
-        assert end["error_code"] == protocol.CODE_ABANDONED
-        assert (old / "game.sh").read_text() == "old"
-    # The folder is free again.
-    again = jobs.start_place(
-        _place_body(_zip(inbox / "h.zip", ENTRIES), lib, title="Other")
-    )
-    assert _wait(jobs, again.id, {protocol.STATE_PLACED})["state"] == "placed"
+    end = _wait_ended(jobs, job)
+    assert end["state"] == protocol.STATE_FAILED
+    assert end["error_code"] == protocol.CODE_ABANDONED
+    assert str(lib / "Game") in str(end["error"])
+    # Both versions are still there.
+    assert (_old_folder(lib) / "game.sh").read_text() == "old"
+    assert (lib / "Game" / "game.sh").read_text() == "new"
+    jobs.claims.claim("x", [os.path.realpath(lib / "Game")])
+
+
+def _wait_ended(jobs, job):
+    deadline = time.monotonic() + 10
+    while not job.ended and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return jobs.status(job.id)
 
 
 def test_an_install_in_a_locked_folder_waits_and_writes_nothing(
@@ -953,7 +1042,7 @@ def test_an_install_in_a_locked_folder_waits_and_writes_nothing(
     now = [1000.0]
     config = WorkerConfig(folders=[str(lib)], inbox=[str(inbox)])
     jobs = JobManager(config, clock=lambda: now[0])
-    job, _status, _old = _update_job(jobs, lib, inbox, now)
+    job, _status, _old = _update_job(jobs, lib, inbox)
     config.mounts.append(str(lib))  # Locked: not a mount point any more.
     record = _record_dir(lib) / f"{job.id}.json"
     record.unlink()
@@ -963,27 +1052,7 @@ def test_an_install_in_a_locked_folder_waits_and_writes_nothing(
     assert job.state == protocol.STATE_PLACED and not record.exists()
     config.mounts.clear()
     jobs.expire()
-    end = _wait(jobs, job.id, {protocol.STATE_UNDONE})
-    assert "new files are still in" in str(end["error"])
-
-
-def test_an_abandoned_install_that_cannot_be_undone_says_so(lib, inbox, monkeypatch):
-    now = [1000.0]
-    jobs = JobManager(
-        WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]), clock=lambda: now[0]
-    )
-    job, _status, _old = _update_job(jobs, lib, inbox, now)
-
-    def fail(*_args, **_kwargs):
-        raise OSError("the old folder is locked")
-
-    monkeypatch.setattr(worker_jobs, "undo_placement", fail)
-    now[0] += worker_jobs.PLACED_WAIT_SECONDS + 1
-    jobs.expire()
-    end = _wait(jobs, job.id, {protocol.STATE_UNDONE, protocol.STATE_FAILED})
-    assert end["state"] == protocol.STATE_FAILED
-    assert end["error_code"] == protocol.CODE_UNDO_FAILED
-    assert "the old folder is locked" in str(end["error"])
+    assert "new files are still in" in str(_wait_ended(jobs, job)["error"])
 
 
 # -- deletes on the worker (stage 5) --------------------------------------
@@ -1105,7 +1174,7 @@ def test_old_versions_are_deleted_on_the_worker(lib, worker_process, monkeypatch
     (old / "data").mkdir(parents=True)
     (old / "data" / "x.bin").write_text("x")
     assert ai.defer_remove_tree(str(old), str(lib))
-    trash = [p for p in lib.iterdir() if ai.is_trash_name(p.name)]
+    trash = list(lib.glob(f"{ai.TRASH_PREFIX}*"))
     assert len(trash) == 1
     assert _wait_gone(trash[0])
     deadline = time.monotonic() + 5
@@ -1170,15 +1239,6 @@ def _wait_gone_all(folder, seconds=10):
 def test_paths_must_be_absolute_and_unpadded(path, lib):
     assert not protocol.within(path, [str(lib)])
     assert protocol.within(str(lib / "x"), [str(lib)])
-
-
-def test_launch_file_for_mods_is_strictly_inside(lib):
-    ok = worker_jobs._launch_file_ok
-    assert ok(str(lib / "Game" / "game.sh"), [str(lib)])
-    assert ok(str(lib / "game.sh"), [str(lib)])
-    assert not ok(str(lib), [str(lib)])
-    assert not ok(str(lib) + "/.", [str(lib)])
-    assert not ok(str(lib.parent / "x" / "game.sh"), [str(lib)])
 
 
 def test_unauthorized_request_closes_the_connection(worker):
@@ -1424,10 +1484,7 @@ def test_locked_library_is_served_once_it_is_there(tmp_path, monkeypatch):
         _ = jobs.start_place(
             {
                 "archive_path": str(play / "g.zip"),
-                "library_folder": str(play),
-                "pattern": "{title}",
-                "title": "Game",
-                "context": {},
+                "args": {"library_folder": str(play), "title": "Game"},
             }
         )
     assert caught.value.code == protocol.CODE_PATH_REFUSED
@@ -1457,7 +1514,9 @@ def test_an_unmounted_folder_inside_a_library_is_not_written(tmp_path, monkeypat
     assert not config.serves(str(locked)) and not config.serves(str(locked / "Game"))
     jobs = JobManager(config)
     # An install into it waits when the worker starts.
-    assert jobs._waits({"body": {"library_folder": str(locked), "archive_path": ""}})
+    assert jobs._waits(
+        {"body": {"args": {"library_folder": str(locked)}, "archive_path": ""}}
+    )
     with pytest.raises(JobError) as caught:
         _ = jobs.start_place(_place_body(lib / "g.zip", locked))
     assert caught.value.code == protocol.CODE_PATH_REFUSED
@@ -1490,13 +1549,14 @@ def _write_record(lib, record):
     folder.mkdir(parents=True, exist_ok=True)
     import json
 
+    record = {"format": worker_jobs._RECORD_FORMAT, **record}
     (folder / f"{record['id']}.json").write_text(json.dumps(record))
 
 
 def test_placed_install_survives_a_worker_restart(lib, inbox):
     config = WorkerConfig(folders=[str(lib)], inbox=[str(inbox)])
     jobs = JobManager(config)
-    job, status, old = _update_job(jobs, lib, inbox, None)
+    job, status, old = _update_job(jobs, lib, inbox)
     assert status["state"] == "placed"
     record = _record_dir(lib) / f"{job.id}.json"
     if os.name != "nt":  # Windows has no POSIX file modes
@@ -1506,18 +1566,9 @@ def test_placed_install_survives_a_worker_restart(lib, inbox):
     restarted = JobManager(config)
     restarted.load()
     assert restarted.status(job.id)["state"] == protocol.STATE_PLACED
-    _ = restarted.recording(job.id)
-    recorded = RecordedInstall(
-        game_id=1,
-        exe_path=str(lib / "Game" / "game.sh"),
-        guard={"removable": True},
-        new_default_exe=str(lib / "Game" / "game.sh"),
-    )
-    _ = restarted.start_finish(
-        job.id, {"recorded": recorded.to_json(), "remove_old": True}
-    )
-    end = _wait(restarted, job.id, {protocol.STATE_DONE})
-    assert end["result"]["removed_old"] is True
+    # It still knows the old version, and what the app needs.
+    assert restarted.status(job.id)["result"] == status["result"]
+    _ = restarted.confirm(job.id, {"applied": True})
     assert (lib / "Game" / "game.sh").read_text() == "new"
     assert _wait_gone_all_but(lib, {"Game"})
 
@@ -1545,7 +1596,7 @@ def test_install_starts_again_after_a_restart_while_placing(lib, inbox):
     jobs.load()
     status = _wait(jobs, "a" * 32, {protocol.STATE_PLACED})
     assert (lib / "Game" / "Game.exe").is_file()
-    assert status["result"]["destination"] == str(lib / "Game")
+    assert status["result"]["install"]["destination"] == str(lib / "Game")
 
 
 def test_install_stopped_while_moving_into_place_is_reported(lib, inbox):
@@ -1557,6 +1608,7 @@ def test_install_stopped_while_moving_into_place_is_reported(lib, inbox):
             "folder": os.path.realpath(lib),
             "state": "placing",
             "stage": "moving into place",
+            "moving": True,
             "body": body,
         },
     )
@@ -1569,33 +1621,69 @@ def test_install_stopped_while_moving_into_place_is_reported(lib, inbox):
     assert _names(lib) == []
 
 
-def test_finish_runs_again_after_a_restart(lib, inbox):
+def _stopped_after(lib, inbox, monkeypatch, stage):
+    """An update whose worker was stopped once it had begun `stage`: the record
+    and the library copy it left. Returns a restarted JobManager and the job."""
     config = WorkerConfig(folders=[str(lib)], inbox=[str(inbox)])
     jobs = JobManager(config)
-    job, _status, _old = _update_job(jobs, lib, inbox, None)
-    record_path = _record_dir(lib) / f"{job.id}.json"
-    import json
+    real = JobManager._stage
+    left = {}
 
-    record = json.loads(record_path.read_text())
-    recorded = RecordedInstall(
-        game_id=1,
-        guard={"removable": True},
-        new_default_exe=str(lib / "Game" / "game.sh"),
+    def stop(self, job, now):
+        real(self, job, now)
+        if now == stage and not left:
+            left.update((p.name, p.read_bytes()) for p in _record_dir(lib).iterdir())
+            raise SystemExit  # Nothing after this ran.
+
+    monkeypatch.setattr(JobManager, "_stage", stop)
+    old = lib / "Game"
+    old.mkdir()
+    (old / "game.sh").write_text("old")
+    job = jobs.start_place(
+        _place_body(
+            _zip(inbox / "g2.zip", {"Game/game.sh": "new"}),
+            lib,
+            version="2.0",
+            game_id=1,
+            library=_library(lib, old / "game.sh", version="1.0"),
+        )
     )
-    # As saved by start_finish() just before the worker stopped.
-    record.update(
-        state="finishing",
-        action="finish",
-        recorded=recorded.to_json(),
-        finish={"remove_old": True, "delete_archive": False, "notes": []},
-    )
-    del jobs
-    record_path.write_text(json.dumps(record))
+    for thread in threading.enumerate():
+        if thread.name == f"place-{job.id[:8]}":
+            thread.join(10)  # It removes the copy last.
+    monkeypatch.undo()
+    for name, data in left.items():
+        (_record_dir(lib) / name).write_bytes(data)
     restarted = JobManager(config)
     restarted.load()
-    end = _wait(restarted, job.id, {protocol.STATE_DONE})
-    assert end["result"]["removed_old"] is True
-    assert _wait_gone_all_but(lib, {"Game"})
+    return restarted, job
+
+
+def test_an_install_stopped_during_its_clean_up_still_reaches_the_app(
+    lib, inbox, monkeypatch
+):
+    restarted, job = _stopped_after(lib, inbox, monkeypatch, "cleaning up")
+    status = restarted.status(job.id)
+    assert status["state"] == protocol.STATE_PLACED, status
+    install = status["result"]["install"]
+    assert install["exe_path"] == str(lib / "Game" / "game.sh")
+    assert install["game_id"] == 1 and install["removed_old"] is False
+    assert "restarted before the clean-up" in install["kept_old_folder_reason"]
+    [change] = status["result"]["changes"]["games"]["update"]
+    assert change["set"]["version"] == "2.0"
+    _ = restarted.confirm(job.id, {"applied": True})
+    assert (_old_folder(lib) / "game.sh").read_text() == "old"
+    assert not list(_record_dir(lib).glob("*.db"))
+
+
+def test_a_record_of_an_older_worker_is_reported(lib, inbox):
+    body = {"archive_path": _zip(inbox / "g.zip", ENTRIES), "title": "Game"}
+    record = {"id": "a" * 32, "folder": os.path.realpath(lib), "state": "placed"}
+    _write_record(lib, {**record, "body": body, "format": None})
+    jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
+    jobs.load()
+    status = jobs.status("a" * 32)
+    assert status["error_code"] == protocol.CODE_INTERRUPTED
 
 
 def test_ended_jobs_are_kept_then_forgotten(lib, inbox):
@@ -1620,7 +1708,7 @@ def test_a_saved_install_waits_for_its_library_folder(lib, inbox):
     not there, so a library mounted after the worker is the former."""
     config = WorkerConfig(folders=[str(lib)], inbox=[str(inbox)])
     jobs = JobManager(config)
-    job, _status, _old = _update_job(jobs, lib, inbox, None)
+    job, _status, _old = _update_job(jobs, lib, inbox)
     away = lib.with_name("away")
     lib.rename(away)
     restarted = JobManager(config)
@@ -1770,10 +1858,7 @@ def test_the_copied_archive_of_a_waiting_install_is_kept(tmp_path):
         **_place_body(_zip(upload / "g.zip", ENTRIES), one, password=""),
         "upload": str(upload),
     }
-    body["context"] = {
-        "library_folders": [str(one)],
-        "game": {"exe_path": str(two / "G/g.sh")},
-    }
+    body["library"] = _library(one, two / "G/g.sh")
     alive = str(upload) + staging_alive.STAGING_ALIVE_SUFFIX
     Path(alive).touch()
     os.utime(alive, (1, 1))
@@ -1797,7 +1882,7 @@ def test_the_copied_archive_of_a_waiting_install_is_kept(tmp_path):
 def test_a_restarted_install_removes_what_it_unpacked_before(lib, inbox, monkeypatch):
     job_id = "f" * 32
     own, other = (
-        Path(ai.create_staging_dir(str(lib), ai.STAGING_PREFIX + name))
+        Path(staging_alive.make_marked_folder(str(lib), ai.STAGING_PREFIX + name))
         for name in (job_id, "")
     )
     (own / "half.bin").write_bytes(b"x")
@@ -1817,7 +1902,7 @@ def test_a_restarted_install_removes_what_it_unpacked_before(lib, inbox, monkeyp
 def test_a_protected_install_stopped_while_moving_says_to_look(lib, inbox):
     body = _place_body(_zip(inbox / "g.zip", ENTRIES), lib, password="")
     record = {"id": "a" * 32, "folder": os.path.realpath(lib), "state": "placing"}
-    record.update(stage="moving into place", protected=True, body=body)
+    record.update(moving=True, protected=True, body=body)
     _write_record(lib, record)
     jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
     jobs.load()
@@ -1848,7 +1933,7 @@ def test_a_library_of_thousands_of_games_fits_in_a_request(lib, inbox):
         host, port = server.server_address[:2]
         body = _place_body(_zip(inbox / "g.zip", ENTRIES), lib)
         body["id"] = "b" * 32
-        body["context"]["other_paths"] = [
+        body["library"]["other_paths"] = [
             "/x/" + "\u3042" * 200 + str(n) for n in range(2000)
         ]
         _ = WorkerClient(f"http://{host}:{port}", TOKEN).start_place(body)
@@ -1856,29 +1941,3 @@ def test_a_library_of_thousands_of_games_fits_in_a_request(lib, inbox):
     finally:
         server.shutdown()
         server.server_close()
-
-
-@pytest.mark.parametrize("copied", [True, False])
-def test_a_late_cancel_deletes_only_a_copy_of_the_torrent(
-    tmp_path, lib, copied, monkeypatch
-):
-    from core.downloads import roots
-
-    downloads = tmp_path / "dl"
-    folder = downloads / "wLib downloads" / "torrents" / ("a" * 32) / "Game"
-    folder.mkdir(parents=True)
-    (folder / LAUNCHER).write_text("run")
-    jobs = JobManager(
-        WorkerConfig(
-            folders=[str(lib)], inbox=[str(downloads)], downloads=str(downloads)
-        )
-    )
-    monkeypatch.setattr(roots, "fixed_roots", jobs.downloads.roots)
-    monkeypatch.setattr(ai, "_torrent_seeding", lambda _path: copied)
-    job = jobs.start_place(_place_body(folder, lib, source_kind="folder"))
-    _ = _wait(jobs, job.id, {protocol.STATE_PLACED})
-    assert folder.is_dir() is copied
-    ended = jobs.undo(job.id, {"library_updated": False, "discard": True})
-    # A folder that was moved is the only one there is.
-    assert bool(ended["kept_new"]) is not copied
-    assert (lib / "Game").is_dir() is not copied

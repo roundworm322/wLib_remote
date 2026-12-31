@@ -334,7 +334,7 @@ def test_windows_paths_compare_without_letter_case(library, monkeypatch):
     monkeypatch.setattr(archive_install, "_is_within", within)
     monkeypatch.setattr(archive_install, "_absolute_game_path", lambda p: str(p or ""))
     monkeypatch.setattr(
-        archive_install, "_old_install_root", lambda exe, *_a, **_k: ntpath.dirname(exe)
+        archive_install, "_old_install_root", lambda exe, *_a: ntpath.dirname(exe)
     )
     monkeypatch.setattr(archive_install.os.path, "dirname", ntpath.dirname)
     game_id = db.add_game("Title", r"d:\GAMES\Dev\title\Game.exe")

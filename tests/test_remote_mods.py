@@ -190,9 +190,12 @@ def test_a_mod_change_and_an_install_of_the_game_exclude_each_other(nas, tmp_pat
     jobs.claims.claim("mods", [real], message="Mods are being changed.")
     request = {
         "archive_path": str(archive),
-        "library_folder": str(library),
-        "game_id": game_id,
-        "context": {"game": {"id": game_id, "exe_path": exe}, "targets": []},
+        "args": {
+            "library_folder": str(library),
+            "title": "Game",
+            "game_id": game_id,
+        },
+        "library": {"tables": {"games": [{"id": game_id, "exe_path": exe}]}},
     }
     with pytest.raises(WorkerError, match="Mods are being changed"):
         _ = client.start_place(request)

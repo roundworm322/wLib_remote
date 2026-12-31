@@ -316,7 +316,7 @@ def test_a_clean_up_the_nas_missed_is_done_when_it_answers(
     monkeypatch.setattr(Api, "_fetch_added_game_metadata", lambda *_args: None)
     monkeypatch.setattr(remote_installs, "POLL_SECONDS", 0.01)
     monkeypatch.setattr(resume, "ACTIVE_SECONDS", 0.01)
-    real, calls = WorkerClient.start_finish, []
+    real, calls = WorkerClient.confirm, []
 
     def lost_once(self, *args, **kwargs):
         calls.append(args)
@@ -324,7 +324,7 @@ def test_a_clean_up_the_nas_missed_is_done_when_it_answers(
             raise WorkerError("away", "unreachable")
         return real(self, *args, **kwargs)
 
-    monkeypatch.setattr(WorkerClient, "start_finish", lost_once)
+    monkeypatch.setattr(WorkerClient, "confirm", lost_once)
     _use_worker(worker, lib)
     archive = _zip(inbox_dir / "Alpha-1.0.zip")
     result = Api().install_archive(
@@ -338,12 +338,8 @@ def test_a_clean_up_the_nas_missed_is_done_when_it_answers(
 
 
 def test_move_keeps_a_multi_part_set_together(config, inbox_dir):
-    from core.archive_install import PlacedInstall
-
     def placed(parts):
-        return PlacedInstall(
-            archive_path=str(parts[0]), archive_parts=[str(p) for p in parts]
-        )
+        return str(parts[0]), [str(p) for p in parts]
 
     def rar_set():
         parts = [inbox_dir / f"Gamma.part{n}.rar" for n in (1, 2)]
@@ -351,10 +347,10 @@ def test_move_keeps_a_multi_part_set_together(config, inbox_dir):
             part.write_bytes(b"Rar!")
         return parts
 
-    first = worker_inbox.move_installed(config, placed(rar_set()))
+    first = worker_inbox.move_installed(config, *placed(rar_set()))
     assert first == str(inbox_dir / "wlib-installed" / "Gamma.part1.rar")
     # The same names again: the second set goes to its own folder, unrenamed.
-    second = worker_inbox.move_installed(config, placed(rar_set()))
+    second = worker_inbox.move_installed(config, *placed(rar_set()))
     assert second.endswith(os.path.join("", "Gamma.part1.rar"))
     assert os.path.dirname(second) != os.path.dirname(first)
     assert os.path.isfile(os.path.join(os.path.dirname(second), "Gamma.part2.rar"))
@@ -362,8 +358,6 @@ def test_move_keeps_a_multi_part_set_together(config, inbox_dir):
 
 
 def test_a_part_that_cannot_move_brings_the_set_back(config, inbox_dir, monkeypatch):
-    from core.archive_install import PlacedInstall
-
     parts = [inbox_dir / f"Delta.part{n}.rar" for n in (1, 2, 3)]
     for part in parts:
         part.write_bytes(b"Rar!")
@@ -375,10 +369,8 @@ def test_a_part_that_cannot_move_brings_the_set_back(config, inbox_dir, monkeypa
         return real_rename(src, dst)
 
     monkeypatch.setattr(worker_inbox.os, "rename", refuse_part_two)
-    placed = PlacedInstall(
-        archive_path=str(parts[0]), archive_parts=[str(p) for p in parts]
-    )
-    assert worker_inbox.move_installed(config, placed) == ""
+    names = [str(p) for p in parts]
+    assert worker_inbox.move_installed(config, names[0], names) == ""
     assert all(part.is_file() for part in parts)
     assert list((inbox_dir / "wlib-installed").iterdir()) == []
 
@@ -386,13 +378,8 @@ def test_a_part_that_cannot_move_brings_the_set_back(config, inbox_dir, monkeypa
 def test_move_leaves_library_and_read_only_inboxes_alone(
     config, inbox_dir, lib, monkeypatch
 ):
-    from core.archive_install import PlacedInstall
-
     in_lib = _zip(lib / "Lib.zip")
-    assert (
-        worker_inbox.move_installed(config, PlacedInstall(archive_path=str(in_lib)))
-        == ""
-    )
+    assert worker_inbox.move_installed(config, str(in_lib), []) == ""
     assert in_lib.exists()
 
     archive = _zip(inbox_dir / "Alpha.zip")
@@ -401,10 +388,7 @@ def test_move_leaves_library_and_read_only_inboxes_alone(
         raise OSError(30, "Read-only file system")
 
     monkeypatch.setattr(worker_inbox.os, "rename", read_only)
-    assert (
-        worker_inbox.move_installed(config, PlacedInstall(archive_path=str(archive)))
-        == ""
-    )
+    assert worker_inbox.move_installed(config, str(archive), []) == ""
     assert archive.exists()
 
 
@@ -422,8 +406,6 @@ def test_what_the_worker_downloaded_is_listed_at_any_depth(lib, inbox_dir):
 
 
 def test_inbox_depth_and_installed_folder_are_configured(lib, inbox_dir):
-    from core.archive_install import PlacedInstall
-
     _zip(inbox_dir / "Top.zip")
     _zip(inbox_dir / "pkg" / "Nested.zip")
     _zip(inbox_dir / "a" / "b" / "Deep.zip")
@@ -444,16 +426,12 @@ def test_inbox_depth_and_installed_folder_are_configured(lib, inbox_dir):
     )
     moved = worker_inbox.move_installed(
         config(installed_folder="done"),
-        PlacedInstall(archive_path=str(inbox_dir / "Top.zip")),
+        str(inbox_dir / "Top.zip"),
+        [],
     )
     assert moved == str(inbox_dir / "done" / "Top.zip")
     kept = _zip(inbox_dir / "Kept.zip")
-    assert (
-        worker_inbox.move_installed(
-            config(installed_folder=""), PlacedInstall(archive_path=str(kept))
-        )
-        == ""
-    )
+    assert worker_inbox.move_installed(config(installed_folder=""), str(kept), []) == ""
     assert kept.exists()
 
 
@@ -479,16 +457,11 @@ def test_installed_folder_setting(raw, expected):
 
 
 def test_installed_folder_that_is_a_link_is_not_followed(config, inbox_dir, tmp_path):
-    from core.archive_install import PlacedInstall
-
     outside = tmp_path / "outside"
     outside.mkdir()
     (inbox_dir / "wlib-installed").symlink_to(outside)
     archive = _zip(inbox_dir / "Alpha.zip")
-    assert (
-        worker_inbox.move_installed(config, PlacedInstall(archive_path=str(archive)))
-        == ""
-    )
+    assert worker_inbox.move_installed(config, str(archive), []) == ""
     assert archive.exists() and not list(outside.iterdir())
 
 

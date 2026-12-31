@@ -587,8 +587,6 @@ class InstallFiles:
     """The file work of one install (`core.archive_install.install_archive`).
 
     Nothing here fails the install, except `check`, which raises to cancel it.
-    The last step can run after a restart: to_json() and from_json() carry what
-    it needs.
     """
 
     def __init__(self, check: CheckFn, keep: bool) -> None:
@@ -598,37 +596,11 @@ class InstallFiles:
         self._exe_rel: str = ""
         self._scan: Scan | None = None
         self._found: AddedFiles | None = None
-        # Names the mod that keep_added() makes, so a second run finds it.
-        self._added_at: str = ""
         # What the install reports: files kept, the name of their mod, and why
         # they could not be kept.
         self.kept: int = 0
         self.mod_name: str = ""
         self.error: str = ""
-
-    def to_json(self) -> dict[str, object]:
-        """What keep_added() and guard_old_folder() need."""
-        if (self._found is None or not self._found.keep) and not self.error:
-            return {}
-        return {
-            "exe_rel": self._exe_rel,
-            "keep": [item.path for item in self._found.keep] if self._found else [],
-            "added_at": self._added_at,
-            "error": self.error,
-        }
-
-    @classmethod
-    def from_json(cls, data: Mapping[str, object]) -> InstallFiles:
-        made = cls(lambda: None, True)
-        made._exe_rel = str(data.get("exe_rel") or "")
-        made._added_at = str(data.get("added_at") or "")
-        made.error = str(data.get("error") or "")
-        keep = data.get("keep")
-        if isinstance(keep, list) and keep:
-            made._found = AddedFiles(
-                keep=[FoundFile(str(path), 0) for path in cast(list[object], keep)]
-            )
-        return made
 
     def scan_new_version(self, staging: str) -> None:
         try:
@@ -670,15 +642,12 @@ class InstallFiles:
             )
         except OSError as exc:
             self.error = f"Could not look for added files: {_reason(exc)}."
-        from core.database import local_now_iso
-
-        self._added_at = local_now_iso()
 
     def keep_added(
         self,
         old_folder: str,
-        new_exe: str,
-        new_exe_error: str | None,
+        game_id: object,
+        part_id: int | None,
         *,
         from_version: str,
         to_version: str,
@@ -686,24 +655,24 @@ class InstallFiles:
     ) -> None:
         """Copy the added files into the new version, as a mod that is off.
 
-        `old_folder` is where the previous install is now. `new_exe` is the
-        updated game's (or part's) executable now, and `new_exe_error` why the
-        library could not say that.
+        `old_folder` is where the previous install is now.
         """
         if self._found is None or not self._found.keep:
             return
+        from core.database import get_game, get_game_launch_target, local_now_iso
         from core.game_mods import add_carried_mod
 
         old_root = to_os(old_folder, self._exe_rel)
         try:
-            if new_exe_error is not None:
-                raise ModError(new_exe_error)
-            exe = new_exe.strip()
+            row = (
+                get_game(int(str(game_id)))
+                if part_id is None
+                else get_game_launch_target(part_id)
+            )
+            exe = str((row or {}).get("exe_path") or "").strip()
             new_root = os.path.dirname(os.path.abspath(os.path.expanduser(exe)))
             if not exe or _real(new_root) == _real(old_root):
                 # The game still runs from the previous folder, with its files.
-                return
-            if has_mod_state(new_root) and self._kept_before(new_root):
                 return
             progress("keeping added files")
             mod = add_carried_mod(
@@ -712,7 +681,7 @@ class InstallFiles:
                 [found.path for found in self._found.keep],
                 from_version=from_version,
                 to_version=to_version,
-                added_at=self._added_at,
+                added_at=local_now_iso(),
             )
         except Exception as exc:
             _log.error("Could not keep the added files: %s", _reason(exc))
@@ -721,14 +690,6 @@ class InstallFiles:
         if mod is not None:
             self.kept = len(mod.files)
             self.mod_name = mod.name
-
-    def _kept_before(self, new_root: str) -> bool:
-        """Whether an interrupted run of this step already made the mod."""
-        for mod in read_state(new_root).mods:
-            if mod.added_by_hand and self._added_at and mod.added_at == self._added_at:
-                self.kept, self.mod_name = len(mod.files), mod.name
-                return True
-        return False
 
     def guard_old_folder(
         self, guard: Mapping[str, object], old_folder: str

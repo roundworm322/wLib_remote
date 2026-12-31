@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """wLib's own code does not know of the remote worker, which extends it."""
 
+import inspect
 import ast
 import subprocess
 import sys
@@ -87,3 +88,14 @@ assert not [name for name in sys.modules if name.startswith("core.remote")]
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_every_install_option_reaches_the_worker():
+    """A new option of install_archive() goes to the worker, or is listed as one
+    that means something on this device only."""
+    from core.archive_install import install_archive
+    from core.remote import installs
+    from worker import jobs
+
+    options = set(inspect.signature(install_archive).parameters) - {"archive_path"}
+    assert options == jobs._INSTALL_ARGS | installs._LOCAL_ARGS

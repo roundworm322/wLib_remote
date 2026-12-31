@@ -3,21 +3,19 @@
 
 The worker runs an install to its end with or without the app, but the
 library database is on this device: once the files are placed, this device
-must write its database and ask for the finish. It remembers each install it
-hands over (`nas-installs.json` in its data folder) until then. The install
-dialog does the rest while it waits; when it stops waiting (the app closed or
+must write its database and confirm it. It remembers each install it hands
+over (`nas-installs.json` in its data folder) until then. The install dialog
+does the rest while it waits; when it stops waiting (the app closed or
 crashed, or the worker did not answer), core/remote/resume.py does it later.
 
 An entry moves through these phases:
 
-    placing    handed over; the worker extracts and places the files
-    recording  this device is writing its database (it may have stopped
-               in the middle)
-    recorded   the database is written; the finish was asked for
+    placing    handed over; the worker installs it
+    recorded   the library has it; the worker may not know that yet
 
 `reported` marks an install whose result the dialog already showed (the
-worker stopped answering during its clean-up): it is only followed to its
-end, with nothing more done here.
+worker stopped answering before its clean-up): it is only confirmed, with
+nothing more done here.
 """
 
 from __future__ import annotations
@@ -37,7 +35,6 @@ _log = logging.getLogger("wlib.remote")
 FILE = "nas-installs.json"
 
 PHASE_PLACING = "placing"
-PHASE_RECORDING = "recording"
 PHASE_RECORDED = "recorded"
 
 
@@ -47,16 +44,12 @@ class PendingInstall:
     title: str = ""
     game_id: int | None = None
     phase: str = PHASE_PLACING
-    # record_install() arguments besides the placed install.
-    record: dict[str, object] = field(default_factory=dict)
-    # {"remove_old", "delete_archive"} for the finish.
-    finish: dict[str, object] = field(default_factory=dict)
+    # The worker deletes its archive after the install.
+    delete_archive: bool = False
     # What the app does after an install (its own data; see resume.py).
     after: dict[str, object] = field(default_factory=dict)
-    # The placed install (PlacedInstall.to_json()), once known.
-    placed: dict[str, object] | None = None
-    # The database write (RecordedInstall.to_json()), once done.
-    recorded: dict[str, object] | None = None
+    # install_archive()'s result, once the library has the install.
+    result: dict[str, object] | None = None
     # An archive on this device that was copied to the NAS for the install:
     # its parts, deleted here after a successful install when asked.
     originals: list[str] = field(default_factory=list)
@@ -79,12 +72,13 @@ class PendingInstall:
             game_id=game_id
             if isinstance(game_id, int) and not isinstance(game_id, bool)
             else None,
-            phase=str(data.get("phase") or PHASE_PLACING),
-            record=as_dict(data.get("record")) or {},
-            finish=as_dict(data.get("finish")) or {},
+            phase=PHASE_RECORDED
+            if data.get("phase") == PHASE_RECORDED
+            else PHASE_PLACING,
+            delete_archive=data.get("delete_archive") is True,
             after=as_dict(data.get("after")) or {},
-            placed=as_dict(data.get("placed")),
-            recorded=as_dict(data.get("recorded")),
+            # 2.1.1 and older kept the game's id and launch file in `recorded`.
+            result=as_dict(data.get("result")) or as_dict(data.get("recorded")),
             # 1.3.2 and older also listed the ones to keep, with False here.
             originals=str_list(data.get("originals"))
             if data.get("delete_originals") is not False
@@ -142,7 +136,7 @@ def _write_locked(entries: list[PendingInstall]) -> None:
         return
     temp = f"{path}.tmp"
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    # Record arguments can name private things (cover URLs, tags): this
+    # The entries can name private things (thread URLs, paths): this
     # device's user only.
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:

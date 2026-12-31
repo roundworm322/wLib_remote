@@ -1052,6 +1052,8 @@ def undo_removal(staged: StagedRemoval) -> str:
 
 def finish_removal(staged: StagedRemoval) -> str:
     """Delete a staged folder in the background; returns how, as trash_root()."""
+    if file_worker().takes_replaced(staged.staged or staged.root, staged.root):
+        return "library"
     if not staged.staged:
         _delete_in_place(staged.root)
         return "in_place"

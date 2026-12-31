@@ -5,7 +5,7 @@ The worker goes on with an install when the app sleeps, closes or crashes,
 or when it stops answering for a while. core/remote/pending.py remembers
 each one; start() follows them on a background thread: at app start, after
 the dialog gave one up, and every RETRY_SECONDS while any is left. For each
-it writes the library database and has the worker finish, as the dialog
+it writes the library database and confirms the install, as the dialog
 would, then calls on_installed (the app's own after-install steps, the
 library refresh and a notice) or on_failed.
 """
@@ -16,16 +16,12 @@ import logging
 import threading
 from collections.abc import Callable
 
-from core.archive_install import (
-    ArchiveInstallError,
-    install_result,
-)
-from core.install_steps import PlacedInstall, RecordedInstall
+from core.archive_install import ArchiveInstallError
 from core.remote import connection as remote_connection
 from core.remote import installs as remote_installs
 from core.remote import settings as remote_settings
 from core.remote import pending, protocol
-from core.remote.protocol import WorkerError, as_dict
+from core.remote.protocol import WorkerError
 
 _log = logging.getLogger("wlib.remote")
 
@@ -145,9 +141,9 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
             _ = client.cancel(entry.job)
         except WorkerError as exc:
             _log.info("Could not cancel %s yet: %s", entry.title, exc)
-    if state in (protocol.STATE_PLACING, protocol.STATE_FINISHING):
+    if state == protocol.STATE_PLACING:
         return True
-    if state in (protocol.STATE_FAILED, protocol.STATE_UNDONE):
+    if state == protocol.STATE_FAILED:
         pending.remove(entry.job)
         if entry.phase == pending.PHASE_RECORDED:
             _log.warning(
@@ -156,26 +152,11 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
                 status.get("error"),
             )
             _cleaned_up_or_not(entry)
-        elif entry.cancelled and (
-            state == protocol.STATE_UNDONE and not status.get("error")
-        ):
-            kept = str((as_dict(status.get("result")) or {}).get("kept_new") or "")
-            if kept:
-                _failed(entry, f"It was cancelled, but its files stay in {kept}.")
         elif entry.cancelled and status.get("error_code") == protocol.CODE_CANCELLED:
             _log.info("%s was cancelled on the NAS", entry.title)
         else:
             _failed(entry, str(status.get("error") or "The install did not finish."))
         return False
-    if entry.cancelled and entry.phase == pending.PHASE_PLACING:
-        # The new version goes too: its folder would refuse the next install.
-        # How that ended is in the status, also when this answer is lost.
-        try:
-            _ = client.undo(entry.job, False, "", None, discard=True)
-        except WorkerError as exc:
-            _log.info("Could not undo %s yet: %s", entry.title, exc)
-            return False
-        return True
     try:
         result = remote_installs.complete_install(
             client, entry, status, background=True
@@ -188,7 +169,7 @@ def step(client: remote_connection.WorkerClient, entry: pending.PendingInstall) 
         _failed(entry, str(exc))
         return False
     except Exception as exc:
-        # The database write failed; record_install() undid the files.
+        pending.remove(entry.job)
         _failed(entry, str(exc) or type(exc).__name__)
         return False
     _installed(entry, result)
@@ -201,14 +182,7 @@ def _wait(entry: pending.PendingInstall, reason: str) -> None:
 
 def _cleaned_up_or_not(entry: pending.PendingInstall) -> None:
     """The game is in the library, however the worker's clean-up ended."""
-    _installed(
-        entry,
-        install_result(
-            PlacedInstall.from_json(entry.placed or {}),
-            RecordedInstall.from_json(entry.recorded or {}),
-            {},
-        ),
-    )
+    _installed(entry, dict(entry.result or {}))
 
 
 def _installed(entry: pending.PendingInstall, result: dict[str, object]) -> None:

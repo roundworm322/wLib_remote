@@ -342,15 +342,18 @@ archive* deletes the device's original once the install is done.
 An install goes on when the laptop sleeps, the app is closed or crashes, or
 the worker restarts:
 
-- The worker never stops an install because nobody asks about it. An install
-  whose files are placed waits 7 days for its app to write the library
-  entry, then the worker undoes it: an update's previous version goes back in
-  place, and the new one stays beside it. If the app had begun to write that
-  entry, the new version stays in place and the old one is kept too.
+- The worker never stops an install because nobody asks about it. An
+  update's previous version stays until the app has written the new one into
+  its library. An install whose files are placed waits 7 days for that; then
+  it ends, and both versions stay in the library folder.
 - After a worker restart, an install that was extracting starts over (one
   with an archive password is reported instead, as the password is never
-  saved); one that was moving files into place is reported as interrupted,
-  with the library folder left as it was found.
+  saved). One that was moving files into place is finished when the new
+  version was complete, and its previous version is then kept; otherwise it
+  is reported as interrupted: look in the library folder, since the previous
+  version can be there under a name with `.wlib-old-`.
+- Cancelling works until the new version is moved into place. After that the
+  install completes.
 - When the app is closed, or loses the worker mid-install, the dialog says
   the install goes on on the NAS. When the app runs again (and while it
   runs) it writes the library entry, finishes the install and shows a
@@ -500,7 +503,7 @@ the same games:
 The worker and the apps must speak the same protocol (`PROTOCOL_VERSION`).
 It changes only when what they send each other changes, and a release that
 changes it needs the worker and the apps updated together. The last such
-release is 2.1.1. Another wLib
+release is the one after 2.1.1. Another wLib
 version is fine otherwise; *Test connection* names it. To update the worker,
 in the folder of `compose.yaml` (`up` alone keeps the image it has):
 
@@ -524,6 +527,10 @@ shares and deletes.
   into it. Treat it like a password: paste it only into wLib, and make a
   new one with `code --new` if it got anywhere else. Every device shares the
   one token.
+- For an install the app sends the worker the arguments of that install and
+  what it needs from the library: the game's own entry (title, tags, links,
+  versions, folders), the general settings, and the folders of other games.
+  Your notes, play time, launch commands, accounts and tokens are not sent.
 - Every request needs the token (constant-time compare). Request bodies,
   which can carry archive passwords, are never logged.
 - The token is 256 random bits. It and the certificate's private key are

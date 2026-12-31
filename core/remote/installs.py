@@ -2,43 +2,39 @@
 """The app's side of a remote install: the worker does the file work.
 
 install_archive_remote() runs like core.archive_install.install_archive():
-same arguments, same result, same exceptions. The library database stays
-here; the worker places the files, and finishes or undoes them on request.
-installer() picks it or install_archive() for each install.
+same arguments, same result, same exceptions. The worker runs that function
+itself, on a copy of what it reads from the library (library_copy.py); this
+device then writes what it changed into the library, and confirms, so that
+the worker deletes the old version. installer() picks it or install_archive()
+for each install.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
 import uuid
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
-from typing import Required, TypedDict, Unpack, cast
+from typing import Required, TypedDict, Unpack
 
 from core import archive_install
 from core.archive_install import (
     ArchivePasswordRequired,
     build_destination,
     ArchiveInstallError,
-    absolute_game_path,
-    gather_install_context,
     in_torrent_area,
     install_archive,
-    install_result,
-    prune_versions,
-    record_install,
     resolve_old_version_choice,
-    save_added_rpgm_plugins,
-    save_prefix_settings,
     single_file_name,
 )
-from core.install_steps import PlacedInstall, RecordedInstall
-from core.remote import pending, protocol, upload
+from core.remote import library_copy, pending, protocol, upload
 from core.remote.connection import WorkerClient
 from core.remote.settings import (
     away_folders,
@@ -167,7 +163,7 @@ def _poll(
             except Exception:
                 pass
         state = str(status.get("state") or "")
-        if state in (protocol.STATE_FAILED, protocol.STATE_UNDONE):
+        if state == protocol.STATE_FAILED:
             protocol.raise_job_error(status)
         if state in until:
             return status
@@ -212,6 +208,10 @@ class InstallArgs(TypedDict, total=False):
     exe_relpath: str
     password: str
     keep_added_files: bool
+
+
+# What stays on this device; the worker leaves the archive until confirmed.
+_LOCAL_ARGS = frozenset({"progress_cb", "bytes_cb", "cancel", "delete_archive"})
 
 
 def _install_here(archive_path: str, args: InstallArgs) -> dict[str, object]:
@@ -263,20 +263,11 @@ def install_archive_remote(
         raise ArchiveInstallError(str(exc)) from exc
     finally:
         client.timeout = timeout
-    old_version = resolve_old_version_choice(
+    # An invalid choice is refused before anything is sent.
+    _ = resolve_old_version_choice(
         args.get("old_version"), args.get("remove_old", True)
     )
-    context = gather_install_context(
-        game_id,
-        target_id,
-        mode=args.get("mode"),
-        version_name=args.get("version_name", ""),
-        expected_destination=args.get("expected_destination", ""),
-        part=args.get("part", ""),
-        installed_part=args.get("installed_part", ""),
-        keep_old=old_version in ("keep", "try"),
-        keep_added_files=args.get("keep_added_files", True),
-    )
+    library = library_copy.export(game_id)
     unavailable = str_list(info.get("unavailable_folders"))
     if lexically_within(library_folder, away_folders(unavailable, client.shares)):
         # Here it would go into the empty folder the share is mounted on.
@@ -288,7 +279,7 @@ def install_archive_remote(
         info,
         archive_path=archive_path,
         library_folder=library_folder,
-        context=context,
+        exe_paths=library_copy.exe_paths(library),
         source_kind=source_kind,
     )
     if copy_parts is None:
@@ -300,8 +291,10 @@ def install_archive_remote(
             + "NAS's share and try again."
         )
 
-    # The game's settings are on this device, and place_files() turns mods off.
-    save_added_rpgm_plugins(context, target_id)
+    if game_id is None and library_copy.in_library(args.get("lc_url", "")):
+        raise ArchiveInstallError("This LewdCorner thread is already in the library.")
+    if game_id is not None:
+        _save_added_rpgm_plugins(game_id, target_id, args.get("mode"))
     progress_cb = args.get("progress_cb")
     bytes_cb = args.get("bytes_cb")
     cancel = args.get("cancel")
@@ -320,36 +313,10 @@ def install_archive_remote(
     # POST /v1/jobs/place, less the job id and the copy's folder.
     place: dict[str, object] = {
         "archive_path": copied.archive if copied is not None else archive_path,
-        "library_folder": library_folder,
-        "pattern": args["pattern"],
-        "title": args["title"],
-        "version": args.get("version", ""),
-        "creator": args.get("creator", ""),
-        "engine": args.get("engine", ""),
-        "game_id": game_id,
-        "target_id": target_id,
-        "source_kind": source_kind,
-        "exe_relpath": args.get("exe_relpath", ""),
-        "password": args.get("password", ""),
         # The launch file is picked for this device's system.
         "platform": sys.platform,
-        "context": context.to_json(),
-    }
-    # record_install()'s arguments besides the placed install.
-    record: dict[str, object] = {
-        "cover_image": args.get("cover_image", ""),
-        "tags": args.get("tags", ""),
-        "site_tags": list(args.get("site_tags", ())),
-        "rating": args.get("rating", ""),
-        "lc_url": args.get("lc_url", ""),
-        "lc_dismissed": args.get("lc_dismissed", ""),
-        "ownership": args.get("ownership", ""),
-        "collections": args.get("collections"),
-        "screenshots": list(args.get("screenshots", ())),
-        "part_current": args.get("part_current", False),
-        "make_default": args.get("make_default", False),
-        "installed_part": args.get("installed_part", ""),
-        "try_old": old_version == "try",
+        "args": {k: v for k, v in args.items() if k not in _LOCAL_ARGS},
+        "library": library,
     }
     # From here on it goes on without this device; a copy does not.
     _set_active(1)
@@ -357,9 +324,9 @@ def install_archive_remote(
         return _run_remote(
             client,
             place,
-            record,
+            title=args["title"],
+            game_id=game_id,
             copied=copied,
-            remove_old=old_version == "remove",
             delete_archive=args.get("delete_archive", False),
             progress_cb=progress_cb,
             bytes_cb=bytes_cb,
@@ -369,6 +336,23 @@ def install_archive_remote(
         )
     finally:
         _set_active(-1)
+
+
+def _save_added_rpgm_plugins(
+    game_id: int, target_id: int | None, mode: str | None
+) -> None:
+    """What install_archive() does first; the settings are on this device."""
+    from core.database import get_game, get_game_launch_target
+    from core.rpgm_plugins import save_added_entries
+
+    game = get_game(game_id) or {}
+    row: Mapping[str, object] = game
+    if target_id is not None and mode not in ("version", "part"):
+        row = get_game_launch_target(target_id) or {}
+    exe = str(row.get("exe_path") or "").strip()
+    folder = os.path.dirname(os.path.abspath(os.path.expanduser(exe))) if exe else ""
+    if folder and os.path.isdir(folder):
+        _ = save_added_entries(game, folder)
 
 
 def _zip_needs_password(path: str) -> bool:
@@ -403,10 +387,10 @@ def _check_before_copying(archive_path: str, args: InstallArgs) -> None:
 def _run_remote(
     client: WorkerClient,
     place: dict[str, object],
-    record: dict[str, object],
     *,
+    title: str,
+    game_id: int | None,
     copied: upload.CopiedArchive | None,
-    remove_old: bool,
     delete_archive: bool,
     progress_cb: Callable[[str], None] | None,
     bytes_cb: Callable[[int, int], None] | None,
@@ -415,21 +399,15 @@ def _run_remote(
     sleep: Callable[[float], None],
 ) -> dict[str, object]:
     job_id = uuid.uuid4().hex
-    title = str(place["title"])
-    raw_game_id = place.get("game_id")
     entry = pending.PendingInstall(
         job=job_id,
         title=title,
-        game_id=raw_game_id if isinstance(raw_game_id, int) else None,
-        record=record,
-        finish={
-            "remove_old": remove_old,
-            # A torrent's files go with the torrent, never here; a copied
-            # archive goes with its folder on the worker.
-            "delete_archive": delete_archive
-            and copied is None
-            and not in_torrent_area(str(place["archive_path"])),
-        },
+        game_id=game_id,
+        # A torrent's files go with the torrent, never here; a copied archive
+        # goes with its folder on the worker.
+        delete_archive=delete_archive
+        and copied is None
+        and not in_torrent_area(str(place["archive_path"])),
         after=dict(after or {}),
         originals=list(copied.originals) if delete_archive and copied else [],
         shares=[list(pair) for pair in client.shares],
@@ -489,35 +467,11 @@ def _run_remote(
             pending.remove(job_id)
             raise
         try:
-            return complete_install(
-                client, entry, status, progress_cb=progress_cb, sleep=sleep
-            )
+            return complete_install(client, entry, status)
         except RetryLater as exc:
             raise InstallContinues(title, reason=str(exc)) from exc
     finally:
         pending.release(job_id)
-
-
-def _already_recorded(placed: PlacedInstall) -> RecordedInstall | None:
-    """The database row an interrupted write already added for a new game."""
-    from core.database import get_all_games
-
-    if placed.game_id is not None or not placed.exe_path:
-        return None
-    wanted = os.path.normpath(placed.exe_path)
-    for row in get_all_games():
-        if os.path.normpath(absolute_game_path(row.get("exe_path"))) == wanted:
-            try:
-                found = int(str(row.get("id")))
-            except (TypeError, ValueError):
-                continue
-            return RecordedInstall(
-                game_id=found,
-                exe_path=placed.exe_path,
-                guard={"removable": False, "reason": ""},
-                new_default_exe=wanted,
-            )
-    return None
 
 
 def complete_install(
@@ -525,173 +479,90 @@ def complete_install(
     entry: pending.PendingInstall,
     status: Mapping[str, object],
     *,
-    progress_cb: Callable[[str], None] | None = None,
-    sleep: Callable[[float], None] = time.sleep,
     background: bool = False,
 ) -> dict[str, object]:
-    """Write the database for a placed install and have the worker finish it.
+    """Write a placed install into the library and confirm it to the worker.
 
-    `status` is the job's status: placed, or (for an entry that was
-    recorded before) finishing or done. Returns install_archive()'s result.
-    Raises RetryLater when the worker cannot be reached before the database is
-    written; after that this device reports the install as done, and
-    `entry.reported` lets resume.py only follow the worker's clean-up.
+    `status` is the job's status: placed, or done for an entry whose
+    confirmation was lost. Returns install_archive()'s result. Raises RetryLater
+    when the library cannot be written yet; after that this device reports the
+    install as done, and `entry.reported` lets resume.py only confirm it.
     """
     job_id = entry.job
-    state = str(status.get("state") or "")
-    if entry.phase in (pending.PHASE_PLACING, pending.PHASE_RECORDING):
-        if state != protocol.STATE_PLACED:
-            pending.remove(job_id)
-            raise ArchiveInstallError(
-                "The NAS closed this install while wLib was away. Install it again."
-            )
-        placed = PlacedInstall.from_json(as_dict(status.get("result")) or {})
-        if not _see_folders(placed.library_folder, placed.destination):
-            # The share is not mounted here: record_install() could not check
-            # the launch files, whose old folder the worker then deletes.
-            raise RetryLater(
-                f"This device does not see {placed.destination}. Is the share mounted?"
-            )
-        entry.placed = placed.to_json()
-        recorded = (
-            _already_recorded(placed)
-            if entry.phase == pending.PHASE_RECORDING
-            else None
-        )
-        if recorded is None:
-            entry.phase = pending.PHASE_RECORDING
-            pending.save(entry)
-            try:
-                # Tells the worker the database may name the new version
-                # from now on, so its files are never undone under it.
-                client.recording(job_id)
-            except WorkerError as exc:
-                if exc.code == protocol.CODE_UNREACHABLE:
-                    raise RetryLater(str(exc)) from exc
-                pending.remove(job_id)
-                raise ArchiveInstallError(
-                    f"The remote worker refused the install: {exc}"
-                ) from exc
-            recorded = _record(client, entry, placed)
-        entry.recorded = recorded.to_json()
-        entry.phase = pending.PHASE_RECORDED
-        pending.save(entry)
-    else:
-        placed = PlacedInstall.from_json(entry.placed or {})
-        recorded = RecordedInstall.from_json(entry.recorded or {})
-
-    finished: dict[str, object] = {}
-    kept_reason = ""
+    if entry.phase == pending.PHASE_PLACING:
+        _apply(client, entry, status)
+    result = entry.result or {}
+    note = str(result.get("kept_old_folder_reason") or "")
     try:
-        if state == protocol.STATE_PLACED:
-            client.start_finish(
-                job_id,
-                {
-                    "recorded": recorded.to_json(),
-                    "remove_old": entry.finish.get("remove_old") is not False,
-                    "delete_archive": entry.finish.get("delete_archive") is True,
-                },
+        if str(status.get("state") or "") != protocol.STATE_DONE:
+            status = client.confirm(
+                job_id, applied=True, delete_archive=entry.delete_archive
             )
-        if state != protocol.STATE_DONE:
-            status = _poll(
-                client,
-                job_id,
-                until=(protocol.STATE_DONE,),
-                progress_cb=progress_cb,
-                bytes_cb=None,
-                cancel=None,
-                sleep=sleep,
-            )
-        finished = as_dict(status.get("result")) or {}
-        kept_reason = str(finished.get("kept_old_folder_reason") or "")
-        save_prefix_settings(recorded.game_id, finished.get("prefix_settings"))
+        ended = as_dict(status.get("result")) or {}
+        kept = str_list(ended.get("kept"))
+        if kept:
+            result["removed_old"] = False
+            note += f" Could not remove {', '.join(kept)}."
+        note = f"{note} {ended.get('note') or ''}".strip()
         pending.remove(job_id)
-        _ = _see_folders(
-            placed.library_folder,
-            os.path.dirname(recorded.exe_path),
-            recorded.exe_path,
-        )
-    except (WorkerError, ArchiveInstallError) as exc:
-        # The library already points at the new version; only the clean-up
-        # after it is missing.
-        lost = isinstance(exc, WorkerLost) or (
-            isinstance(exc, WorkerError) and exc.code == protocol.CODE_UNREACHABLE
-        )
+        _delete_originals(entry.originals)
+    except WorkerError as exc:
+        # The library already has the new version; only the clean-up is missing.
+        lost = exc.code == protocol.CODE_UNREACHABLE
         if lost and background:
             raise RetryLater(str(exc)) from exc
-        _log.error("The worker could not finish the install: %s", exc)
+        _log.error("The worker could not clean up after the install: %s", exc)
         if lost:
-            kept_reason = (
-                "The NAS stopped answering; it removes the previous version "
-                + "when it answers again."
-            )
+            if result.get("removed_old"):
+                note += (
+                    " The NAS stopped answering; it removes the previous version "
+                    + "when it answers again."
+                )
             entry.reported = True
             pending.save(entry)
         else:
-            kept_reason = (
-                f"The remote worker could not clean up after the install: {exc}"
-            )
+            note += f" The remote worker could not clean up after the install: {exc}"
             pending.remove(job_id)
-    if finished:
-        _delete_originals(entry.originals)
-    return install_result(
-        placed,
-        recorded,
-        {
-            **finished,
-            **prune_versions(recorded),
-            "kept_old_folder_reason": kept_reason,
-        },
-    )
+    return {**result, "kept_old_folder_reason": note.strip()}
 
 
-def _record(
-    client: WorkerClient, entry: pending.PendingInstall, placed: PlacedInstall
-) -> RecordedInstall:
-    """record_install() for a placed job; undoes it on the worker when that fails."""
-    job_id = entry.job
-
-    def undo(updated: bool, exe: str, error: str | None) -> str:
-        try:
-            kept_new, moved = client.undo(job_id, updated, exe, error)
-            # record_install() saves where a Wine prefix is now.
-            placed.prefixes["moved"] = moved
-            return kept_new
-        except WorkerError as exc:
-            # Like a failed rename in undo_placement(): the error wins.
-            raise OSError(
-                f"The remote worker could not undo the install: {exc}"
-            ) from exc
-
-    args = entry.record
-    raw_tags = args.get("tags")
-    raw_collections = args.get("collections")
-    try:
-        return record_install(
-            placed,
-            cover_image=str(args.get("cover_image") or ""),
-            tags=[str(t) for t in cast(list[object], raw_tags)]
-            if isinstance(raw_tags, list)
-            else str(raw_tags or ""),
-            site_tags=str_list(args.get("site_tags")),
-            rating=str(args.get("rating") or ""),
-            lc_url=str(args.get("lc_url") or ""),
-            lc_dismissed=str(args.get("lc_dismissed") or ""),
-            ownership=str(args.get("ownership") or ""),
-            collections=str_list(raw_collections)
-            if raw_collections is not None
-            else None,
-            screenshots=str_list(args.get("screenshots")),
-            part_current=args.get("part_current") is True,
-            make_default=args.get("make_default") is True,
-            installed_part=str(args.get("installed_part") or ""),
-            try_old=args.get("try_old") is True,
-            undo=undo,
+def _apply(
+    client: WorkerClient, entry: pending.PendingInstall, status: Mapping[str, object]
+) -> None:
+    """Write what the install changed into the library: entry.result."""
+    if status.get("state") != protocol.STATE_PLACED:
+        pending.remove(entry.job)
+        raise ArchiveInstallError(
+            "The NAS closed this install while wLib was away. Install it again."
         )
-    except BaseException:
-        # record_install() undid the files (or the worker will, unrecorded).
-        pending.remove(job_id)
-        raise
+    placed = as_dict(status.get("result")) or {}
+    install = as_dict(placed.get("install")) or {}
+    destination = str(install.get("destination") or "")
+    if not _see_folders(
+        str(placed.get("library_folder") or ""),
+        destination,
+        *filter(None, [str(install.get("exe_path") or "")]),
+    ):
+        # The share is not mounted here, or not where the paths say: the old
+        # version must not go for a new one that this device cannot start.
+        raise RetryLater(
+            f"This device does not see {destination}. Is the share mounted?"
+        )
+    try:
+        ids = library_copy.apply(
+            entry.job, entry.game_id, as_dict(placed.get("changes")) or {}
+        )
+    except (library_copy.LibraryChanged, sqlite3.IntegrityError) as exc:
+        with contextlib.suppress(WorkerError):
+            _ = client.confirm(entry.job, applied=False)
+        pending.remove(entry.job)
+        raise ArchiveInstallError(f"{exc} The new files are in {destination}.") from exc
+    except (sqlite3.Error, OSError) as exc:
+        # Nothing was written, and the worker keeps everything until it was.
+        raise RetryLater(f"The library could not be changed: {exc}.") from exc
+    entry.result = as_dict(library_copy.renumbered(install, ids)) or {}
+    entry.phase = pending.PHASE_RECORDED
+    pending.save(entry)
 
 
 def _delete_originals(parts: Sequence[str]) -> None:

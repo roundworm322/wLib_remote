@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import posixpath
 import re
-import sys
 from collections.abc import Sequence
+
+from core.launch_platform import launch_platform
 
 # Longest first, so `.tar.bz2` matches before a shorter suffix could.
 ARCHIVE_SUFFIX_FAMILIES: tuple[tuple[str, str], ...] = (
@@ -189,7 +190,7 @@ _APPIMAGE_MAGIC_OFFSET = 8
 
 
 def _runs_appimages(platform: str | None = None) -> bool:
-    return (platform or sys.platform).startswith("linux")
+    return (platform or launch_platform()).startswith("linux")
 
 
 def any_single_file_suffix(name: str) -> str:

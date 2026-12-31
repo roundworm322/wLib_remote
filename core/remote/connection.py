@@ -235,41 +235,19 @@ class WorkerClient:
     def cancel(self, job_id: str) -> dict[str, object]:
         return self._call("POST", f"/v1/jobs/{urllib.parse.quote(job_id)}/cancel", {})
 
-    def undo(
-        self,
-        job_id: str,
-        library_updated: bool,
-        new_default_exe: str,
-        new_default_error: str | None,
-        *,
-        discard: bool = False,
-    ) -> tuple[str, dict[str, object]]:
-        """Undo a placed job; the folder its new version is still in, when it
-        was renamed or could not go (`discard`: delete it), and what
-        save_prefix_settings() has to write."""
-        result = self._call(
+    def confirm(
+        self, job_id: str, *, applied: bool, delete_archive: bool = False
+    ) -> dict[str, object]:
+        """Tell whether the library has the install (JobManager.confirm()); the
+        job's status."""
+        return self._call(
             "POST",
-            f"/v1/jobs/{urllib.parse.quote(job_id)}/undo",
-            {
-                "library_updated": library_updated,
-                "new_default_exe": new_default_exe,
-                "new_default_error": new_default_error,
-                "discard": discard,
-            },
-        )
-        return (
-            str(result.get("kept_new") or ""),
-            protocol.as_dict(result.get("prefix_settings")) or {},
+            f"/v1/jobs/{urllib.parse.quote(job_id)}/confirm",
+            {"applied": applied, "delete_archive": delete_archive},
         )
 
     def delete_trash(self, path: str) -> None:
         _ = self._call("POST", "/v1/trash", {"path": path})
-
-    def recording(self, job_id: str) -> None:
-        _ = self._call("POST", f"/v1/jobs/{urllib.parse.quote(job_id)}/recording", {})
-
-    def start_finish(self, job_id: str, body: Mapping[str, object]) -> None:
-        _ = self._call("POST", f"/v1/jobs/{urllib.parse.quote(job_id)}/finish", body)
 
     def measure(self, path: str, measure_id: str, scan: str) -> dict[str, object]:
         """{"bytes", "files", "skipped"}: the disk use of a folder it serves.

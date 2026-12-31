@@ -20,6 +20,7 @@ Without a worker set up nothing changes: every question below is answered "not h
 | `core/remote/protocol.py` | Shared by both sides: protocol version, job states, error codes, build check, connection codes, JSON readers, `within()` path checks |
 | `core/remote/connection.py` | `WorkerClient`: JSON over http(s) with the token, certificate pinning, no redirects, path translation |
 | `core/remote/settings.py` | The device's worker settings (`configured_client()`, `set_up()`), what the worker said when last reached (`hello()`, `known_folders()`, `outside_worker()`), and where a new download runs |
+| `core/remote/library_copy.py` | What an install on the worker takes from the library and gives back: `export()`, `create()`, `opened()`, `diff()`, `apply()` |
 | `core/remote/installs.py` | `installer()` and `install_archive_remote()`: an install whose file work runs on the worker; the inbox helpers |
 | `core/file_worker.py` | wLib's side: `FileWorker`, the questions wLib asks before file work, each answered "not here" |
 | `core/remote/file_worker.py` | `RemoteFileWorker`: the same questions answered by the worker; imports each function at its first use |
@@ -37,7 +38,7 @@ Without a worker set up nothing changes: every question below is answered "not h
 | `worker/main.py`, `worker/server.py` | Configuration from the environment, the HTTP server and its route table (`ROUTES`) |
 | `worker/pairing.py` | The worker's own token and self-signed certificate, and the connection code (`python -m worker code [--new]`) that carries the address, token and fingerprint to the apps |
 | `worker/redact.py` | `WLIB_WORKER_REDACT_LOGS`: a log formatter that redacts each argument of a log call (paths to `<library>/…`, addresses to `<ip>`) before the message is put together, then searches the finished line, tracebacks included, for paths, links, host names and connection codes in free text |
-| `worker/jobs.py` | Install jobs: place, then finish or undo; saved so they survive a worker restart |
+| `worker/jobs.py` | Install jobs: run `install_archive()` on a copy of the library, wait for the app, delete the old version; saved so they survive a worker restart |
 | `worker/downloads.py`, `worker/inbox.py`, `worker/installed.py`, `worker/mods.py`, `worker/moves.py`, `worker/storage.py` | One module for each kind of work in the table above |
 | `worker/common.py` | `WorkerConfig`, `Claims` (what running jobs hold) and request-body checks |
 | `ui/src/components/RemoteWorkerSettings.vue` | Settings → Remote worker |
@@ -70,9 +71,9 @@ The worker process itself (`worker/`) keeps the plain `FileWorker`, so it never 
 
 **Changes to wLib's own modules that the worker needs.**
 
-- `core/archive_install.py`: `install_archive()` is split into steps that can run on two machines: `gather_install_context()` reads the database, `place_files()` does the file work up to the new version being in place, `record_install()` writes the database, and `finish_install()` (or `undo_placement()`) does the file work after it. `InstallContext`, `PlacedInstall` and `RecordedInstall` carry what passes between them and round-trip through JSON. The data classes are in `core/install_steps.py`. A file step is marked `@file_step`: inside it, `get_game()`, `list_game_launch_targets()` and `get_library_folders()` of that module answer from the step's context, and from the database anywhere else. The helpers that need the library (`old_install_root()`, `version_destination()`, `part_destination()` and others) therefore keep wLib's own signatures and text. Two parts of an install span the steps: `InstallPrefixes` (a Wine prefix in the replaced folder) and `InstallFiles` (files the user added), whose `to_json()` goes into `PlacedInstall`; their last part runs in `finish_install()` and can run again after a worker restart. `install_archive()` still runs the four steps in order on the device; `install_result()` builds its result for both kinds of install.
-- `core/archive_install.py`: `InstallContext` carries the install mode, and `prune_versions()` drops kept versions over the limit after the install, on the device: it works from the library's version targets, and the folders go through `FileWorker.delete_trash()` like any other.
-- `core/archive_install.py`: a staging folder is marked live with `<staging>.alive`, touched every minute by `StagingHeartbeat` (`core/staging_alive.py`). `cleanup_stale_staging()` leaves a folder touched in the last 15 minutes by the share's own clock (`share_now()`), since another device or the worker may be extracting into it.
+- `core/archive_install.py`: `install_archive()` runs unchanged on both machines. It has a few small hooks: `FileWorker.takes_replaced()` before an old version is deleted (the worker notes the folder and deletes it later), `FileWorker.delete_trash()`, `InstallContinues` for an install that goes on elsewhere, and the staging marks below. `finish_removal()` in `core/game_files.py` asks `takes_replaced()` too, for kept versions over the limit.
+- `core/launch_platform.py`: `launch_platform()` is `sys.platform`, or the system of the device that asked inside `launching_on()`. The launch file is picked for it (`core/game_scan.py`, `core/archive_formats.py`).
+- `core/staging_alive.py`: a staging folder is marked live with `<staging>.alive`, touched every minute (`StagingHeartbeat`). `cleanup_stale_staging()` leaves a folder touched in the last 15 minutes by the share's own clock (`share_now()`), since another device or the worker may be extracting into it. `staging_named()` puts the worker's job id in the name.
 - `core/game_files.py`: `RenameRecord.copy` and `_settle_copy()` for a move whose copy was made on the worker; `MoveOutcome` status `"here"` and `first_warning` for a move that ran here because the worker was away.
 - `core/downloads/torrents.py`: `SeedPolicy`, the seeding rules of each torrent on the worker (the device that added it chose them). `DownloadManager.handoff()` gives a resolved link to hand over. `mega.probe()` takes a session.
 - `core/storage_usage.py`: `MeasureBudget.remote_scan` names a scan so the worker counts a hard-linked file once per scan.
@@ -86,11 +87,11 @@ Two changes in the fork do not need a worker and work on any device: *Continue i
 
 Most of the worker is in files that wLib does not have, so git never reports a conflict in them. What is left to do for each version:
 
-1. **Merge the tag.** Conflicts can appear in the modules listed above, mostly in `core/archive_install.py`, where `install_archive()` is one long function in wLib and four steps here. Code that was moved keeps wLib's order and names: take wLib's change and put it in the step that now holds those lines.
+1. **Merge the tag.** Conflicts can appear in the modules listed above. `install_archive()` is wLib's own, so take wLib's version of it and keep the few hooks around it.
 2. **Look for new file work.** A new wLib feature that reads or writes a game folder works at once, but over the network share. Running it on the worker needs a method in `FileWorker`.
-3. **Look for new database reads in the file steps.** Code under `place_files()` or `finish_install()` cannot open the library: the worker's `get_connection` raises. Read the value in `gather_install_context()` and carry it in `InstallContext`.
-4. **Raise `PROTOCOL_VERSION`** when `InstallContext`, `PlacedInstall` or `RecordedInstall` get a field that an older worker would misread.
-5. **Run the checks.** `tests/test_remote_api.py` fails when wLib code imports the worker. `tests/test_remote_mods_same.py` and `tests/test_remote_recipes_same.py` run wLib's own tests with the files on a worker.
+3. **Look for what an install newly reads or writes in the library.** A new column of a table in `library_copy.TABLES` goes along by itself. A new table that an install uses belongs in `TABLES`; a new setting it reads goes along when it is in wLib's `GENERAL_SETTINGS_KEYS`, and needs an entry in `_DEVICE_SETTINGS` otherwise; a private column belongs in `_PRIVATE_COLUMNS`. A new argument of `install_archive()` belongs in `_INSTALL_ARGS` in `worker/jobs.py`, or in `_LOCAL_ARGS` in `core/remote/installs.py` when it means nothing there.
+4. **Raise `PROTOCOL_VERSION`** when a request or an answer changes in a way that an older worker or app would misread.
+5. **Run the checks.** `tests/test_remote_api.py` fails when wLib code imports the worker. `tests/test_library_copy_*.py` run wLib's own install tests on a copy of the library, so a missing table or setting shows there. `tests/test_remote_mods_same.py` and `tests/test_remote_recipes_same.py` run wLib's own tests with the files on a worker.
 
 ## Where work runs
 
@@ -102,17 +103,20 @@ Every piece of work asks the same question: does the worker serve every folder t
 
 ## An install, step by step
 
-1. The app reads `gather_install_context()` and calls `hello`.
-2. It writes the job to its own list (`pending.save()`, phase `placing`) before it asks, so a crash or a lost answer never leaves a job it does not know, then posts `POST /v1/jobs/place` with a job id it made, and its own `sys.platform`: the worker picks the launch file for the device's system (a Ren'Py game's `.exe` for a Windows device, its `.sh` for a Linux one), not for its own.
-3. The worker claims the game's folders (`worker.common.Claims`: a second install or move of the same game gets `409 busy`), saves the job in `.wlib-worker/installs/<id>.json` in the served folder, and runs `place_files()`. The app polls `GET /v1/jobs/<id>` into the dialog's progress; cancel is `POST /v1/jobs/<id>/cancel`.
-4. When the job is `placed`, the app posts `/recording` (phase `recording`), runs `record_install()`, and on failure has the worker undo the placement (`/undo`).
-5. Phase `recorded`: the app posts `/finish`. The worker runs `finish_install()`: the game's Wine prefix, its mods and the files the user added into the new version, the old version removed, the archive deleted when asked. The settings of a prefix that could not move come back as `prefix_settings`, and the app writes them (`save_prefix_settings()`), as it saves the entries of added RPG Maker plugins before the placement (`save_added_rpgm_plugins()`).
+The worker runs wLib's `install_archive()` itself. What that function needs besides files is the library, which is on the device. So the device sends the few rows an install reads, the worker makes a small library of them and installs into it, and the device writes what changed into the real one.
 
-If the dialog stops waiting (the app closes, or the worker does not answer for 60 seconds), `install_archive` returns `error_code: "install_continues_on_worker"` and `core/remote/resume.py` follows the job in the background, at the next start too, and finishes it with `complete_install()`, as the dialog would. The worker never stops a job because nobody polls it: a placed job waits 7 days for its app, then closes it safely (undone if the app never started recording, else finished without removing anything). After a worker restart a job that was extracting starts over (one with an archive password fails, since the password was not saved), one that was moving files into place is reported as interrupted, and one that was finishing finishes.
+1. The app calls `hello`, saves the entries of added RPG Maker plugins (`save_added_entries()`: they are settings of the device), and reads `library_copy.export(game_id)`: the rows of the game being updated in `TABLES`, the general settings, and of other games only the paths in use, so that a folder two games share is kept. Notes, play time, the launch arguments (only their `WINEPREFIX` goes along), commands, accounts, tokens and other private settings stay on the device.
+2. It writes the job to its own list (`pending.save()`, phase `placing`) before it asks, so a crash or a lost answer never leaves a job it does not know, then posts `POST /v1/jobs/place`: a job id it made, the archive, the arguments of `install_archive()`, that export, and its own `sys.platform`, as the worker picks the launch file for the device's system (a Ren'Py game's `.exe` for a Windows device, its `.sh` for a Linux one), not for its own.
+3. The worker claims the game's folders (`worker.common.Claims`: a second install or move of the same game gets `409 busy`), saves the job in `.wlib-worker/installs/<id>.json` in the served folder, makes the library copy `<id>.db` next to it, and runs `install_archive()` in a thread where `get_connection()` opens the copy (`library_copy.opened()`). The app polls `GET /v1/jobs/<id>` into the dialog's progress; cancel is `POST /v1/jobs/<id>/cancel`, and has no effect once the new version is in place, as in wLib itself. A failed install puts everything back, as wLib does.
+4. When `install_archive()` returns, the job is `placed`. Its result has wLib's own result (`install`) and the rows that changed (`changes`, from `diff()`). The folders of replaced versions are still there: `takes_replaced()` only noted them.
+5. The app checks that it sees the new files, and writes the changes in one transaction (`apply()`): only the columns that changed, only for this game, with the library's own ids for new rows (the worker's start at `NEW_IDS`). The job's id is saved in the same transaction (`nas_installs_applied`), so a crash never writes an install twice. Phase `recorded`.
+6. The app posts `/confirm` with `applied: true`. The worker deletes the replaced versions, and the archive when asked, and answers with what could not go. When the library cannot take the install (the game was removed meanwhile), the app sends `applied: false`: nothing is deleted, and the error says where the new files are.
+
+If the dialog stops waiting (the app closes, or the worker does not answer for 60 seconds), `install_archive` returns `error_code: "install_continues_on_worker"` and `core/remote/resume.py` follows the job in the background, at the next start too, and finishes it with `complete_install()`, as the dialog would. The worker never stops a job because nobody polls it: a placed job waits 7 days for its app, then ends with nothing deleted. After a worker restart, a job that was extracting starts over (one with an archive password fails, since the password was not saved). One that was moving files into place is given to the app when its library copy already has the new version (the old version is then kept, with a note), and is reported as interrupted otherwise.
 
 ## Protocol
 
-JSON over HTTPS (the worker serves nothing else; the app also accepts an `http://` address, which the tests use) with `Authorization: Bearer <token>` on every request. A device gets the address, the token and the certificate fingerprint to pin from one connection code: `wlib-worker:` and base64url JSON `{"v": 1, "url", "token", "cert"}` (`connection_code()` and `read_connection_code()` in `protocol.py`). Request bodies are at most 20 MiB: a new download can carry a `.torrent`. Errors are `{"error", "error_code"}`; the install errors keep the codes the install dialog already handles (`install_cancelled`, `no_launcher_chosen`, `archive_password_required`, `archive_password_wrong`). `PROTOCOL_VERSION` in `core/remote/protocol.py` goes up with every change that an older worker or app would misread. It is 3 since wLib 2.1 (installs that add a part, install a single game file or carry added files and Wine prefixes; 2 came with wLib 2.0); a worker and an app of different protocols refuse each other, so update both.
+JSON over HTTPS (the worker serves nothing else; the app also accepts an `http://` address, which the tests use) with `Authorization: Bearer <token>` on every request. A device gets the address, the token and the certificate fingerprint to pin from one connection code: `wlib-worker:` and base64url JSON `{"v": 1, "url", "token", "cert"}` (`connection_code()` and `read_connection_code()` in `protocol.py`). Request bodies are at most 20 MiB: a new download can carry a `.torrent`. Errors are `{"error", "error_code"}`; the install errors keep the codes the install dialog already handles (`install_cancelled`, `no_launcher_chosen`, `archive_password_required`, `archive_password_wrong`). `PROTOCOL_VERSION` in `core/remote/protocol.py` goes up with every change that an older worker or app would misread. It is 4 since installs work on a copy of the library (3 came with wLib 2.1, 2 with wLib 2.0); a worker and an app of different protocols refuse each other, so update both.
 
 The route table is `ROUTES` in `worker/server.py`:
 
@@ -121,7 +125,7 @@ The route table is `ROUTES` in `worker/server.py`:
 | `GET /v1/hello` | Identity, served, inbox and unavailable folders, archive tools, what it can download |
 | `POST /v1/locate` | Which served folder holds a marker file |
 | `POST /v1/jobs/place`, `GET /v1/jobs/<id>` | Start an install; its state, stage, bytes, result or error |
-| `POST /v1/jobs/<id>/cancel`, `/recording`, `/undo`, `/finish` | The steps of an install above |
+| `POST /v1/jobs/<id>/cancel`, `/confirm` | Stop an install; tell the worker that the library has it (or cannot), so the old version can go |
 | `POST /v1/trash` | Delete one `.wlib-trash-<ns>` folder inside a served folder |
 | `POST /v1/measure`, `/v1/measure/cancel` | Disk use of one folder; stops after 9 minutes |
 | `POST /v1/moves`, `GET /v1/moves/<id>` | Copy (or, on one filesystem there, check) a game folder move |
@@ -137,10 +141,12 @@ The route table is `ROUTES` in `worker/server.py`:
 |-------|------|------|
 | Device settings (device-local, never synced) | `remote_worker_enabled`, `_url`, `_token`, `_cert_sha256`, `_downloads` | The worker's address, token and switches |
 | | `remote_worker_folders` | What the worker served when last reached |
+| | `nas_installs_applied` | The last installs written into the library (`library_copy.py`) |
 | Device data folder | `nas-installs.json` (0600) | Installs handed to the worker and not finished here yet (`pending.py`) |
 | | `game-file-jobs.json` | Move records, with `copy: true` for a copy made on the worker |
 | Worker state folder (`WLIB_WORKER_STATE`) | `token`, `tls.pem`, `code-shown` (0600) | The worker's token, and its self-signed certificate with the key. The worker reads `token` again when it changes, so `code --new` needs no restart. `code-shown` names the container that logged the connection code, so it is logged once per container |
 | Library folder | `.wlib-worker/installs/<id>.json` (worker's user only) | The worker's install jobs; never the archive password |
+| | `.wlib-worker/installs/<id>.db` (worker's user only) | The library copy of a running install, removed when the install is placed |
 | | `.wlib-installed.json` | Where devices installed their games (`worker/installed.py`) |
 | | `.wlib-staging-*.alive` | A staging folder in use; `.wlib-staging-upload-*` holds a copied archive |
 | | `.wlib-marker-*` | Empty, for a moment, while a device finds its folders |
@@ -179,12 +185,13 @@ The device and the worker see the folder at the same path here. To try path tran
 
 The worker tests start a real worker on `127.0.0.1` against temporary folders.
 
-- `tests/test_remote_worker.py`: installs through a worker, refusals, cancel, undo, trash.
+- `tests/test_remote_worker.py`: installs through a worker, refusals, cancel, confirmation, restarts, trash.
+- `tests/test_library_copy.py`: what leaves the device, and how the changes are written. `tests/test_library_copy_*.py` run wLib's own install tests again on a copy of the library (`tests/library_copies.py`).
 - `tests/test_remote_resume.py`: installs that outlive the dialog, archives copied to the NAS.
 - `tests/test_remote_shares.py`, `tests/test_remote_tls.py`: path translation; https and certificate pinning.
 - `tests/test_remote_moves.py`, `tests/test_remote_storage.py`, `tests/test_remote_inbox.py`, `tests/test_nas_installed.py`, `tests/test_nas_downloads.py`: one each for moves, the Storage page, inbox folders, install locations and downloads.
 - `tests/test_remote_mods.py`; `tests/test_remote_mods_same.py` and `tests/test_remote_recipes_same.py` run the Mods tab and recipe tests again with the library served by a worker (`tests/mods_worker.py`).
 - `tests/test_worker_routes.py`: the route table. `tests/test_api_remote_worker.py`: the settings bridge. `tests/test_worker_pairing.py`: the token, certificate and connection code. `tests/test_worker_redact.py`: the redacted log. `tests/test_worker_requirements.py`: `worker/requirements.txt` matches `uv.lock`.
 - CI: `.github/workflows/remote-worker.yml` builds the image, starts it, and checks the connection code and the token refusal.
-- `tests/test_archive_install_split.py`, `tests/test_archive_rar_codec.py`, `tests/test_install_background.py`: the install split, the RAR codec check, *Continue in background*.
+- `tests/test_archive_rar_codec.py`, `tests/test_install_background.py`: the RAR codec check, *Continue in background*.
 - UI: `tests/remote_worker_ui_check.js` and `tests/background_installs_ui_check.js` (browser mocks `?mock-worker` and `?mock-installs`, see [Frontend](frontend.md)).

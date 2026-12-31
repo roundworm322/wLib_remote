@@ -17,7 +17,7 @@ import core.database as database
 from core.archive_install import ArchiveInstallError, InstallCancelled
 from core.remote import settings as remote_settings
 from core.remote import installs as remote_installs
-from core.remote import pending, protocol, resume, upload
+from core.remote import library_copy, pending, protocol, resume, upload
 from core.remote.connection import WorkerClient
 from core.remote.installs import InstallContinues, install_archive_remote
 from core.remote.protocol import WorkerError
@@ -70,6 +70,20 @@ def _zip(path, entries=ENTRIES):
         for name, data in entries.items():
             zf.writestr(name, data)
     return str(path)
+
+
+def _request(lib, archive, *, upload="", **args):
+    return {
+        "archive_path": archive,
+        "upload": upload,
+        "args": {
+            "library_folder": str(lib),
+            "pattern": "{title}",
+            "title": "Game",
+            **args,
+        },
+        "library": {"library_folders": [str(lib)]},
+    }
 
 
 def _no_sleep(_seconds):
@@ -164,22 +178,10 @@ def test_install_goes_on_when_the_nas_stops_answering(lib, inbox, worker, monkey
 
 def test_app_restart_after_the_files_are_placed(lib, inbox, worker, monkeypatch):
     jobs = worker.jobs
-    job = jobs.start_place(
-        {
-            "archive_path": _zip(inbox / "g.zip"),
-            "library_folder": str(lib),
-            "pattern": "{title}",
-            "title": "Game",
-            "context": {"library_folders": [str(lib)]},
-        }
-    )
+    job = jobs.start_place(_request(lib, _zip(inbox / "g.zip"), tags=["a", "b"]))
     _ = _wait_state(jobs, job.id, {protocol.STATE_PLACED})
     # The app that started it stopped right after handing it over.
-    pending.save(
-        pending.PendingInstall(
-            job=job.id, title="Game", record={"tags": ["a", "b"]}, finish={}
-        )
-    )
+    pending.save(pending.PendingInstall(job=job.id, title="Game"))
     seen = []
     monkeypatch.setattr(resume, "on_installed", lambda e, r: seen.append(r))
     _step_until_done(_client(worker))
@@ -188,88 +190,58 @@ def test_app_restart_after_the_files_are_placed(lib, inbox, worker, monkeypatch)
     assert seen and jobs.status(job.id)["state"] == protocol.STATE_DONE
 
 
-def test_a_new_game_is_not_added_twice_after_a_crash_while_recording(
-    lib, inbox, worker
-):
+def test_a_new_game_is_not_added_twice_after_a_crash(lib, inbox, worker):
     jobs = worker.jobs
-    job = jobs.start_place(
-        {
-            "archive_path": _zip(inbox / "g.zip"),
-            "library_folder": str(lib),
-            "pattern": "{title}",
-            "title": "Game",
-            "context": {"library_folders": [str(lib)]},
-        }
-    )
+    job = jobs.start_place(_request(lib, _zip(inbox / "g.zip")))
     status = _wait_state(jobs, job.id, {protocol.STATE_PLACED})
-    _ = jobs.recording(job.id)
-    # The database write went through, then the app stopped.
-    exe = str(lib / "Game" / "game.sh")
-    existing = database.add_game("Game", exe)
-    pending.save(
-        pending.PendingInstall(
-            job=job.id,
-            title="Game",
-            phase=pending.PHASE_RECORDING,
-            placed=status["result"],
-        )
-    )
+    # The library was written, then the app stopped before it noted that.
+    ids = library_copy.apply(job.id, None, status["result"]["changes"])
+    pending.save(pending.PendingInstall(job=job.id, title="Game"))
     _step_until_done(_client(worker))
-    games = _games_at(exe)
-    assert [g["id"] for g in games] == [existing]
+    games = _games_at(lib / "Game" / "game.sh")
+    assert [g["id"] for g in games] == [min(ids.items())[1]]
 
 
-def test_recorded_install_gets_its_finish_after_a_restart(lib, inbox, worker):
+def test_a_written_install_is_confirmed_after_a_restart(
+    lib, inbox, worker, monkeypatch
+):
     jobs = worker.jobs
     old = lib / "Game"
     old.mkdir()
     (old / "game.sh").write_text("old")
     game_id = database.add_game("Game", str(old / "game.sh"), version="1.0")
-    context = ai.gather_install_context(game_id, None)
-    job = jobs.start_place(
-        {
-            "archive_path": _zip(inbox / "g.zip", {"Game/game.sh": "new"}),
-            "library_folder": str(lib),
-            "pattern": "{title}",
-            "title": "Game",
-            "version": "2.0",
-            "game_id": game_id,
-            "context": context.to_json(),
-        }
+    body = _request(
+        lib,
+        _zip(inbox / "g.zip", {"Game/game.sh": "new"}),
+        version="2.0",
+        game_id=game_id,
     )
+    job = jobs.start_place({**body, "library": library_copy.export(game_id)})
     status = _wait_state(jobs, job.id, {protocol.STATE_PLACED})
-    placed = ai.PlacedInstall.from_json(status["result"])
-    _ = jobs.recording(job.id)
-    recorded = ai.record_install(placed)
-    # Written, then the app stopped before it asked for the finish.
+    result = status["result"]
+    _ = library_copy.apply(job.id, game_id, result["changes"])
+    # Written and noted, then the app stopped before it confirmed.
     pending.save(
         pending.PendingInstall(
             job=job.id,
             title="Game",
             game_id=game_id,
             phase=pending.PHASE_RECORDED,
-            placed=status["result"],
-            recorded=recorded.to_json(),
-            finish={"remove_old": True},
+            result=result["install"],
         )
     )
+    seen = []
+    monkeypatch.setattr(resume, "on_installed", lambda e, r: seen.append(r))
     _step_until_done(_client(worker))
-    assert jobs.status(job.id)["result"]["removed_old"] is True
+    assert [r["removed_old"] for r in seen] == [True]
+    assert _wait_names(lib, ["Game"]) == ["Game"]
     assert (lib / "Game" / "game.sh").read_text() == "new"
     assert database.get_game(game_id)["version"] == "2.0"
 
 
 def test_a_failed_install_is_reported_and_forgotten(lib, inbox, worker, monkeypatch):
     jobs = worker.jobs
-    job = jobs.start_place(
-        {
-            "archive_path": str(inbox / "missing.zip"),
-            "library_folder": str(lib),
-            "pattern": "{title}",
-            "title": "Game",
-            "context": {"library_folders": [str(lib)]},
-        }
-    )
+    job = jobs.start_place(_request(lib, str(inbox / "missing.zip")))
     _ = _wait_state(jobs, job.id, {protocol.STATE_FAILED})
     pending.save(pending.PendingInstall(job=job.id, title="Game"))
     failed = []
@@ -298,7 +270,7 @@ def test_an_unreachable_nas_keeps_the_install_for_later(worker):
 
 
 def test_journal_is_private_and_survives_bad_data(tmp_path):
-    pending.save(pending.PendingInstall(job="j1", record={"cover_image": "x"}))
+    pending.save(pending.PendingInstall(job="j1", after={"cover_image": "x"}))
     path = os.path.join(os.environ["WLIB_DATA_DIR"], pending.FILE)
     if os.name != "nt":  # Windows has no POSIX file modes
         assert oct(os.stat(path).st_mode & 0o777) == oct(0o600)
@@ -394,7 +366,7 @@ def test_multi_part_archive_is_copied_whole_and_deleted_when_asked(
         {"served_folders": [str(lib)]},
         archive_path=str(here / "g.zip"),
         library_folder=str(lib),
-        context=ai.InstallContext(),
+        exe_paths=[],
         source_kind="archive",
     )
     assert sorted(os.path.basename(p) for p in parts) == ["g.z01", "g.zip"]
@@ -483,14 +455,7 @@ def test_worker_refuses_a_copy_folder_that_is_not_one(tmp_path, lib, inbox):
     from worker.common import JobError
 
     with pytest.raises(JobError) as info:
-        _ = jobs.start_place(
-            {
-                "archive_path": archive,
-                "library_folder": str(lib),
-                "title": "Game",
-                "upload": str(sneaky),
-            }
-        )
+        _ = jobs.start_place(_request(lib, archive, upload=str(sneaky)))
     assert info.value.code == protocol.CODE_PATH_REFUSED
     # The folder it named is not touched.
     assert os.path.isfile(archive)
@@ -506,23 +471,16 @@ def _record_of(lib, job_id):
 
 def test_the_password_is_never_written_to_the_nas(lib, inbox, monkeypatch):
     release = threading.Event()
-    real_place = worker_jobs.place_files
+    real_install = ai.install_archive
 
     def held(*args, **kwargs):
         _ = release.wait(10)
-        return real_place(*args, **kwargs)
+        return real_install(*args, **kwargs)
 
-    monkeypatch.setattr(worker_jobs, "place_files", held)
+    monkeypatch.setattr(ai, "install_archive", held)
     jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
     job = jobs.start_place(
-        {
-            "archive_path": _zip(inbox / "g.zip"),
-            "library_folder": str(lib),
-            "pattern": "{title}",
-            "title": "Game",
-            "password": "hunter2-secret",
-            "context": {"library_folders": [str(lib)]},
-        }
+        _request(lib, _zip(inbox / "g.zip"), password="hunter2-secret")
     )
     try:
         saved = _record_of(lib, job.id)
@@ -545,15 +503,7 @@ def test_a_restart_keeps_the_time_the_app_was_last_seen(lib, inbox):
     jobs = JobManager(
         WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]), clock=lambda: now[0]
     )
-    job = jobs.start_place(
-        {
-            "archive_path": _zip(inbox / "g.zip"),
-            "library_folder": str(lib),
-            "pattern": "{title}",
-            "title": "Game",
-            "context": {"library_folders": [str(lib)]},
-        }
-    )
+    job = jobs.start_place(_request(lib, _zip(inbox / "g.zip")))
     _ = _wait_state(jobs, job.id, {protocol.STATE_PLACED})
     now[0] += worker_jobs.PLACED_WAIT_SECONDS * 2
     again = JobManager(
@@ -694,19 +644,13 @@ def test_nothing_is_installed_here_while_the_nas_has_the_folder_locked(
 
 def test_the_worker_refuses_a_bad_or_reused_job_id(lib, inbox):
     jobs = JobManager(WorkerConfig(folders=[str(lib)], inbox=[str(inbox)]))
-    body = {
-        "archive_path": _zip(inbox / "g.zip"),
-        "library_folder": str(lib),
-        "pattern": "{title}",
-        "title": "Game",
-        "context": {"library_folders": [str(lib)]},
-    }
+    body = _request(lib, _zip(inbox / "g.zip"))
     with pytest.raises(worker_jobs.JobError):
         _ = jobs.start_place({**body, "id": "../x"})
     job = jobs.start_place({**body, "id": "a" * 32})
     assert job.id == "a" * 32
     with pytest.raises(worker_jobs.JobError):
-        _ = jobs.start_place({**body, "id": "a" * 32, "title": "Other"})
+        _ = jobs.start_place({**body, "id": "a" * 32})
 
 
 def _pending(**change):
@@ -753,8 +697,7 @@ def test_the_original_is_deleted_when_only_the_cleanup_was_followed(tmp_path):
         phase=pending.PHASE_RECORDED,
         reported=True,
         originals=[str(original)],
-        placed={},
-        recorded={"game_id": 1, "exe_path": str(tmp_path / "Game.sh")},
+        result={"game_id": 1, "exe_path": str(tmp_path / "Game.sh")},
     )
 
     class Client:
@@ -763,7 +706,7 @@ def test_the_original_is_deleted_when_only_the_cleanup_was_followed(tmp_path):
         def status(self, _job):
             return {
                 "state": protocol.STATE_DONE,
-                "result": {"kept_old_folder_reason": "", "removed_old": True},
+                "result": {"kept": [], "note": ""},
             }
 
     assert resume.step(Client(), entry) is False
@@ -797,7 +740,7 @@ def test_only_the_workers_own_torrent_folders_install_there(tmp_path, lib, own):
         },
         archive_path=str(torrent),
         library_folder=str(lib),
-        context=ai.InstallContext(),
+        exe_paths=[],
         source_kind="folder",
     )
     assert parts == ([] if own else None)
@@ -812,17 +755,11 @@ class _Answers:
     def __init__(self, status):
         self._status = status
         self.shares = ()
-        self.undone = []
 
     def status(self, _job):
         if isinstance(self._status, WorkerError):
             raise self._status
         return self._status
-
-    def undo(self, job, *_args, discard=False):
-        assert discard
-        self.undone.append(job)
-        return ""
 
 
 @pytest.mark.parametrize(
@@ -835,8 +772,7 @@ def test_a_recorded_install_is_reported_however_the_cleanup_ended(monkeypatch, s
     monkeypatch.setattr(resume, "on_failed", lambda e, m: failed.append(m))
     entry = _pending(
         phase=pending.PHASE_RECORDED,
-        placed={},
-        recorded={"game_id": 4, "exe_path": "/lib/Game/game.sh"},
+        result={"game_id": 4, "exe_path": "/lib/Game/game.sh"},
     )
     assert resume.step(_Answers(status), entry) is False
     assert (done, failed, pending.entries()) == ([4], [], [])
@@ -876,21 +812,6 @@ def test_a_cancel_the_resume_delivered_is_no_failure(monkeypatch):
     entry = _pending(cancelled=True)
     ended = {"state": protocol.STATE_FAILED, "error_code": protocol.CODE_CANCELLED}
     assert resume.step(_Answers(ended), entry) is False
-    assert pending.entries() == []
-
-
-def test_a_cancel_that_came_too_late_undoes_the_placed_install(monkeypatch):
-    monkeypatch.setattr(
-        resume.remote_installs,
-        "complete_install",
-        lambda *_a, **_k: pytest.fail("installed a cancelled game"),
-    )
-    entry = _pending(cancelled=True)
-    client = _Answers({"state": protocol.STATE_PLACED})
-    assert resume.step(client, entry) is True
-    assert client.undone == [entry.job]
-    client = _Answers({"state": protocol.STATE_UNDONE, "result": {"kept_new": ""}})
-    assert resume.step(client, entry) is False
     assert pending.entries() == []
 
 
@@ -937,7 +858,7 @@ def test_an_archive_on_this_disk_is_not_the_workers(tmp_path, lib, monkeypatch):
             info,
             archive_path=archive,
             library_folder=str(lib),
-            context=ai.InstallContext(),
+            exe_paths=[],
             source_kind="archive",
         )
 
@@ -949,8 +870,8 @@ def test_an_archive_on_this_disk_is_not_the_workers(tmp_path, lib, monkeypatch):
 def test_nothing_is_recorded_while_this_device_does_not_see_the_game(
     lib, inbox, worker, monkeypatch
 ):
-    """An unmounted share: the extra launch targets could not be checked, and
-    the worker would delete the old version they point to."""
+    """An unmounted share, or a wrong path: the old version must not go for one
+    that this device cannot start."""
     seen = remote_installs.wait_until_seen
     monkeypatch.setattr(remote_installs, "wait_until_seen", lambda _paths: False)
     with pytest.raises(InstallContinues):
@@ -972,8 +893,8 @@ def test_nothing_is_recorded_while_this_device_does_not_see_the_game(
     assert len(_games_at(lib / "Game" / "game.sh")) == 1
 
 
-def test_an_install_the_worker_undid_meanwhile_ends_the_dialog():
-    client = _Answers({"state": protocol.STATE_UNDONE, "error": "away too long"})
+def test_an_install_the_worker_gave_up_ends_the_dialog():
+    client = _Answers({"state": protocol.STATE_FAILED, "error": "away too long"})
     with pytest.raises(ArchiveInstallError, match="away too long"):
         _ = remote_installs._poll(
             client,
@@ -984,6 +905,18 @@ def test_an_install_the_worker_undid_meanwhile_ends_the_dialog():
             cancel=None,
             sleep=_no_sleep,
         )
+
+
+def test_an_install_of_an_older_wlib_is_still_reported(monkeypatch):
+    """2.1.1 wrote the library, then this version was installed over it."""
+    done = []
+    monkeypatch.setattr(resume, "on_installed", lambda e, r: done.append(r["game_id"]))
+    old = {"job": "a" * 32, "phase": "recorded", "recorded": {"game_id": 4}}
+    entry = pending.PendingInstall.from_json(old)
+    assert resume.step(_Answers({"state": protocol.STATE_FAILED}), entry) is False
+    assert done == [4]
+    waiting = pending.PendingInstall.from_json({**old, "phase": "recording"})
+    assert waiting.phase == pending.PHASE_PLACING
 
 
 def test_an_older_list_keeps_the_originals_it_did_not_delete():
@@ -1033,35 +966,16 @@ def placed(lib, inbox, worker, monkeypatch):
     return start
 
 
-@pytest.mark.parametrize("answered", [True, False])
-def test_a_late_cancel_leaves_no_new_version_behind(
-    lib, worker, monkeypatch, placed, answered
+def test_a_cancel_after_the_new_version_is_in_place_has_no_effect(
+    lib, worker, monkeypatch, placed
 ):
-    monkeypatch.setattr(resume, "on_failed", lambda *_: pytest.fail("reported"))
-    entry, client = placed(), _client(worker)
-    undo = client.undo
-
-    def lost(*args, **kwargs):
-        _ = undo(*args, **kwargs)
-        raise WorkerError("timed out", protocol.CODE_UNREACHABLE)
-
-    if not answered:
-        client.undo = lost
-    assert resume.step(client, entry) is answered
-    assert resume.step(client, entry) is False
-    assert _wait_names(lib, []) == [] and pending.entries() == []
-    assert database.get_all_games() == []
-
-
-def test_a_late_cancel_says_when_the_files_stay(lib, worker, monkeypatch, placed):
-    said = []
-    monkeypatch.setattr(resume, "on_failed", lambda _e, message: said.append(message))
+    """As in wLib itself: the install is complete, so the game is added."""
+    installed = []
+    monkeypatch.setattr(resume, "on_installed", lambda e, r: installed.append(r))
     entry = placed()
-    monkeypatch.setattr(ai, "defer_remove_tree", lambda *_: False)
-    assert resume.step(_client(worker), entry) is True
     assert resume.step(_client(worker), entry) is False
-    assert len(said) == 1 and str(lib / "Game") in said[0]
-    assert _names(lib) == ["Game"] and pending.entries() == []
+    assert len(installed) == 1 and pending.entries() == []
+    assert len(_games_at(lib / "Game" / "game.sh")) == 1
 
 
 def test_a_waiting_install_says_why_only_while_it_is_so():

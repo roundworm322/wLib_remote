@@ -15,9 +15,8 @@ from __future__ import annotations
 import logging
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
-from core.install_steps import PlacedInstall
 from core.archive_formats import archive_suffix, single_file_suffix
 from core.archive_install import (
     ArchiveInstallError,
@@ -28,6 +27,7 @@ from core.archive_install import (
 )
 from core.archive_volumes import VolumeSet, volume_set
 from core.downloads.roots import SUBFOLDER
+from core.launch_platform import launching_on
 from core.remote.protocol import real, within
 from core.single_file import source_hints
 from worker.common import (
@@ -161,9 +161,8 @@ def inspect(
         entry_path = volumes.first
     if archive_format(entry_path) not in ("zip", "7z", "rar", "tar"):
         # The game runs on the device that asks, not here.
-        problem = single_file_problem(
-            entry_path, optional_text(body, "platform") or None
-        )
+        with launching_on(optional_text(body, "platform")):
+            problem = single_file_problem(entry_path)
         if problem:
             return {"success": False, "error": problem, "error_code": "file_type"}
         return {
@@ -187,9 +186,8 @@ def inspect(
     }
 
 
-def move_installed(config: WorkerConfig, placed: PlacedInstall) -> str:
+def move_installed(config: WorkerConfig, archive: str, all_parts: Sequence[str]) -> str:
     """Move an installed inbox archive aside; its new path, or "" if it stayed."""
-    archive = placed.archive_path
     if not config.installed_folder:
         return ""  # Configured to leave installed archives in place.
     if not archive or not os.path.isfile(archive):
@@ -197,7 +195,7 @@ def move_installed(config: WorkerConfig, placed: PlacedInstall) -> str:
     folder = next((f for f in config.inboxes() if within(archive, [f])), "")
     if not folder or within(archive, config.served()):
         return ""
-    parts = [p for p in (placed.archive_parts or [archive]) if os.path.isfile(p)]
+    parts = [p for p in (all_parts or [archive]) if os.path.isfile(p)]
     if not all(within(p, [folder]) for p in parts):
         return ""
     if any(os.path.islink(p) for p in parts):

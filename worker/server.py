@@ -311,7 +311,7 @@ ROUTES: tuple[tuple[str, str, int, Handler], ...] = (
     ("GET", "/v1/hello", 200, lambda w, _a, _b: w.jobs.hello()),
     # Which served folder holds an app's marker file (core/remote/shares.py).
     ("POST", "/v1/locate", 200, lambda w, _a, b: w.jobs.locate(b)),
-    # Installs: place, then finish or undo (worker/jobs.py).
+    # Installs: start one, then confirm that the library has it (worker/jobs.py).
     (
         "POST",
         "/v1/jobs/place",
@@ -320,14 +320,7 @@ ROUTES: tuple[tuple[str, str, int, Handler], ...] = (
     ),
     ("GET", "/v1/jobs/*", 200, lambda w, a, _b: w.jobs.status(a[0])),
     ("POST", "/v1/jobs/*/cancel", 200, lambda w, a, _b: w.jobs.cancel(a[0])),
-    ("POST", "/v1/jobs/*/recording", 200, lambda w, a, _b: w.jobs.recording(a[0])),
-    ("POST", "/v1/jobs/*/undo", 200, lambda w, a, b: w.jobs.undo(a[0], b)),
-    (
-        "POST",
-        "/v1/jobs/*/finish",
-        202,
-        lambda w, a, b: w.jobs.status(w.jobs.start_finish(a[0], b).id),
-    ),
+    ("POST", "/v1/jobs/*/confirm", 200, lambda w, a, b: w.jobs.confirm(a[0], b)),
     # Deletes one .wlib-trash-<ns> folder in the background.
     ("POST", "/v1/trash", 202, lambda w, _a, b: w.jobs.delete_trash(b)),
     # Disk use of one folder, for the Storage page (worker/storage.py).

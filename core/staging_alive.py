@@ -8,9 +8,13 @@ same library folder. `<staging>.alive` tells it which staging folders to leave.
 from __future__ import annotations
 
 import os
+import secrets
 import tempfile
 import threading
 import time
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 # A live install touches `<staging>.alive` every STAGING_BEAT_SECONDS; cleanup
 # leaves a staging folder whose file was touched within STAGING_LIVE_SECONDS,
@@ -64,9 +68,70 @@ class StagingHeartbeat:
             remove_quietly(self.path)
 
 
-def share_now(folder: str) -> float:
+_owner: ContextVar[str] = ContextVar("wlib_staging_owner", default="")
+_beats_lock = threading.Lock()
+_beats: dict[str, StagingHeartbeat] = {}
+
+
+@contextmanager
+def staging_named(owner: str) -> Generator[None]:
+    """Start the random names of new staging folders in this thread with
+    `owner`, so that an install that runs again knows which one it left."""
+    token = _owner.set(owner)
+    try:
+        yield
+    finally:
+        _owner.reset(token)
+
+
+def make_marked_folder(base: str, prefix: str) -> str:
+    """Create `<base>/<prefix><random>/` with its `.alive` file.
+
+    The file is made first, so a cleanup by another install never sees the
+    folder without one. Keep it fresh with StagingHeartbeat.
+    """
+    while True:
+        path = os.path.join(base, prefix + _owner.get() + secrets.token_hex(6))
+        marker = path + STAGING_ALIVE_SUFFIX
+        try:
+            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            remove_quietly(marker)
+            continue
+        except OSError:
+            remove_quietly(marker)
+            raise
+        return path
+
+
+def make_live_folder(base: str, prefix: str) -> str:
+    """make_marked_folder(), kept fresh until release_folder()."""
+    path = make_marked_folder(base, prefix)
+    beat = StagingHeartbeat(path)
+    with _beats_lock:
+        _beats[path] = beat
+    return path
+
+
+def release_folder(path: str) -> None:
+    """The install does not use the folder any more, wherever it is now."""
+    with _beats_lock:
+        beat = _beats.pop(path, None)
+    if beat is not None:
+        beat.stop()
+
+
+def share_now(folder: str, names: Sequence[str]) -> float:
     """The time by the clock that stamps files in `folder`: on a network
-    share that is the server's, which can differ from this device's."""
+    share that is the server's, which can differ from this device's. Only
+    asked for when some of the folder's `names` is marked live."""
+    if not any(name.endswith(STAGING_ALIVE_SUFFIX) for name in names):
+        return time.time()
     try:
         fd, probe = tempfile.mkstemp(prefix=".wlib-clock-", dir=folder)
     except OSError:

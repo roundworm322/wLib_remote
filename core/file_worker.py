@@ -18,7 +18,9 @@ asking module's own types are `object` here, so that no module imports another.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 
 class FileWorker:
@@ -78,6 +80,12 @@ class FileWorker:
         del trash
         return False
 
+    def takes_replaced(self, folder: str, was: str) -> bool:
+        """Take the folder of a version that an install replaced or removed, to
+        delete it later; False deletes it now. `was` is the path it had."""
+        del folder, was
+        return False
+
     def measure(self, path: str, budget: object) -> object:
         """A folder's size (storage_usage.Measure), or None to measure it here."""
         del path, budget
@@ -117,10 +125,21 @@ class FileWorker:
 
 
 _file_worker = FileWorker()
+_own: ContextVar[FileWorker | None] = ContextVar("wlib_file_worker", default=None)
 
 
 def file_worker() -> FileWorker:
-    return _file_worker
+    return _own.get() or _file_worker
+
+
+@contextmanager
+def working_with(worker: FileWorker) -> Generator[None]:
+    """Use `worker` in this thread only."""
+    token = _own.set(worker)
+    try:
+        yield
+    finally:
+        _own.reset(token)
 
 
 def set_file_worker(worker: FileWorker) -> None:

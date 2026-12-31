@@ -10,8 +10,8 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import sqlite3
 from collections.abc import Mapping, Sequence
-from typing import cast
 
 _log = logging.getLogger(__name__)
 
@@ -64,56 +64,18 @@ def holds_prefix(folder: str, prefixes: Sequence[str]) -> bool:
     return any(prefix_relpath(prefix, folder) is not None for prefix in prefixes)
 
 
-def _text_values(value: object) -> dict[str, str]:
-    if not isinstance(value, dict):
-        return {}
-    items = cast(dict[object, object], value).items()
-    return {str(key): str(item) for key, item in items}
-
-
 class InstallPrefixes:
-    """The game's own Wine prefixes during one update.
+    """The game's own Wine prefixes during one update."""
 
-    The steps of an install can run on another machine and after a restart:
-    to_json() and from_json() carry the moves that are still to do.
-    """
-
-    def __init__(
-        self, game: Mapping[str, object], paths: Sequence[str] | None = None
-    ) -> None:
-        """`paths`: own_wine_prefixes(game), when they were read before."""
-        self.paths: list[str] = (
-            own_wine_prefixes(game) if paths is None else list(paths)
-        )
-        self.custom: str = _absolute(game.get("custom_prefix"))
+    def __init__(self, game: Mapping[str, object]) -> None:
+        self.paths: list[str] = own_wine_prefixes(game)
+        self._custom: str = _absolute(game.get("custom_prefix"))
         # The game's saves folder, when it is in one of the prefixes.
         self._saves: str = ""
         # Paths below the folder that an in-place update renames: what to move
         # back, and where the settings that can point into it do so.
         self._moves: list[str] = []
         self._settings: dict[str, str] = {}
-        # The new values of the settings whose prefix could not be moved back.
-        self.moved_settings: dict[str, str] = {}
-
-    def to_json(self) -> dict[str, object]:
-        """What move_back() needs, or {} when nothing has to move."""
-        if not self._moves and not self.moved_settings:
-            return {}
-        return {
-            "moves": list(self._moves),
-            "settings": dict(self._settings),
-            "moved": dict(self.moved_settings),
-        }
-
-    @classmethod
-    def from_json(cls, data: Mapping[str, object]) -> InstallPrefixes:
-        made = cls({}, [])
-        moves = data.get("moves")
-        if isinstance(moves, list):
-            made._moves = [str(rel) for rel in cast(list[object], moves)]
-        made._settings = _text_values(data.get("settings"))
-        made.moved_settings = _text_values(data.get("moved"))
-        return made
 
     def saves_to_carry(self, saves_folder: str, install_folder: str) -> str:
         """`saves_folder`, or "" when it is in a prefix inside the install folder.
@@ -147,24 +109,22 @@ class InstallPrefixes:
                 os.path.realpath(folder),
             )
         settings = {
-            "custom_prefix": places.get(self.custom),
+            "custom_prefix": places.get(self._custom),
             "save_path_override": saves,
         }
         self._settings = {key: rel for key, rel in settings.items() if rel is not None}
 
-    def move_back(self, backup: str, folder: str) -> str:
+    def move_back(self, backup: str, folder: str, game_id: object) -> str:
         """Move the prefixes from the renamed old folder to the paths they had.
 
         Returns why the renamed folder must stay, or "". A second call does
-        nothing. The caller saves `moved_settings` in the library.
+        nothing.
         """
         problem = ""
         while self._moves:
             rel = self._moves.pop()
             kept_at = os.path.join(backup, rel) if rel else backup
             place = os.path.join(folder, rel)
-            if os.path.lexists(place) and not os.path.lexists(kept_at):
-                continue  # Moved before this step was interrupted.
             try:
                 if os.path.lexists(place):
                     raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST))
@@ -176,11 +136,21 @@ class InstallPrefixes:
             problem = (
                 f"The game's Wine prefix could not be moved, so it stays at {kept_at}."
             )
-            self._point_settings_at(backup, rel)
+            self._point_settings_at(backup, rel, game_id)
         return problem
 
-    def _point_settings_at(self, backup: str, moved: str) -> None:
-        """Note the new places of the settings in `moved`, which stays in `backup`."""
-        for key, rel in self._settings.items():
-            if _rel_below(rel, moved):
-                self.moved_settings[key] = os.path.join(backup, rel) if rel else backup
+    def _point_settings_at(self, backup: str, moved: str, game_id: object) -> None:
+        """Save the new places of the settings in `moved`, which stays in `backup`."""
+        from core.database import update_game
+
+        fields: dict[str, object] = {
+            key: os.path.join(backup, rel) if rel else backup
+            for key, rel in self._settings.items()
+            if _rel_below(rel, moved)
+        }
+        if not fields:
+            return
+        try:
+            _ = update_game(int(str(game_id)), fields)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            _log.error("Could not save the new place of the Wine prefix: %s", exc)

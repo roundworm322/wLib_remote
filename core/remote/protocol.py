@@ -21,7 +21,7 @@ from typing import cast
 
 from core.app_version import APP_VERSION
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 # An empty file an app puts in a library folder to ask the worker where it is.
 MARKER_PREFIX = ".wlib-marker-"
 # The largest request body the worker accepts: a new download can carry a
@@ -31,12 +31,10 @@ MAX_BODY_BYTES = 20 * 1024 * 1024
 # Job states (GET /v1/jobs/<id>).
 STATE_PLACING = "placing"
 STATE_PLACED = "placed"
-STATE_FINISHING = "finishing"
 STATE_DONE = "done"
-STATE_UNDONE = "undone"
 STATE_FAILED = "failed"
 # Ended states: the job will not change again.
-ENDED_STATES = frozenset({STATE_DONE, STATE_UNDONE, STATE_FAILED})
+ENDED_STATES = frozenset({STATE_DONE, STATE_FAILED})
 
 # Move job states (GET /v1/moves/<id>). A move copies (or, on one
 # filesystem, only checks), then waits for the app to commit it.
@@ -61,7 +59,8 @@ CODE_NOT_FOUND = "not_found"
 CODE_PATH_REFUSED = "path_refused"
 CODE_BUSY = "busy"
 CODE_WRONG_STATE = "wrong_state"
-CODE_UNDO_FAILED = "undo_failed"
+# The app could not write the install into its library.
+CODE_NOT_APPLIED = "not_applied"
 CODE_ABANDONED = "abandoned"
 # The worker stopped (a restart) in a step it cannot safely run again.
 CODE_INTERRUPTED = "interrupted"
